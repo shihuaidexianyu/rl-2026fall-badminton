@@ -1,3 +1,56 @@
+[project]
+name = "rl-2026fall-badminton"
+version = "0.1.0"
+description = "Booster T1 羽毛球人形机器人全身运动控制：2026 秋强化学习课程大作业"
+readme = "README.md"
+requires-python = "==3.11.*"
+dependencies = [
+    # 课程硬性要求：Isaac Lab 2.3.2 + Isaac Sim 5.1.0（由 isaacsim extra 带入）+ PyTorch 2.7
+    # PyPI 的 isaaclab 2.3.2 wheel 内源码与官方 git 标签 v2.3.2 逐字节相同，
+    # 但它的 rsl-rl extra 锁的是 3.0.1；git 版 isaaclab_rl/setup.py 锁 3.1.2，这里跟 git 版走
+    "isaaclab[isaacsim]==2.3.2",
+    "rsl-rl-lib==3.1.2",
+    "onnxscript>=0.5",
+    "torch==2.7.0",
+    "torchvision==0.22.0",
+    "torchaudio==2.7.0",       # isaacsim-core 声明依赖
+    # 本仓库的训练任务包（source/badmintonlab_game，editable 安装）
+    "badmintonlab-game",
+    # play 分支 render.py 导出 MP4
+    "imageio>=2.31,<3",
+    "imageio-ffmpeg>=0.4",
+]
+
+[dependency-groups]
+dev = ["ruff"]
+
+[tool.uv]
+package = false
+# Isaac Sim 只发 Linux/Windows wheel；只为这台训练机的平台求解，锁文件更小、求解更快
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+# flatdict 4.0.1 只有源码包，构建要 pkg_resources；setuptools 81 起删掉了它
+build-constraint-dependencies = ["setuptools<81"]
+# isaacsim-core 5.1.0 的 wheel 内元数据精确锁定了这三个包，但 NVIDIA 源提供给求解器的元数据里没有这些版本号，
+# 不显式约束的话 uv 会选更新的版本，装完后 uv pip check 报不兼容
+constraint-dependencies = ["filelock==3.13.1", "fsspec==2024.6.1", "networkx==3.3"]
+
+[tool.uv.sources]
+# Blackwell（sm_120）需要 cu128 版 torch；PyPI 上的默认 torch 2.7.0 是 cu126
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+torchaudio = { index = "pytorch-cu128" }
+badmintonlab-game = { path = "source/badmintonlab_game", editable = true }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+# isaacsim 在 pypi.org 上只有 1KB 的占位包，真正的 wheel 在 NVIDIA 源；排在默认 PyPI 之前
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+
 [tool.ruff]
 target-version = "py310"
 line-length = 120
