@@ -1,0 +1,1423 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>羽毛球机器人大作业</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=JetBrains+Mono:wght@400;500&display=swap">
+<style>
+:root {
+  /* 版式：简报抬头（比分牌式数据条 + 真实比例侧视图）→ 吸顶章节条 → 单栏正文，图解占满栏宽，窄屏时图解在自身容器内横向滚动 */
+  --bg: #F1F5F2;
+  --surface: #FFFFFF;
+  --sunken: #E7EEE9;
+  --ink: #13201A;
+  --muted: #52635B;
+  --hair: #D0DBD4;
+  --court: #1B6A4D;          /* 球场绿：主色，也代表“提交物里可定制” */
+  --on-court: #FFFFFF;
+  --court-soft: #DBECE3;
+  --court-surface: #2E7A58;
+  --court-line: #F4FAF6;
+  --train: #2A5AA1;          /* 训练侧：不提交，但决定模型强弱 */
+  --train-soft: #E0E8F5;
+  --series: #2A5AA1;         /* 基线体检折线（深色模式单独校验过） */
+  --fixed: #626C76;          /* 评测固定 */
+  --fixed-soft: #E5E8EB;
+  --warn: #A4500A;
+  --warn-soft: #F8E8D4;
+  --risk: #B1261D;
+  --risk-soft: #F8DFDC;
+  --shuttle: #FBF8F0;
+  --font-display: "Barlow Condensed", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-body: "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --radius: 6px;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0D1411; --surface: #141E19; --sunken: #1A2620; --ink: #E2EBE6; --muted: #98ACA2; --hair: #29372F;
+    --court: #45AD85; --on-court: #04130C; --court-soft: #16322A; --court-surface: #1F5B42; --court-line: #D8E9E0;
+    --train: #8AADE8; --train-soft: #18253D; --fixed: #A2ACB6; --fixed-soft: #20272E; --series: #5E8FEA;
+    --warn: #EFA55A; --warn-soft: #37260F; --risk: #F2867D; --risk-soft: #3B1B18; --shuttle: #EFEADF;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0D1411; --surface: #141E19; --sunken: #1A2620; --ink: #E2EBE6; --muted: #98ACA2; --hair: #29372F;
+  --court: #45AD85; --on-court: #04130C; --court-soft: #16322A; --court-surface: #1F5B42; --court-line: #D8E9E0;
+  --train: #8AADE8; --train-soft: #18253D; --fixed: #A2ACB6; --fixed-soft: #20272E; --series: #5E8FEA;
+  --warn: #EFA55A; --warn-soft: #37260F; --risk: #F2867D; --risk-soft: #3B1B18; --shuttle: #EFEADF;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; scroll-padding-top: 64px; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { transition: none !important; } }
+body {
+  margin: 0; background: var(--bg); color: var(--ink);
+  font-family: var(--font-body); font-size: 16px; line-height: 1.75;
+  -webkit-font-smoothing: antialiased;
+}
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--bg); }
+img, svg { max-width: 100%; }
+a { color: var(--court); text-underline-offset: 3px; }
+a:focus-visible, input:focus-visible { outline: 2px solid var(--court); outline-offset: 3px; border-radius: 3px; }
+p { margin: 0; }
+code, .mono { font-family: var(--font-mono); font-size: .82em; }
+
+.wrap {
+  max-width: 1120px; margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+/* ---------- 抬头 ---------- */
+.masthead { padding-block: 44px 36px; }
+.eyebrow {
+  font-family: var(--font-display); font-weight: 600; font-size: .95rem;
+  letter-spacing: .1em; text-transform: uppercase; color: var(--court);
+}
+h1 { font-size: clamp(2.1rem, 5vw, 3.2rem); line-height: 1.12; margin: 10px 0 16px; letter-spacing: .02em; text-wrap: balance; }
+.thesis { font-size: clamp(1.04rem, 1.9vw, 1.22rem); max-width: 42em; line-height: 1.8; }
+.status { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 20px; }
+.chip {
+  display: inline-flex; align-items: center; gap: 7px; font-size: .84rem; line-height: 1.4;
+  padding: 4px 11px; border-radius: 999px; border: 1px solid var(--hair); background: var(--surface); color: var(--muted);
+}
+.chip i { width: 8px; height: 8px; border-radius: 50%; background: var(--fixed); flex: none; }
+.chip.done i { background: var(--court); }
+.chip.next i { background: var(--warn); }
+.chip b { color: var(--ink); font-weight: 600; }
+
+.board {
+  display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 1px;
+  margin-top: 28px; background: var(--hair); border: 1px solid var(--hair); border-radius: var(--radius); overflow: hidden;
+}
+.board > div { background: var(--surface); padding: 14px 16px 12px; min-width: 0; }
+.board b {
+  display: block; font-family: var(--font-display); font-weight: 700; font-size: 2.15rem; line-height: 1;
+  font-variant-numeric: tabular-nums; letter-spacing: .01em;
+}
+.board b small { font-size: .55em; font-weight: 600; margin-left: 2px; color: var(--muted); }
+.board span { display: block; margin-top: 6px; font-size: .8rem; line-height: 1.45; color: var(--muted); }
+@media (max-width: 860px) { .board { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (max-width: 460px) { .board { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+.figure { margin-top: 18px; background: var(--surface); border: 1px solid var(--hair); border-radius: var(--radius); }
+.figure .scroll-x { overflow-x: auto; padding: 14px 14px 4px; }
+.figure svg { display: block; width: 100%; height: auto; }
+.figure .cap { padding: 4px 18px 16px; font-size: .88rem; color: var(--muted); max-width: 60em; }
+.min720 { min-width: 720px; }
+.min760 { min-width: 760px; }
+
+.takeaways { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 18px; }
+.take { padding: 16px 18px; border-radius: var(--radius); background: var(--sunken); min-width: 0; }
+.take .k { font-size: .78rem; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+.take p { margin-top: 6px; font-size: .95rem; }
+.take a { font-size: .86rem; display: inline-block; margin-top: 8px; }
+@media (max-width: 820px) { .takeaways { grid-template-columns: 1fr; } }
+
+/* ---------- 章节条 ---------- */
+.toc {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 20;
+  background: var(--bg); background: color-mix(in srgb, var(--bg) 90%, transparent);
+  -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px);
+  border-block: 1px solid var(--hair);
+}
+.toc .wrap { display: flex; gap: 2px; overflow-x: auto; scrollbar-width: none; }
+.toc .wrap::-webkit-scrollbar { display: none; }
+.toc a {
+  flex: none; padding: 11px 12px 9px; font-size: .9rem; color: var(--muted); text-decoration: none;
+  border-bottom: 2px solid transparent; white-space: nowrap;
+}
+.toc a:hover, .toc a.active { color: var(--ink); border-bottom-color: var(--court); }
+
+/* ---------- 章节 ---------- */
+main section { padding-block: 60px; border-top: 1px solid var(--hair); }
+main section:first-child { border-top: 0; }
+h2 { font-size: clamp(1.5rem, 3vw, 2.05rem); line-height: 1.3; margin: 8px 0 12px; text-wrap: balance; }
+h3 { font-size: 1.08rem; line-height: 1.45; margin: 0; }
+.lead { max-width: 46em; color: var(--muted); margin-bottom: 28px; }
+.sub-h { margin: 40px 0 14px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+.sub-h p { color: var(--muted); font-size: .92rem; }
+
+/* 流水线 */
+.pipeline { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; }
+.pipeline li {
+  position: relative; background: var(--surface); border: 1px solid var(--hair); border-radius: var(--radius);
+  padding: 16px 16px 18px; display: flex; flex-direction: column; gap: 8px; min-width: 0;
+}
+.pipeline li:not(:last-child)::after {
+  content: ""; position: absolute; top: 30px; right: -14px; width: 14px; height: 2px; background: var(--court);
+}
+.pipeline .n { font-family: var(--font-display); font-weight: 700; font-size: 1.75rem; line-height: 1; color: var(--court); }
+.pipeline h3 { font-size: 1.05rem; }
+.pipeline p { font-size: .9rem; color: var(--muted); line-height: 1.65; }
+.pipeline .out { margin-top: auto; padding-top: 8px; border-top: 1px dashed var(--hair); font-size: .82rem; color: var(--muted); }
+.pipeline .out b { color: var(--ink); font-weight: 600; }
+@media (max-width: 1000px) { .pipeline { grid-template-columns: repeat(2, minmax(0, 1fr)); } .pipeline li::after { display: none; } }
+@media (max-width: 560px) { .pipeline { grid-template-columns: 1fr; } }
+
+.loopback {
+  margin-top: 14px; display: flex; gap: 14px; align-items: center;
+  padding: 14px 18px; border: 1px dashed var(--court); border-radius: var(--radius); background: var(--court-soft);
+}
+.loopback svg { flex: none; width: 34px; height: 34px; }
+.loopback p { font-size: .95rem; }
+
+/* 表格 */
+.table-wrap { overflow-x: auto; border: 1px solid var(--hair); border-radius: var(--radius); background: var(--surface); }
+table { border-collapse: collapse; width: 100%; min-width: 660px; font-size: .93rem; line-height: 1.6; }
+th, td { text-align: left; vertical-align: top; padding: 12px 16px; border-top: 1px solid var(--hair); }
+thead th { border-top: 0; background: var(--sunken); font-size: .8rem; letter-spacing: .04em; color: var(--muted); font-weight: 600; }
+td.strong { font-weight: 600; white-space: nowrap; }
+td .mono { color: var(--muted); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr.dip td { background: var(--warn-soft); }
+
+/* 基线体检 */
+.ck-grid { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 16px; align-items: start; margin-bottom: 16px; }
+@media (max-width: 860px) { .ck-grid { grid-template-columns: 1fr; } }
+.chart-card, .video-card { margin: 0; padding: 14px 16px 10px; border: 1px solid var(--hair); border-radius: var(--radius); background: var(--surface); min-width: 0; }
+.chart-card figcaption, .video-card figcaption { font-size: .9rem; font-weight: 600; }
+.chart-card .sub, .video-card .sub { font-size: .82rem; color: var(--muted); margin-top: 2px; }
+.chart-box { position: relative; margin-top: 6px; }
+.chart-box svg { display: block; width: 100%; height: auto; overflow: visible; }
+.ck-gridline { stroke: var(--hair); stroke-width: 1; }
+.ck-floor { stroke: var(--muted); stroke-width: 1; }
+.ck-tick { font-size: 12px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.ck-floor-t { font-size: 12px; fill: var(--muted); }
+.ck-line { fill: none; stroke: var(--series); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.ck-dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
+.ck-label { font-size: 12.5px; font-weight: 600; fill: var(--ink); }
+.ck-cross { stroke: var(--muted); stroke-width: 1; }
+.ck-hit { fill: transparent; cursor: crosshair; }
+.ck-hit:focus { outline: none; }
+.ck-hit:focus-visible { stroke: var(--series); stroke-width: 1.5; stroke-dasharray: 3 3; }
+.ck-tip { position: absolute; z-index: 2; pointer-events: none; min-width: 150px; padding: 8px 10px; border: 1px solid var(--hair); border-radius: var(--radius); background: var(--surface); box-shadow: 0 4px 14px rgba(0, 0, 0, .12); font-size: .8rem; line-height: 1.5; }
+.ck-tip .t { font-weight: 600; margin-bottom: 2px; }
+.ck-tip .r { display: flex; justify-content: space-between; gap: 14px; color: var(--muted); }
+.ck-tip .r b { color: var(--ink); font-variant-numeric: tabular-nums; }
+.ck-tip .key { display: inline-block; width: 12px; height: 2px; margin-right: 6px; vertical-align: middle; background: var(--series); }
+.video-card video { display: block; width: 100%; max-width: 100%; height: auto; margin-top: 8px; border-radius: 4px; background: var(--sunken); }
+.video-card .vtimes { font-size: .82rem; color: var(--muted); margin-top: 6px; }
+
+/* 控制循环图 */
+.node rect { fill: var(--surface); stroke: var(--hair); stroke-width: 1.5; }
+.node .t { font-size: 16px; font-weight: 700; fill: var(--ink); }
+.node .s { font-size: 12.5px; fill: var(--muted); }
+.node.key rect { fill: var(--court); stroke: var(--court); }
+.node.key .t, .node.key .s { fill: var(--on-court); }
+.node.train rect { fill: var(--train-soft); stroke: var(--train); stroke-dasharray: 6 4; }
+.node.train .t { fill: var(--train); }
+.flow-line { stroke: var(--muted); stroke-width: 1.8; fill: none; }
+.ah { fill: var(--muted); }
+.svg-note { font-size: 12.5px; fill: var(--muted); }
+
+.notes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+.note { padding: 14px 16px; border-radius: var(--radius); border: 1px solid var(--hair); background: var(--surface); min-width: 0; }
+.note .k { font-size: .8rem; font-weight: 600; letter-spacing: .04em; color: var(--muted); }
+.note p { font-size: .92rem; margin-top: 4px; }
+@media (max-width: 820px) { .notes { grid-template-columns: 1fr; } }
+
+/* 软件分层 */
+.stack { display: grid; gap: 6px; }
+.layer {
+  display: grid; grid-template-columns: 210px minmax(0, 1fr) minmax(0, .85fr); gap: 18px; align-items: start;
+  padding: 15px 18px; border-radius: var(--radius); border: 1px solid transparent;
+}
+.layer .name { font-weight: 700; line-height: 1.4; }
+.layer .ver { display: block; font-family: var(--font-mono); font-size: .76rem; font-weight: 400; color: var(--muted); margin-top: 2px; }
+.layer .role { font-size: .95rem; }
+.layer .eg { font-size: .86rem; color: var(--muted); }
+.layer .eg::before { content: "例  "; font-weight: 600; color: var(--ink); }
+.l-task { background: var(--court-soft); }
+.l-rl { background: var(--train-soft); }
+.l-lab { background: var(--sunken); }
+.l-sim { background: var(--fixed-soft); }
+.l-gpu { border: 1px dashed var(--hair); }
+.stack-note { margin-top: 10px; font-size: .9rem; color: var(--muted); }
+@media (max-width: 780px) { .layer { grid-template-columns: 1fr; gap: 4px; } }
+
+/* 回合流程条 */
+.steps-inline { display: flex; flex-wrap: wrap; gap: 8px 6px; align-items: center; margin-bottom: 22px; list-style: none; padding: 0; }
+.steps-inline li { display: flex; align-items: center; gap: 6px; font-size: .9rem; }
+.steps-inline li span { padding: 4px 10px; border-radius: 4px; background: var(--surface); border: 1px solid var(--hair); }
+.steps-inline li.hot span { border-color: var(--warn); background: var(--warn-soft); }
+.steps-inline li:not(:last-child)::after { content: "→"; color: var(--muted); }
+
+/* 开球窗口图 */
+.ax { stroke: var(--hair); stroke-width: 1; }
+.ax-strong { stroke: var(--muted); stroke-width: 1.2; }
+.tick { font-size: 12px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.zone-ok { fill: var(--court-soft); }
+.zone-bad { fill: var(--warn-soft); }
+.zone-land { fill: var(--risk-soft); }
+.lim { stroke: var(--warn); stroke-width: 1.6; stroke-dasharray: 6 4; }
+.lim-t { font-size: 12.5px; fill: var(--warn); font-weight: 600; }
+.ok-t { font-size: 12.5px; fill: var(--court); font-weight: 600; }
+.bad-t { font-size: 12.5px; fill: var(--warn); font-weight: 600; }
+.land-t { font-size: 12px; fill: var(--risk); font-weight: 600; }
+.curve { fill: none; stroke: var(--ink); stroke-width: 2.4; stroke-linejoin: round; }
+.probe-line { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.probe { fill: var(--surface); stroke: var(--ink); stroke-width: 2.5; }
+.control { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 18px; align-items: center; padding: 6px 18px 4px; }
+.control label { font-size: .86rem; color: var(--muted); }
+.control input[type="range"] { width: 100%; accent-color: var(--court); grid-column: 1 / -1; }
+.readout { display: flex; flex-wrap: wrap; gap: 6px 18px; padding: 4px 18px 0; font-size: .92rem; font-variant-numeric: tabular-nums; }
+.readout b { font-family: var(--font-display); font-size: 1.25rem; font-weight: 600; }
+.verdict { display: inline-block; padding: 2px 10px; border-radius: 4px; font-weight: 600; font-size: .9rem; }
+.verdict.ok { background: var(--court-soft); color: var(--court); }
+.verdict.bad { background: var(--warn-soft); color: var(--warn); }
+.verdict.land { background: var(--risk-soft); color: var(--risk); }
+
+/* 判负规则 */
+.rules { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.rule { padding: 14px 16px; border-radius: var(--radius); background: var(--surface); border: 1px solid var(--hair); display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rule .ev { font-weight: 700; }
+.rule .who { color: var(--risk); font-weight: 600; font-size: .95rem; }
+.rule.neutral .who { color: var(--muted); }
+.rule .fine { font-size: .84rem; color: var(--muted); line-height: 1.55; }
+.tag { align-self: flex-start; margin-top: 6px; font-size: .76rem; font-weight: 600; padding: 1px 8px; border-radius: 4px; }
+.tag.warn { background: var(--warn-soft); color: var(--warn); }
+@media (max-width: 980px) { .rules { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .rules { grid-template-columns: 1fr; } }
+
+/* 机器人 */
+.robot { display: grid; grid-template-columns: minmax(0, 330px) minmax(0, 1fr); gap: 36px; align-items: start; }
+.robot-fig { background: var(--surface); border: 1px solid var(--hair); border-radius: var(--radius); padding: 12px; }
+.robot-fig svg { display: block; width: 100%; height: auto; }
+.limb { stroke: var(--ink); stroke-width: 6; stroke-linecap: round; fill: none; }
+.body-part { fill: var(--surface); stroke: var(--ink); stroke-width: 2.5; }
+.joint { fill: var(--court); stroke: var(--surface); stroke-width: 2; }
+.j-t { font-size: 13px; font-weight: 600; fill: var(--court); }
+.racket { fill: none; stroke: var(--muted); stroke-width: 2.2; }
+.racket-handle { stroke: var(--muted); stroke-width: 4; stroke-linecap: round; }
+.r-t { font-size: 12.5px; fill: var(--muted); }
+.fig-cap { font-size: .82rem; color: var(--muted); padding: 6px 6px 2px; }
+.chain { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.chain li { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 14px; padding: 12px 0; border-top: 1px solid var(--hair); }
+.chain li:first-child { border-top: 0; padding-top: 0; }
+.chain .n { font-family: var(--font-display); font-size: 1.6rem; font-weight: 700; color: var(--court); line-height: 1.1; }
+.chain p { font-size: .9rem; color: var(--muted); }
+.facts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1px; background: var(--hair); border: 1px solid var(--hair); border-radius: var(--radius); overflow: hidden; margin-top: 22px; }
+.facts div { background: var(--surface); padding: 10px 14px; min-width: 0; }
+.facts b { display: block; font-family: var(--font-display); font-size: 1.45rem; font-weight: 700; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.facts span { font-size: .8rem; color: var(--muted); }
+.fixed-note { margin-top: 16px; padding: 12px 16px; border-radius: var(--radius); background: var(--fixed-soft); font-size: .9rem; }
+@media (max-width: 820px) { .robot { grid-template-columns: 1fr; } .robot-fig { max-width: 360px; } .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* 训练 */
+.selfplay { display: flex; align-items: stretch; justify-content: center; gap: 0; }
+.sp-box { flex: 1 1 0; min-width: 0; text-align: center; padding: 16px 12px; border-radius: var(--radius); border: 1px solid var(--hair); background: var(--surface); }
+.sp-box b { display: block; font-size: 1.02rem; }
+.sp-box span { display: block; font-size: .84rem; color: var(--muted); margin-top: 2px; }
+.sp-box.brain { background: var(--court); border-color: var(--court); color: var(--on-court); flex-grow: 1.2; }
+.sp-box.brain span { color: var(--on-court); opacity: .85; }
+.sp-link { flex: 0 0 48px; display: grid; place-items: center; }
+.sp-link svg { width: 48px; height: 16px; }
+.sp-link line { stroke: var(--court); stroke-width: 2; }
+.sp-link path { fill: var(--court); }
+.sp-mult { margin-top: 10px; text-align: center; font-size: .9rem; color: var(--muted); }
+.sp-mult b { font-family: var(--font-display); font-size: 1.15rem; color: var(--ink); }
+@media (max-width: 560px) {
+  .selfplay { flex-direction: column; }
+  .sp-link { flex-basis: 32px; }
+  .sp-link svg { transform: rotate(90deg); }
+}
+.two-col { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+@media (max-width: 860px) { .two-col { grid-template-columns: 1fr; } }
+.panel { padding: 18px; border-radius: var(--radius); border: 1px solid var(--hair); background: var(--surface); min-width: 0; }
+.panel > p { font-size: .92rem; }
+.panel .k { font-size: .8rem; font-weight: 600; letter-spacing: .04em; color: var(--muted); margin-bottom: 8px; }
+
+.iter { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+.iter li { padding: 14px 16px; border-radius: var(--radius); background: var(--sunken); min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.iter .n { font-family: var(--font-display); font-weight: 700; font-size: 1.3rem; color: var(--train); line-height: 1; }
+.iter b { font-size: .98rem; }
+.iter p { font-size: .86rem; color: var(--muted); line-height: 1.6; }
+.iter .big { font-family: var(--font-display); font-size: 1.15rem; font-weight: 600; color: var(--ink); }
+@media (max-width: 900px) { .iter { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 480px) { .iter { grid-template-columns: 1fr; } }
+
+.bar-month { fill: var(--sunken); stroke: var(--hair); }
+.day-tick { stroke: var(--hair); stroke-width: 1; }
+.bar-run { fill: var(--train); }
+.bar-t { font-size: 12.5px; fill: var(--ink); }
+.bar-t tspan.m { fill: var(--muted); }
+.rw-pos { fill: var(--court); }
+.rw-neg { fill: var(--risk); }
+.rw-small { fill: var(--warn); }
+.rw-label { font-size: 14px; fill: var(--ink); }
+.rw-in { font-size: 15px; font-weight: 700; fill: var(--on-court); font-family: var(--font-display); }
+.rw-val { font-size: 13.5px; font-weight: 600; fill: var(--warn); }
+.grid-v { stroke: var(--hair); stroke-dasharray: 3 4; }
+.zero { stroke: var(--muted); stroke-width: 1.2; }
+.scroll-plain { overflow-x: auto; }
+.cost-list { list-style: none; margin: 4px 0 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 28px; font-size: .9rem; }
+.cost-list li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 0; border-top: 1px solid var(--hair); min-width: 0; }
+.cost-list li span:last-child { color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) { .cost-list { grid-template-columns: 1fr; } }
+
+.callout { margin-top: 18px; padding: 14px 18px; border-radius: var(--radius); font-size: .94rem; }
+.callout.warn { background: var(--warn-soft); }
+.callout.info { background: var(--court-soft); }
+.callout b { font-weight: 700; }
+
+/* 差异 */
+.sev { display: inline-block; font-size: .76rem; font-weight: 700; padding: 1px 8px; border-radius: 4px; white-space: nowrap; }
+.sev.high { background: var(--risk-soft); color: var(--risk); }
+.sev.mid { background: var(--warn-soft); color: var(--warn); }
+.sev.low { background: var(--fixed-soft); color: var(--fixed); }
+td.miss { color: var(--risk); font-weight: 600; }
+
+/* 可改动项 */
+.legend { display: flex; flex-wrap: wrap; gap: 8px 20px; margin-bottom: 16px; font-size: .88rem; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 8px; }
+.legend i { width: 14px; height: 14px; border-radius: 3px; }
+.levers { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; align-items: start; }
+.lever { border-radius: var(--radius); padding: 18px 18px 8px; min-width: 0; }
+.lever .kicker { font-weight: 700; font-size: 1.08rem; }
+.lever .sub { font-size: .86rem; color: var(--muted); margin-top: 2px; }
+.lever ul { list-style: none; margin: 14px 0 0; padding: 0; }
+.lever li { padding: 12px 0; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 3px; }
+.lever li b { font-size: .97rem; }
+.lever li span { font-size: .88rem; color: var(--muted); line-height: 1.6; }
+.lever li code { align-self: flex-start; margin-top: 3px; padding: 1px 6px; border-radius: 3px; background: var(--surface); color: var(--muted); }
+.lv-submit { background: var(--court-soft); }
+.lv-submit .kicker { color: var(--court); }
+.lv-train { background: var(--train-soft); }
+.lv-train .kicker { color: var(--train); }
+.lv-fixed { background: var(--fixed-soft); }
+.lv-fixed .kicker { color: var(--fixed); }
+.lv-fixed li b { color: var(--muted); }
+@media (max-width: 920px) { .levers { grid-template-columns: 1fr; } }
+.report { margin-top: 16px; padding: 16px 18px; border: 1px solid var(--hair); border-radius: var(--radius); background: var(--surface); display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 16px; }
+.report ul { margin: 0; padding-left: 1.2em; font-size: .92rem; }
+.report .k { font-weight: 700; }
+.report .k span { display: block; font-weight: 400; font-size: .84rem; color: var(--muted); }
+@media (max-width: 680px) { .report { grid-template-columns: 1fr; } }
+
+/* 路线图 */
+.road { list-style: none; margin: 0; padding: 0; }
+.road li { display: grid; grid-template-columns: 54px minmax(0, 1fr); gap: 18px; position: relative; padding-bottom: 24px; }
+.road li::before { content: ""; position: absolute; left: 26px; top: 46px; bottom: 0; width: 2px; background: var(--hair); }
+.road li:last-child::before { display: none; }
+.road .mark {
+  width: 54px; height: 46px; display: grid; place-items: center; border-radius: var(--radius);
+  font-family: var(--font-display); font-size: 1.45rem; font-weight: 700;
+  border: 1.5px solid var(--hair); background: var(--surface); color: var(--muted);
+}
+.road li.done .mark { border-color: var(--court); color: var(--court); }
+.road li.now .mark { background: var(--court); border-color: var(--court); color: var(--on-court); }
+.road .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; padding-top: 8px; }
+.road .head h3 { font-size: 1.1rem; }
+.road .body { margin-top: 6px; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px 22px; font-size: .92rem; }
+.road .body p span { display: block; font-size: .78rem; font-weight: 600; letter-spacing: .04em; color: var(--muted); }
+@media (max-width: 700px) { .road .body { grid-template-columns: 1fr; } }
+
+/* 尾部 */
+.lists { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; }
+.lists ul { margin: 0; padding: 0; list-style: none; }
+.lists li { padding: 10px 0; border-top: 1px solid var(--hair); font-size: .92rem; }
+.lists li b { display: block; }
+.lists li span { color: var(--muted); font-size: .88rem; }
+@media (max-width: 820px) { .lists { grid-template-columns: 1fr; } }
+.docs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 18px; }
+.docs a {
+  display: flex; flex-direction: column; gap: 2px; padding: 12px 14px; border-radius: var(--radius);
+  border: 1px solid var(--hair); background: var(--surface); text-decoration: none; color: var(--ink); min-width: 0;
+}
+.docs a:hover { border-color: var(--court); }
+.docs a b { font-size: .95rem; }
+.docs a span { font-size: .82rem; color: var(--muted); }
+.docs a .file { font-family: var(--font-mono); font-size: .74rem; color: var(--court); }
+@media (max-width: 820px) { .docs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 500px) { .docs { grid-template-columns: 1fr; } }
+footer { padding-block: 28px 48px; border-top: 1px solid var(--hair); font-size: .84rem; color: var(--muted); }
+
+/* 侧视图 */
+.sv-ground { stroke: var(--hair); stroke-width: 1.5; }
+.sv-court { fill: var(--court-surface); }
+.sv-cline { fill: var(--court-line); }
+.sv-axis { stroke: var(--muted); stroke-width: 1.2; }
+.sv-tick { font-size: 11.5px; fill: var(--muted); font-variant-numeric: tabular-nums; }
+.sv-post { fill: var(--muted); }
+.sv-net { fill: var(--fixed-soft); stroke: var(--muted); stroke-width: 1.2; }
+.sv-mesh { stroke: var(--muted); stroke-width: .6; opacity: .7; }
+.sv-path { stroke: var(--muted); stroke-width: 1.4; stroke-dasharray: 2 4; }
+.sv-legal { stroke: var(--court); stroke-width: 4; stroke-linecap: round; }
+.sv-lab { font-size: 12.5px; fill: var(--ink); }
+.sv-lab-m { font-size: 12px; fill: var(--muted); }
+.sv-lab-ok { font-size: 12.5px; fill: var(--court); font-weight: 600; }
+.sv-shuttle { fill: var(--shuttle); stroke: var(--ink); stroke-width: 1.2; }
+.sv-cork { fill: var(--ink); }
+.sv-bot { stroke: var(--ink); stroke-width: 2.2; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.sv-bot-fill { fill: var(--surface); stroke: var(--ink); stroke-width: 2; }
+.sv-rk { fill: none; stroke: var(--muted); stroke-width: 1.6; }
+.sv-dim { stroke: var(--muted); stroke-width: 1; }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="wrap">
+    <p class="eyebrow">2026 秋 · 强化学习课程大作业</p>
+    <h1>羽毛球机器人大作业</h1>
+    <p class="thesis">训练一个神经网络，让 Booster T1 人形机器人在仿真里打羽毛球单打。网络每 0.02 秒看一次场上局面，给全身 23 个关节下指令；最后和全班的模型两两对战，每对打 1000 个回合，按胜率排名。</p>
+
+    <div class="status" aria-label="当前进度">
+      <span class="chip done"><i></i>服务器环境 <b>已就绪</b></span>
+      <span class="chip done"><i></i>项目文档 <b>已完成</b></span>
+      <span class="chip done"><i></i>导出与对战评测 <b>已就绪</b></span>
+      <span class="chip next"><i></i>基线训练 <b>进行中，约 40 小时</b></span>
+      <span class="chip next"><i></i>基线体检 <b>只会开球，不会回球</b></span>
+    </div>
+
+    <div class="board" role="list" aria-label="关键数字">
+      <div role="listitem"><b>120</b><span>网络每次看到的数</span></div>
+      <div role="listitem"><b>23</b><span>网络每次给出的关节指令</span></div>
+      <div role="listitem"><b>50<small>Hz</small></b><span>每秒决策次数</span></div>
+      <div role="listitem"><b>2048</b><span>训练时同时开的球场</span></div>
+      <div role="listitem"><b>1000</b><span>正式评测每对模型打的回合</span></div>
+      <div role="listitem"><b>70<small>/</small>30</b><span>模型性能 / 报告 的分数占比</span></div>
+    </div>
+
+    <figure class="figure" style="margin-inline:0">
+      <div class="scroll-x">
+        <svg class="min720" viewBox="0 94 960 202" role="img" aria-labelledby="sv-title">
+          <title id="sv-title">按真实比例绘制的球场侧视图：开球方机器人、从 2.2 米落下的球、1.15 米开球上限和 1.524 米网高</title>
+          <!-- 纵轴：60 px/m，地面 y=250 -->
+          <line class="sv-axis" x1="60" y1="250" x2="60" y2="108"/>
+          <line class="sv-axis" x1="56" y1="250" x2="64" y2="250"/>
+          <line class="sv-axis" x1="56" y1="181" x2="64" y2="181"/>
+          <line class="sv-axis" x1="56" y1="158.6" x2="64" y2="158.6"/>
+          <line class="sv-axis" x1="56" y1="118" x2="64" y2="118"/>
+          <text class="sv-tick" x="52" y="254" text-anchor="end">0 m</text>
+          <text class="sv-tick" x="52" y="185" text-anchor="end">1.15 m</text>
+          <text class="sv-tick" x="52" y="162" text-anchor="end">1.524 m</text>
+          <text class="sv-tick" x="52" y="122" text-anchor="end">2.2 m</text>
+
+          <!-- 地面与球场 -->
+          <line class="sv-ground" x1="60" y1="250" x2="944" y2="250"/>
+          <rect class="sv-court" x="78" y="250" width="804" height="7"/>
+          <rect class="sv-cline" x="78" y="250" width="3" height="7"/>
+          <rect class="sv-cline" x="879" y="250" width="3" height="7"/>
+
+          <!-- 开球上限线（开球方半场） -->
+          <line class="lim" x1="78" y1="181" x2="474" y2="181"/>
+          <text class="lim-t" x="82" y="175">开球击球上限 1.15 m</text>
+
+          <!-- 球网 -->
+          <rect class="sv-post" x="478" y="157" width="4" height="93"/>
+          <rect class="sv-net" x="475" y="158.6" width="10" height="44"/>
+          <line class="sv-mesh" x1="475" y1="169.6" x2="485" y2="169.6"/>
+          <line class="sv-mesh" x1="475" y1="180.6" x2="485" y2="180.6"/>
+          <line class="sv-mesh" x1="475" y1="191.6" x2="485" y2="191.6"/>
+          <text class="sv-lab-m" x="492" y="152">网高 1.524 m（两端 1.55 m）</text>
+
+          <!-- 球的下落路径 -->
+          <line class="sv-path" x1="327" y1="127" x2="327" y2="247"/>
+          <line class="sv-legal" x1="327" y1="181" x2="327" y2="247"/>
+          <polygon class="sv-shuttle" points="322.5,117 331.5,117 336,105 318,105"/>
+          <circle class="sv-cork" cx="327" cy="120.5" r="4"/>
+          <text class="sv-lab" x="342" y="115">球从 2.2 m 静止落下</text>
+          <text class="sv-lab-m" x="337" y="197">0.48 s 时降到 1.15 m</text>
+          <text class="sv-lab-ok" x="337" y="218">合法开球区间</text>
+          <text class="sv-lab-m" x="337" y="245">0.72 s 落地</text>
+
+          <!-- player 0：开球方，面朝 +x -->
+          <g transform="translate(279 250)">
+            <polyline class="sv-bot" points="-7,0 -4,-18 -6,-34"/>
+            <polyline class="sv-bot" points="7,0 4,-18 6,-34"/>
+            <rect class="sv-bot-fill" x="-10" y="-60" width="20" height="28" rx="4"/>
+            <circle class="sv-bot-fill" cx="0" cy="-65" r="6"/>
+            <polyline class="sv-bot" points="-10,-56 -19,-46 -21,-36"/>
+            <polyline class="sv-bot" points="10,-56 19,-46 21,-36"/>
+            <line class="sv-bot" x1="21" y1="-36" x2="29" y2="-51"/>
+            <ellipse class="sv-rk" cx="32" cy="-59" rx="5" ry="8" transform="rotate(20 32 -59)"/>
+          </g>
+          <!-- player 1：镜像 -->
+          <g transform="translate(681 250) scale(-1 1)">
+            <polyline class="sv-bot" points="-7,0 -4,-18 -6,-34"/>
+            <polyline class="sv-bot" points="7,0 4,-18 6,-34"/>
+            <rect class="sv-bot-fill" x="-10" y="-60" width="20" height="28" rx="4"/>
+            <circle class="sv-bot-fill" cx="0" cy="-65" r="6"/>
+            <polyline class="sv-bot" points="-10,-56 -19,-46 -21,-36"/>
+            <polyline class="sv-bot" points="10,-56 19,-46 21,-36"/>
+            <line class="sv-bot" x1="21" y1="-36" x2="29" y2="-51"/>
+            <ellipse class="sv-rk" cx="32" cy="-59" rx="5" ry="8" transform="rotate(20 32 -59)"/>
+          </g>
+
+          <!-- 尺寸与标签 -->
+          <line class="sv-dim" x1="78" y1="266" x2="882" y2="266"/>
+          <line class="sv-dim" x1="78" y1="261" x2="78" y2="271"/>
+          <line class="sv-dim" x1="882" y1="261" x2="882" y2="271"/>
+          <text class="sv-lab" x="279" y="286" text-anchor="middle">player 0 · 本回合开球方</text>
+          <text class="sv-lab-m" x="480" y="286" text-anchor="middle">13.40 m</text>
+          <text class="sv-lab" x="681" y="286" text-anchor="middle">player 1</text>
+        </svg>
+      </div>
+      <figcaption class="cap">侧视图，横竖同一比例。每个回合开始时，球静止放在开球方面前 2.2 m 高处，自由下落。它在 0.48 秒时降到 1.15 m，0.72 秒落地。开球只能在这 0.24 秒里、球低于 1.15 m 时打出，早了或晚了都是开球方输。</figcaption>
+    </figure>
+
+    <div class="takeaways">
+      <div class="take">
+        <p class="k">要交什么</p>
+        <p>一个 TorchScript 模型文件和一个 <code>player_cfg.py</code>，它们决定 70% 的分数。报告占 30%，训练代码也要交。</p>
+        <a href="#pipeline">看全流程</a>
+      </div>
+      <div class="take">
+        <p class="k">你能改什么</p>
+        <p>网络看什么、机器人站在哪、怎样打分、怎样训练，都由你决定。机器人、电机、物理、球场和规则由评测固定。</p>
+        <a href="#levers">看可改动项</a>
+      </div>
+      <div class="take">
+        <p class="k">先做什么</p>
+        <p>先写导出和本地评测工具，再让训练环境的规则对齐评测。评测会判开球过高和二次击球，训练环境目前不判。</p>
+        <a href="#gap">看最大的坑</a>
+      </div>
+    </div>
+  </div>
+</header>
+
+<nav class="toc" aria-label="章节">
+  <div class="wrap">
+    <a href="#pipeline">全流程</a>
+    <a href="#loop">每 0.02 秒</a>
+    <a href="#stack">软件分工</a>
+    <a href="#rally">回合与规则</a>
+    <a href="#robot">机器人控制</a>
+    <a href="#training">训练</a>
+    <a href="#gap">最大的坑</a>
+    <a href="#checkup">基线体检</a>
+    <a href="#levers">可改动项</a>
+    <a href="#roadmap">路线图</a>
+    <a href="#more">风险与文档</a>
+  </div>
+</nav>
+
+<main>
+  <!-- ====================== 全流程 ====================== -->
+  <section id="pipeline">
+    <div class="wrap">
+      <p class="eyebrow">全流程</p>
+      <h2>这件事从头到尾怎么走</h2>
+      <p class="lead">整个作业是一条五步流水线。第 2 到第 4 步会反复循环：训练一版，导出，拿去和对手打，看结果决定下一版改什么。</p>
+
+      <ol class="pipeline">
+        <li>
+          <span class="n">1</span>
+          <h3>搭环境</h3>
+          <p>把 Isaac Sim、Isaac Lab、PyTorch 装到服务器，跑通训练、对战、录像。</p>
+          <p class="out"><b>已完成</b> · 版本已锁定，冒烟测试通过</p>
+        </li>
+        <li>
+          <span class="n">2</span>
+          <h3>训练</h3>
+          <p>一个网络同时控制场上两台机器人互相对打，在 2048 个球场上并行学习。</p>
+          <p class="out">产出 <b>checkpoint</b> · 每 500 轮存一个</p>
+        </li>
+        <li>
+          <span class="n">3</span>
+          <h3>导出</h3>
+          <p>把训练好的网络连同观测归一化一起打包成 TorchScript 文件。</p>
+          <p class="out">产出 <b>policy.pt</b> · 脚本待编写</p>
+        </li>
+        <li>
+          <span class="n">4</span>
+          <h3>本地评测</h3>
+          <p>用课程给的评测代码，让我们的模型和不同对手对打，看胜率和失分原因。</p>
+          <p class="out">产出 <b>胜率、失分分布</b> · 工具已就绪</p>
+        </li>
+        <li>
+          <span class="n">5</span>
+          <h3>提交</h3>
+          <p>交模型和 <code>player_cfg.py</code>，以及报告和训练代码。课程方两两对战，按胜率排名。</p>
+          <p class="out">每对 <b>1000 回合</b></p>
+        </li>
+      </ol>
+
+      <div class="loopback">
+        <svg viewBox="0 0 34 34" aria-hidden="true"><path d="M27 12a11 11 0 1 0 1 9" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" style="color:var(--court)"/><path d="M29 5v8h-8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="color:var(--court)"/></svg>
+        <p>评测结果不满意，就回到第 2 步：改奖励、观测、站位或训练环境，再训练一版。大部分时间会花在这个循环里。</p>
+      </div>
+
+      <div class="sub-h"><h3>我们交什么</h3><p>前两项由评测程序直接加载，决定排名。</p></div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>提交物</th><th>是什么</th><th>谁使用</th><th>分数</th></tr></thead>
+          <tbody>
+            <tr><td class="strong">模型文件 .pt</td><td>训练好的网络，打包成 TorchScript。输入 120 个数，输出 23 个数，归一化必须包在里面。</td><td>评测程序</td><td>模型性能 70%</td></tr>
+            <tr><td class="strong">player_cfg.py</td><td>你的机器人看哪些量（观测），每回合开始时站在哪、什么姿势（初始化）。</td><td>评测程序</td><td>同上</td></tr>
+            <tr><td class="strong">报告</td><td>建模思路、实验对比、失败的尝试、局限和改进方向。</td><td>老师</td><td>30%</td></tr>
+            <tr><td class="strong">训练代码</td><td>能复现模型的代码，就是这个仓库。</td><td>老师</td><td>要求提交，未单列分值</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== 控制循环 ====================== -->
+  <section id="loop">
+    <div class="wrap">
+      <p class="eyebrow">每 0.02 秒</p>
+      <h2>比赛进行中，每一刻发生了什么</h2>
+      <p class="lead">无论训练还是评测，仿真都按同一个节奏推进：网络看一眼局面，下一次指令，物理世界往前算 0.02 秒，裁判判一次，然后再看一眼。</p>
+
+      <figure class="figure" style="margin:0">
+        <div class="scroll-x">
+          <svg class="min760" viewBox="0 0 960 262" role="img" aria-labelledby="loop-title">
+            <title id="loop-title">控制循环：观测、策略网络、动作、关节电机、物理仿真、裁判、奖励、下一刻</title>
+            <defs>
+              <marker id="ah-loop" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                <path class="ah" d="M0,0 L10,5 L0,10 z"/>
+              </marker>
+            </defs>
+            <g class="node"><rect x="16" y="16" width="196" height="72" rx="6"/><text class="t" x="32" y="47">观测 · 120 个数</text><text class="s" x="32" y="70">自己、球、对手的状态</text></g>
+            <g class="node key"><rect x="256" y="16" width="196" height="72" rx="6"/><text class="t" x="272" y="47">策略网络</text><text class="s" x="272" y="70">你要训练的就是它</text></g>
+            <g class="node"><rect x="496" y="16" width="196" height="72" rx="6"/><text class="t" x="512" y="47">动作 · 23 个数</text><text class="s" x="512" y="70">每个关节的目标偏移</text></g>
+            <g class="node"><rect x="736" y="16" width="196" height="72" rx="6"/><text class="t" x="752" y="47">关节电机</text><text class="s" x="752" y="70">延迟 10–40 ms 后发力</text></g>
+            <g class="node"><rect x="736" y="172" width="196" height="72" rx="6"/><text class="t" x="752" y="203">物理仿真</text><text class="s" x="752" y="226">4 小步，每步 0.005 s</text></g>
+            <g class="node"><rect x="496" y="172" width="196" height="72" rx="6"/><text class="t" x="512" y="203">裁判</text><text class="s" x="512" y="226">击球、落地、出界、下网</text></g>
+            <g class="node train"><rect x="256" y="172" width="196" height="72" rx="6"/><text class="t" x="272" y="203">奖励（只在训练时）</text><text class="s" x="272" y="226">给这一步打分，用来学习</text></g>
+            <g class="node"><rect x="16" y="172" width="196" height="72" rx="6"/><text class="t" x="32" y="203">下一刻</text><text class="s" x="32" y="226">时间前进 0.02 s</text></g>
+
+            <path class="flow-line" d="M212,52 H252" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M452,52 H492" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M692,52 H732" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M834,88 V168" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M736,208 H696" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M496,208 H456" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M256,208 H216" marker-end="url(#ah-loop)"/>
+            <path class="flow-line" d="M114,172 V92" marker-end="url(#ah-loop)"/>
+            <text class="svg-note" x="846" y="134">电机和物理</text>
+            <text class="svg-note" x="846" y="152">交替算 4 次</text>
+          </svg>
+        </div>
+      </figure>
+
+      <div class="notes">
+        <div class="note"><p class="k">训练时</p><p>八步全走。奖励被记下来，每攒够 24 步，就用这些经验更新一次网络。</p></div>
+        <div class="note"><p class="k">评测时</p><p>没有奖励这一步，网络也不再变化。只看裁判判出的输赢，累计比分。</p></div>
+        <div class="note"><p class="k">三种节奏</p><p>网络每秒决策 50 次；物理世界每秒算 200 次；电机指令要过 10–40 ms 才生效，模拟真机的反应延迟。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== 软件分工 ====================== -->
+  <section id="stack">
+    <div class="wrap">
+      <p class="eyebrow">分工</p>
+      <h2>Isaac 和其他软件各管什么</h2>
+      <p class="lead">项目由几层软件叠起来。越往下越通用，越往上越贴近羽毛球。你要动手改的东西，几乎都在最上面一层。</p>
+
+      <div class="stack">
+        <div class="layer l-task">
+          <p class="name">我们的任务包<span class="ver">badmintonlab_game（本仓库）</span></p>
+          <p class="role">定规则和目标：球场长什么样、球怎么飞、谁输谁赢、网络看哪些量、怎样给动作打分。</p>
+          <p class="eg">“球落在哪边哪边输”就写在这一层。改奖励、改观测都在这里。</p>
+        </div>
+        <div class="layer l-rl">
+          <p class="name">RSL-RL<span class="ver">3.1.2</span></p>
+          <p class="role">学习算法 PPO：收集比赛经验，算出哪些动作比平均水平好，据此调整网络。</p>
+          <p class="eg">每采 24 步更新一次网络，每 500 轮存一次档，指标写进 TensorBoard。</p>
+        </div>
+        <div class="layer l-lab">
+          <p class="name">Isaac Lab<span class="ver">2.3.2</span></p>
+          <p class="role">把物理世界变成训练场：一次开 2048 个球场并行，把观测、动作、奖励、重置拆成可配置的模块。</p>
+          <p class="eg">给网络多加一种观测，只需在配置里加一行。</p>
+        </div>
+        <div class="layer l-sim">
+          <p class="name">Isaac Sim<span class="ver">5.1.0</span></p>
+          <p class="role">物理世界本身：用显卡计算重力、碰撞、关节受力；需要录像时负责渲染画面。</p>
+          <p class="eg">球拍撞上球之后球怎么飞出去，由它的物理引擎算，没有任何脚本干预。</p>
+        </div>
+        <div class="layer l-gpu">
+          <p class="name">显卡与 PyTorch<span class="ver">CUDA 12.8 · PyTorch 2.7</span></p>
+          <p class="role">所有球场的状态和网络都放在显卡上一起算。</p>
+          <p class="eg">在这台服务器上，每秒约 3.6 万个机器人决策步。</p>
+        </div>
+      </div>
+      <p class="stack-note">另外，uv 负责把这几层的版本锁死。换一台机器也能装出完全相同的环境，课程要求的版本不会被悄悄换掉。</p>
+    </div>
+  </section>
+
+  <!-- ====================== 回合与规则 ====================== -->
+  <section id="rally">
+    <div class="wrap">
+      <p class="eyebrow">规则</p>
+      <h2>一个回合怎么开始、怎么结束</h2>
+      <p class="lead">每个回合开始时，两台机器人回到各自半场中部，随机选一方开球。球从开球方面前上方落下，必须由机器人自己把它打出去，环境不会替你发球。</p>
+
+      <ol class="steps-inline" aria-label="回合流程">
+        <li><span>双方回到初始站位</span></li>
+        <li><span>随机选开球方</span></li>
+        <li><span>球静止落下</span></li>
+        <li class="hot"><span>开球：球低于 1.15 m 时击出</span></li>
+        <li><span>双方交替击球</span></li>
+        <li><span>判出输赢</span></li>
+        <li><span>自动开始下一回合</span></li>
+      </ol>
+
+      <figure class="figure" style="margin:0">
+        <div class="scroll-x">
+          <svg class="min720" viewBox="0 0 640 282" role="img" aria-labelledby="serve-title" id="serve-svg">
+            <title id="serve-title">开球窗口：球心高度随时间下降的曲线，0.48 秒前高于 1.15 米，0.48 到 0.72 秒之间可以合法开球，0.72 秒落地</title>
+            <!-- x(t)=60+687.5t ; y(h)=236-88.333h -->
+            <rect class="zone-bad" x="60" y="24" width="330" height="212"/>
+            <rect class="zone-ok" x="390" y="24" width="163" height="212"/>
+            <rect class="zone-land" x="553" y="24" width="57" height="212"/>
+            <text class="bad-t" x="225" y="200" text-anchor="middle">太早：球高于 1.15 m，开球方输</text>
+            <text class="ok-t" x="471.5" y="44" text-anchor="middle">合法开球窗口</text>
+            <text class="ok-t" x="471.5" y="61" text-anchor="middle">约 0.24 s，12 个决策步</text>
+            <text class="land-t" x="581.5" y="44" text-anchor="middle">已落地</text>
+            <text class="land-t" x="581.5" y="60" text-anchor="middle">开球方输</text>
+
+            <line class="ax" x1="60" y1="191.8" x2="610" y2="191.8"/>
+            <line class="ax" x1="60" y1="147.7" x2="610" y2="147.7"/>
+            <line class="ax" x1="60" y1="103.5" x2="610" y2="103.5"/>
+            <line class="ax" x1="60" y1="59.3" x2="610" y2="59.3"/>
+            <line class="ax-strong" x1="60" y1="236" x2="610" y2="236"/>
+            <line class="ax-strong" x1="60" y1="24" x2="60" y2="236"/>
+
+            <text class="tick" x="52" y="240" text-anchor="end">0</text>
+            <text class="tick" x="52" y="195.8" text-anchor="end">0.5</text>
+            <text class="tick" x="52" y="151.7" text-anchor="end">1.0</text>
+            <text class="tick" x="52" y="107.5" text-anchor="end">1.5</text>
+            <text class="tick" x="52" y="63.3" text-anchor="end">2.0</text>
+            <text class="tick" x="60" y="16">球心高度（m）</text>
+
+            <text class="tick" x="60" y="254" text-anchor="middle">0</text>
+            <text class="tick" x="128.75" y="254" text-anchor="middle">0.1</text>
+            <text class="tick" x="197.5" y="254" text-anchor="middle">0.2</text>
+            <text class="tick" x="266.25" y="254" text-anchor="middle">0.3</text>
+            <text class="tick" x="335" y="254" text-anchor="middle">0.4</text>
+            <text class="tick" x="403.75" y="254" text-anchor="middle">0.5</text>
+            <text class="tick" x="472.5" y="254" text-anchor="middle">0.6</text>
+            <text class="tick" x="541.25" y="254" text-anchor="middle">0.7</text>
+            <text class="tick" x="610" y="254" text-anchor="middle">0.8</text>
+            <text class="tick" x="335" y="276" text-anchor="middle">开球方开始下落后的时间（s）</text>
+
+            <line class="lim" x1="60" y1="134.4" x2="610" y2="134.4"/>
+            <text class="lim-t" x="66" y="128">1.15 m 开球上限</text>
+
+            <polyline class="curve" points="60.0,41.7 73.8,41.8 87.5,42.4 101.2,43.2 115.0,44.4 128.8,46.0 142.5,47.9 156.2,50.1 170.0,52.7 183.8,55.6 197.5,58.8 211.2,62.3 225.0,66.1 238.8,70.3 252.5,74.8 266.2,79.5 280.0,84.5 293.8,89.9 307.5,95.5 321.2,101.3 335.0,107.5 348.8,113.8 362.5,120.5 376.2,127.3 390.0,134.4 403.8,141.7 417.5,149.3 431.2,157.0 445.0,164.9 458.8,173.1 472.5,181.4 486.2,189.9 500.0,198.5 513.8,207.3 527.5,216.3 541.2,225.4 553.0,233.4"/>
+            <line class="probe-line" id="probe-line" x1="445" y1="72" x2="445" y2="236"/>
+            <circle class="probe" id="probe" cx="445" cy="164.9" r="6"/>
+          </svg>
+        </div>
+        <div class="control">
+          <label for="serve-step">拖动滑块，看第几个决策步时球在哪、此时开球算不算数</label>
+          <input id="serve-step" type="range" min="0" max="36" step="1" value="28">
+        </div>
+        <div class="readout" aria-live="polite">
+          <span>第 <b id="ro-step">28</b> 步</span>
+          <span>t = <b id="ro-t">0.56</b> s</span>
+          <span>球心高度 <b id="ro-h">0.81</b> m</span>
+          <span>此时开球：<span class="verdict ok" id="ro-v">合法</span></span>
+        </div>
+        <p class="cap">曲线按仿真里的空气阻力模型逐步积分得到，和环境代码一致。真实比赛里机器人还要提前挥拍：电机指令有 10–40 ms 延迟。</p>
+      </figure>
+
+      <div class="sub-h"><h3>谁输？</h3><p>评测程序的判法，每 0.005 秒检查一次，判出结果后锁定。</p></div>
+      <div class="rules">
+        <div class="rule"><p class="ev">球落地</p><p class="who">落在哪边，哪边输</p><p class="fine">球心离地 3 cm 以内即算落地。</p></div>
+        <div class="rule"><p class="ev">出界</p><p class="who">最后击球方输</p><p class="fine">球在空中越过单打边线或底线的一刻就算，不等落地。</p></div>
+        <div class="rule"><p class="ev">下网</p><p class="who">最后击球方输</p><p class="fine">过网那一刻球低于网高；还没人击球时算开球方。</p></div>
+        <div class="rule"><p class="ev">开球没打到</p><p class="who">开球方输</p><p class="fine">球落回开球方自己的半场。</p></div>
+        <div class="rule"><p class="ev">开球过高</p><p class="who">开球方输</p><p class="fine">第一拍击球时球心高于 1.15 m。</p><span class="tag warn">训练环境未检查</span></div>
+        <div class="rule"><p class="ev">二次击球或抢打</p><p class="who">违例方输</p><p class="fine">不该自己击球时碰到球，包括接发球方抢先碰球。</p><span class="tag warn">训练环境未检查</span></div>
+        <div class="rule neutral"><p class="ev">机器人摔倒</p><p class="who">不判负</p><p class="fine">回合继续。但摔倒后基本接不到下一球。</p></div>
+        <div class="rule neutral"><p class="ev">打很久不结束</p><p class="who">没有超时</p><p class="fine">回合一直打到落地、出界或下网为止。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== 机器人控制 ====================== -->
+  <section id="robot">
+    <div class="wrap">
+      <p class="eyebrow">控制</p>
+      <h2>机器人怎么动起来</h2>
+      <p class="lead">网络不直接控制电机出多大的力，而是告诉每个关节“转到哪个角度”。剩下的由关节电机和物理引擎完成。</p>
+
+      <div class="robot">
+        <div class="robot-fig">
+          <svg viewBox="0 0 320 380" role="img" aria-labelledby="bot-title">
+            <title id="bot-title">T1 机器人正面示意：头 2 个关节，每侧肩 2、肘 2、髋 3、膝 1、踝 2，腰 1，右手持拍，共 23 个关节</title>
+            <!-- 四肢 -->
+            <polyline class="limb" points="124,98 80,114 58,152"/>
+            <polyline class="limb" points="196,98 240,114 262,152"/>
+            <polyline class="limb" points="146,214 142,268 144,326"/>
+            <polyline class="limb" points="174,214 178,268 176,326"/>
+            <line class="limb" x1="132" y1="340" x2="156" y2="340"/>
+            <line class="limb" x1="164" y1="340" x2="188" y2="340"/>
+            <line class="limb" x1="144" y1="326" x2="144" y2="338"/>
+            <line class="limb" x1="176" y1="326" x2="176" y2="338"/>
+            <!-- 球拍（机器人的右手，画面左侧） -->
+            <line class="racket-handle" x1="58" y1="152" x2="42" y2="118"/>
+            <ellipse class="racket" cx="34" cy="98" rx="13" ry="19" transform="rotate(-22 34 98)"/>
+            <text class="r-t" x="8" y="66">球拍（右手）</text>
+            <!-- 躯干 -->
+            <circle class="body-part" cx="160" cy="46" r="20"/>
+            <rect class="body-part" x="128" y="86" width="64" height="84" rx="10"/>
+            <rect class="body-part" x="134" y="184" width="52" height="22" rx="6"/>
+            <!-- 关节 -->
+            <circle class="joint" cx="160" cy="76" r="6"/>
+            <circle class="joint" cx="124" cy="98" r="6"/><circle class="joint" cx="196" cy="98" r="6"/>
+            <circle class="joint" cx="80" cy="114" r="6"/><circle class="joint" cx="240" cy="114" r="6"/>
+            <circle class="joint" cx="160" cy="178" r="6"/>
+            <circle class="joint" cx="146" cy="214" r="6"/><circle class="joint" cx="174" cy="214" r="6"/>
+            <circle class="joint" cx="142" cy="268" r="6"/><circle class="joint" cx="178" cy="268" r="6"/>
+            <circle class="joint" cx="144" cy="326" r="6"/><circle class="joint" cx="176" cy="326" r="6"/>
+            <!-- 每侧关节数 -->
+            <text class="j-t" x="174" y="80">头 2</text>
+            <text class="j-t" x="206" y="90">肩 2</text>
+            <text class="j-t" x="250" y="106">肘 2</text>
+            <text class="j-t" x="200" y="183">腰 1</text>
+            <text class="j-t" x="190" y="219">髋 3</text>
+            <text class="j-t" x="192" y="273">膝 1</text>
+            <text class="j-t" x="190" y="331">踝 2</text>
+            <text class="r-t" x="160" y="370" text-anchor="middle">头 2 + 手臂 4×2 + 腰 1 + 腿 6×2 = 23</text>
+          </svg>
+          <p class="fig-cap">标注的是每一侧的关节数，左右对称。默认姿态是膝盖微屈、两臂外张。</p>
+        </div>
+
+        <div>
+          <h3 style="margin-bottom:14px">一个关节怎么动</h3>
+          <ol class="chain">
+            <li><span class="n">1</span><div><b>网络给出一个数</b><p>每个关节一个动作值，23 个关节就是 23 个数，每 0.02 秒给一次。</p></div></li>
+            <li><span class="n">2</span><div><b>换算成目标角度</b><p>目标角 = 默认姿态的角度 + 缩放系数 × 动作值。动作值为 0，就是保持默认站姿。</p></div></li>
+            <li><span class="n">3</span><div><b>等待 10–40 毫秒</b><p>指令要延迟一会儿才生效，模拟真机的通信和响应时间。击球这种动作必须提前下指令。</p></div></li>
+            <li><span class="n">4</span><div><b>电机把关节拉向目标</b><p>电机像一根弹簧加一个阻尼器（PD 控制）：离目标越远，力越大；转得越快，阻力越大。</p></div></li>
+            <li><span class="n">5</span><div><b>力有上限</b><p>每个电机都有最大力矩，而且转得越快能出的力越小。挥拍越快越难继续加速。</p></div></li>
+          </ol>
+          <div class="facts">
+            <div><b>23</b><span>主动关节</span></div>
+            <div><b>31.8<small style="font-size:.6em"> kg</small></b><span>整机质量（含球拍）</span></div>
+            <div><b>10–40<small style="font-size:.6em"> ms</small></b><span>电机指令延迟</span></div>
+            <div><b>右手</b><span>球拍固定在右手</span></div>
+          </div>
+          <p class="fixed-note">这一层全部由评测固定：机器人模型、电机参数、动作值到目标角的换算方式都不能改。你能决定的，是网络在什么局面下输出什么动作。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== 训练 ====================== -->
+  <section id="training">
+    <div class="wrap">
+      <p class="eyebrow">训练</p>
+      <h2>网络是怎么学会打球的</h2>
+      <p class="lead">训练用的是强化学习里的 PPO 算法：让机器人反复对打，得分高的动作以后多做，得分低的少做。网络一开始完全随机，机器人会乱动、摔倒，这是正常的起点。</p>
+
+      <div class="two-col">
+        <div class="panel">
+          <p class="k">自己和自己打</p>
+          <div class="selfplay">
+            <div class="sp-box"><b>player 0</b><span>左半场</span></div>
+            <div class="sp-link"><svg viewBox="0 0 48 16" aria-hidden="true"><line x1="4" y1="8" x2="44" y2="8"/><path d="M0,8 L8,3 L8,13 z"/></svg></div>
+            <div class="sp-box brain"><b>同一个网络</b><span>同一份参数</span></div>
+            <div class="sp-link"><svg viewBox="0 0 48 16" aria-hidden="true"><line x1="4" y1="8" x2="44" y2="8"/><path d="M48,8 L40,3 L40,13 z"/></svg></div>
+            <div class="sp-box"><b>player 1</b><span>右半场</span></div>
+          </div>
+          <p class="sp-mult"><b>× 2048</b> 个球场同时进行，每一步有 <b>4096</b> 台机器人在积累经验</p>
+          <p style="margin-top:12px">两边用同一个网络，每一步都在和当前的自己对打，对手水平随自己一起提高。风险是可能只学会对付自己的打法，评测时对手换成别人的模型就失灵。</p>
+        </div>
+
+        <div class="panel">
+          <p class="k">要花多少时间</p>
+          <svg viewBox="0 0 440 170" role="img" aria-labelledby="budget-title" style="display:block;width:100%;height:auto">
+            <title id="budget-title">算力预算：按一个月 720 小时计，完整训练 5 万轮约 40 小时，1 万轮约 8 小时，2000 轮约 1.6 小时</title>
+            <!-- x(h)=20+0.5556h ; 一天 13.33 px -->
+            <text class="bar-t" x="20" y="14"><tspan class="m">按一个月（720 小时）估算</tspan></text>
+            <rect class="bar-month" x="20" y="24" width="400" height="12" rx="2"/>
+            <line class="day-tick" x1="113.3" y1="24" x2="113.3" y2="36"/>
+            <line class="day-tick" x1="206.7" y1="24" x2="206.7" y2="36"/>
+            <line class="day-tick" x1="300" y1="24" x2="300" y2="36"/>
+            <rect class="bar-run" x="20" y="52" width="22.2" height="16" rx="2"/>
+            <text class="bar-t" x="50" y="65">完整训练 5 万轮 ≈ 40 小时 <tspan class="m">（约 1.7 天）</tspan></text>
+            <rect class="bar-run" x="20" y="82" width="4.4" height="16" rx="1"/>
+            <text class="bar-t" x="32" y="95">中等实验 1 万轮 ≈ 8 小时</text>
+            <rect class="bar-run" x="20" y="112" width="2" height="16" rx="1"/>
+            <text class="bar-t" x="30" y="125">快速筛选 2000 轮 ≈ 1.6 小时</text>
+            <text class="tick" x="20" y="160">第 0 天</text>
+            <text class="tick" x="113.3" y="160" text-anchor="middle">7</text>
+            <text class="tick" x="206.7" y="160" text-anchor="middle">14</text>
+            <text class="tick" x="300" y="160" text-anchor="middle">21</text>
+            <text class="tick" x="420" y="160" text-anchor="end">30 天</text>
+          </svg>
+          <p style="margin-top:10px">实测一轮约 2.9 秒。按课件“一个月算力”估算，时间相当充裕，真正的瓶颈是想清楚每次改什么：先用短训练筛方案，再对少数候选做完整训练。</p>
+        </div>
+      </div>
+
+      <div class="sub-h"><h3>一轮训练做什么</h3><p>重复 5 万轮左右。</p></div>
+      <ol class="iter">
+        <li><span class="n">1</span><b>采样</b><p>4096 台机器人各打 24 步。</p><span class="big">98,304 条经验</span></li>
+        <li><span class="n">2</span><b>评估</b><p>根据后来的得分，算出每个动作比平均水平好多少。</p></li>
+        <li><span class="n">3</span><b>更新</b><p>同一批经验反复学 5 遍，每遍分成 16 小批，调整网络参数。</p></li>
+        <li><span class="n">4</span><b>记录</b><p>指标写进 TensorBoard；每 500 轮存一次档，可以随时拿出来导出、评测。</p></li>
+      </ol>
+
+      <div class="sub-h"><h3>机器人怎么知道什么是好</h3><p>上游给的打分方式，按真实比例画出。</p></div>
+      <div class="panel">
+        <p class="k">一次性事件（每次发生结算一次）</p>
+        <div class="scroll-plain">
+          <svg class="min760" viewBox="0 0 1000 198" role="img" aria-labelledby="rw-title" style="display:block;width:100%;height:auto">
+            <title id="rw-title">奖励量级对比：赢一个回合加 10，输一个回合减 10，接球位置和出球质量每次最多减 0.25</title>
+            <!-- 零点 x=660，每单位 32 px -->
+            <line class="grid-v" x1="340" y1="14" x2="340" y2="170"/>
+            <line class="grid-v" x1="500" y1="14" x2="500" y2="170"/>
+            <line class="grid-v" x1="820" y1="14" x2="820" y2="170"/>
+            <line class="grid-v" x1="980" y1="14" x2="980" y2="170"/>
+            <rect class="rw-pos" x="660" y="24" width="320" height="22" rx="2"/>
+            <text class="rw-in" x="972" y="40" text-anchor="end">+10</text>
+            <text class="rw-label" x="325" y="40" text-anchor="end">赢下一个回合（自己至少击中过一次）</text>
+            <rect class="rw-neg" x="340" y="64" width="320" height="22" rx="2"/>
+            <text class="rw-in" x="348" y="80">−10</text>
+            <text class="rw-label" x="325" y="80" text-anchor="end">输掉一个回合</text>
+            <rect class="rw-small" x="652" y="104" width="8" height="22"/>
+            <text class="rw-val" x="644" y="120" text-anchor="end">最多 −0.25</text>
+            <text class="rw-label" x="325" y="120" text-anchor="end">接球时拍离球太远（每次接球）</text>
+            <rect class="rw-small" x="652" y="144" width="8" height="22"/>
+            <text class="rw-val" x="644" y="160" text-anchor="end">最多 −0.25</text>
+            <text class="rw-label" x="325" y="160" text-anchor="end">出球太慢或方向差（每次击球）</text>
+            <line class="zero" x1="660" y1="14" x2="660" y2="172"/>
+            <text class="tick" x="340" y="192" text-anchor="middle">−10</text>
+            <text class="tick" x="500" y="192" text-anchor="middle">−5</text>
+            <text class="tick" x="660" y="192" text-anchor="middle">0</text>
+            <text class="tick" x="820" y="192" text-anchor="middle">+5</text>
+            <text class="tick" x="980" y="192" text-anchor="middle">+10</text>
+          </svg>
+        </div>
+      </div>
+      <div class="panel" style="margin-top:14px">
+        <p class="k">持续扣分（违规时每秒扣，正常站姿下为 0）</p>
+        <ul class="cost-list">
+          <li><span>用球拍撑地</span><span>每秒最多 −2</span></li>
+          <li><span>关节转过安全范围</span><span>每秒 −2 × 超出的弧度</span></li>
+          <li><span>躯干低于 0.55 m（快倒了）</span><span>每秒最多 −0.1</span></li>
+          <li><span>身体倾斜或转向过大</span><span>每秒最多 −0.1</span></li>
+          <li><span>动作前后抖动</span><span>随变化幅度增大</span></li>
+          <li><span>脚贴地滑动</span><span>随滑动速度增大</span></li>
+        </ul>
+      </div>
+      <p class="callout info"><b>怎么读这张图：</b>输赢的 ±10 远大于其他所有项，上游的设计以输赢为主目标，其余各项只起引导作用。注意赢球奖励要求自己至少击中过一次球，对手开球失误时，规则上我们赢了，训练里却拿不到这 +10。奖励怎么设计，是你最主要的发挥空间之一。</p>
+    </div>
+  </section>
+
+  <!-- ====================== 最大的坑 ====================== -->
+  <section id="gap">
+    <div class="wrap">
+      <p class="eyebrow">风险</p>
+      <h2>最大的坑：训练环境和评测环境不一样</h2>
+      <p class="lead">课程给了两套代码：main 分支用来训练，play 分支用来评测。两者的机器人和物理完全相同，但裁判规则有几处不同。网络只会学训练环境奖励它的东西，评测环境额外的规则它并不知道。</p>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>项目</th><th>训练环境（main）</th><th>评测环境（play）</th><th>后果</th><th>严重程度</th></tr></thead>
+          <tbody>
+            <tr><td class="strong">开球高度</td><td class="miss">不检查</td><td>第一拍时球高于 1.15 m 判开球方输</td><td>训练里学会的“早开球”，评测时直接丢分</td><td><span class="sev high">高</span></td></tr>
+            <tr><td class="strong">二次击球、抢打</td><td class="miss">忽略，不算违例</td><td>违例方输</td><td>连续碰球在训练里没有代价，评测时直接丢分</td><td><span class="sev high">高</span></td></tr>
+            <tr><td class="strong">观测定义</td><td>写在训练配置里</td><td>来自你提交的 player_cfg.py</td><td>两者必须逐项一致；不一致不会报错，只会悄悄变差</td><td><span class="sev high">高</span></td></tr>
+            <tr><td class="strong">击球检测</td><td>每 0.02 秒看一次</td><td>每 0.005 秒看一次，接触从无到有才算一拍</td><td>评测能分辨同一个决策步里的多次接触</td><td><span class="sev mid">中</span></td></tr>
+            <tr><td class="strong">回合超时</td><td>10 秒强制结束</td><td>没有超时</td><td>僵持不落地的回合，评测里会一直打下去</td><td><span class="sev low">低</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="callout warn"><b>处理办法：</b>把开球高度和二次击球两条规则加进训练环境，并让提交的 <code>player_cfg.py</code> 和训练用的观测定义共用同一份代码。这是路线图里最先要做的改动。</p>
+    </div>
+  </section>
+
+  <!-- ====================== 基线体检 ====================== -->
+  <section id="checkup">
+    <div class="wrap">
+      <p class="eyebrow">基线体检</p>
+      <h2>基线现在打得怎么样</h2>
+      <p class="lead">把基线训练的存档放进评测环境（play 分支）实际打，每场 1000 个回合。“零动作”对手一直站着不动、从不挥拍，轮到它开球必输，所以对它的胜率最低也有 50%；高出的部分，全靠自己开球得分。</p>
+
+      <div class="ck-grid">
+        <figure class="chart-card">
+          <figcaption>对“零动作”对手的胜率</figcaption>
+          <p class="sub">每个点 1000 回合；鼠标移到图上可看开球和摔倒</p>
+          <div class="chart-box" id="ck-box">
+            <svg id="ck-svg" viewBox="0 0 560 250" role="img" aria-labelledby="ck-title">
+              <title id="ck-title">基线各存档对零动作对手的胜率：第 1000 轮 51.6%，第 3000 轮 62.6%，第 5000 轮 74.1%，第 7000 轮 53.2%，第 7500 轮 84.9%，第 8000 轮 49.2%</title>
+            </svg>
+            <div class="ck-tip" id="ck-tip" hidden></div>
+          </div>
+        </figure>
+        <figure class="video-card">
+          <figcaption>第 7500 轮自己打自己（6 秒录像）</figcaption>
+          <p class="sub">开球一方扑出去把球打过网，自己也趴到地上；接发球一方在对方开球约 0.5 秒后就已倒地</p>
+          <video src="羽毛球录像/基线第7500轮-自对弈.mp4" controls muted loop playsinline preload="metadata"></video>
+          <p class="vtimes">另有 <a href="羽毛球录像/基线第7000轮-对零动作.mp4">第 7000 轮对零动作对手</a>的 8 秒录像</p>
+        </figure>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>存档</th><th class="num">对零动作胜率</th><th class="num">开球合法击中</th><th class="num">开球有效（过网）</th><th class="num">摔倒（占回合）</th><th>自己开球时怎么丢分</th></tr></thead>
+          <tbody>
+            <tr><td class="strong">第 1000 轮</td><td class="num">51.6%</td><td class="num">4.0%</td><td class="num">2.4%</td><td class="num">29%</td><td>几乎都是没打到球</td></tr>
+            <tr><td class="strong">第 3000 轮</td><td class="num">62.6%</td><td class="num">41.1%</td><td class="num">27.5%</td><td class="num">61%</td><td>没打到 81%，下网 9%，落回本方 9%</td></tr>
+            <tr><td class="strong">第 5000 轮</td><td class="num">74.1%</td><td class="num">67.8%</td><td class="num">48.2%</td><td class="num">82%</td><td>没打到 62%，下网 31%</td></tr>
+            <tr class="dip"><td class="strong">第 7000 轮</td><td class="num">53.2%</td><td class="num">27.6%</td><td class="num">9.8%</td><td class="num">56%</td><td>没打到 80%，落回本方 14%</td></tr>
+            <tr><td class="strong">第 7500 轮</td><td class="num">84.9%</td><td class="num">73.6%</td><td class="num">71.1%</td><td class="num">85%</td><td>没打到 91%，下网 6%</td></tr>
+            <tr class="dip"><td class="strong">第 8000 轮</td><td class="num">49.2%</td><td class="num">15.9%</td><td class="num">4.7%</td><td class="num">50%</td><td>没打到 88%，落回本方 8%</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="notes">
+        <div class="note"><p class="k">只会开球，不会回球</p><p>存档之间又对打了 4 场、4000 个回合。对方合法过网的来球一共 3026 个，<b>一个都没打回去</b>。比赛变成了“谁开球谁得分”，所以存档之间对打，胜率都在 50% 左右。</p></div>
+        <div class="note"><p class="k">还没违例，但总是扑倒</p><p>开球时球心平均高 0.5–0.7 m，离 1.15 m 上限很远；连击、抢击一次都没有。眼下真正的问题是扑倒：第 7500 轮有 85%–90% 的回合机器人会趴到地上。人倒了，就不可能接下一拍。</p></div>
+        <div class="note"><p class="k">对手的样子会带偏自己</p><p>第 8000 轮对会动的对手，有效开球 78%；对站着不动的对手，只剩 5%。网络输入里有 31 维是对手的状态，而自对弈时对手永远是会动的自己。正式比赛的对手是别人的模型，这是实打实的风险。</p></div>
+      </div>
+      <p class="callout info"><b>对路线图的影响：</b>最新的存档不一定最好（第 7500 轮 85%，第 8000 轮 49%），提交前要多测几个存档再挑。原计划最先做的规则对齐仍然要做，但违例还不是现在丢分的原因；接下来的重点是不扑倒、能回球，以及遇到陌生对手不失常。</p>
+    </div>
+  </section>
+
+  <!-- ====================== 可改动项 ====================== -->
+  <section id="levers">
+    <div class="wrap">
+      <p class="eyebrow">可改动项</p>
+      <h2>你能改什么、不能改什么</h2>
+      <p class="lead">能改的东西分两类：一类写进提交物，评测时直接生效；另一类只在训练时起作用，但决定了模型最终有多强。剩下的由评测方固定，在训练里改了，只会让训练和评测对不上。</p>
+
+      <div class="legend" aria-hidden="true">
+        <span><i style="background:var(--court)"></i>提交物里定制</span>
+        <span><i style="background:var(--train)"></i>训练时决定</span>
+        <span><i style="background:var(--fixed)"></i>评测固定</span>
+      </div>
+
+      <div class="levers">
+        <div class="lever lv-submit">
+          <p class="kicker">提交时由你决定</p>
+          <p class="sub">写进提交物，评测时直接生效</p>
+          <ul>
+            <li><b>观测设计</b><span>网络看哪些量、按什么顺序。默认 120 个数，其中 31 个是对手信息，可以保留、删掉或加扰动。</span><code>player_cfg.py · ObsCfg</code></li>
+            <li><b>初始站位与姿态</b><span>每回合开始时机器人站在哪个范围、关节是什么姿势。站位影响能不能接到发球。</span><code>player_cfg.py · EventsCfg</code></li>
+            <li><b>网络本身</b><span>结构、大小、参数都随你，只要能导出成 TorchScript，输入输出维度对得上。</span><code>policy.pt</code></li>
+          </ul>
+        </div>
+        <div class="lever lv-train">
+          <p class="kicker">训练时由你决定</p>
+          <p class="sub">不提交，但决定模型有多强</p>
+          <ul>
+            <li><b>奖励函数</b><span>鼓励什么、惩罚什么、权重多大。比如加入“球过网”“落在对方界内”的奖励。</span></li>
+            <li><b>训练环境的规则</b><span>补上开球高度和二次击球，让训练贴近评测。</span></li>
+            <li><b>训练方法</b><span>课程学习（先易后难）、对手池（和历史版本对打）、参考动作（课程给的 T1 挥拍示范）。</span></li>
+            <li><b>算法与超参数</b><span>学习率、网络宽度、采样长度，也可以换别的算法。</span></li>
+            <li><b>训练预算</b><span>筛选实验跑多短，正式训练跑多长。</span></li>
+          </ul>
+        </div>
+        <div class="lever lv-fixed">
+          <p class="kicker">评测固定，改了无效</p>
+          <p class="sub">评测方统一配置，不能通过提交物修改</p>
+          <ul>
+            <li><b>机器人与电机</b><span>T1 模型、电机力度、力矩上限、指令延迟。</span></li>
+            <li><b>动作的含义</b><span>目标角 = 默认角 + 缩放 × 动作值。</span></li>
+            <li><b>物理参数</b><span>球的质量和空气阻力、球拍材质、地面摩擦。</span></li>
+            <li><b>球场与规则</b><span>尺寸、网高、各种判负条件。</span></li>
+            <li><b>节奏</b><span>每秒 50 次决策，物理每秒算 200 次。</span></li>
+            <li><b>对手</b><span>由评测方安排，和全班模型两两对战。</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="report">
+        <p class="k">报告里要讲清楚的<span>占 30%，课件未给模板</span></p>
+        <ul>
+          <li>问题怎么建模：观测、动作、奖励各是什么，为什么这样设计。</li>
+          <li>训练环境和评测环境的差异，以及你怎么处理。</li>
+          <li>关键实验的对比结果，包括失败的尝试。</li>
+          <li>局限和下一步改进方向。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ====================== 路线图 ====================== -->
+  <section id="roadmap">
+    <div class="wrap">
+      <p class="eyebrow">路线图</p>
+      <h2>接下来按什么顺序做</h2>
+      <p class="lead">每一阶段都用评测环境里的对战结果来验收，不看训练曲线好不好看。</p>
+
+      <ol class="road">
+        <li class="done">
+          <span class="mark">✓</span>
+          <div>
+            <div class="head"><h3>环境与文档</h3><span class="chip done"><i></i><b>已完成</b></span></div>
+            <div class="body">
+              <p><span>做了什么</span>服务器环境装好并锁定版本；训练、对战、录像都已跑通；两套环境同种子训练逐轮一致；九篇项目文档。</p>
+              <p><span>位置</span>服务器 <code>ssh rl</code>，仓库已推送到 GitHub。</p>
+            </div>
+          </div>
+        </li>
+        <li class="now">
+          <span class="mark">A</span>
+          <div>
+            <div class="head"><h3>基线摸底</h3><span class="chip next"><i></i><b>工具已完成，训练继续</b></span></div>
+            <div class="body">
+              <p><span>做什么</span>不改代码先训练一版（11 月 3 日启动，约 40 小时）；导出命令 <code>bl-export</code> 和对战评测命令 <code>bl-eval</code> 已经写好，第 1000–8000 轮已做过体检，见上文。</p>
+              <p><span>怎样算完成</span>一条命令从存档导出并评测（已做到）；知道基线因开球过高、二次击球输掉多少球（目前都是 0，丢分的主因是不会回球）。</p>
+            </div>
+          </div>
+        </li>
+        <li>
+          <span class="mark">B</span>
+          <div>
+            <div class="head"><h3>对齐评测规则</h3></div>
+            <div class="body">
+              <p><span>做什么</span>训练环境补上开球高度、二次击球，击球检测改成和评测一样。体检显示眼下还没因此丢分，作为一次小改动做完即可。</p>
+              <p><span>怎样算完成</span>这两类失分接近 0；同一段动作在两套环境里判出相同结果。</p>
+            </div>
+          </div>
+        </li>
+        <li>
+          <span class="mark">C</span>
+          <div>
+            <div class="head"><h3>稳定回球</h3></div>
+            <div class="body">
+              <p><span>做什么</span>先解决扑倒，再学回球：调奖励、先易后难地训练、调站位和观测、试用参考挥拍动作。</p>
+              <p><span>怎样算完成</span>回球率和回合长度明显高于基线；对站着不动的对手和基线模型几乎全胜。</p>
+            </div>
+          </div>
+        </li>
+        <li>
+          <span class="mark">D</span>
+          <div>
+            <div class="head"><h3>对抗与泛化</h3></div>
+            <div class="body">
+              <p><span>做什么</span>和历史版本对打，测试对手信息的作用，固定一组对手做多对手评测。体检已经发现：对手站着不动时，第 8000 轮的有效开球率从 78% 掉到 5%。</p>
+              <p><span>怎样算完成</span>换成没见过的对手，胜率不明显下降。</p>
+            </div>
+          </div>
+        </li>
+        <li>
+          <span class="mark">E</span>
+          <div>
+            <div class="head"><h3>提交与报告</h3></div>
+            <div class="body">
+              <p><span>做什么</span>选定最终模型并在左右两侧都测试；用最新评测代码验证；写报告。</p>
+              <p><span>怎样算完成</span>提交前自检清单全部通过。</p>
+            </div>
+          </div>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <!-- ====================== 风险与文档 ====================== -->
+  <section id="more">
+    <div class="wrap">
+      <p class="eyebrow">细节</p>
+      <h2>风险、待确认事项与详细文档</h2>
+
+      <div class="lists" style="margin-top:20px">
+        <div>
+          <h3 style="margin-bottom:8px">风险与应对</h3>
+          <ul>
+            <li><b>训练和评测规则不一致</b><span>阶段 B 优先处理，每次改训练环境都拿评测代码验证。</span></li>
+            <li><b>观测定义前后不一致</b><span>训练和提交共用同一份 player_cfg.py，导出后实际对战确认。</span></li>
+            <li><b>只会对付自己</b><span>用对手池和多对手评测检验。</span></li>
+            <li><b>评测代码后续更新</b><span>定期拉取 play 分支，重跑评测。</span></li>
+            <li><b>长时间训练中途崩溃</b><span>每 500 轮自动存档，可以从存档续训。</span></li>
+          </ul>
+        </div>
+        <div>
+          <h3 style="margin-bottom:8px">还要等课程方确认</h3>
+          <ul>
+            <li><b>排名怎么算</b><span>各对胜率怎样汇总成总分，平局怎么计。</span></li>
+            <li><b>正式评测的设置</b><span>并行球场数、随机种子、设备。</span></li>
+            <li><b>报告要求</b><span>页数、格式、截止时间、提交渠道。</span></li>
+            <li><b>训练代码的提交形式</b><span>课件只说要交，没说怎么交。</span></li>
+            <li><b>服务器使用期限</b><span>课件写的是一个月算力，具体以课程通知为准。</span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="sub-h"><h3>详细文档</h3><p>仓库 <code>doc/</code> 目录，链接到 GitHub 私有仓库，需要登录查看。</p></div>
+      <div class="docs">
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/01-任务与规则.md" target="_blank" rel="noopener"><span class="file">01</span><b>任务与规则</b><span>提交物格式、每条判负规则的精确条件</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/02-软件栈.md" target="_blank" rel="noopener"><span class="file">02</span><b>软件栈</b><span>各层分工、一个控制步的数据流</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/03-机器人与控制.md" target="_blank" rel="noopener"><span class="file">03</span><b>机器人与控制</b><span>23 个关节的参数表、从动作到力矩</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/04-场地球与回合.md" target="_blank" rel="noopener"><span class="file">04</span><b>场地、球与回合</b><span>坐标系、球的阻力模型、训练与评测差异</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/05-观测奖励与训练.md" target="_blank" rel="noopener"><span class="file">05</span><b>观测、奖励与训练</b><span>120 维观测逐段、9 项奖励公式、PPO 配置</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/06-评测导出与提交.md" target="_blank" rel="noopener"><span class="file">06</span><b>评测、导出与提交</b><span>导出方法、提交前自检清单</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/07-服务器使用手册.md" target="_blank" rel="noopener"><span class="file">07</span><b>服务器使用手册</b><span>训练、续训、TensorBoard、常见问题</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/08-路线图.md" target="_blank" rel="noopener"><span class="file">08</span><b>路线图</b><span>分阶段任务、验收标准、实验记录约定</span></a>
+        <a href="https://github.com/shihuaidexianyu/rl-2026fall-badminton/blob/main/doc/README.md" target="_blank" rel="noopener"><span class="file">README</span><b>文档索引</b><span>一页速览和阅读顺序</span></a>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">依据仓库 rl-2026fall-badminton 的 doc/ 目录和源码整理，数值来自代码与服务器实测（2026-11-03）。</div>
+</footer>
+
+<script>
+(function () {
+  // 每个决策步（0.02 s）的球心高度，按环境的空气阻力模型积分得到；第 36 步已落地
+  var H = [2.2, 2.198, 2.192, 2.182, 2.169, 2.151, 2.13, 2.105, 2.076, 2.043, 2.006, 1.966, 1.923, 1.876, 1.825,
+           1.772, 1.715, 1.654, 1.591, 1.525, 1.455, 1.383, 1.308, 1.23, 1.15, 1.067, 0.982, 0.894, 0.805, 0.713,
+           0.619, 0.522, 0.424, 0.325, 0.223, 0.12, 0.03];
+  var LAND_T = 0.7171;
+  var slider = document.getElementById("serve-step");
+  var probe = document.getElementById("probe");
+  var probeLine = document.getElementById("probe-line");
+  var roStep = document.getElementById("ro-step");
+  var roT = document.getElementById("ro-t");
+  var roH = document.getElementById("ro-h");
+  var roV = document.getElementById("ro-v");
+  function x(t) { return 60 + 687.5 * t; }
+  function y(h) { return 236 - 88.333 * h; }
+  function render(k) {
+    var t = k * 0.02;
+    var landed = t > LAND_T;
+    var h = H[k];
+    var px = landed ? x(LAND_T) : x(t);
+    probe.setAttribute("cx", px.toFixed(1));
+    probe.setAttribute("cy", y(h).toFixed(1));
+    probeLine.setAttribute("x1", x(t).toFixed(1));
+    probeLine.setAttribute("x2", x(t).toFixed(1));
+    roStep.textContent = k;
+    roT.textContent = t.toFixed(2);
+    roH.textContent = landed ? "0（落地）" : h.toFixed(2);
+    if (landed) { roV.textContent = "球已落地，开球方输"; roV.className = "verdict land"; }
+    else if (h > 1.15 + 1e-9) { roV.textContent = "过高，开球方输"; roV.className = "verdict bad"; }
+    else { roV.textContent = "合法"; roV.className = "verdict ok"; }
+  }
+  if (slider) {
+    slider.addEventListener("input", function (e) { render(parseInt(e.target.value, 10)); });
+    render(parseInt(slider.value, 10));
+  }
+
+  // 章节条随滚动高亮
+  try {
+    var links = Array.prototype.slice.call(document.querySelectorAll(".toc a"));
+    var byId = {};
+    links.forEach(function (a) { byId[a.getAttribute("href").slice(1)] = a; });
+    var io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        links.forEach(function (l) { l.classList.remove("active"); });
+        var a = byId[en.target.id];
+        if (a) {
+          a.classList.add("active");
+          var bar = a.parentElement;
+          if (bar && bar.scrollWidth > bar.clientWidth) {
+            bar.scrollTo({ left: a.offsetLeft - 24, behavior: "smooth" });
+          }
+        }
+      });
+    }, { rootMargin: "-35% 0px -60% 0px" });
+    document.querySelectorAll("main section[id]").forEach(function (s) { io.observe(s); });
+  } catch (err) { /* 不支持时保持静态 */ }
+})();
+
+// 基线体检：对零动作对手的胜率折线。数据来自 bl-eval（logs/eval/summary.csv），每点 1000 回合
+(function () {
+  var svg = document.getElementById("ck-svg");
+  var tip = document.getElementById("ck-tip");
+  var box = document.getElementById("ck-box");
+  if (!svg || !tip || !box) return;
+  var NS = "http://www.w3.org/2000/svg";
+  var data = [
+    { it: 1000, win: 51.6, good: 2.4, fall: 29.1 },
+    { it: 3000, win: 62.6, good: 27.5, fall: 61.2 },
+    { it: 5000, win: 74.1, good: 48.2, fall: 81.8 },
+    { it: 7000, win: 53.2, good: 9.8, fall: 55.8 },
+    { it: 7500, win: 84.9, good: 71.1, fall: 85.4 },
+    { it: 8000, win: 49.2, good: 4.7, fall: 50.1 }
+  ];
+  var W = 560, H = 250, L = 44, R = 16, T = 14, B = 38, X1 = 8500, Y0 = 40, Y1 = 100;
+  function x(v) { return L + v / X1 * (W - L - R); }
+  function y(v) { return T + (Y1 - v) / (Y1 - Y0) * (H - T - B); }
+  function el(name, attrs, text) {
+    var e = document.createElementNS(NS, name);
+    Object.keys(attrs).forEach(function (k) { e.setAttribute(k, attrs[k]); });
+    if (text != null) e.textContent = text;
+    svg.appendChild(e);
+    return e;
+  }
+  for (var v = Y0; v <= Y1; v += 10) {
+    el("line", { "class": v === 50 ? "ck-floor" : "ck-gridline", x1: L, x2: W - R, y1: y(v), y2: y(v) });
+    el("text", { "class": "ck-tick", x: L - 8, y: y(v) + 4, "text-anchor": "end" }, v + "%");
+  }
+  el("text", { "class": "ck-floor-t", x: L + 6, y: y(50) + 16 }, "下限 50%：对手开球的回合必得分");
+  [0, 2000, 4000, 6000, 8000].forEach(function (t) {
+    el("text", { "class": "ck-tick", x: x(t), y: H - B + 18, "text-anchor": "middle" }, String(t));
+  });
+  el("text", { "class": "ck-tick", x: (L + W - R) / 2, y: H - 3, "text-anchor": "middle" }, "训练轮数");
+  el("path", { "class": "ck-line", d: data.map(function (p, i) {
+    return (i ? "L" : "M") + x(p.it).toFixed(1) + " " + y(p.win).toFixed(1);
+  }).join(" ") });
+  var cross = el("line", { "class": "ck-cross", x1: 0, x2: 0, y1: T, y2: H - B, visibility: "hidden" });
+  var dots = data.map(function (p) { return el("circle", { "class": "ck-dot", cx: x(p.it), cy: y(p.win), r: 4.5 }); });
+  el("text", { "class": "ck-label", x: x(7500), y: y(84.9) - 12, "text-anchor": "middle" }, "第 7500 轮 84.9%");
+  el("text", { "class": "ck-label", x: x(8000) - 8, y: y(49.2) + 19, "text-anchor": "end" }, "第 8000 轮 49.2%");
+
+  var title = document.createElement("div");
+  title.className = "t";
+  tip.appendChild(title);
+  function row(label, keyed) {
+    var r = document.createElement("div"), s = document.createElement("span"), b = document.createElement("b");
+    r.className = "r";
+    if (keyed) { var k = document.createElement("i"); k.className = "key"; s.appendChild(k); }
+    s.appendChild(document.createTextNode(label));
+    r.appendChild(s); r.appendChild(b); tip.appendChild(r);
+    return b;
+  }
+  var vWin = row("对零动作胜率", true), vGood = row("开球有效"), vFall = row("摔倒（占回合）");
+  var active = -1;
+  function show(i) {
+    var p = data[i];
+    if (active >= 0) dots[active].setAttribute("r", 4.5);
+    active = i;
+    dots[i].setAttribute("r", 6);
+    title.textContent = "第 " + p.it + " 轮";
+    vWin.textContent = p.win.toFixed(1) + "%";
+    vGood.textContent = p.good.toFixed(1) + "%";
+    vFall.textContent = p.fall.toFixed(1) + "%";
+    cross.setAttribute("x1", x(p.it));
+    cross.setAttribute("x2", x(p.it));
+    cross.setAttribute("visibility", "visible");
+    tip.hidden = false;
+    var sr = svg.getBoundingClientRect(), br = box.getBoundingClientRect(), s = sr.width / W;
+    var px = sr.left - br.left + x(p.it) * s, py = sr.top - br.top + y(p.win) * s;
+    var tw = tip.offsetWidth, th = tip.offsetHeight;
+    var left = px + 14 + tw > br.width ? px - 14 - tw : px + 14;
+    tip.style.left = Math.max(0, left) + "px";
+    tip.style.top = Math.max(0, Math.min(py - th / 2, br.height - th)) + "px";
+  }
+  function hide() {
+    tip.hidden = true;
+    cross.setAttribute("visibility", "hidden");
+    if (active >= 0) dots[active].setAttribute("r", 4.5);
+    active = -1;
+  }
+  data.forEach(function (p, i) {
+    var lo = i ? (x(data[i - 1].it) + x(p.it)) / 2 : L;
+    var hi = i < data.length - 1 ? (x(p.it) + x(data[i + 1].it)) / 2 : W - R;
+    var hit = el("rect", {
+      "class": "ck-hit", x: lo, y: T, width: hi - lo, height: H - T - B, tabindex: 0,
+      "aria-label": "第 " + p.it + " 轮：对零动作胜率 " + p.win + "%，开球有效 " + p.good + "%，摔倒 " + p.fall + "%"
+    });
+    hit.addEventListener("pointerenter", function () { show(i); });
+    hit.addEventListener("focus", function () { show(i); });
+    hit.addEventListener("blur", hide);
+  });
+  svg.addEventListener("pointerleave", hide);
+})();
+</script>
+</body>
+</html>
