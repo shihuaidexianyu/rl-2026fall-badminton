@@ -109,6 +109,39 @@ def feet_air_time_reward(
     return reward * moving.float()
 
 
+def goal_velocity_tracking_reward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, std: float = 0.25) -> torch.Tensor:
+    """有移动指令时，躯干水平速度跟踪指令：exp(-|v - c|² / std²)，写法同 Isaac Lab 行走任务的 track_lin_vel_xy_exp。
+
+    指令 ``env.goal_cmd`` 由环境每步算好（指向当前目标）。没有指令（已到点、第 0 级不用动）时这一项为 0：
+    只奖励“该走的时候走对”，不变成“活着就有分”，免得摔倒的代价被抬高、反而更不敢迈步。
+    """
+    robot: Articulation = env.scene[asset_cfg.name]
+    command = env.goal_cmd
+    active = torch.linalg.norm(command, dim=-1) > 1e-6
+    error = torch.sum(torch.square(robot.data.root_lin_vel_w[:, :2] - command), dim=-1)
+    return active.float() * torch.exp(-error / (std * std))
+
+
+def feet_air_time_biped_reward(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, threshold: float = 0.4, command_threshold: float = 0.1
+) -> torch.Tensor:
+    """单脚支撑时，奖励这一阶段已持续的时长（上限 threshold），只为正；有移动指令时才给。
+
+    同 Isaac Lab 的 feet_air_time_positive_biped。原来的 feet_air_time_reward 给的是“腾空时长 − 0.25 s”，
+    小碎步和接触抖动都是负分，等于在惩罚试探性的迈步。
+    """
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    air_time = sensor.data.current_air_time[:, sensor_cfg.body_ids]
+    contact_time = sensor.data.current_contact_time[:, sensor_cfg.body_ids]
+    in_contact = contact_time > 0.0
+    in_mode_time = torch.where(in_contact, contact_time, air_time)
+    single_stance = torch.sum(in_contact.int(), dim=1) == 1
+    reward = torch.min(torch.where(single_stance.unsqueeze(-1), in_mode_time, 0.0), dim=1)[0]
+    reward = torch.clamp(reward, max=threshold)
+    moving = torch.linalg.norm(env.goal_cmd, dim=-1) > command_threshold
+    return reward * moving.float()
+
+
 # ---------------------------------------------------------------------------
 # 价值网络（critic）的特权观测：不进提交的模型，可以用环境内部的任何量
 # ---------------------------------------------------------------------------
@@ -153,6 +186,11 @@ def curriculum_level(env: ManagerBasedRLEnv) -> torch.Tensor:
     """当前课程级别，归一化到 [0, 1]（1 维）。"""
     top = max(len(env.cfg.curriculum_levels) - 1, 1)
     return (env.level.float() / top).unsqueeze(-1)
+
+
+def goal_command(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """当前的速度指令（球场坐标，2 维），只给修正线的价值网络看。"""
+    return env.goal_cmd.clone()
 
 
 def episode_time_left(env: ManagerBasedRLEnv) -> torch.Tensor:

@@ -10,7 +10,15 @@
 3. 间隔 0.6–1.2 s 后发下一球。这段时间奖励回到准备位置（半场中心）。
 
 观测直接用提交配置 ``player_cfg.ObsCfg``，所以步法阶段的存档可以原样接着练击球。
-课程按每个球场最近 8 球的到位率逐级升降，各球场的级别各不相同，近处和远处的球始终混在一起练。
+课程按每个球场的到位率逐级升降，有两种算法（``curriculum_mode``）：
+
+- ``"window"``（原版，三条对照线用）：最近 8 球的到位率，升降级时清空记录，所以每级至少打满 8 个新球；
+  混入的低级别球也计入。训练早期第 1 级几乎到不了时，所有球场会在第 0、1 级之间同步来回。
+- ``"ema"``（修正线用）：到位率的滑动平均，升降级时不清空；每级至少打 ``curriculum_min_balls`` 球才能再变；
+  只用当前级别的球更新，混入的低级别球不计。
+
+另外按级别分开统计到位率、到位距离、“没动”的比例和摔倒，写进训练日志（``Footwork/L<级别>/...``）。
+打开 ``goal_command_enabled`` 时，环境每步算一个“往目标走”的速度指令 ``goal_cmd``，给速度跟踪奖励用。
 """
 
 from __future__ import annotations
@@ -91,6 +99,11 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.hit_offset = torch.tensor(cfg.hit_offset, device=dev)
         self.target_distance = torch.zeros(n, device=dev)
         self.target_progress = torch.zeros(n, device=dev)
+        # 本球按哪一级出的（混入低级别时与 level 不同）、发球时离要站的位置多远
+        self.ball_level = torch.zeros(n, dtype=torch.long, device=dev)
+        self.launch_distance = torch.zeros(n, device=dev)
+        # 速度指令：往当前目标（来球时是要站的位置，结算后是准备位置）走的水平速度，球场坐标
+        self.goal_cmd = torch.zeros((n, 2), device=dev)
         # 到点结算事件（奖励函数读取，算完奖励后清零）
         self.arrive_event = torch.zeros(n, dtype=torch.bool, device=dev)
         self.arrive_distance = torch.zeros(n, device=dev)
@@ -103,10 +116,22 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.window = int(cfg.curriculum_window)
         self.success_hist = torch.zeros((n, self.window), dtype=torch.bool, device=dev)
         self.success_count = torch.zeros(n, dtype=torch.long, device=dev)
+        self.success_ema = torch.full((n,), float(getattr(cfg, "curriculum_ema_init", 0.5)), device=dev)
+        self.balls_at_level = torch.zeros(n, dtype=torch.long, device=dev)
         # 统计（写进训练日志）
         self.stat_arrivals = torch.zeros(n, device=dev)
         self.stat_successes = torch.zeros(n, device=dev)
         self.stat_distance_sum = torch.zeros(n, device=dev)
+        # 分级别统计：全场累计，每 stats_window_steps 个控制步结算一次
+        num_levels = len(levels)
+        self.lvl_settled = torch.zeros(num_levels, device=dev)
+        self.lvl_success = torch.zeros(num_levels, device=dev)
+        self.lvl_distance = torch.zeros(num_levels, device=dev)
+        self.lvl_still = torch.zeros(num_levels, device=dev)
+        self.lvl_fell = torch.zeros(num_levels, device=dev)
+        self.idle_fell = torch.zeros(1, device=dev)
+        self._level_log: dict[str, float] = {}
+        self._level_log_step = -1
 
     # ------------------------------------------------------------------
     # 每步
@@ -138,6 +163,10 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.reset_buf = self.termination_manager.compute()
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
+        # 摔倒按“正在接哪一级的球”归档；两球之间（没有来球时）摔的单独记
+        incoming = self.ball_state == self.INCOMING
+        self.lvl_fell.index_add_(0, self.ball_level, (self.reset_terminated & incoming).float())
+        self.idle_fell += (self.reset_terminated & ~incoming).float().sum()
         if self._amp_joint_ids is not None:
             self.extras["amp_fallen"] = self.reset_terminated.clone()
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
@@ -150,6 +179,9 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.command_manager.compute(dt=self.step_dt)
         if "interval" in self.event_manager.available_modes:
             self.event_manager.apply(mode="interval", dt=self.step_dt)
+        if getattr(self.cfg, "goal_command_enabled", False):
+            # 与 Isaac Lab 的指令管理器一样放在奖励之后：下一步的奖励用的是这一步结束时（策略看到的局面）定下的指令
+            self._update_goal_command()
         self.obs_buf = self.observation_manager.compute(update_history=True)
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
 
@@ -187,6 +219,7 @@ class FootworkEnv(ManagerBasedRLEnv):
             self.stat_arrivals += counted.float()
             self.stat_successes += (counted & success).float()
             self.stat_distance_sum += torch.where(counted, distance, torch.zeros_like(distance))
+            self._record_level_stats(counted, success, distance)
             self._record_success(counted, success)
             self.ball_state.copy_(torch.where(cross, torch.full_like(self.ball_state, self.DONE), self.ball_state))
             self.next_hitter.copy_(torch.where(cross, torch.ones_like(self.next_hitter), self.next_hitter))
@@ -200,8 +233,22 @@ class FootworkEnv(ManagerBasedRLEnv):
         if bool(launch.any()):
             self._launch(launch.nonzero(as_tuple=False).squeeze(-1), base_xy)
 
+    def _record_level_stats(self, counted: torch.Tensor, success: torch.Tensor, distance: torch.Tensor):
+        """按本球的级别累计：结算的球数、按时到位数、到位距离、“没动”的球数（比发球时只近了不到 still_threshold）。"""
+        level = self.ball_level
+        moved = self.launch_distance - distance
+        still = counted & (moved < float(getattr(self.cfg, "still_threshold", 0.1)))
+        self.lvl_settled.index_add_(0, level, counted.float())
+        self.lvl_success.index_add_(0, level, (counted & success).float())
+        self.lvl_distance.index_add_(0, level, torch.where(counted, distance, torch.zeros_like(distance)))
+        self.lvl_still.index_add_(0, level, still.float())
+
     def _record_success(self, counted: torch.Tensor, success: torch.Tensor):
-        """把这一球的成败记进最近 ``window`` 球的记录；记满一轮就按到位率升降一级。"""
+        """把这一球的成败记进课程；按 ``curriculum_mode`` 决定怎样升降级。"""
+        if getattr(self.cfg, "curriculum_mode", "window") == "ema":
+            self._record_success_ema(counted, success)
+            return
+        # 原版：最近 ``window`` 球的记录，记满一轮就按到位率升降一级，升降级时清空记录
         slot = self.success_count % self.window
         rows = counted.nonzero(as_tuple=False).squeeze(-1)
         if len(rows) == 0:
@@ -220,11 +267,98 @@ class FootworkEnv(ManagerBasedRLEnv):
             self.success_count.copy_(torch.where(changed, torch.zeros_like(self.success_count), self.success_count))
             self.success_hist &= ~changed.unsqueeze(-1)
 
+    def _record_success_ema(self, counted: torch.Tensor, success: torch.Tensor):
+        """滑动平均版课程：只用当前级别的球更新；升降级后滑动平均保留，但要在新级别打满 min_balls 球才能再变。"""
+        cfg = self.cfg
+        current = counted & (self.ball_level == self.level)
+        alpha = float(cfg.curriculum_ema_alpha)
+        updated = (1.0 - alpha) * self.success_ema + alpha * success.float()
+        self.success_ema.copy_(torch.where(current, updated, self.success_ema))
+        self.balls_at_level += current.long()
+        ready = current & (self.balls_at_level >= int(cfg.curriculum_min_balls))
+        top = len(cfg.curriculum_levels) - 1
+        up = ready & (self.success_ema >= float(cfg.curriculum_promote)) & (self.level < top)
+        down = ready & (self.success_ema <= float(cfg.curriculum_demote)) & (self.level > 0)
+        self.level.copy_(torch.where(up, self.level + 1, torch.where(down, self.level - 1, self.level)))
+        changed = up | down
+        self.balls_at_level.copy_(torch.where(changed, torch.zeros_like(self.balls_at_level), self.balls_at_level))
+
+    def _update_goal_command(self):
+        """往当前目标走的速度指令（球场坐标）。
+
+        来球时目标是要站的位置，速度 = 剩余距离 ÷（离结算的剩余时间 − 余量），夹在 [最小速度, 最大速度]；
+        结算后到下一球之前，目标是准备位置（半场中心），只对升到 ``goal_cmd_recover_min_level`` 级以上的球场给，
+        保证先学会站。离目标不到 ``goal_cmd_dead_zone`` 时指令为 0：到点站住。
+        """
+        cfg = self.cfg
+        base_xy = self._base_xy()
+        incoming = self.ball_state == self.INCOMING
+        goal = torch.where(incoming.unsqueeze(-1), self.stand_target, self.ready_point)
+        delta = goal - base_xy
+        distance = torch.linalg.norm(delta, dim=-1)
+        time_left = (self.cross_time - self.ball_clock - float(cfg.goal_cmd_time_margin)).clamp(
+            min=float(cfg.goal_cmd_min_time)
+        )
+        speed_incoming = (distance / time_left).clamp(float(cfg.goal_cmd_min_speed), float(cfg.goal_cmd_max_speed))
+        speed_recover = (distance / float(cfg.goal_cmd_recover_time)).clamp(
+            float(cfg.goal_cmd_min_speed), float(cfg.goal_cmd_recover_speed)
+        )
+        recover_on = self.level >= int(cfg.goal_cmd_recover_min_level)
+        zero = torch.zeros_like(distance)
+        speed = torch.where(incoming, speed_incoming, torch.where(recover_on, speed_recover, zero))
+        speed = torch.where(distance > float(cfg.goal_cmd_dead_zone), speed, zero)
+        direction = delta / distance.clamp(min=1e-6).unsqueeze(-1)
+        self.goal_cmd.copy_(direction * speed.unsqueeze(-1))
+
+    def _level_stats_log(self) -> dict[str, float]:
+        """分级别统计。每 ``stats_window_steps`` 个控制步结算一次全场累计的数，结算之间重复给出上一次的结果，
+        这样 RSL-RL 每轮取平均时各项都在，数值也不受“这一步恰好有几个球场重置”的影响。"""
+        step = int(self.common_step_counter)
+        window = int(getattr(self.cfg, "stats_window_steps", 24))
+        if self._level_log_step >= 0 and step - self._level_log_step < window:
+            return self._level_log
+        settled = self.lvl_settled.tolist()
+        success = self.lvl_success.tolist()
+        distance = self.lvl_distance.tolist()
+        still = self.lvl_still.tolist()
+        fell = self.lvl_fell.tolist()
+        idle_fell = float(self.idle_fell.item())
+        ended_total = sum(settled) + sum(fell)
+        level_frac = torch.bincount(self.level, minlength=len(settled)).float() / max(self.num_envs, 1)
+        log: dict[str, float] = {}
+        for k in range(len(settled)):
+            log[f"Footwork/level_frac/L{k}"] = float(level_frac[k])
+            ended = settled[k] + fell[k]
+            if ended_total > 0:
+                log[f"Footwork/L{k}/ball_share"] = ended / ended_total
+            if settled[k] > 0:
+                log[f"Footwork/L{k}/arrive_rate"] = success[k] / settled[k]
+                log[f"Footwork/L{k}/arrive_distance"] = distance[k] / settled[k]
+                log[f"Footwork/L{k}/still_rate"] = still[k] / settled[k]
+            if ended > 0:
+                log[f"Footwork/L{k}/fall_per_ball"] = fell[k] / ended
+        falls_total = sum(fell) + idle_fell
+        if falls_total > 0:
+            log["Footwork/fall_between_balls_share"] = idle_fell / falls_total
+        if getattr(self.cfg, "curriculum_mode", "window") == "ema":
+            log["Footwork/success_ema_mean"] = float(self.success_ema.mean())
+        for buffer in (self.lvl_settled, self.lvl_success, self.lvl_distance, self.lvl_still, self.lvl_fell):
+            buffer.zero_()
+        self.idle_fell.zero_()
+        self._level_log = log
+        self._level_log_step = step
+        return log
+
     def _uniform(self, rng: Sequence[float] | torch.Tensor, count: int) -> torch.Tensor:
         lo, hi = (rng[..., 0], rng[..., 1]) if isinstance(rng, torch.Tensor) else (float(rng[0]), float(rng[1]))
         return lo + (hi - lo) * torch.rand(count, device=self.device)
 
     def _launch(self, ids: torch.Tensor, base_xy: torch.Tensor):
+        level, stand, flight = self._sample_ball(ids, base_xy)
+        self._fire(ids, base_xy, level, stand, flight)
+
+    def _sample_ball(self, ids: torch.Tensor, base_xy: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """按课程给这些球场的下一球定级别、要站的位置和飞行时间。评测脚本会改写这一步，换成固定的考题。"""
         cfg = self.cfg
         count = len(ids)
         # 一部分球从不高于当前级别的级别里随机抽，近处的球一直有，前面学会的不会丢
@@ -238,10 +372,24 @@ class FootworkEnv(ManagerBasedRLEnv):
         lo = torch.tensor((cfg.stand_region["x"][0], cfg.stand_region["y"][0]), device=self.device)
         hi = torch.tensor((cfg.stand_region["x"][1], cfg.stand_region["y"][1]), device=self.device)
         stand = torch.maximum(torch.minimum(stand, hi), lo)
-        hit = stand + self.hit_offset
         travel = torch.linalg.norm(stand - base_xy[ids], dim=-1)
         flight = self._uniform(self.level_time[level], count)
         flight = torch.maximum(flight, travel / float(cfg.feasible_speed) + float(cfg.reaction_time))
+        return level, stand, flight
+
+    def _fire(
+        self,
+        ids: torch.Tensor,
+        base_xy: torch.Tensor,
+        level: torch.Tensor,
+        stand: torch.Tensor,
+        flight: torch.Tensor,
+    ):
+        """发球：发球机随机取出手点，解出初速度，让球在 flight 秒后下降经过要站的位置右前方的击球参考点。"""
+        cfg = self.cfg
+        count = len(ids)
+        hit = stand + self.hit_offset
+        travel = torch.linalg.norm(stand - base_xy[ids], dim=-1)
         start = torch.stack(
             (
                 self._uniform(cfg.feeder_start["x"], count),
@@ -262,6 +410,8 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.next_hitter[ids] = 0
         self.last_hitter[ids] = 1
         self.target_distance[ids] = travel
+        self.ball_level[ids] = level
+        self.launch_distance[ids] = travel
 
     def _write_shuttle(self, ids: torch.Tensor, start_local: torch.Tensor, velocity: torch.Tensor):
         state = torch.zeros((len(ids), 13), device=self.device)
@@ -287,6 +437,7 @@ class FootworkEnv(ManagerBasedRLEnv):
                     (self.level == len(self.cfg.curriculum_levels) - 1).float().mean()
                 ),
             }
+            log.update(self._level_stats_log())
         else:
             log = {}
         super()._reset_idx(env_ids)

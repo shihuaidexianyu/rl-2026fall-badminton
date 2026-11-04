@@ -39,6 +39,17 @@ gym.register(
     },
 )
 
+# 修正线：建议的网络结构，加速度跟踪奖励、双足迈步奖励，课程改滑动平均并加细第 0、1 级之间（doc/10 §6.10）
+gym.register(
+    id="BadmintonLab-Footwork-Fix",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkFixEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
 # 建议的网络结构加 AMP 风格奖励（参考动作：站立、八方向步法）
 gym.register(
     id="BadmintonLab-Footwork-AMP",
