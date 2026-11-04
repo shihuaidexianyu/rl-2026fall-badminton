@@ -1,0 +1,3000 @@
+% references.bib -- BibTeX library of external sources cited in the badminton research reports and notes
+% Encoding: UTF-8. Entries are sorted by citation key. Built 2026-11-05.
+%
+% Citation keys
+%   papers, books, abstracts, specs with personal authors:  <firstauthorlastname><year><firstsignificanttitleword>
+%       all lowercase ASCII letters/digits; particles kept (van Marum -> vanmarum); hyphens dropped;
+%       year = year of the version recorded in the entry (venue year when a venue is verified, else arXiv v1 year);
+%       nd = no verifiable year.                                     e.g. rudin2022advanced
+%   code repositories:        <org><repo>                            e.g. boosterroboticsboostergym
+%   GitHub issues and PRs:    <repo>issue<number>  (PRs share the issue number space)   e.g. isaaclabissue7283
+%   GitHub discussions:       <repo>discussion<number>               e.g. isaaclabdiscussion139
+%   docs and web pages without personal authors:  <site><firstsignificanttitleword>[<version>]
+%       e.g. isaaclabactuatorsv230, wikipediapassive
+%   GitHub account page:      <org>                                  e.g. boosterrobotics
+%   record with unknown author and title:  <site><record id>         e.g. abukubanni8972
+%
+% Non-standard fields
+%   keywords      short topic tags
+%   cited_in      input files (file names only) that cite the source
+%   related_urls  other URLs the notes cite for the same source (PDF copies, project pages, mirrors)
+%   commit, commitdate  pinned commit cited by the notes (resolved and checked with the GitHub API)
+%   note          "unverified: <reason>" when metadata could not be confirmed; otherwise caveats about identification
+%
+% Verification: arXiv export API (title, authors, year, id, comment/journal-ref), Crossref for DOIs,
+% publisher or repository pages (PMLR, NeurIPS, ICLR, JSSM, ISBS, DSHS, PubMed), GitHub API for code and issues.
+%
+% Maintenance: this file is maintained by appending new entries from future research.
+% Keep the key scheme above, re-sort by key, and extend cited_in instead of duplicating an entry
+% (same arXiv id / DOI / repository = one entry).
+%
+% Processed input files (cited_in uses these file names):
+%   build 1 (2026-11-05):
+%     reports/人形机器人步法稳定性与课程设计.md
+%     research_notes/人形机器人步法稳定性与课程设计/{biomechanics_metrics, framework_rewards, paper_reward_shaping,
+%         sports_robot_precedents, time_constrained_curriculum}.md
+%     research_notes/机器人动作抖动的成因与抑制/{curriculum_and_sports, policy_architecture, sim_actuator_causes}.md
+%   build 2 (2026-11-05, appended):
+%     research_notes/机器人动作抖动的成因与抑制/{reward_regularization, shaping_lineage}.md
+%     reports/机器人动作抖动的成因与抑制.md
+%   Note: the two reports share their stems with the note folders; cited_in names the report files as
+%   人形机器人步法稳定性与课程设计.md and 机器人动作抖动的成因与抑制.md.
+
+
+@inproceedings{abdolhosseini2019learning,
+  author = {Abdolhosseini, Farzad and Ling, Hung Yu and Xie, Zhaoming and Peng, Xue Bin and van de Panne, Michiel},
+  title = {{On Learning Symmetric Locomotion}},
+  booktitle = {Motion, Interaction and Games (MIG '19)},
+  pages = {1--10},
+  year = {2019},
+  doi = {10.1145/3359566.3360070},
+  url = {https://doi.org/10.1145/3359566.3360070},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic},
+  keywords = {symmetry, locomotion, secondary},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@misc{abukubanni8972,
+  title = {{[Record 123456789/8972, Ahmadu Bello University institutional repository (KubaNni)]}},
+  howpublished = {Institutional repository record},
+  url = {https://kubanni.abu.edu.ng/handle/123456789/8972},
+  urldate = {2026-11-05},
+  note = {unverified: repository did not respond (timeouts on 2026-11-05); title, authors and year unknown. The notes describe it only as a shot-mix analysis of African Championships men's singles},
+  keywords = {badminton, shot-mix, match-analysis},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@software{airlabkhuasap,
+  author = {{AIRLABkhu}},
+  title = {{ASAP}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/AIRLABkhu/ASAP},
+  urldate = {2026-11-05},
+  keywords = {jitter, smoothness, code},
+  cited_in = {policy_architecture.md}
+}
+
+@article{aractingi2023controlling,
+  author = {Michel Aractingi and Pierre-Alexandre Léziart and Thomas Flayols and Julien Perez and Tomi Silander and Philippe Souères},
+  title = {{Controlling the Solo12 Quadruped Robot with Deep Reinforcement Learning}},
+  journal = {Scientific Reports},
+  volume = {13},
+  number = {1},
+  pages = {11945},
+  year = {2023},
+  eprint = {2309.16683},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1038/s41598-023-38259-7},
+  url = {https://arxiv.org/abs/2309.16683},
+  urldate = {2026-11-05},
+  keywords = {quadruped, jitter, smoothness, reward},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{atanassov2026gecco,
+  author = {Vassil Atanassov and Wanming Yu and Siddhant Gangapurwala and James Wilson and Ioannis Havoutis},
+  title = {{GeCCo -- a Generalist Contact-Conditioned Policy for Loco-Manipulation Skills on Legged Robots}},
+  booktitle = {2026 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year = {2026},
+  eprint = {2509.17582},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2509.17582},
+  urldate = {2026-11-05},
+  keywords = {legged-robots, loco-manipulation, curriculum},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{badmintonfanatikerbadminton,
+  title = {{Badminton Court: Size, Height, and all you need to know}},
+  howpublished = {Badminton Fanatiker (web guide)},
+  url = {https://badmintonfanatiker.com/badminton-court-size-height-and-all-you-need-to-know/},
+  urldate = {2026-11-05},
+  keywords = {badminton, court},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{bengio2009curriculum,
+  author = {Bengio, Yoshua and Louradour, Jérôme and Collobert, Ronan and Weston, Jason},
+  title = {{Curriculum learning}},
+  booktitle = {Proceedings of the 26th Annual International Conference on Machine Learning},
+  pages = {41--48},
+  year = {2009},
+  doi = {10.1145/1553374.1553380},
+  url = {https://mlanthology.org/icml/2009/bengio2009icml-curriculum},
+  urldate = {2026-11-05},
+  related_urls = {https://bibtex.github.io/ICML-2009-BengioLCW.html, https://stagecf.scispace.com/papers/curriculum-learning-a335v5etyf},
+  keywords = {curriculum, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{blickhan1989springmass,
+  author = {Blickhan, R.},
+  title = {{The spring-mass model for running and hopping}},
+  journal = {Journal of Biomechanics},
+  volume = {22},
+  number = {11-12},
+  pages = {1217--1227},
+  year = {1989},
+  doi = {10.1016/0021-9290(89)90224-8},
+  url = {https://doi.org/10.1016/0021-9290(89)90224-8},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic},
+  keywords = {biomechanics, running, spring-mass, secondary},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{boosterrobotics,
+  author = {{BoosterRobotics}},
+  title = {{BoosterRobotics (GitHub account page)}},
+  howpublished = {GitHub user account},
+  url = {https://github.com/BoosterRobotics},
+  urldate = {2026-11-05},
+  keywords = {booster-t1, code},
+  cited_in = {framework_rewards.md}
+}
+
+@software{boosterroboticsboostergym,
+  author = {{BoosterRobotics}},
+  title = {{booster\_gym}},
+  howpublished = {GitHub repository},
+  commit = {da396a06d6eed99e2de72d7749c48ee8748950f9},
+  commitdate = {2025-12-23},
+  url = {https://github.com/BoosterRobotics/booster_gym},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  keywords = {framework, booster-t1, humanoid, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{boosterroboticsboostertrain,
+  author = {{BoosterRobotics}},
+  title = {{booster\_train}},
+  howpublished = {GitHub repository},
+  commit = {83037fde138c49cd8d6459a4b592538e6e979ffb},
+  commitdate = {2026-10-27},
+  url = {https://github.com/BoosterRobotics/booster_train},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  note = {The notes give the short hash 83037fd; full hash resolved with the GitHub API},
+  keywords = {framework, booster-t1, isaac-lab, motion-tracking, code},
+  cited_in = {framework_rewards.md, reward_regularization.md}
+}
+
+@article{burns2023assessing,
+  author = {Burns, Geoffrey T. and Tam, Nicholas and Santos-Concejero, Jordan and Tucker, Ross and Zernicke, Ronald F.},
+  title = {{Assessing spring-mass similarity in elite and recreational runners}},
+  journal = {Frontiers in Physiology},
+  volume = {14},
+  pages = {1224459},
+  year = {2023},
+  doi = {10.3389/fphys.2023.1224459},
+  url = {https://www.frontiersin.org/articles/10.3389/fphys.2023.1224459},
+  urldate = {2026-11-05},
+  keywords = {biomechanics, running, spring-mass},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@misc{bwflaws,
+  author = {{Badminton World Federation}},
+  title = {{BWF Statutes, Section 4.1: Laws of Badminton (Version 2.1, in force 29 May 2023)}},
+  year = {2023},
+  url = {https://cob.org/wp-content/uploads/Section-4.1-Laws-of-Badminton-29-May-2023-V2.1.pdf},
+  urldate = {2026-11-05},
+  keywords = {badminton, rules, court},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{caluwaerts2023barkour,
+  author = {Ken Caluwaerts and Atil Iscen and J. Chase Kew and Wenhao Yu and Tingnan Zhang and Daniel Freeman and Kuang-Huei Lee and Lisa Lee and Stefano Saliceti and Vincent Zhuang and Nathan Batchelor and Steven Bohez and Federico Casarini and Jose Enrique Chen and Omar Cortes and Erwin Coumans and Adil Dostmohamed and Gabriel Dulac-Arnold and Alejandro Escontrela and Erik Frey and Roland Hafner and Deepali Jain and Bauyrjan Jyenis and Yuheng Kuang and Edward Lee and Linda Luu and Ofir Nachum and Ken Oslund and Jason Powell and Diego Reyes and Francesco Romano and Feresteh Sadeghi and Ron Sloat and Baruch Tabanpour and Daniel Zheng and Michael Neunert and Raia Hadsell and Nicolas Heess and Francesco Nori and Jeff Seto and Carolina Parada and Vikas Sindhwani and Vincent Vanhoucke and Jie Tan},
+  title = {{Barkour: Benchmarking Animal-level Agility with Quadruped Robots}},
+  year = {2023},
+  eprint = {2305.14654},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2305.14654},
+  urldate = {2026-11-05},
+  keywords = {quadruped, agility, benchmark, time-budget},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@article{cenanndanalysis,
+  author = {Cenan, Burak and Pamuk, Ömer},
+  title = {{RETRACTED: Analysis of Tokyo Summer Olympic Games Badminton Men's Singles Competition}},
+  journal = {Annals of Applied Sport Science},
+  url = {https://aassjournal.com/article-1-1161-en.html},
+  urldate = {2026-11-05},
+  note = {RETRACTED: the journal marks this article as retracted (shown as 'RETRACTED ARTICLES', volume 0, on the article page); no valid publication year or volume (received 2022-10-13, accepted 2022-12-15). Cited in: biomechanics\_metrics.md. biomechanics\_metrics.md uses it for the Tokyo 2020 men's singles rally time (9.2 +/- 7.15 s); the citing notes do not mention the retraction},
+  keywords = {badminton, rally, match-analysis, retracted},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{chanesane2024cat,
+  author = {Elliot Chane-Sane and Pierre-Alexandre Leziart and Thomas Flayols and Olivier Stasse and Philippe Souères and Nicolas Mansard},
+  title = {{CaT: Constraints as Terminations for Legged Locomotion Reinforcement Learning}},
+  year = {2024},
+  eprint = {2403.18765},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2403.18765},
+  urldate = {2026-11-05},
+  keywords = {constraints, termination, legged-locomotion},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{chen2009study,
+  author = {Chen, Lung-Ming and Pan, Yi-Hsiang and Chen, Yung-Jen},
+  title = {{A Study of Shuttlecock's Trajectory in Badminton}},
+  journal = {Journal of Sports Science and Medicine},
+  volume = {8},
+  pages = {657--662},
+  year = {2009},
+  url = {https://jssm.org/jssm-08-657.xml-Fulltext},
+  urldate = {2026-11-05},
+  keywords = {badminton, shuttlecock, aerodynamics, trajectory},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{chen2025learning,
+  author = {Zixuan Chen and Xialin He and Yen-Jen Wang and Qiayuan Liao and Yanjie Ze and Zhongyu Li and S. Shankar Sastry and Jiajun Wu and Koushil Sreenath and Saurabh Gupta and Xue Bin Peng},
+  title = {{Learning Smooth Humanoid Locomotion through Lipschitz-Constrained Policies}},
+  booktitle = {2025 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  pages = {4743--4750},
+  year = {2025},
+  eprint = {2410.11825},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/IROS60139.2025.11246506},
+  url = {https://arxiv.org/abs/2410.11825},
+  urldate = {2026-11-05},
+  keywords = {humanoid, jitter, smoothness, lipschitz},
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{chen2026hierkick,
+  author = {Yizhi Chen and Zheng Zhang and Zhanxiang Cao and Yihe Chen and Shengcheng Fu and Liyun Yan and Yang Zhang and Jiali Liu and Haoyang Li and Yue Gao},
+  title = {{HierKick: Hierarchical Reinforcement Learning for Vision-Guided Soccer Robot Control}},
+  year = {2026},
+  eprint = {2603.00948},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2603.00948},
+  urldate = {2026-11-05},
+  keywords = {humanoid, booster-t1, soccer, hierarchical-rl},
+  cited_in = {sports_robot_precedents.md}
+}
+
+@misc{chen2026learning,
+  author = {Yeke Chen and Shihao Dong and Xiaoyu Ji and Jingkai Sun and Zeren Luo and Liu Zhao and Jiahui Zhang and Wanyue Li and Ji Ma and Bowen Xu and Yimin Han and Xuanyi Li and Yudong Zhao and Liyun Li and Peng Lu},
+  title = {{Learning Human-Like Badminton Skills for Humanoid Robots}},
+  year = {2026},
+  eprint = {2602.08370},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2602.08370},
+  urldate = {2026-11-05},
+  keywords = {humanoid, badminton, curriculum, distillation},
+  cited_in = {sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{cheng2023extreme,
+  author = {Xuxin Cheng and Kexin Shi and Ananye Agarwal and Deepak Pathak},
+  title = {{Extreme Parkour with Legged Robots}},
+  year = {2023},
+  eprint = {2309.14341},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2309.14341},
+  urldate = {2026-11-05},
+  keywords = {quadruped, parkour, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@article{chiu2020feasibility,
+  author = {Chiu, Ya-Lan and Tsai, Chia-Liang and Sung, Wen-Hsu and Tsai, Yi-Ju},
+  title = {{Feasibility of Smartphone-Based Badminton Footwork Performance Assessment System}},
+  journal = {Sensors},
+  volume = {20},
+  number = {21},
+  pages = {6035},
+  year = {2020},
+  doi = {10.3390/s20216035},
+  pmcid = {PMC7660291},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC7660291},
+  urldate = {2026-11-05},
+  keywords = {badminton, footwork, accelerometer},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{christmann2024benchmarking,
+  author = {Guilherme Christmann and Ying-Sheng Luo and Hanjaya Mandala and Wei-Chao Chen},
+  title = {{Benchmarking Smoothness and Reducing High-Frequency Oscillations in Continuous Control Policies}},
+  booktitle = {IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year = {2024},
+  eprint = {2410.16632},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2410.16632},
+  urldate = {2026-11-05},
+  keywords = {jitter, smoothness, benchmark, lipschitz},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{cohen2015physics,
+  author = {Cohen, Caroline and Texier, Baptiste Darbois and Quéré, David and Clanet, Christophe},
+  title = {{The physics of badminton}},
+  journal = {New Journal of Physics},
+  volume = {17},
+  number = {6},
+  pages = {063001},
+  year = {2015},
+  doi = {10.1088/1367-2630/17/6/063001},
+  url = {https://doi.org/10.1088/1367-2630/17/6/063001},
+  urldate = {2026-11-05},
+  related_urls = {https://core.ac.uk/download/47088083.pdf, https://meetings-archive.aps.org/dfd/2011/m10/8/},
+  keywords = {badminton, shuttlecock, aerodynamics},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{collet2026shuttlecock,
+  author = {Eric Collet},
+  title = {{Shuttlecock velocity decay after smash and slice shots in badminton}},
+  year = {2026},
+  eprint = {2601.01412},
+  archivePrefix = {arXiv},
+  primaryClass = {physics.flu-dyn},
+  url = {https://arxiv.org/abs/2601.01412},
+  urldate = {2026-11-05},
+  keywords = {badminton, shuttlecock, aerodynamics},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{collins2005efficient,
+  author = {Collins, Steve and Ruina, Andy and Tedrake, Russ and Wisse, Martijn},
+  title = {{Efficient Bipedal Robots Based on Passive-Dynamic Walkers}},
+  journal = {Science},
+  volume = {307},
+  number = {5712},
+  pages = {1082--1085},
+  year = {2005},
+  doi = {10.1126/science.1107799},
+  url = {https://doi.org/10.1126/science.1107799},
+  urldate = {2026-11-05},
+  related_urls = {https://repository.tudelft.nl/record/uuid:14dd4e59-e9d3-4354-bf64-d979425e1a79},
+  keywords = {biped, passive-dynamics, energy, cost-of-transport},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{collins2009dynamic,
+  author = {Collins, Steven H. and Adamczyk, Peter G. and Kuo, Arthur D.},
+  title = {{Dynamic arm swinging in human walking}},
+  journal = {Proceedings of the Royal Society B: Biological Sciences},
+  volume = {276},
+  number = {1673},
+  pages = {3679--3688},
+  year = {2009},
+  doi = {10.1098/rspb.2009.0664},
+  pmcid = {PMC2817299},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299},
+  urldate = {2026-11-05},
+  keywords = {biomechanics, arm-swing, gait},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@article{colombetti1996behavior,
+  author = {Colombetti, M. and Dorigo, M. and Borghi, G.},
+  title = {{Behavior analysis and training-a methodology for behavior engineering}},
+  journal = {IEEE Transactions on Systems, Man, and Cybernetics, Part B (Cybernetics)},
+  volume = {26},
+  number = {3},
+  pages = {365--380},
+  year = {1996},
+  doi = {10.1109/3477.499789},
+  url = {https://doi.org/10.1109/3477.499789},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic; the notes name it only as the 'Hamster Experiment' paper (cited via Randløv and Alstrøm 1998)},
+  keywords = {shaping, robotics, trainer, secondary},
+  cited_in = {shaping_lineage.md}
+}
+
+@book{cooper2020applied,
+  author = {Cooper, John O. and Heron, Timothy E. and Heward, William L.},
+  title = {{Applied Behavior Analysis}},
+  edition = {3rd},
+  publisher = {Pearson},
+  year = {2020},
+  url = {https://openlibrary.org/search?q=applied+behavior+analysis+cooper},
+  urldate = {2026-11-05},
+  note = {Partially verified: authors and title confirmed via Open Library; the notes cite the 3rd edition (2020) secondhand via course notes, and Open Library lists Pearson editions dated 2019 and a 2020 Global Edition, so edition/year were not confirmed},
+  keywords = {shaping, behavior-analysis, textbook, secondary},
+  cited_in = {shaping_lineage.md}
+}
+
+@misc{cornellchroniclerobots,
+  title = {{Robots that simulate life by walking with close-to-human efficiency described by researchers at Cornell, MIT and Delft}},
+  howpublished = {Cornell Chronicle (news story)},
+  year = {2005},
+  url = {https://news.cornell.edu/node/277206},
+  urldate = {2026-11-05},
+  related_urls = {https://news.cornell.edu/stories/2005/02/robots-walk-close-human-efficiency},
+  keywords = {biped, passive-dynamics, energy},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{crowley2023optimizing,
+  author = {Devin Crowley and Jeremy Dao and Helei Duan and Kevin Green and Jonathan Hurst and Alan Fern},
+  title = {{Optimizing Bipedal Locomotion for The 100m Dash With Comparison to Human Running}},
+  booktitle = {2023 IEEE International Conference on Robotics and Automation (ICRA)},
+  pages = {12205--12211},
+  year = {2023},
+  eprint = {2508.03070},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/ICRA48891.2023.10160436},
+  url = {https://arxiv.org/abs/2508.03070},
+  urldate = {2026-11-05},
+  keywords = {biped, running, high-speed, stopping},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@article{cui2022biomechanical,
+  author = {Cui, Xinze and Lam, Wing Kai and Gao, Qiang and Wang, Xin and Zhao, Tianyu},
+  title = {{Biomechanical Analysis on Skilled Badminton Players during Take-Off Phase in Forehand Overhead Strokes: A Pilot Study}},
+  journal = {Biology},
+  volume = {11},
+  number = {10},
+  pages = {1401},
+  year = {2022},
+  doi = {10.3390/biology11101401},
+  url = {https://doi.org/10.3390/biology11101401},
+  urldate = {2026-11-05},
+  related_urls = {https://mdpi.com/2079-7737/11/10/1401},
+  keywords = {badminton, footwork, biomechanics},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{cui2026humanoid,
+  author = {Jingzhi Cui and Zhexiong Wang and Bangjie Xu and Pengyu Zhao and Youyuan Li and Zhi Su and Peng Ren and Mengdi Xu and Chao Yu and Yi Wu and Luyang Wang and Zhongyu Li},
+  title = {{Humanoid Badminton: Learning Dynamic Racket Skills from Limited Human Motion Data}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2026},
+  eprint = {2609.31840},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2609.31840},
+  urldate = {2026-11-05},
+  keywords = {humanoid, badminton, racket-sports},
+  cited_in = {sports_robot_precedents.md}
+}
+
+@article{curtze2024notes,
+  author = {Curtze, Carolin and Buurke, Tom J.W. and McCrum, Christopher},
+  title = {{Notes on the margin of stability}},
+  journal = {Journal of Biomechanics},
+  volume = {166},
+  pages = {112045},
+  year = {2024},
+  doi = {10.1016/j.jbiomech.2024.112045},
+  pmid = {38484652},
+  url = {https://www.pubmed.gov/38484652/},
+  urldate = {2026-11-05},
+  related_urls = {https://cris.maastrichtuniversity.nl/files/177130543/Notes_on_the_margin_of_stability_2023_Curtze_Buurke_McCrum_Preprint_v2.pdf},
+  keywords = {biomechanics, stability, margin-of-stability},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@misc{ding2026shuttlearena,
+  author = {Peize Ding},
+  title = {{ShuttleArena: Interpretable Self-Play in Physics-Based Badminton}},
+  year = {2026},
+  eprint = {2608.25246},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2608.25246},
+  urldate = {2026-11-05},
+  keywords = {badminton, self-play, simulation},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@article{dorigo1994robot,
+  author = {Dorigo, Marco and Colombetti, Marco},
+  title = {{Robot shaping: developing autonomous agents through learning}},
+  journal = {Artificial Intelligence},
+  volume = {71},
+  number = {2},
+  pages = {321--370},
+  year = {1994},
+  doi = {10.1016/0004-3702(94)90047-7},
+  url = {https://doi.org/10.1016/0004-3702(94)90047-7},
+  urldate = {2026-11-05},
+  related_urls = {https://www.bohrium.com/paper-details/robot-shaping-developing-autonomous-agents-through-learning/812416778599661568-2508, https://dblp.uni-trier.de/rec/journals/ai/DorigoC94.html, https://acnpsearch.tweb-dev.unibo.it/singlejournalindex/24305065},
+  note = {The notes also cite an ACNP catalogue record (acnpsearch.tweb-dev.unibo.it, HTTP 403) as an 'ALECSYS abstract'; it could not be opened and is attached here only as a related URL},
+  keywords = {shaping, robotics, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{dorigo1997precis,
+  author = {Dorigo, Marco and Colombetti, Marco},
+  title = {{Précis of Robot Shaping: An Experiment in Behavior Engineering}},
+  journal = {Adaptive Behavior},
+  volume = {5},
+  number = {3-4},
+  pages = {391--405},
+  year = {1997},
+  doi = {10.1177/105971239700500308},
+  url = {https://doi.org/10.1177/105971239700500308},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic (cited via Randløv and Alstrøm 1998)},
+  keywords = {shaping, robotics, secondary},
+  cited_in = {shaping_lineage.md}
+}
+
+@book{dorigo1997robot,
+  author = {Dorigo, Marco and Colombetti, Marco},
+  title = {{Robot Shaping: An Experiment in Behavior Engineering}},
+  publisher = {The MIT Press},
+  year = {1997},
+  doi = {10.7551/mitpress/5988.001.0001},
+  isbn = {9780262271875},
+  url = {https://doi.org/10.7551/mitpress/5988.001.0001},
+  urldate = {2026-11-05},
+  note = {The notes give 1997 and 1998 as competing years; Crossref (MIT Press DOI) gives 1997},
+  keywords = {shaping, robotics, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{duan2022simtoreal,
+  author = {Duan, Helei and Malik, Ashish and Dao, Jeremy and Saxena, Aseem and Green, Kevin and Siekmann, Jonah and Fern, Alan and Hurst, Jonathan},
+  title = {{Sim-to-Real Learning of Footstep-Constrained Bipedal Dynamic Walking}},
+  booktitle = {2022 International Conference on Robotics and Automation (ICRA)},
+  pages = {10428--10434},
+  year = {2022},
+  doi = {10.1109/ICRA46639.2022.9812015},
+  url = {https://doi.org/10.1109/ICRA46639.2022.9812015},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic; the notes' description (Cassie footstep-constrained walking) also loosely fits Duan et al., IROS 2022, 'Learning Dynamic Bipedal Walking Across Stepping Stones'},
+  keywords = {biped, footstep-constraints, secondary},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@misc{dugar2025no,
+  author = {Pranay Dugar and Mohitvishnu S. Gadde and Jonah Siekmann and Yesh Godse and Aayam Shrestha and Alan Fern},
+  title = {{No More Marching: Learning Humanoid Locomotion for Short-Range SE(2) Targets}},
+  year = {2025},
+  eprint = {2508.14098},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2508.14098},
+  urldate = {2026-11-05},
+  keywords = {humanoid, navigation, short-range-targets, evaluation},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@inproceedings{eberhard2023pink,
+  author = {Eberhard, Onno and Hollenstein, Jakob and Pinneri, Cristina and Martius, Georg},
+  title = {{Pink Noise Is All You Need: Colored Noise Exploration in Deep Reinforcement Learning}},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year = {2023},
+  url = {https://iclr.cc/virtual/2023/oral/12540},
+  urldate = {2026-11-05},
+  keywords = {exploration, colored-noise, jitter},
+  cited_in = {policy_architecture.md}
+}
+
+@article{ferigo2021emergence,
+  author = {Diego Ferigo and Raffaello Camoriano and Paolo Maria Viceconte and Daniele Calandriello and Silvio Traversaro and Lorenzo Rosasco and Daniele Pucci},
+  title = {{On the Emergence of Whole-body Strategies from Humanoid Robot Push-recovery Learning}},
+  journal = {IEEE Robotics and Automation Letters},
+  volume = {6},
+  number = {4},
+  pages = {8561--8568},
+  year = {2021},
+  eprint = {2104.14534},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/LRA.2021.3076955},
+  url = {https://arxiv.org/abs/2104.14534},
+  urldate = {2026-11-05},
+  keywords = {humanoid, push-recovery, stability, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@inproceedings{florensa2017reverse,
+  author = {Carlos Florensa and David Held and Markus Wulfmeier and Michael Zhang and Pieter Abbeel},
+  title = {{Reverse Curriculum Generation for Reinforcement Learning}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2017},
+  eprint = {1707.05300},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.AI},
+  url = {https://arxiv.org/abs/1707.05300},
+  urldate = {2026-11-05},
+  keywords = {curriculum, reverse-curriculum, replay},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{florensa2018automatic,
+  author = {Carlos Florensa and David Held and Xinyang Geng and Pieter Abbeel},
+  title = {{Automatic Goal Generation for Reinforcement Learning Agents}},
+  booktitle = {Proceedings of the 35th International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {80},
+  year = {2018},
+  eprint = {1705.06366},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1705.06366},
+  urldate = {2026-11-05},
+  keywords = {curriculum, goal-generation, replay},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@inproceedings{fu2021minimizing,
+  author = {Zipeng Fu and Ashish Kumar and Jitendra Malik and Deepak Pathak},
+  title = {{Minimizing Energy Consumption Leads to the Emergence of Gaits in Legged Robots}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2021},
+  eprint = {2111.01674},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2111.01674},
+  urldate = {2026-11-05},
+  keywords = {energy, gait, quadruped, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@inproceedings{gangapurwala2023learning,
+  author = {Siddhant Gangapurwala and Luigi Campanaro and Ioannis Havoutis},
+  title = {{Learning Low-Frequency Motion Control for Robust and Dynamic Robot Locomotion}},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year = {2023},
+  eprint = {2209.14887},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2209.14887},
+  urldate = {2026-11-05},
+  related_urls = {https://ori-drs.github.io/lfmc},
+  keywords = {control-frequency, jitter, quadruped},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{generationroboticsbooster,
+  title = {{Booster T1: the humanoid development platform for researchers and developers}},
+  howpublished = {Génération Robots blog},
+  url = {https://www.generationrobots.com/blog/en/booster-t1-the-humanoid-development-platform-for-researchers-and-developers/},
+  urldate = {2026-11-05},
+  keywords = {booster-t1, specs},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{gu2024humanoidgym,
+  author = {Xinyang Gu and Yen-Jen Wang and Jianyu Chen},
+  title = {{Humanoid-Gym: Reinforcement Learning for Humanoid Robot with Zero-Shot Sim2Real Transfer}},
+  booktitle = {ICRA 2024 Workshop on Agile Robotics},
+  year = {2024},
+  eprint = {2404.05695},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2404.05695},
+  urldate = {2026-11-05},
+  keywords = {framework, humanoid, reward, sim2real},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@inproceedings{gullapalli1992shaping,
+  author = {Gullapalli, V. and Barto, A.G.},
+  title = {{Shaping as a method for accelerating reinforcement learning}},
+  booktitle = {Proceedings of the 1992 IEEE International Symposium on Intelligent Control},
+  pages = {554--559},
+  year = {1992},
+  doi = {10.1109/ISIC.1992.225046},
+  url = {https://doi.org/10.1109/ISIC.1992.225046},
+  urldate = {2026-11-05},
+  related_urls = {https://all.cs.umass.edu/legacy/comp.html},
+  keywords = {shaping, reinforcement-learning, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{guo2025using,
+  author = {Guo, Zhenxiang and Jiang, Leyi and Liu, Chunlong and Yang, Zhihua and Qin, Shenglei and Jiang, Dongting and Bao, Dapeng and Dai, Jin and Liu, Haoyang},
+  title = {{Using Inertial Measurement Units to Quantify External Load in Men's Singles Badminton Matches: Insights from Set Outcomes and Score Gaps}},
+  journal = {Journal of Sports Science and Medicine},
+  volume = {24},
+  pages = {901--909},
+  year = {2025},
+  doi = {10.52082/jssm.2025.901},
+  url = {https://jssm.org/jssm-24-901.xml-Fulltext},
+  urldate = {2026-11-05},
+  keywords = {badminton, match-load, imu},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{haarnoja2024learning,
+  author = {Tuomas Haarnoja and Ben Moran and Guy Lever and Sandy H. Huang and Dhruva Tirumala and Jan Humplik and Markus Wulfmeier and Saran Tunyasuvunakool and Noah Y. Siegel and Roland Hafner and Michael Bloesch and Kristian Hartikainen and Arunkumar Byravan and Leonard Hasenclever and Yuval Tassa and Fereshteh Sadeghi and Nathan Batchelor and Federico Casarini and Stefano Saliceti and Charles Game and Neil Sreendra and Kushal Patel and Marlon Gwira and Andrea Huber and Nicole Hurley and Francesco Nori and Raia Hadsell and Nicolas Heess},
+  title = {{Learning Agile Soccer Skills for a Bipedal Robot with Deep Reinforcement Learning}},
+  journal = {Science Robotics},
+  volume = {9},
+  number = {89},
+  pages = {eadi8022},
+  year = {2024},
+  eprint = {2304.13653},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.adi8022},
+  url = {https://arxiv.org/abs/2304.13653},
+  urldate = {2026-11-05},
+  keywords = {humanoid, soccer, reward, distillation, stability},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, paper_reward_shaping.md, sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{he2024agile,
+  author = {Tairan He and Chong Zhang and Wenli Xiao and Guanqi He and Changliu Liu and Guanya Shi},
+  title = {{Agile But Safe: Learning Collision-Free High-Speed Legged Locomotion}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2024},
+  eprint = {2401.17583},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2401.17583},
+  urldate = {2026-11-05},
+  keywords = {quadruped, high-speed, time-budget, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@misc{he2024omnih2o,
+  author = {Tairan He and Zhengyi Luo and Xialin He and Wenli Xiao and Chong Zhang and Weinan Zhang and Kris Kitani and Changliu Liu and Guanya Shi},
+  title = {{OmniH2O: Universal and Dexterous Human-to-Humanoid Whole-Body Teleoperation and Learning}},
+  year = {2024},
+  eprint = {2406.08858},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2406.08858},
+  urldate = {2026-11-05},
+  keywords = {humanoid, teleoperation, curriculum, regularization},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{hellod035leggedlab,
+  author = {{Hellod035}},
+  title = {{LeggedLab}},
+  howpublished = {GitHub repository},
+  commit = {708d90ba398697f759d4e4b38d237fdd266df782},
+  commitdate = {2025-05-30},
+  url = {https://github.com/Hellod035/LeggedLab},
+  urldate = {2026-11-05},
+  keywords = {framework, isaac-lab, humanoid, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md}
+}
+
+@article{herr2008angular,
+  author = {Herr, Hugh and Popovic, Marko},
+  title = {{Angular momentum in human walking}},
+  journal = {Journal of Experimental Biology},
+  volume = {211},
+  number = {4},
+  pages = {467--481},
+  year = {2008},
+  doi = {10.1242/jeb.008573},
+  url = {https://doi.org/10.1242/jeb.008573},
+  urldate = {2026-11-05},
+  related_urls = {https://www.media.mit.edu/publications/angular-momentum-in-human-walking/, https://aspirin.media.mit.edu/biomechatronics/wp-content/uploads/sites/8/2013/07/Herr-2008_Angular-momentum-in-human-walking.pdf},
+  keywords = {biomechanics, angular-momentum, gait},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@article{hoeller2024anymal,
+  author = {David Hoeller and Nikita Rudin and Dhionis Sako and Marco Hutter},
+  title = {{ANYmal Parkour: Learning Agile Navigation for Quadrupedal Robots}},
+  journal = {Science Robotics},
+  volume = {9},
+  number = {88},
+  pages = {eadi7566},
+  year = {2024},
+  eprint = {2306.14874},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.adi7566},
+  url = {https://arxiv.org/abs/2306.14874},
+  urldate = {2026-11-05},
+  keywords = {quadruped, time-budget, navigation, parkour},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@article{hof2005condition,
+  author = {Hof, A.L. and Gazendam, M.G.J. and Sinke, W.E.},
+  title = {{The condition for dynamic stability}},
+  journal = {Journal of Biomechanics},
+  volume = {38},
+  number = {1},
+  pages = {1--8},
+  year = {2005},
+  doi = {10.1016/j.jbiomech.2004.03.025},
+  url = {https://doi.org/10.1016/j.jbiomech.2004.03.025},
+  urldate = {2026-11-05},
+  related_urls = {https://braceworks.ca/wp-content/uploads/2016/05/hof-condition-for-dynamic-stability.pdf},
+  keywords = {biomechanics, stability, xcom, margin-of-stability},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{hoffmann2018does,
+  author = {Hoffmann, Daniel and Vogt, Tobias},
+  title = {{Does a decade of rally-point-system impact match characteristics in elite badminton?}},
+  booktitle = {Book of Abstracts, 23rd Annual Congress of the European College of Sport Science},
+  pages = {701},
+  publisher = {European College of Sport Science},
+  year = {2018},
+  url = {https://fis.dshs-koeln.de/de/publications/does-a-decade-of-rally-point-system-impact-match-characteristics-/},
+  urldate = {2026-11-05},
+  keywords = {badminton, rally, match-analysis},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{hollenstein2024colored,
+  author = {Jakob Hollenstein and Georg Martius and Justus Piater},
+  title = {{Colored Noise in PPO: Improved Exploration and Performance through Correlated Action Sampling}},
+  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence},
+  volume = {38},
+  number = {11},
+  pages = {12466--12472},
+  year = {2024},
+  eprint = {2312.11091},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.1609/aaai.v38i11.29139},
+  url = {https://arxiv.org/abs/2312.11091},
+  urldate = {2026-11-05},
+  keywords = {exploration, colored-noise, ppo, jitter},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{hong2014kinetics,
+  author = {Hong, Youlian and Wang, Shao Jun and Lam, Wing Kai and Cheung, Jason Tak-Man},
+  title = {{Kinetics of Badminton Lunges in Four Directions}},
+  journal = {Journal of Applied Biomechanics},
+  volume = {30},
+  number = {1},
+  pages = {113--118},
+  year = {2014},
+  doi = {10.1123/jab.2012-0151},
+  url = {https://doi.org/10.1123/jab.2012-0151},
+  urldate = {2026-11-05},
+  related_urls = {https://scholars.hkbu.edu.hk/en/publications/kinetics-of-badminton-lunges-in-four-directions/},
+  keywords = {badminton, lunge, ground-reaction-force},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{hsueh2016hop,
+  author = {Hsueh, Yi-Chang and Pan, Kuang-Min and Tsai, Chien-Lu},
+  title = {{Hop Timing of Split Step and Kinetics Analysis of Lower Extremities in Badminton Start Footwork}},
+  booktitle = {ISBS Proceedings Archive (International Society of Biomechanics in Sports)},
+  year = {2016},
+  issn = {1999-4168},
+  url = {https://ojs.ub.uni-konstanz.de/cpa/article/view/6891},
+  urldate = {2026-11-05},
+  note = {Repository metadata shows an OCR-garbled title ('HOP llMlNG OF SPLlT STEP ...'); normalised here},
+  keywords = {badminton, split-step, footwork, ground-reaction-force},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{hu2026pace,
+  author = {Muqun Hu and Wenxi Chen and Wenjing Li and Falak Mandali and Zijian He and Renhong Zhang and Praveen Krisna and Katherine Christian and Leo Benaharon and Dizhi Ma and Karthik Ramani and Yan Gu},
+  title = {{PACE: Physics Augmentation for Coordinated End-to-end Reinforcement Learning toward Versatile Humanoid Table Tennis}},
+  booktitle = {2026 IEEE International Conference on Robotics and Automation (ICRA)},
+  pages = {5597--5604},
+  year = {2026},
+  eprint = {2509.21690},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/ICRA57385.2026.11696333},
+  url = {https://arxiv.org/abs/2509.21690},
+  urldate = {2026-11-05},
+  keywords = {humanoid, booster-t1, table-tennis, racket-sports},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{huang2025learning,
+  author = {Tao Huang and Junli Ren and Huayi Wang and Zirui Wang and Qingwei Ben and Muning Wen and Xiao Chen and Jianan Li and Jiangmiao Pang},
+  title = {{Learning Humanoid Standing-up Control across Diverse Postures}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2025},
+  eprint = {2502.08378},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2502.08378},
+  urldate = {2026-11-05},
+  keywords = {humanoid, standing-up, smoothness, lipschitz},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{hulsdunker2021auditory,
+  author = {Hülsdünker, Thorben and Riedel, David and Käsbauer, Hannes and Ruhnow, Diemo and Mierau, Andreas},
+  title = {{Auditory Information Accelerates the Visuomotor Reaction Speed of Elite Badminton Players in Multisensory Environments}},
+  journal = {Frontiers in Human Neuroscience},
+  volume = {15},
+  pages = {779343},
+  year = {2021},
+  doi = {10.3389/fnhum.2021.779343},
+  url = {https://doi.org/10.3389/fnhum.2021.779343},
+  urldate = {2026-11-05},
+  related_urls = {https://frontiersin.org/articles/10.3389/fnhum.2021.779343/pdf},
+  keywords = {badminton, reaction-time, perception},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{humanoidgymissue8,
+  author = {{xzbreeze}},
+  title = {{The function \texttt{compute\_ref\_state()} in \texttt{humanoid\_env.py}}},
+  howpublished = {GitHub issue \#8, roboterax/humanoid-gym (closed)},
+  year = {2024},
+  date = {2024-04-17},
+  url = {https://github.com/roboterax/humanoid-gym/issues/8},
+  urldate = {2026-11-05},
+  keywords = {humanoid-gym, gait-clock, reference-trajectory},
+  cited_in = {framework_rewards.md}
+}
+
+@article{hwangbo2019learning,
+  author = {Jemin Hwangbo and Joonho Lee and Alexey Dosovitskiy and Dario Bellicoso and Vassilios Tsounis and Vladlen Koltun and Marco Hutter},
+  title = {{Learning agile and dynamic motor skills for legged robots}},
+  journal = {Science Robotics},
+  volume = {4},
+  number = {26},
+  pages = {eaau5872},
+  year = {2019},
+  eprint = {1901.08652},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.aau5872},
+  url = {https://arxiv.org/abs/1901.08652},
+  urldate = {2026-11-05},
+  keywords = {quadruped, curriculum, reward, sim2real},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{hybridroboticsisaacberkeleyhumanoid,
+  author = {{HybridRobotics}},
+  title = {{isaac\_berkeley\_humanoid}},
+  howpublished = {GitHub repository},
+  commit = {ffc7b2692917fdaf7cd87da53ada778e989dae35},
+  commitdate = {2024-10-12},
+  url = {https://github.com/HybridRobotics/isaac_berkeley_humanoid},
+  urldate = {2026-11-05},
+  keywords = {framework, isaac-lab, humanoid, reward, code},
+  cited_in = {framework_rewards.md}
+}
+
+@software{hybridroboticswholebodytracking,
+  author = {{HybridRobotics}},
+  title = {{whole\_body\_tracking}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/HybridRobotics/whole_body_tracking},
+  urldate = {2026-11-05},
+  addendum = {Cited at the main branch (not pinned)},
+  keywords = {motion-tracking, pd-gains, actuator, code},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@article{iizuka2020changes,
+  author = {Iizuka, Taro and Hirano, Kanako and Atomi, Tomoaki and Shimizu, Miho and Atomi, Yoriko},
+  title = {{Changes in Duration and Intensity of the World’s Top-Level Badminton Matches: A Consideration of the Increased Acute Injuries among Elite Women’s Singles Players}},
+  journal = {Sports},
+  volume = {8},
+  number = {2},
+  pages = {19},
+  year = {2020},
+  doi = {10.3390/sports8020019},
+  pmcid = {PMC7077312},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC7077312},
+  urldate = {2026-11-05},
+  note = {The notes flag the mapping of the cited numbers to this paper as uncertain; bibliographic metadata verified via Crossref},
+  keywords = {badminton, rally, match-analysis},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@software{improbableaiwalktheseways,
+  author = {{Improbable-AI}},
+  title = {{walk-these-ways}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/Improbable-AI/walk-these-ways},
+  urldate = {2026-11-05},
+  addendum = {Cited at the master branch (not pinned)},
+  keywords = {quadruped, curriculum, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, time_constrained_curriculum.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{isaacgymsimulation,
+  author = {{NVIDIA}},
+  title = {{Simulation Tuning (Isaac Gym Documentation)}},
+  howpublished = {Isaac Gym documentation, third-party mirror at lequn-f.github.io},
+  url = {https://lequn-f.github.io/isaacgym/programming/tuning.html},
+  urldate = {2026-11-05},
+  keywords = {isaac-gym, physx, solver, documentation},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{isaaclabactuatorsdevelop,
+  author = {{Isaac Lab Project Developers}},
+  title = {{Actuators (Isaac Lab Documentation, develop branch)}},
+  howpublished = {Isaac Lab documentation},
+  url = {https://isaac-sim.github.io/IsaacLab/develop/source/concepts/actuators.html},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, actuator, simulation, documentation},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{isaaclabactuatorsv230,
+  author = {{Isaac Lab Project Developers}},
+  title = {{Actuators (Isaac Lab Documentation, v2.3.0)}},
+  howpublished = {Isaac Lab documentation},
+  url = {https://isaac-sim.github.io/IsaacLab/v2.3.0/source/overview/core-concepts/actuators.html},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, actuator, simulation, documentation},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{isaaclabdiscussion139,
+  author = {{annan-tang}},
+  title = {{About the support of 6-axis force sensor/ contact sensor for plane contact}},
+  howpublished = {GitHub discussion \#139, isaac-sim/IsaacLab},
+  year = {2023},
+  date = {2023-10-26},
+  url = {https://github.com/isaac-sim/IsaacLab/discussions/139},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, contact, sensor},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{isaaclabdiscussion2682,
+  author = {{FranRFH}},
+  title = {{Unitree G1 not stable}},
+  howpublished = {GitHub discussion \#2682, isaac-sim/IsaacLab},
+  year = {2025},
+  date = {2025-06-10},
+  url = {https://github.com/isaac-sim/IsaacLab/discussions/2682},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, humanoid, jitter, standing},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{isaaclabissue1078,
+  author = {{Holiclife-KTH}},
+  title = {{[Question] My manipulator shakes too much when I train rl in skrl.}},
+  howpublished = {GitHub issue \#1078, isaac-sim/IsaacLab (closed)},
+  year = {2024},
+  date = {2024-09-30},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/1078},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, jitter, inference, stochastic-policy},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{isaaclabissue1698,
+  author = {{fan-ziqi}},
+  title = {{[Bug Report] \texttt{base\_height\_l2} for rough terrain is wrong!}},
+  howpublished = {GitHub issue \#1698, isaac-sim/IsaacLab (closed)},
+  year = {2025},
+  date = {2025-01-18},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/1698},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, reward, bug},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{isaaclabissue1955,
+  author = {{ClaudioChiariello}},
+  title = {{[Question] How to tune feet\_air\_time weight for reward}},
+  howpublished = {GitHub issue \#1955, isaac-sim/IsaacLab (closed)},
+  year = {2025},
+  date = {2025-02-26},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/1955},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, reward, air-time},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{isaaclabissue2074,
+  author = {{hojae-io}},
+  title = {{[Question] Contact Sensor force not showing x,y directional force}},
+  howpublished = {GitHub issue \#2074, isaac-sim/IsaacLab (closed)},
+  year = {2025},
+  date = {2025-03-14},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/2074},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, contact, sensor},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{isaaclabissue458,
+  author = {{RainJCloude}},
+  title = {{Legged robots stand still despite the rewards of tracking linear and angular velocities}},
+  howpublished = {GitHub issue \#458, isaac-sim/IsaacLab (closed)},
+  year = {2024},
+  date = {2024-06-04},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/458},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, reward, local-optimum, standing},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{isaaclabissue7283,
+  author = {{bbjyzzwwy}},
+  title = {{[Bug Report] \texttt{compute\_first\_contact} / \texttt{compute\_first\_air} miss most transitions: default \texttt{abs\_tol} is far below the float32 timer error}},
+  howpublished = {GitHub issue \#7283, isaac-sim/IsaacLab (closed)},
+  year = {2026},
+  date = {2026-08-21},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/7283},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, contact, air-time, bug},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md}
+}
+
+@misc{isaaclabissue7574,
+  author = {{AntoineRichard}},
+  title = {{Fix \texttt{compute\_first\_contact}/air missing transitions as the sensor clock ages}},
+  howpublished = {GitHub pull request \#7574, isaac-sim/IsaacLab (closed)},
+  year = {2026},
+  date = {2026-09-04},
+  url = {https://github.com/isaac-sim/IsaacLab/pull/7574},
+  urldate = {2026-11-05},
+  note = {Pull request; cited in the notes only by number as the fix for IsaacLab issue 7283},
+  keywords = {isaac-lab, contact, air-time, bugfix},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{isaaclabissue8294,
+  author = {{NeoZng}},
+  title = {{[Bug Report] Warp \texttt{feet\_slide} indexes the articulation body velocities with the contact sensor's body ids}},
+  howpublished = {GitHub issue \#8294, isaac-sim/IsaacLab (closed)},
+  year = {2026},
+  date = {2026-10-05},
+  url = {https://github.com/isaac-sim/IsaacLab/issues/8294},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, reward, bug},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{isaaclabtune,
+  author = {{Isaac Lab Project Developers}},
+  title = {{Tune the PhysX Solver (Isaac Lab Documentation, main branch)}},
+  howpublished = {Isaac Lab documentation},
+  url = {https://isaac-sim.github.io/IsaacLab/main/source/how-to/solver_tuning_physx.html},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, physx, solver, jitter, documentation},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{isaacsimisaaclab,
+  author = {{isaac-sim}},
+  title = {{IsaacLab}},
+  howpublished = {GitHub repository},
+  version = {v2.3.2},
+  commit = {37ddf626871758333d6ed89cf64ad702aef127d0},
+  commitdate = {2026-01-29},
+  url = {https://github.com/isaac-sim/IsaacLab},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  note = {The notes give tag v2.3.2 (short hash 37ddf62); full hash resolved with the GitHub API},
+  keywords = {framework, isaac-lab, simulation, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, time_constrained_curriculum.md, curriculum_and_sports.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{jiang2021prioritized,
+  author = {Minqi Jiang and Edward Grefenstette and Tim Rocktäschel},
+  title = {{Prioritized Level Replay}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {139},
+  pages = {4940--4950},
+  year = {2021},
+  eprint = {2010.03934},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2010.03934},
+  urldate = {2026-11-05},
+  related_urls = {https://proceedings.mlr.press/v139/jiang21b.html},
+  keywords = {curriculum, level-replay},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@misc{kanitscheider2021multitask,
+  author = {Ingmar Kanitscheider and Joost Huizinga and David Farhi and William Hebgen Guss and Brandon Houghton and Raul Sampedro and Peter Zhokhov and Bowen Baker and Adrien Ecoffet and Jie Tang and Oleg Klimov and Jeff Clune},
+  title = {{Multi-task curriculum learning in a complex, visual, hard-exploration domain: Minecraft}},
+  year = {2021},
+  eprint = {2106.14876},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2106.14876},
+  urldate = {2026-11-05},
+  keywords = {curriculum, learning-progress},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@article{kim2024not,
+  author = {Yunho Kim and Hyunsik Oh and Jeonghyun Lee and Jinhyeok Choi and Gwanghyeon Ji and Moonkyu Jung and Donghoon Youm and Jemin Hwangbo},
+  title = {{Not Only Rewards But Also Constraints: Applications on Legged Robot Locomotion}},
+  journal = {IEEE Transactions on Robotics},
+  volume = {40},
+  pages = {2984--3003},
+  year = {2024},
+  eprint = {2308.12517},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/TRO.2024.3400935},
+  url = {https://arxiv.org/abs/2308.12517},
+  urldate = {2026-11-05},
+  keywords = {constraints, reward, legged-locomotion},
+  cited_in = {paper_reward_shaping.md, reward_regularization.md}
+}
+
+@inproceedings{kobayashi2022l2c2,
+  author = {Taisuke Kobayashi},
+  title = {{L2C2: Locally Lipschitz Continuous Constraint towards Stable and Smooth Reinforcement Learning}},
+  booktitle = {2022 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  pages = {4032--4039},
+  year = {2022},
+  eprint = {2202.07152},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/IROS47612.2022.9981812},
+  url = {https://arxiv.org/abs/2202.07152},
+  urldate = {2026-11-05},
+  keywords = {jitter, smoothness, lipschitz, regularization},
+  cited_in = {policy_architecture.md}
+}
+
+@article{kram1997effect,
+  author = {Kram, Rodger and Domingo, Antoinette and Ferriss, Daniel P.},
+  title = {{Effect of Reduced Gravity on The Preferred Walk–Run Transition Speed}},
+  journal = {Journal of Experimental Biology},
+  volume = {200},
+  number = {4},
+  pages = {821--826},
+  year = {1997},
+  doi = {10.1242/jeb.200.4.821},
+  url = {https://doi.org/10.1242/jeb.200.4.821},
+  urldate = {2026-11-05},
+  related_urls = {https://cob.silverchair.com/jeb/article/200/4/821/7425/Effect-of-reduced-gravity-on-the-preferred-walk},
+  note = {Author list as deposited in Crossref; Crossref spells the third author 'Ferriss' while the notes write 'Ferris' (publisher page was in maintenance on 2026-11-05, so not cross-checked)},
+  keywords = {biomechanics, walk-run-transition, froude-number},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@article{krueger2009flexible,
+  author = {Krueger, Kai A. and Dayan, Peter},
+  title = {{Flexible shaping: How learning in small steps helps}},
+  journal = {Cognition},
+  volume = {110},
+  number = {3},
+  pages = {380--394},
+  year = {2009},
+  doi = {10.1016/j.cognition.2008.11.014},
+  pmid = {19121518},
+  url = {https://www.ebi.ac.uk/europepmc/webservices/rest/search?query=%22Flexible%20shaping%22%20AND%20AUTH%3A%22Krueger%22&resultType=core&format=json},
+  urldate = {2026-11-05},
+  keywords = {shaping, curriculum, cognition},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{kuntze2010biomechanical,
+  author = {Kuntze, Gregor and Mansfield, Neil and Sellers, William},
+  title = {{A biomechanical analysis of common lunge tasks in badminton}},
+  journal = {Journal of Sports Sciences},
+  volume = {28},
+  number = {2},
+  pages = {183--191},
+  year = {2010},
+  doi = {10.1080/02640410903428533},
+  url = {https://doi.org/10.1080/02640410903428533},
+  urldate = {2026-11-05},
+  related_urls = {https://repository.lboro.ac.uk/articles/A_biomechanical_analysis_of_common_lunge_tasks_in_badminton/9349169},
+  keywords = {badminton, lunge, ground-reaction-force},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{kuo2001simple,
+  author = {Kuo, Arthur D.},
+  title = {{A Simple Model of Bipedal Walking Predicts the Preferred Speed–Step Length Relationship}},
+  journal = {Journal of Biomechanical Engineering},
+  volume = {123},
+  number = {3},
+  pages = {264--269},
+  year = {2001},
+  doi = {10.1115/1.1372322},
+  url = {https://doi.org/10.1115/1.1372322},
+  urldate = {2026-11-05},
+  related_urls = {https://jychennk.github.io/papers/WalkModel/Kuo%20-%202001%20-%20A%20Simple%20Model%20of%20Bipedal%20Walking%20Predicts%20the%20Pre.pdf, https://bibbase.org/network/publication/kuo-asimplemodelofbipedalwalkingpredictsthepreferredspeedsteplengthrelationship-2001},
+  keywords = {biomechanics, gait, step-length, cadence},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{kwak2026enhancing,
+  author = {Kyoleen Kwak and Hyoseok Hwang},
+  title = {{Enhancing Control Policy Smoothness by Aligning Actions with Predictions from Preceding States}},
+  booktitle = {Proceedings of the AAAI Conference on Artificial Intelligence (AAAI-26)},
+  year = {2026},
+  eprint = {2601.18479},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2601.18479},
+  urldate = {2026-11-05},
+  keywords = {jitter, smoothness, regularization},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{laffaye2015changes,
+  author = {Laffaye, Guillaume and Phomsoupha, Michael and Dor, Frédéric},
+  title = {{Changes in the Game Characteristics of a Badminton Match: A Longitudinal Study through the Olympic Game Finals Analysis in Men's Singles}},
+  journal = {Journal of Sports Science and Medicine},
+  volume = {14},
+  pages = {584--590},
+  year = {2015},
+  url = {https://jssm.org/jssm-14-584.xml-Fulltext},
+  urldate = {2026-11-05},
+  keywords = {badminton, rally, match-analysis},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{lam2018understanding,
+  author = {Lam, Wing-Kai and Lee, Ki-Kwang and Park, Sang-Kyoon and Ryue, Jaejin and Yoon, Suk-Hoon and Ryu, Jiseon},
+  title = {{Understanding the impact loading characteristics of a badminton lunge among badminton players}},
+  journal = {PLOS ONE},
+  volume = {13},
+  number = {10},
+  pages = {e0205800},
+  year = {2018},
+  doi = {10.1371/journal.pone.0205800},
+  pmcid = {PMC6185854},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC6185854/},
+  urldate = {2026-11-05},
+  keywords = {badminton, lunge, ground-reaction-force},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@software{lecarlabasap,
+  author = {{LeCAR-Lab}},
+  title = {{ASAP}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/LeCAR-Lab/ASAP},
+  urldate = {2026-11-05},
+  addendum = {Cited at the main branch (not pinned)},
+  keywords = {humanoid, motion-tracking, reward, code},
+  cited_in = {reward_regularization.md}
+}
+
+@software{lecarlabhumanoidverse,
+  author = {{LeCAR-Lab}},
+  title = {{HumanoidVerse}},
+  howpublished = {GitHub repository},
+  commit = {101492b3cdd85afdf2b996acc4fe76327aa272b5},
+  commitdate = {2025-06-12},
+  url = {https://github.com/LeCAR-Lab/HumanoidVerse},
+  urldate = {2026-11-05},
+  keywords = {framework, humanoid, reward, code},
+  cited_in = {framework_rewards.md, reward_regularization.md}
+}
+
+@article{lee2020learning,
+  author = {Joonho Lee and Jemin Hwangbo and Lorenz Wellhausen and Vladlen Koltun and Marco Hutter},
+  title = {{Learning Quadrupedal Locomotion over Challenging Terrain}},
+  journal = {Science Robotics},
+  volume = {5},
+  number = {47},
+  pages = {eabc5986},
+  year = {2020},
+  eprint = {2010.11251},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.abc5986},
+  url = {https://arxiv.org/abs/2010.11251},
+  urldate = {2026-11-05},
+  keywords = {quadruped, curriculum, terrain, sim2real},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@misc{lee2023evaluation,
+  author = {Joonho Lee and Lukas Schroth and Victor Klemm and Marko Bjelonic and Alexander Reske and Marco Hutter},
+  title = {{Evaluation of Constrained Reinforcement Learning Algorithms for Legged Locomotion}},
+  year = {2023},
+  eprint = {2309.15430},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2309.15430},
+  urldate = {2026-11-05},
+  keywords = {constraints, constrained-rl, legged-locomotion},
+  cited_in = {paper_reward_shaping.md, reward_regularization.md}
+}
+
+@inproceedings{lee2024gradientbased,
+  author = {I Lee and Hoang-Giang Cao and Cong-Tinh Dao and Yu-Cheng Chen and I-Chen Wu},
+  title = {{Gradient-based Regularization for Action Smoothness in Robotic Control with Reinforcement Learning}},
+  booktitle = {IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year = {2024},
+  eprint = {2407.04315},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2407.04315},
+  urldate = {2026-11-05},
+  keywords = {jitter, smoothness, regularization},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{lee2025learning,
+  author = {Ho Jae Lee and Se Hwan Jeon and Sangbae Kim},
+  title = {{Learning Humanoid Arm Motion via Centroidal Momentum Regularized Multi-Agent Reinforcement Learning}},
+  year = {2025},
+  eprint = {2507.04140},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2507.04140},
+  urldate = {2026-11-05},
+  keywords = {humanoid, angular-momentum, arm-swing, stability},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@software{leggedroboticsleggedgym,
+  author = {{leggedrobotics}},
+  title = {{legged\_gym}},
+  howpublished = {GitHub repository},
+  commit = {8fa29acc6fd1910c3d9659eef6310bdd301cde0a},
+  commitdate = {2025-05-29},
+  url = {https://github.com/leggedrobotics/legged_gym},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the master branch},
+  keywords = {framework, legged-gym, reward, curriculum, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, reward_regularization.md, shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{leggedroboticsrslrl,
+  author = {{leggedrobotics}},
+  title = {{rsl\_rl}},
+  howpublished = {GitHub repository},
+  version = {v3.1.2},
+  commit = {c49573e4d1eb6662d7b047fe935522c23665f6f3},
+  commitdate = {2025-10-24},
+  url = {https://github.com/leggedrobotics/rsl_rl},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  note = {The notes cite tag v3.1.2; commit hash of the tag resolved with the GitHub API},
+  keywords = {ppo, symmetry, framework, code},
+  cited_in = {paper_reward_shaping.md, policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{li2025clfrl,
+  author = {Kejun Li and Zachary Olkin and Yisong Yue and Aaron D. Ames},
+  title = {{CLF-RL: Control Lyapunov Function Guided Reinforcement Learning}},
+  year = {2025},
+  eprint = {2508.09354},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2508.09354},
+  urldate = {2026-11-05},
+  keywords = {humanoid, reward, lyapunov, stability},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@article{li2025reinforcement,
+  author = {Zhongyu Li and Xue Bin Peng and Pieter Abbeel and Sergey Levine and Glen Berseth and Koushil Sreenath},
+  title = {{Reinforcement Learning for Versatile, Dynamic, and Robust Bipedal Locomotion Control}},
+  journal = {The International Journal of Robotics Research},
+  volume = {44},
+  number = {5},
+  pages = {840--888},
+  year = {2025},
+  eprint = {2401.16889},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1177/02783649241285161},
+  url = {https://arxiv.org/abs/2401.16889},
+  urldate = {2026-11-05},
+  keywords = {biped, running, reward, sim2real, jitter},
+  cited_in = {paper_reward_shaping.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{li2025run,
+  author = {Qingpeng Li and Chengrui Zhu and Yanming Wu and Xin Yuan and Zhen Zhang and Jian Yang and Yong Liu},
+  title = {{RuN: Residual Policy for Natural Humanoid Locomotion}},
+  year = {2025},
+  eprint = {2509.20696},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2509.20696},
+  urldate = {2026-11-05},
+  keywords = {humanoid, running, residual-policy},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@misc{liu2025framework,
+  author = {Yadong Liu and Jianwei Liu and He Liang and Dimitrios Kanoulas},
+  title = {{A Framework for Deploying Learning-based Quadruped Loco-Manipulation}},
+  year = {2025},
+  eprint = {2512.18938},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2512.18938},
+  urldate = {2026-11-05},
+  keywords = {quadruped, loco-manipulation, simulation, jitter},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{liu2025humanoid,
+  author = {Chenhao Liu and Leyun Jiang and Ningyuan Tian and Yibo Wang and Kairan Yao and Jinchen Fu and Xiaoyu Ren},
+  title = {{Humanoid Whole-Body Badminton via an Annealed Reinforcement Learning Curriculum}},
+  year = {2025},
+  eprint = {2511.11218},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2511.11218},
+  urldate = {2026-11-05},
+  keywords = {humanoid, badminton, curriculum, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{liu2026recoverformer,
+  author = {Zihui Liu},
+  title = {{RecoverFormer: End-to-End Contact-Aware Recovery for Humanoid Robots}},
+  year = {2026},
+  eprint = {2604.22911},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2604.22911},
+  urldate = {2026-11-05},
+  related_urls = {https://www.emergentmind.com/papers/2604.22911},
+  keywords = {humanoid, push-recovery, evaluation},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{lu2026unified,
+  author = {Yidan Lu and Yichao Zhong and Liu Zhao and Wanyue Li and Peng Lu},
+  title = {{Unified Walking, Running, and Recovery for Humanoids via State-Dependent Adversarial Motion Priors}},
+  year = {2026},
+  eprint = {2605.18611},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2605.18611},
+  urldate = {2026-11-05},
+  keywords = {humanoid, running, amp, recovery},
+  cited_in = {paper_reward_shaping.md, time_constrained_curriculum.md}
+}
+
+@misc{lyu2026adapt,
+  author = {Bofan Lyu and Jindou Jia and Kuangji Zuo and Yanshuo Lu and Shijia Han and Gen Li and Boyu Ma and Jingliang Li and Geng Li and Jianfei Yang},
+  title = {{ADAPT: Analytical Disturbance-Aware Policy Training for Humanoid Locomotion}},
+  year = {2026},
+  eprint = {2606.16542},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2606.16542},
+  urldate = {2026-11-05},
+  keywords = {humanoid, foot-impact, contact},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@article{ma2025learning,
+  author = {Yuntao Ma and Andrei Cramariuc and Farbod Farshidian and Marco Hutter},
+  title = {{Learning coordinated badminton skills for legged manipulators}},
+  journal = {Science Robotics},
+  volume = {10},
+  number = {102},
+  pages = {eadu3922},
+  year = {2025},
+  eprint = {2505.22974},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.adu3922},
+  url = {https://arxiv.org/abs/2505.22974},
+  urldate = {2026-11-05},
+  keywords = {badminton, quadruped, legged-manipulator, time-budget, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{maiorana2026visionbased,
+  author = {Flavio Maiorana and Valerio Spagnoli and Eugenio Bugli and Flavio Volpi and Daniele Affinita and Vincenzo Suriani and Daniele Nardi and Luca Iocchi},
+  title = {{Vision-Based Dribbling for Humanoid Soccer via Privileged Representation Learning}},
+  year = {2026},
+  eprint = {2607.12702},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2607.12702},
+  urldate = {2026-11-05},
+  keywords = {humanoid, booster-t1, soccer, dribbling},
+  cited_in = {sports_robot_precedents.md}
+}
+
+@inproceedings{margolis2022rapid,
+  author = {Gabriel B Margolis and Ge Yang and Kartik Paigwar and Tao Chen and Pulkit Agrawal},
+  title = {{Rapid Locomotion via Reinforcement Learning}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2022},
+  eprint = {2205.02824},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2205.02824},
+  urldate = {2026-11-05},
+  keywords = {quadruped, curriculum, velocity-command, high-speed},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@inproceedings{margolis2022walk,
+  author = {Gabriel B Margolis and Pulkit Agrawal},
+  title = {{Walk These Ways: Tuning Robot Control for Generalization with Multiplicity of Behavior}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2022},
+  eprint = {2212.03238},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2212.03238},
+  urldate = {2026-11-05},
+  keywords = {quadruped, gait, curriculum, reward, raibert-heuristic},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, time_constrained_curriculum.md}
+}
+
+@software{martiuslabpinknoiserl,
+  author = {{martius-lab}},
+  title = {{pink-noise-rl}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/martius-lab/pink-noise-rl},
+  urldate = {2026-11-05},
+  keywords = {exploration, colored-noise, code},
+  cited_in = {policy_architecture.md}
+}
+
+@inproceedings{mataric1994reward,
+  author = {Mataric, Maja J},
+  title = {{Reward Functions for Accelerated Learning}},
+  booktitle = {Machine Learning Proceedings 1994},
+  pages = {181--189},
+  year = {1994},
+  doi = {10.1016/B978-1-55860-335-6.50030-1},
+  url = {https://mlanthology.org/icml/1994/mataric1994icml-reward},
+  urldate = {2026-11-05},
+  keywords = {reward-shaping, robotics, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{matiisen2020teacherstudent,
+  author = {Tambet Matiisen and Avital Oliver and Taco Cohen and John Schulman},
+  title = {{Teacher-Student Curriculum Learning}},
+  journal = {IEEE Transactions on Neural Networks and Learning Systems},
+  volume = {31},
+  number = {9},
+  pages = {3732--3740},
+  year = {2020},
+  eprint = {1707.00183},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.1109/TNNLS.2019.2934906},
+  url = {https://arxiv.org/abs/1707.00183},
+  urldate = {2026-11-05},
+  keywords = {curriculum, teacher-student, learning-progress},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{mcmahon1987groucho,
+  author = {McMahon, T. A. and Valiant, G. and Frederick, E. C.},
+  title = {{Groucho running}},
+  journal = {Journal of Applied Physiology},
+  volume = {62},
+  number = {6},
+  pages = {2326--2337},
+  year = {1987},
+  doi = {10.1152/jappl.1987.62.6.2326},
+  url = {https://doi.org/10.1152/jappl.1987.62.6.2326},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic},
+  keywords = {biomechanics, running, crouched-running, secondary},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{mcmahon1990mechanics,
+  author = {McMahon, Thomas A. and Cheng, George C.},
+  title = {{The mechanics of running: How does stiffness couple with speed?}},
+  journal = {Journal of Biomechanics},
+  volume = {23},
+  pages = {65--78},
+  year = {1990},
+  doi = {10.1016/0021-9290(90)90042-2},
+  url = {https://doi.org/10.1016/0021-9290(90)90042-2},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic},
+  keywords = {biomechanics, running, leg-stiffness, secondary},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{mecheri2019relationship,
+  author = {Mecheri, Sami and Laffaye, Guillaume and Triolet, Céline and Leroy, David and Dicks, Matt and Choukou, Mohamed A. and Benguigui, Nicolas},
+  title = {{Relationship between split-step timing and leg stiffness in world-class tennis players when returning fast serves}},
+  journal = {Journal of Sports Sciences},
+  volume = {37},
+  number = {17},
+  pages = {1962--1971},
+  year = {2019},
+  doi = {10.1080/02640414.2019.1609392},
+  url = {https://pure.port.ac.uk/ws/files/13666713/Mecheri_et_al._Accepted.pdf},
+  urldate = {2026-11-05},
+  keywords = {tennis, split-step, timing, leg-stiffness},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{miki2022learning,
+  author = {Takahiro Miki and Joonho Lee and Jemin Hwangbo and Lorenz Wellhausen and Vladlen Koltun and Marco Hutter},
+  title = {{Learning robust perceptive locomotion for quadrupedal robots in the wild}},
+  journal = {Science Robotics},
+  volume = {7},
+  number = {62},
+  pages = {eabk2822},
+  year = {2022},
+  eprint = {2201.08117},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.abk2822},
+  url = {https://arxiv.org/abs/2201.08117},
+  urldate = {2026-11-05},
+  keywords = {quadruped, perception, locomotion},
+  cited_in = {framework_rewards.md}
+}
+
+@inproceedings{mittal2024symmetry,
+  author = {Mayank Mittal and Nikita Rudin and Victor Klemm and Arthur Allshire and Marco Hutter},
+  title = {{Symmetry Considerations for Learning Task Symmetric Robot Policies}},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year = {2024},
+  eprint = {2403.04359},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2403.04359},
+  urldate = {2026-11-05},
+  keywords = {symmetry, data-augmentation, legged-locomotion},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@misc{mjlabissue1101,
+  author = {{bbjyzzwwy}},
+  title = {{Air-time tracking inherits float32 sim-clock quantization error; \texttt{compute\_first\_contact} misses touchdowns as sim time grows}},
+  howpublished = {GitHub issue \#1101, mujocolab/mjlab (closed)},
+  year = {2026},
+  date = {2026-07-17},
+  url = {https://github.com/mujocolab/mjlab/issues/1101},
+  urldate = {2026-11-05},
+  note = {Cited in the notes only by number, as referenced from IsaacLab issue 7283},
+  keywords = {mjlab, contact, air-time, bug},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{mjlabissue1103,
+  author = {{kevinzakka}},
+  title = {{Accumulate exact substep dt for contact air-time}},
+  howpublished = {GitHub pull request \#1103, mujocolab/mjlab (closed)},
+  year = {2026},
+  date = {2026-07-17},
+  url = {https://github.com/mujocolab/mjlab/pull/1103},
+  urldate = {2026-11-05},
+  note = {Pull request; cited in the notes only by number, as referenced from IsaacLab issue 7283},
+  keywords = {mjlab, contact, air-time, bugfix},
+  cited_in = {framework_rewards.md}
+}
+
+@misc{mujococomputation,
+  author = {{MuJoCo Developers}},
+  title = {{Computation (MuJoCo Documentation, stable)}},
+  howpublished = {MuJoCo documentation},
+  url = {https://mujoco.readthedocs.io/en/stable/computation/index.html},
+  urldate = {2026-11-05},
+  keywords = {mujoco, simulation, integrator, documentation},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{mujocolabmjlab,
+  author = {{mujocolab}},
+  title = {{mjlab}},
+  howpublished = {GitHub repository},
+  commit = {dcdf6ce519abfd2ea45e9503ae6fb650b75bb869},
+  commitdate = {2026-11-01},
+  url = {https://github.com/mujocolab/mjlab},
+  urldate = {2026-11-05},
+  keywords = {framework, mujoco, reward, curriculum, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, reward_regularization.md}
+}
+
+@misc{mujocomodeling,
+  author = {{MuJoCo Developers}},
+  title = {{Modeling (MuJoCo Documentation, stable)}},
+  howpublished = {MuJoCo documentation},
+  url = {https://mujoco.readthedocs.io/en/stable/modeling.html},
+  urldate = {2026-11-05},
+  keywords = {mujoco, simulation, contact, documentation},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@inproceedings{mysore2021regularizing,
+  author = {Siddharth Mysore and Bassel Mabsout and Renato Mancuso and Kate Saenko},
+  title = {{Regularizing Action Policies for Smooth Control with Reinforcement Learning}},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year = {2021},
+  eprint = {2012.06644},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2012.06644},
+  urldate = {2026-11-05},
+  related_urls = {http://ai.bu.edu/caps, https://ai.bu.edu/caps/index.html},
+  keywords = {jitter, smoothness, caps, regularization},
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{narvekar2020curriculum,
+  author = {Sanmit Narvekar and Bei Peng and Matteo Leonetti and Jivko Sinapov and Matthew E. Taylor and Peter Stone},
+  title = {{Curriculum Learning for Reinforcement Learning Domains: A Framework and Survey}},
+  journal = {Journal of Machine Learning Research},
+  volume = {21},
+  number = {181},
+  pages = {1--50},
+  year = {2020},
+  eprint = {2003.04960},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2003.04960},
+  urldate = {2026-11-05},
+  related_urls = {https://www.jmlr.org/papers/v21/20-212.html},
+  keywords = {curriculum, survey, reinforcement-learning},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{negishi2023regulation,
+  author = {Negishi, Takuo and Ogihara, Naomichi},
+  title = {{Regulation of whole-body angular momentum during human walking}},
+  journal = {Scientific Reports},
+  volume = {13},
+  number = {1},
+  pages = {8000},
+  year = {2023},
+  doi = {10.1038/s41598-023-34910-5},
+  pmcid = {PMC10192365},
+  url = {https://www.ncbi.nlm.nih.gov/pmc/articles/PMC10192365/},
+  urldate = {2026-11-05},
+  keywords = {biomechanics, angular-momentum, gait},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{newsfilebooster,
+  author = {{Booster Robotics}},
+  title = {{Booster Robotics Powers Science Robotics Research Article on Vision-Driven Humanoid Soccer Skills}},
+  howpublished = {Press release, Newsfile Corp.},
+  url = {https://www.newsfilecorp.com/release/310622/Booster-Robotics-Powers-Science-Robotics-Research-Article-on-VisionDriven-Humanoid-Soccer-Skills},
+  urldate = {2026-11-05},
+  note = {unverified: page returned HTTP 202 with an empty body (bot protection) on 2026-11-05; title and author derived from the URL slug. The journal facts it was cited for are verified in wang2026learning},
+  keywords = {booster-t1, soccer, press-release},
+  cited_in = {sports_robot_precedents.md}
+}
+
+@inproceedings{ng1999policy,
+  author = {Ng, Andrew Y. and Harada, Daishi and Russell, Stuart},
+  title = {{Policy Invariance Under Reward Transformations: Theory and Application to Reward Shaping}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  pages = {278--287},
+  year = {1999},
+  url = {https://people.eecs.berkeley.edu/~russell/papers/icml99-shaping.pdf},
+  urldate = {2026-11-05},
+  related_urls = {https://mlanthology.org/icml/1999/ng1999icml-policy/},
+  note = {Pages 278-287 verified on the ML Anthology record (the notes had left them unverified)},
+  keywords = {reward-shaping, potential-based, theory},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{nieminen2014effects,
+  author = {Nieminen, Marko J. J. and Piirainen, Jarmo M. and Salmi, Jukka A. and Linnamo, Vesa},
+  title = {{Effects of neuromuscular function and split step on reaction speed in simulated tennis response}},
+  journal = {European Journal of Sport Science},
+  volume = {14},
+  number = {4},
+  pages = {318--326},
+  year = {2014},
+  doi = {10.1080/17461391.2013.785598},
+  url = {https://doi.org/10.1080/17461391.2013.785598},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic (cited via Hsueh, Pan \& Tsai 2016)},
+  keywords = {tennis, split-step, reaction-time, secondary},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{nvidiaforumdof,
+  title = {{DOF Velocity Offset at Rest}},
+  howpublished = {NVIDIA Developer Forums, Isaac Gym category},
+  url = {https://forums.developer.nvidia.com/t/dof-velocity-offset-at-rest/205799},
+  urldate = {2026-11-05},
+  keywords = {isaac-gym, pd-control, jitter, forum},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{nvidiaforumimplicit,
+  title = {{Implicit vs. Explicit Actuators in Isaac Lab: Why does the model remain stable regardless of Gains?}},
+  howpublished = {NVIDIA Developer Forums, Isaac Sim category},
+  url = {https://forums.developer.nvidia.com/t/implicit-vs-explicit-actuators-in-isaac-lab-why-does-the-model-remain-stable-regardless-of-gains/359697},
+  urldate = {2026-11-05},
+  keywords = {isaac-lab, actuator, forum},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{olkin2026chasing,
+  author = {Zachary Olkin and William D. Compton and Ryan M. Bena and Aaron D. Ames},
+  title = {{Chasing Autonomy: Dynamic Retargeting and Control Guided RL for Performant and Controllable Humanoid Running}},
+  year = {2026},
+  eprint = {2603.25902},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2603.25902},
+  urldate = {2026-11-05},
+  keywords = {humanoid, running, reward, high-speed},
+  cited_in = {paper_reward_shaping.md, time_constrained_curriculum.md}
+}
+
+@misc{openai2019solving,
+  author = {{OpenAI} and Ilge Akkaya and Marcin Andrychowicz and Maciek Chociej and Mateusz Litwin and Bob McGrew and Arthur Petron and Alex Paino and Matthias Plappert and Glenn Powell and Raphael Ribas and Jonas Schneider and Nikolas Tezak and Jerry Tworek and Peter Welinder and Lilian Weng and Qiming Yuan and Wojciech Zaremba and Lei Zhang},
+  title = {{Solving Rubik's Cube with a Robot Hand}},
+  year = {2019},
+  eprint = {1910.07113},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1910.07113},
+  urldate = {2026-11-05},
+  keywords = {curriculum, domain-randomization, adr, manipulation},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{park2020understanding,
+  author = {Hwangpil Park and Ri Yu and Yoonsang Lee and Kyungho Lee and Jehee Lee},
+  title = {{Understanding the Stability of Deep Control Policies for Biped Locomotion}},
+  year = {2020},
+  eprint = {2007.15242},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.GR},
+  url = {https://arxiv.org/abs/2007.15242},
+  urldate = {2026-11-05},
+  keywords = {biped, stability, push-recovery, evaluation},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{patrizi2026rlaugmented,
+  author = {Andrea Patrizi and Carlo Rizzardo and Arturo Laurenzi and Francesco Ruscelli and Luca Rossini and Nikos G. Tsagarakis},
+  title = {{RL-Augmented MPC for Non-Gaited Legged and Hybrid Locomotion}},
+  journal = {IEEE Robotics and Automation Letters},
+  volume = {11},
+  number = {5},
+  pages = {5797--5804},
+  year = {2026},
+  eprint = {2603.10878},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/LRA.2026.3675839},
+  url = {https://arxiv.org/abs/2603.10878},
+  urldate = {2026-11-05},
+  keywords = {mpc, legged-locomotion, local-minima},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@article{peastrel1980terminal,
+  author = {Peastrel, Mark and Lynch, Rosemary and Armenti, Angelo},
+  title = {{Terminal velocity of a shuttlecock in vertical fall}},
+  journal = {American Journal of Physics},
+  volume = {48},
+  number = {7},
+  pages = {511--513},
+  year = {1980},
+  doi = {10.1119/1.12373},
+  url = {https://doi.org/10.1119/1.12373},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic (cited via Chen, Pan \& Chen 2009)},
+  keywords = {badminton, shuttlecock, aerodynamics, secondary},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{peng2017learning,
+  author = {Xue Bin Peng and Michiel van de Panne},
+  title = {{Learning Locomotion Skills Using DeepRL: Does the Choice of Action Space Matter?}},
+  booktitle = {Proceedings of the ACM SIGGRAPH / Eurographics Symposium on Computer Animation (SCA)},
+  pages = {1--13},
+  year = {2017},
+  eprint = {1611.01055},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.1145/3099564.3099567},
+  url = {https://arxiv.org/abs/1611.01055},
+  urldate = {2026-11-05},
+  keywords = {action-space, control-frequency, jitter, reinforcement-learning},
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{peng2020learning,
+  author = {Xue Bin Peng and Erwin Coumans and Tingnan Zhang and Tsang-Wei Lee and Jie Tan and Sergey Levine},
+  title = {{Learning Agile Robotic Locomotion Skills by Imitating Animals}},
+  booktitle = {Robotics: Science and Systems XVI},
+  year = {2020},
+  eprint = {2004.00784},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.15607/RSS.2020.XVI.064},
+  url = {https://arxiv.org/abs/2004.00784},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via arXiv/Crossref by title and venue},
+  keywords = {quadruped, imitation, low-pass-filter, secondary},
+  cited_in = {policy_architecture.md}
+}
+
+@misc{peng2025gaitconditioned,
+  author = {Tianhu Peng and Lingfan Bao and Chengxu Zhou},
+  title = {{Gait-Conditioned Reinforcement Learning with Multi-Phase Curriculum for Humanoid Locomotion}},
+  year = {2025},
+  eprint = {2505.20619},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2505.20619},
+  urldate = {2026-11-05},
+  keywords = {humanoid, curriculum, gait, running},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@article{peterson2004day,
+  author = {Peterson, Gail B.},
+  title = {{A day of great illumination: B. F. Skinner's discovery of shaping}},
+  journal = {Journal of the Experimental Analysis of Behavior},
+  volume = {82},
+  number = {3},
+  pages = {317--328},
+  year = {2004},
+  doi = {10.1901/jeab.2004.82-317},
+  pmcid = {PMC1285014},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC1285014},
+  urldate = {2026-11-05},
+  keywords = {shaping, history, behavior-analysis},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{phomsoupha2019vertical,
+  author = {Phomsoupha, M. and Deslauriers, S. and Tanneau, M. and Ibrahime, S.},
+  title = {{Vertical ground reactions of two types of lunges according to foot axis}},
+  journal = {Computer Methods in Biomechanics and Biomedical Engineering},
+  volume = {22},
+  number = {sup1},
+  pages = {S398--S400},
+  year = {2019},
+  doi = {10.1080/10255842.2020.1714958},
+  url = {https://doi.org/10.1080/10255842.2020.1714958},
+  urldate = {2026-11-05},
+  related_urls = {https://informahealthcare.com/doi/abs/10.1080/10255842.2020.1714958},
+  keywords = {badminton, lunge, ground-reaction-force},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{physxadvanced,
+  author = {{NVIDIA}},
+  title = {{Advanced Collision Detection (PhysX 5.4.0 Documentation)}},
+  howpublished = {NVIDIA PhysX documentation},
+  url = {https://nvidia-omniverse.github.io/PhysX/physx/5.4.0/docs/AdvancedCollisionDetection.html},
+  urldate = {2026-11-05},
+  keywords = {physx, contact, jitter, simulation, documentation},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{portelas2019teacher,
+  author = {Rémy Portelas and Cédric Colas and Katja Hofmann and Pierre-Yves Oudeyer},
+  title = {{Teacher algorithms for curriculum learning of Deep RL in continuously parameterized environments}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2019},
+  eprint = {1910.07224},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1910.07224},
+  urldate = {2026-11-05},
+  keywords = {curriculum, teacher-algorithm, alp-gmm},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@inproceedings{posa2017balancing,
+  author = {Posa, Michael and Koolen, Twan and Tedrake, Russ},
+  title = {{Balancing and Step Recovery Capturability via Sums-of-Squares Optimization}},
+  booktitle = {Robotics: Science and Systems XIII},
+  year = {2017},
+  doi = {10.15607/RSS.2017.XIII.032},
+  url = {https://posa.seas.upenn.edu/assets/pdf/Posa2017.pdf},
+  urldate = {2026-11-05},
+  keywords = {stability, capturability, push-recovery},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{pratt2006capture,
+  author = {Pratt, Jerry and Carff, John and Drakunov, Sergey and Goswami, Ambarish},
+  title = {{Capture Point: A Step toward Humanoid Push Recovery}},
+  booktitle = {2006 6th IEEE-RAS International Conference on Humanoid Robots},
+  pages = {200--207},
+  year = {2006},
+  doi = {10.1109/ICHR.2006.321385},
+  url = {https://doi.org/10.1109/ICHR.2006.321385},
+  urldate = {2026-11-05},
+  related_urls = {https://typeset.io/papers/capture-point-a-step-toward-humanoid-push-recovery-12jssfk8t5},
+  keywords = {humanoid, stability, capture-point, push-recovery},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@misc{pryor2004when,
+  author = {Pryor, Karen},
+  title = {{When B.F. Skinner Discovered Shaping}},
+  howpublished = {Karen Pryor Clicker Training (web article)},
+  year = {2004},
+  url = {https://clickertraining.com/node/76},
+  urldate = {2026-11-05},
+  related_urls = {https://clickertraining.com/when-b-f-skinner-discovered-shaping/},
+  note = {Year taken from the page metadata (article:published\_time 2004-01-01)},
+  keywords = {shaping, history, popular-source},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{purduetracelabpaceicra2026,
+  author = {{purdue-tracelab}},
+  title = {{PACE-ICRA2026}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/purdue-tracelab/PACE-ICRA2026},
+  urldate = {2026-11-05},
+  related_urls = {https://github.com/purdue-tracelab/TTRL-ICRA2026},
+  addendum = {Cited at the main branch (not pinned)},
+  note = {The notes also link github.com/purdue-tracelab/TTRL-ICRA2026; the GitHub API resolves that name to this repository (renamed), so both links are one entry},
+  keywords = {booster-t1, table-tennis, reward, code},
+  cited_in = {curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{quakelogicqlbooster,
+  title = {{QL-Booster-T1 Humanoid Robot for Developers}},
+  howpublished = {QuakeLogic product datasheet (PDF)},
+  url = {https://quakelogic.net/datasheets/QL-Booster-T1-Humanoid-Robot-for-Developers.pdf},
+  urldate = {2026-11-05},
+  keywords = {booster-t1, specs},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{raffin2021smooth,
+  author = {Antonin Raffin and Jens Kober and Freek Stulp},
+  title = {{Smooth Exploration for Robotic Reinforcement Learning}},
+  booktitle = {Proceedings of the 5th Conference on Robot Learning (CoRL 2021)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {164},
+  pages = {1634--1644},
+  year = {2021},
+  eprint = {2005.05719},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2005.05719},
+  urldate = {2026-11-05},
+  keywords = {exploration, gsde, jitter, smoothness},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{randlov1998learning,
+  author = {Randløv, Jette and Alstrøm, Preben},
+  title = {{Learning to Drive a Bicycle Using Reinforcement Learning and Shaping}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  pages = {463--471},
+  year = {1998},
+  url = {https://mlanthology.org/icml/1998/randlv1998icml-learning/},
+  urldate = {2026-11-05},
+  related_urls = {https://www.gwern.net/doc/reinforcement-learning/model-free/1998-randlov.pdf},
+  keywords = {shaping, reward-shaping, history},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{reda2020learning,
+  author = {Daniele Reda and Tianxin Tao and Michiel van de Panne},
+  title = {{Learning to Locomote: Understanding How Environment Design Matters for Deep Reinforcement Learning}},
+  booktitle = {Motion, Interaction and Games (MIG '20)},
+  pages = {1--10},
+  year = {2020},
+  eprint = {2010.04304},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.1145/3424636.3426907},
+  url = {https://arxiv.org/abs/2010.04304},
+  urldate = {2026-11-05},
+  keywords = {environment-design, control-frequency, jitter},
+  cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{redditprevent,
+  title = {{Prevent jittery motions on robot}},
+  howpublished = {Reddit r/reinforcementlearning thread, via redlib mirror},
+  url = {https://redlib.hbubli.cc/r/reinforcementlearning/comments/1fsouk4/prevent_jittery_motions_on_robot},
+  urldate = {2026-11-05},
+  note = {unverified: mirror served a bot-check page on 2026-11-05; title derived from the URL slug},
+  keywords = {jitter, reward, forum},
+  cited_in = {curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{redditreward,
+  author = {{u/Obvious-Mixture-6607}},
+  title = {{The Reward Scaling Problem in Reinforcement Learning for Quadruped Robots: Unstable Bipedal Behavior, Jitter, and Command Leakage}},
+  howpublished = {Reddit post, archived snapshot (2026-04-03) on reddit.sentinel-team.org},
+  year = {2026},
+  url = {https://reddit.sentinel-team.org/posts/1s9g7a9/snapshots/2026-04-03T23%3A55%3A03.168115Z},
+  urldate = {2026-11-05},
+  note = {Year is the snapshot date; original post date not stated on the snapshot page},
+  keywords = {jitter, reward, forum, quadruped},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@misc{ren2025humanoid,
+  author = {Junli Ren and Junfeng Long and Tao Huang and Huayi Wang and Zirui Wang and Feiyu Jia and Wentao Zhang and Jingbo Wang and Ping Luo and Jiangmiao Pang},
+  title = {{Humanoid Goalkeeper: Learning from Position Conditioned Task-Motion Constraints}},
+  year = {2025},
+  eprint = {2510.18002},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2510.18002},
+  urldate = {2026-11-05},
+  keywords = {humanoid, goalkeeper, time-budget, interception},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md}
+}
+
+@misc{ren2026smash,
+  author = {Junli Ren and Yinghui Li and Kai Zhang and Penglin Fu and Haoran Jiang and Yixuan Pan and Guangjun Zeng and Tao Huang and Weizhong Guo and Peng Lu and Tianyu Li and Jingbo Wang and Li Chen and Hongyang Li and Ping Luo},
+  title = {{SMASH: Mastering Scalable Whole-Body Skills for Humanoid Ping-Pong with Egocentric Vision}},
+  year = {2026},
+  eprint = {2604.01158},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2604.01158},
+  urldate = {2026-11-05},
+  keywords = {humanoid, table-tennis, racket-sports, vision},
+  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md}
+}
+
+@software{roboteraxhumanoidgym,
+  author = {{roboterax}},
+  title = {{humanoid-gym}},
+  howpublished = {GitHub repository},
+  commit = {ae46e201c85a2b17e7f2cea59a441dae7ea88a8f},
+  commitdate = {2024-11-01},
+  url = {https://github.com/roboterax/humanoid-gym},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  keywords = {framework, humanoid, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{robotshopbooster,
+  title = {{Booster T1 Humanoid Robot (Standard)}},
+  howpublished = {RobotShop UK product page},
+  url = {https://uk.robotshop.com/products/booster-t1-humanoid-robot-standard},
+  urldate = {2026-11-05},
+  note = {unverified: page blocked automated access (HTTP 403 bot challenge on 2026-11-05); title derived from the URL},
+  keywords = {booster-t1, specs},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{rudin2021learning,
+  author = {Nikita Rudin and David Hoeller and Philipp Reist and Marco Hutter},
+  title = {{Learning to Walk in Minutes Using Massively Parallel Deep Reinforcement Learning}},
+  booktitle = {Conference on Robot Learning (CoRL)},
+  year = {2021},
+  eprint = {2109.11978},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2109.11978},
+  urldate = {2026-11-05},
+  keywords = {framework, legged-gym, curriculum, quadruped, reward},
+  cited_in = {framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, shaping_lineage.md}
+}
+
+@inproceedings{rudin2022advanced,
+  author = {Nikita Rudin and David Hoeller and Marko Bjelonic and Marco Hutter},
+  title = {{Advanced Skills by Learning Locomotion and Local Navigation End-to-End}},
+  booktitle = {2022 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  pages = {2497--2503},
+  year = {2022},
+  eprint = {2209.12827},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/IROS47612.2022.9981198},
+  url = {https://arxiv.org/abs/2209.12827},
+  urldate = {2026-11-05},
+  keywords = {quadruped, time-budget, navigation, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{selfridge1985training,
+  author = {Selfridge, Oliver G. and Sutton, Richard S. and Barto, Andrew G.},
+  title = {{Training and Tracking in Robotics}},
+  booktitle = {Proceedings of the Ninth International Joint Conference on Artificial Intelligence (IJCAI-85)},
+  pages = {670--671},
+  publisher = {International Joint Conferences on Artificial Intelligence},
+  year = {1985},
+  url = {https://ijcai.org/proceedings/1985/130},
+  urldate = {2026-11-05},
+  related_urls = {https://www.ijcai.org/Proceedings/85-1/Papers/129a.pdf, https://dblp.org/rec/conf/ijcai/SelfridgeSB85},
+  note = {Pages as listed on the IJCAI page (670-671); the notes report that DBLP and Randløv and Alstrøm give 670-672 and that the PDF runs onto p. 672},
+  keywords = {shaping, reinforcement-learning, history, cart-pole},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{seyde2021bangbang,
+  author = {Tim Seyde and Igor Gilitschenski and Wilko Schwarting and Bartolomeo Stellato and Martin Riedmiller and Markus Wulfmeier and Daniela Rus},
+  title = {{Is Bang-Bang Control All You Need? Solving Continuous Control with Bernoulli Policies}},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  volume = {34},
+  pages = {27209--27221},
+  year = {2021},
+  eprint = {2111.02552},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2111.02552},
+  urldate = {2026-11-05},
+  related_urls = {https://sites.google.com/view/bang-bang-rl},
+  keywords = {bang-bang, exploration, jitter},
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{shafieeashtiani2017push,
+  author = {Milad Shafiee-Ashtiani and Aghil Yousefi-Koma and Reihaneh Mirjalili and Hessam Maleki and Mojtaba Karimi},
+  title = {{Push Recovery of a Position-Controlled Humanoid Robot Based on Capture Point Feedback Control}},
+  year = {2017},
+  eprint = {1710.10598},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/1710.10598},
+  urldate = {2026-11-05},
+  keywords = {humanoid, stability, capture-point, push-recovery},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{shishido2025characteristics,
+  author = {Shishido, Hidehiko and Nishijima, Takeshi},
+  title = {{Characteristics of split-step skills of the world’s top athletes in badminton}},
+  journal = {PLOS ONE},
+  volume = {20},
+  number = {1},
+  pages = {e0316632},
+  year = {2025},
+  doi = {10.1371/journal.pone.0316632},
+  pmcid = {PMC11698525},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC11698525/},
+  urldate = {2026-11-05},
+  keywords = {badminton, split-step, footwork, timing},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{siekmann2021simtoreal,
+  author = {Jonah Siekmann and Yesh Godse and Alan Fern and Jonathan Hurst},
+  title = {{Sim-to-Real Learning of All Common Bipedal Gaits via Periodic Reward Composition}},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year = {2021},
+  eprint = {2011.01387},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2011.01387},
+  urldate = {2026-11-05},
+  keywords = {biped, gait-clock, reward, sim2real},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@article{silder2015running,
+  author = {Silder, Amy and Besier, Thor and Delp, Scott L.},
+  title = {{Running with a load increases leg stiffness}},
+  journal = {Journal of Biomechanics},
+  volume = {48},
+  number = {6},
+  pages = {1003--1008},
+  year = {2015},
+  doi = {10.1016/j.jbiomech.2015.01.051},
+  url = {https://swap.stanford.edu/was/20151211033644mp_/http://nmbl.stanford.edu/publications/pdf/Silder2015.pdf},
+  urldate = {2026-11-05},
+  note = {The notes give this only as a candidate source for a search-summary claim (mapping marked unverified in the notes); bibliographic metadata verified via Crossref},
+  keywords = {biomechanics, running, leg-stiffness},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@inproceedings{singh2022learning,
+  author = {Singh, Rohan P. and Benallegue, Mehdi and Morisawa, Mitsuharu and Cisneros, Rafael and Kanehiro, Fumio},
+  title = {{Learning Bipedal Walking On Planned Footsteps For Humanoid Robots}},
+  booktitle = {2022 IEEE-RAS 21st International Conference on Humanoid Robots (Humanoids)},
+  pages = {686--693},
+  year = {2022},
+  doi = {10.1109/Humanoids53995.2022.10000067},
+  url = {https://doi.org/10.1109/Humanoids53995.2022.10000067},
+  urldate = {2026-11-05},
+  note = {Cited by name only in the notes (no link); identified via Crossref by author, year and topic},
+  keywords = {humanoid, footstep-planning, secondary},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@misc{skillsmpshaping,
+  title = {{Shaping (agentic-behavior-analysis skill page by ccashwell)}},
+  howpublished = {skillsmp.com},
+  url = {https://skillsmp.com/creators/ccashwell/agentic-behavior-analysis/skills-shaping},
+  urldate = {2026-11-05},
+  note = {unverified: page blocked automated access (HTTP 403 bot challenge on 2026-11-05); title derived from the URL. The notes themselves call it a non-authoritative summary},
+  keywords = {shaping, behavior-analysis, non-authoritative},
+  cited_in = {shaping_lineage.md}
+}
+
+@book{skinner1938behavior,
+  author = {Skinner, B. F.},
+  title = {{The Behavior of Organisms: An Experimental Analysis}},
+  publisher = {D. Appleton-Century Company},
+  year = {1938},
+  url = {https://openlibrary.org/works/OL1725489W},
+  urldate = {2026-11-05},
+  note = {Cited by title only (via the Peterson 2004 abstract); metadata verified via an Open Library record},
+  keywords = {shaping, behavior-analysis, history, secondary},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{skinner1948superstition,
+  author = {Skinner, B. F.},
+  title = {{'Superstition' in the pigeon}},
+  journal = {Journal of Experimental Psychology},
+  volume = {38},
+  number = {2},
+  pages = {168--172},
+  year = {1948},
+  doi = {10.1037/h0055873},
+  url = {http://psychclassics.yorku.ca/Skinner/Pigeon/},
+  urldate = {2026-11-05},
+  keywords = {shaping, superstition, behavior-analysis, reinforcement-timing},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{skinner1962two,
+  author = {Skinner, B. F.},
+  title = {{Two "synthetic social relations"}},
+  journal = {Journal of the Experimental Analysis of Behavior},
+  volume = {5},
+  number = {4},
+  pages = {531--533},
+  year = {1962},
+  doi = {10.1901/jeab.1962.5-531},
+  url = {https://doi.org/10.1901/jeab.1962.5-531},
+  urldate = {2026-11-05},
+  note = {Named in the notes (Gaps) as the commonly cited primary source for the pigeon ping-pong story, which the notes could not verify; metadata verified via Crossref},
+  keywords = {shaping, history, secondary},
+  cited_in = {shaping_lineage.md}
+}
+
+@misc{smithsonianmagbf,
+  title = {{B.F. Skinner: The Man Who Taught Pigeons to Play Ping-Pong and Rats to Pull Levers}},
+  howpublished = {Smithsonian Magazine},
+  url = {https://www.smithsonianmag.com/science-nature/bf-skinner-the-man-who-taught-pigeons-to-play-ping-pong-and-rats-to-pull-levers-5363946/},
+  urldate = {2026-11-05},
+  note = {unverified: page blocked automated access (HTTP 403 bot challenge on 2026-11-05); title derived from the URL slug},
+  keywords = {shaping, history, popular-source},
+  cited_in = {shaping_lineage.md}
+}
+
+@inproceedings{song2023lipsnet,
+  author = {Song, Xujie and Duan, Jingliang and Wang, Wenxuan and Li, Shengbo Eben and Chen, Chen and Cheng, Bo and Zhang, Bo and Wei, Junqing and Wang, Xiaoming Simon},
+  title = {{LipsNet: A Smooth and Robust Neural Network with Adaptive Lipschitz Constant for High Accuracy Optimal Control}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {202},
+  pages = {32253--32272},
+  publisher = {PMLR},
+  year = {2023},
+  url = {https://proceedings.mlr.press/v202/song23b.html},
+  urldate = {2026-11-05},
+  note = {Cited in the notes by name and venue (no paper link; the official code repository is linked); metadata verified on the PMLR page},
+  keywords = {jitter, smoothness, lipschitz},
+  cited_in = {policy_architecture.md}
+}
+
+@inproceedings{song2025lipsnet,
+  author = {Song, Xujie and Chen, Liangfa and Liu, Tong and Wang, Wenxuan and Wang, Yinuo and Qin, Shentao and Ma, Yinsong and Duan, Jingliang and Li, Shengbo Eben},
+  title = {{LipsNet++: Unifying Filter and Controller into a Policy Network}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {267},
+  pages = {56204--56241},
+  publisher = {PMLR},
+  year = {2025},
+  url = {https://proceedings.mlr.press/v267/song25a.html},
+  urldate = {2026-11-05},
+  related_urls = {https://xjsong99.github.io/LipsNet_v2},
+  keywords = {jitter, smoothness, lipschitz, filter},
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{spoljaric2025variable,
+  author = {Dario Spoljaric and Yashuai Yan and Dongheui Lee},
+  title = {{Variable Stiffness for Robust Locomotion through Reinforcement Learning}},
+  booktitle = {IFAC Joint Symposia on Mechatronics \& Robotics},
+  year = {2025},
+  eprint = {2502.09436},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2502.09436},
+  urldate = {2026-11-05},
+  keywords = {push-recovery, evaluation, variable-stiffness},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{staddon1971superstition,
+  author = {Staddon, J. E. and Simmelhag, Virginia L.},
+  title = {{The "superstition" experiment: A reexamination of its implications for the principles of adaptive behavior}},
+  journal = {Psychological Review},
+  volume = {78},
+  number = {1},
+  pages = {3--43},
+  year = {1971},
+  doi = {10.1037/h0030305},
+  url = {https://doi.org/10.1037/h0030305},
+  urldate = {2026-11-05},
+  related_urls = {https://about.illinoisstate.edu/vfdouga/files/2019/10//Staddon_Simmelhag_1971.pdf},
+  note = {Crossref deposits the title with a typo ('supersitition'); corrected here},
+  keywords = {superstition, behavior-analysis},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{su2024leveraging,
+  author = {Zhi Su and Xiaoyu Huang and Daniel Ordoñez-Apraez and Yunfei Li and Zhongyu Li and Qiayuan Liao and Giulio Turrisi and Massimiliano Pontil and Claudio Semini and Yi Wu and Koushil Sreenath},
+  title = {{Leveraging Symmetry in RL-based Legged Locomotion Control}},
+  booktitle = {2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  pages = {6899--6906},
+  year = {2024},
+  eprint = {2403.17320},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/IROS58592.2024.10802439},
+  url = {https://arxiv.org/abs/2403.17320},
+  urldate = {2026-11-05},
+  keywords = {symmetry, equivariance, legged-locomotion},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@misc{su2025hitter,
+  author = {Zhi Su and Bike Zhang and Nima Rahmanian and Yuman Gao and Qiayuan Liao and Caitlin Regan and Koushil Sreenath and S. Shankar Sastry},
+  title = {{HITTER: A HumanoId Table TEnnis Robot via Hierarchical Planning and Learning}},
+  year = {2025},
+  eprint = {2508.21043},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2508.21043},
+  urldate = {2026-11-05},
+  keywords = {humanoid, table-tennis, racket-sports, time-budget},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md}
+}
+
+@misc{su2025lipmguided,
+  author = {Haokai Su and Haoxiang Luo and Shunpeng Yang and Kaiwen Jiang and Wei Zhang and Hua Chen},
+  title = {{LIPM-Guided Reinforcement Learning for Stable and Perceptive Locomotion in Bipedal Robots}},
+  year = {2025},
+  eprint = {2509.09106},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2509.09106},
+  urldate = {2026-11-05},
+  keywords = {biped, lipm, stability, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@misc{thibault2024learning,
+  author = {William Thibault and William Melek and Katja Mombaur},
+  title = {{Learning Velocity-based Humanoid Locomotion: Massively Parallel Learning with Brax and MJX}},
+  year = {2024},
+  eprint = {2407.05148},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2407.05148},
+  urldate = {2026-11-05},
+  keywords = {humanoid, reward, standing},
+  cited_in = {curriculum_and_sports.md}
+}
+
+@misc{ualbertapsych,
+  title = {{PSYCH 282: Shaping}},
+  howpublished = {University of Alberta course notes},
+  url = {https://sites.ualberta.ca/~kloepelm/psych282/p282s09.html},
+  urldate = {2026-11-05},
+  keywords = {shaping, behavior-analysis, lecture-notes},
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{unitreerlgymissue100,
+  author = {{adamrhoyn}},
+  title = {{motion.pt in a slow-command test: drifts 44 cm/s at zero command in MuJoCo}},
+  howpublished = {GitHub issue \#100, unitreerobotics/unitree\_rl\_gym (open)},
+  year = {2026},
+  date = {2026-10-12},
+  url = {https://github.com/unitreerobotics/unitree_rl_gym/issues/100},
+  urldate = {2026-11-05},
+  keywords = {humanoid, standing, zero-command, drift},
+  cited_in = {reward_regularization.md}
+}
+
+@misc{unitreerlgymissue73,
+  author = {{clyde-7}},
+  title = {{H1身体在一定幅度的摇晃而不是稳定的站立}},
+  howpublished = {GitHub issue \#73, unitreerobotics/unitree\_rl\_gym (open)},
+  year = {2025},
+  date = {2025-09-03},
+  url = {https://github.com/unitreerobotics/unitree_rl_gym/issues/73},
+  urldate = {2026-11-05},
+  keywords = {humanoid, standing, jitter},
+  cited_in = {framework_rewards.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{unitreerlgymissue89,
+  author = {{seokju-lee}},
+  title = {{G1 sim2real}},
+  howpublished = {GitHub issue \#89, unitreerobotics/unitree\_rl\_gym (open)},
+  year = {2026},
+  date = {2026-03-04},
+  url = {https://github.com/unitreerobotics/unitree_rl_gym/issues/89},
+  urldate = {2026-11-05},
+  keywords = {humanoid, sim2real, jitter},
+  cited_in = {reward_regularization.md}
+}
+
+@software{unitreeroboticsunitreerlgym,
+  author = {{unitreerobotics}},
+  title = {{unitree\_rl\_gym}},
+  howpublished = {GitHub repository},
+  commit = {276801e46c5d433564f24658bac64f254b7d2d4b},
+  commitdate = {2025-07-25},
+  url = {https://github.com/unitreerobotics/unitree_rl_gym},
+  urldate = {2026-11-05},
+  addendum = {Also cited at the main branch},
+  keywords = {framework, humanoid, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, paper_reward_shaping.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{unitreeroboticsunitreerllab,
+  author = {{unitreerobotics}},
+  title = {{unitree\_rl\_lab}},
+  howpublished = {GitHub repository},
+  commit = {4960b84732b0c2ec593dccbfe963fda1bcd7b1e3},
+  commitdate = {2025-11-19},
+  url = {https://github.com/unitreerobotics/unitree_rl_lab},
+  urldate = {2026-11-05},
+  keywords = {framework, isaac-lab, humanoid, reward, code},
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@inproceedings{vanmarum2024revisiting,
+  author = {Bart van Marum and Aayam Shrestha and Helei Duan and Pranay Dugar and Jeremy Dao and Alan Fern},
+  title = {{Revisiting Reward Design and Evaluation for Robust Humanoid Standing and Walking}},
+  booktitle = {IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  year = {2024},
+  eprint = {2404.19173},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2404.19173},
+  urldate = {2026-11-05},
+  keywords = {humanoid, reward, stability, evaluation},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{wang2025booster,
+  author = {Yushi Wang and Penghui Chen and Xinyu Han and Feng Wu and Mingguo Zhao},
+  title = {{Booster Gym: An End-to-End Reinforcement Learning Framework for Humanoid Robot Locomotion}},
+  year = {2025},
+  eprint = {2506.15132},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2506.15132},
+  urldate = {2026-11-05},
+  keywords = {framework, humanoid, booster-t1, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, sports_robot_precedents.md, time_constrained_curriculum.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@article{wang2026learning,
+  author = {Yushi Wang and Changsheng Luo and Penghui Chen and Jianran Liu and Weijian Sun and Tong Guo and Kechang Yang and Biao Hu and Yangang Zhang and Mingguo Zhao},
+  title = {{Learning Vision-Driven Reactive Soccer Skills for Humanoid Robots}},
+  journal = {Science Robotics},
+  volume = {11},
+  number = {117},
+  pages = {eaed1152},
+  year = {2026},
+  eprint = {2511.03996},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1126/scirobotics.aed1152},
+  url = {https://arxiv.org/abs/2511.03996},
+  urldate = {2026-11-05},
+  keywords = {humanoid, booster-t1, soccer, vision},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, curriculum_and_sports.md}
+}
+
+@misc{wang2026tactilestep,
+  author = {Zizhuo Wang and Ming-ju Lee and Shaoting Zhu and Haozhe Lou and Hang Zhao and Yiming Li},
+  title = {{TactileStep: Sole Tactile Learning for Regulating Foot-Terrain Interaction in Humanoid Locomotion}},
+  year = {2026},
+  eprint = {2609.28959},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2609.28959},
+  urldate = {2026-11-05},
+  keywords = {humanoid, contact, foot-impact, tactile},
+  cited_in = {sim_actuator_causes.md}
+}
+
+@article{watson2021use,
+  author = {Watson, Fraje and Fino, Peter C. and Thornton, Matthew and Heracleous, Constantinos and Loureiro, Rui and Leong, Julian J. H.},
+  title = {{Use of the margin of stability to quantify stability in pathologic gait – a qualitative systematic review}},
+  journal = {BMC Musculoskeletal Disorders},
+  volume = {22},
+  number = {1},
+  pages = {597},
+  year = {2021},
+  doi = {10.1186/s12891-021-04466-4},
+  url = {https://doi.org/10.1186/s12891-021-04466-4},
+  urldate = {2026-11-05},
+  related_urls = {https://discovery-pp.ucl.ac.uk/10130899/1/s12891-021-04466-4.pdf},
+  keywords = {biomechanics, stability, margin-of-stability, review},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{wei2026sprint,
+  author = {Yantong Wei and Kaihong Huang and Hainan Pan and Jiawei Luo and Jiawei Zhou and Ziyan Mai and Zhiwen Zeng and Yaonan Wang and Huimin Lu},
+  title = {{SPRINT: Efficient Spectral Priors for Humanoid Athletic Sprints}},
+  year = {2026},
+  eprint = {2605.28549},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2605.28549},
+  urldate = {2026-11-05},
+  keywords = {humanoid, running, high-speed, curriculum},
+  cited_in = {time_constrained_curriculum.md}
+}
+
+@misc{werner2026tasknpoint,
+  author = {Blake Werner and Ilona Demler and Pietro Perona and Aaron D. Ames},
+  title = {{TaskNPoint: How to Teach Your Humanoid to Hit a Backhand in Minutes}},
+  year = {2026},
+  eprint = {2606.26215},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2606.26215},
+  urldate = {2026-11-05},
+  keywords = {humanoid, racket-sports, backhand},
+  cited_in = {sports_robot_precedents.md}
+}
+
+@misc{wikipediapassive,
+  title = {{Passive dynamics}},
+  howpublished = {Wikipedia},
+  url = {https://en.wikipedia.org/wiki/Passive_dynamics},
+  urldate = {2026-11-05},
+  keywords = {biped, passive-dynamics, cost-of-transport},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@misc{wikipediatransition,
+  title = {{Transition from walking to running}},
+  howpublished = {Wikipedia},
+  url = {https://en.wikipedia.org/wiki/Transition_from_walking_to_running},
+  urldate = {2026-11-05},
+  keywords = {biomechanics, walk-run-transition, froude-number},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@misc{williams2018gait,
+  author = {Williams, Daniel S. and Martin, Anne E.},
+  title = {{Gait Modification when Decreasing Double Support Percentage}},
+  howpublished = {Conference abstract, American Society of Biomechanics (ASB) Annual Meeting},
+  year = {2018},
+  url = {https://sites.psu.edu/golab/files/2019/05/WilliamsMartin_ASB2018.pdf},
+  urldate = {2026-11-05},
+  note = {Title and authors verified from the PDF; meeting name and year taken from the file name and the notes (not printed in the extracted text)},
+  keywords = {biomechanics, gait, double-support},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{williams2019gait,
+  author = {Williams, Daniel S. and Martin, Anne E.},
+  title = {{Gait modification when decreasing double support percentage}},
+  journal = {Journal of Biomechanics},
+  volume = {92},
+  pages = {76--83},
+  year = {2019},
+  doi = {10.1016/j.jbiomech.2019.05.028},
+  url = {https://par.nsf.gov/servlets/purl/10101238},
+  urldate = {2026-11-05},
+  keywords = {biomechanics, gait, double-support},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@misc{worldbadmintonlaws,
+  title = {{Laws of Badminton}},
+  howpublished = {worldbadminton.com},
+  url = {https://worldbadminton.com/laws/index.html},
+  urldate = {2026-11-05},
+  keywords = {badminton, rules, court},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@article{xie2025lower,
+  author = {Xie, Zhonghao and Pan, Jing and Wu, Xingyu and Liang, Huiting and Chen, Bosi and Tan, Dongping and Wu, Meng and Huang, Zhiguan},
+  title = {{Lower limb biomechanical differences between forehand and backhand forward lunges in amateur female badminton players}},
+  journal = {Frontiers in Bioengineering and Biotechnology},
+  volume = {13},
+  pages = {1558918},
+  year = {2025},
+  doi = {10.3389/fbioe.2025.1558918},
+  url = {https://doi.org/10.3389/fbioe.2025.1558918},
+  urldate = {2026-11-05},
+  related_urls = {https://www.frontiersin.org/articles/10.3389/fbioe.2025.1558918/full},
+  keywords = {badminton, lunge, biomechanics},
+  cited_in = {biomechanics_metrics.md}
+}
+
+@software{xjsong99lipsnet,
+  author = {{xjsong99}},
+  title = {{LipsNet}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/xjsong99/LipsNet},
+  urldate = {2026-11-05},
+  addendum = {Cited at the main branch (not pinned)},
+  keywords = {jitter, lipschitz, code},
+  cited_in = {policy_architecture.md}
+}
+
+@software{xjsong99lipsnetv2,
+  author = {{xjsong99}},
+  title = {{LipsNet\_v2}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/xjsong99/LipsNet_v2},
+  urldate = {2026-11-05},
+  keywords = {jitter, lipschitz, filter, code},
+  cited_in = {policy_architecture.md}
+}
+
+@misc{xu2025learning,
+  author = {Zifan Xu and Myoungkyu Seo and Dongmyeong Lee and Hao Fu and Jiaheng Hu and Jiaxun Cui and Yuqian Jiang and Zhihan Wang and Anastasiia Brund and Joydeep Biswas and Peter Stone},
+  title = {{Learning Agile Striker Skills for Humanoid Soccer Robots from Noisy Sensory Input}},
+  year = {2025},
+  eprint = {2512.06571},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2512.06571},
+  urldate = {2026-11-05},
+  keywords = {humanoid, booster-t1, soccer, constraints},
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{xu2025ut,
+  author = {Xu, Zifan and Jiang, Yuqian and Hu, Jiaheng and Lee, Dongmyeong and Zhu, Yifeng and Brund, Anastasiia and Cui, Jiaxun and Biswas, Joydeep and Stone, Peter},
+  title = {{UT Austin Villa 2025 AdultSize Team Specification}},
+  howpublished = {RoboCup 2025 qualification material, The University of Texas at Austin},
+  year = {2025},
+  url = {https://cs.utexas.edu/~AustinVilla/humanoid/assets/qualification_materials/2025/UT%20Austin%20Villa%20AdultSize%20Team%20Specification.pdf},
+  urldate = {2026-11-05},
+  keywords = {booster-t1, specs, robocup},
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+@inproceedings{xue2025unified,
+  author = {Yufei Xue and Wentao Dong and Minghuan Liu and Weinan Zhang and Jiangmiao Pang},
+  title = {{A Unified and General Humanoid Whole-Body Controller for Versatile Locomotion}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2025},
+  eprint = {2502.03206},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2502.03206},
+  urldate = {2026-11-05},
+  keywords = {humanoid, gait-clock, whole-body-control, reward},
+  cited_in = {paper_reward_shaping.md}
+}
+
+@inproceedings{yang2018learning,
+  author = {Chuanyu Yang and Kai Yuan and Wolfgang Merkt and Taku Komura and Sethu Vijayakumar and Zhibin Li},
+  title = {{Learning Whole-body Motor Skills for Humanoids}},
+  booktitle = {2018 IEEE-RAS 18th International Conference on Humanoid Robots (Humanoids)},
+  pages = {270--276},
+  year = {2018},
+  eprint = {2002.02991},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/HUMANOIDS.2018.8625045},
+  url = {https://arxiv.org/abs/2002.02991},
+  urldate = {2026-11-05},
+  keywords = {humanoid, stability, capture-point, push-recovery, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@article{yu2018learning,
+  author = {Wenhao Yu and Greg Turk and C. Karen Liu},
+  title = {{Learning Symmetric and Low-energy Locomotion}},
+  journal = {ACM Transactions on Graphics},
+  volume = {37},
+  number = {4},
+  pages = {1--12},
+  year = {2018},
+  eprint = {1801.08093},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.1145/3197517.3201397},
+  url = {https://arxiv.org/abs/1801.08093},
+  urldate = {2026-11-05},
+  keywords = {symmetry, energy, reward, locomotion},
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+@inproceedings{zhang2024learning,
+  author = {Chong Zhang and Nikita Rudin and David Hoeller and Marco Hutter},
+  title = {{Learning Agile Locomotion on Risky Terrains}},
+  booktitle = {2024 IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS)},
+  pages = {11864--11871},
+  year = {2024},
+  eprint = {2311.10484},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.1109/IROS58592.2024.10801909},
+  url = {https://arxiv.org/abs/2311.10484},
+  urldate = {2026-11-05},
+  keywords = {quadruped, time-budget, navigation, reward},
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+@misc{zhang2024wococo,
+  author = {Chong Zhang and Wenli Xiao and Tairan He and Guanya Shi},
+  title = {{WoCoCo: Learning Whole-Body Humanoid Control with Sequential Contacts}},
+  year = {2024},
+  eprint = {2406.06005},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2406.06005},
+  urldate = {2026-11-05},
+  keywords = {humanoid, whole-body-control, curriculum, regularization},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{zhang2026learning,
+  author = {Zhikai Zhang and Haofei Lu and Yunrui Lian and Ziqing Chen and Yun Liu and Chenghuai Lin and Han Xue and Zicheng Zeng and Zekun Qi and Shaolin Zheng and Qing Luan and Jingbo Wang and Junliang Xing and He Wang and Li Yi},
+  title = {{Learning Athletic Humanoid Tennis Skills from Imperfect Human Motion Data}},
+  year = {2026},
+  eprint = {2603.12686},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2603.12686},
+  urldate = {2026-11-05},
+  keywords = {humanoid, tennis, racket-sports, footwork},
+  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@misc{zhu2026clot,
+  author = {Tengjie Zhu and Guanyu Cai and Yang Zhaohui and Guanzhu Ren and Haohui Xie and ZiRui Wang and Junsong Wu and Jingbo Wang and Xiaokang Yang and Yao Mu and Yichao Yan},
+  title = {{CLOT: Closed-Loop Global Motion Tracking for Whole-Body Humanoid Teleoperation}},
+  year = {2026},
+  eprint = {2602.15060},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2602.15060},
+  urldate = {2026-11-05},
+  keywords = {humanoid, teleoperation, curriculum, regularization},
+  cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+@software{zixuan417smoothhumanoidlocomotion,
+  author = {{zixuan417}},
+  title = {{smooth-humanoid-locomotion}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/zixuan417/smooth-humanoid-locomotion},
+  urldate = {2026-11-05},
+  keywords = {humanoid, jitter, lipschitz, code},
+  cited_in = {policy_architecture.md}
+}
