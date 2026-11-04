@@ -16,3 +16,36 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_ppo_cfg:PPORunnerCfg",
     },
 )
+
+# 单机步法训练：发球机喂球，只要求按时到位（设计见 doc/10-步法训练设计.md）
+gym.register(
+    id="BadmintonLab-Footwork",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+# 对照组：策略观测不带历史、策略网络与上游基线相同
+gym.register(
+    id="BadmintonLab-Footwork-Small",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkSmallEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkSmallPPORunnerCfg",
+    },
+)
+
+# 建议的网络结构加 AMP 风格奖励（参考动作：站立、八方向步法）
+gym.register(
+    id="BadmintonLab-Footwork-AMP",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkAmpEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkAmpPPORunnerCfg",
+    },
+)

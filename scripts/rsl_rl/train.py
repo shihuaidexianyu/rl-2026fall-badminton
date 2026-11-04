@@ -39,7 +39,7 @@ from rsl_rl.runners import OnPolicyRunner
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.utils.assets import retrieve_file_path
 from isaaclab.utils.io import dump_yaml
-from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg
+from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
@@ -49,6 +49,36 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapp
 from common import prepare_agent_cfg
 
 torch.backends.cuda.matmul.allow_tf32 = True
+
+
+def set_init_noise_by_joint(runner, env) -> None:
+    """按 env.cfg.init_noise_std_by_joint 逐关节设置初始探索噪声：((关节名正则, 标准差), ...)，取第一个匹配。
+
+    只影响从头训练；续训时 runner.load 会用存档里学到的噪声覆盖这里的值。
+    """
+    rules = getattr(env.cfg, "init_noise_std_by_joint", None)
+    if not rules:
+        return
+    import re
+
+    term = env.action_manager.get_term("player_0")
+    names = list(term._joint_names)
+    std = []
+    for name in names:
+        for pattern, value in rules:
+            if re.fullmatch(pattern, name):
+                std.append(float(value))
+                break
+        else:
+            raise ValueError(f"关节 {name} 没有匹配的初始噪声规则")
+    policy = runner.alg.policy
+    std_t = torch.tensor(std, device=next(policy.parameters()).device)
+    with torch.no_grad():
+        if getattr(policy, "noise_std_type", "scalar") == "log":
+            policy.log_std.copy_(torch.log(std_t))
+        else:
+            policy.std.copy_(std_t)
+    print("[INFO] 初始探索噪声：" + "，".join(f"{n} {v:.2f}" for n, v in zip(names, std)))
 torch.backends.cudnn.allow_tf32 = True
 
 
@@ -96,9 +126,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
                 video_length=args_cli.video_length,
                 disable_logger=True,
             )
-        env = SharedPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
-        print(f"[INFO] Self-play: {env.court_count} courts, {env.num_envs} player samples per step.")
-        runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+        if hasattr(env.unwrapped, "single_agent_action_dim"):
+            # 双机自对弈：两侧机器人作为同一个策略的两份样本
+            env = SharedPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+            print(f"[INFO] Self-play: {env.court_count} courts, {env.num_envs} player samples per step.")
+        else:
+            # 单机任务（步法训练等）：Isaac Lab 标准包装器，观测组 policy / critic 原样交给 RSL-RL
+            env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+            print(f"[INFO] Single-robot task: {env.num_envs} courts.")
+        runner_class = OnPolicyRunner
+        if getattr(agent_cfg.algorithm, "class_name", "PPO") == "AMPPPO":
+            # AMP：带判别器存档的 runner；导入它时会把 AMPPPO 注册给 RSL-RL
+            from badmintonlab_game.tasks.manager_based.badmintonlab_game.amp.runner import AMPOnPolicyRunner
+
+            runner_class = AMPOnPolicyRunner
+        runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+        set_init_noise_by_joint(runner, env.unwrapped)
         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
             runner.add_git_repo_to_log(__file__)
         if resume_path:
