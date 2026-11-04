@@ -17,13 +17,25 @@
 - ``"ema"``（修正线用）：到位率的滑动平均，升降级时不清空；每级至少打 ``curriculum_min_balls`` 球才能再变；
   只用当前级别的球更新，混入的低级别球不计。
 
+- ``"grid"``（限时步法用）：所有球场共用一张“距离 × 时间”网格，按格子的成功率逐格解锁，只增不减
+  （``mdp/grid_curriculum.py``）。
+
 另外按级别分开统计到位率、到位距离、“没动”的比例和摔倒，写进训练日志（``Footwork/L<级别>/...``）。
 打开 ``goal_command_enabled`` 时，环境每步算一个“往目标走”的速度指令 ``goal_cmd``，给速度跟踪奖励用。
+
+限时步法的两个开关（默认关，旧任务不受影响）：
+
+- ``arrive_mode = "capture"``：结算时用捕获点 ξ = 躯干位置 + 水平速度 / ``capture_omega`` 判断是否到位，
+  冲过头的不算；
+- ``hold_time > 0``：结算后再过 ``hold_time`` 秒判一次“保持”（仍在圈内、至少一只脚着地、水平速度低于
+  ``hold_max_speed``、没摔），两次都满足才算到位。课程、统计和“保持”奖励都在这时结算；保持期间摔倒算没到位。
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections.abc import Sequence
 
 import torch
@@ -32,6 +44,7 @@ from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.utils.math import quat_apply_inverse
 
 from .mdp.feeder import FeederTable
+from .mdp.grid_curriculum import REPLAY, WEIGHTED, GridCurriculum
 
 
 class FootworkEnv(ManagerBasedRLEnv):
@@ -54,8 +67,12 @@ class FootworkEnv(ManagerBasedRLEnv):
             self._drag_k / self._mass,
             float(cfg.gravity_z),
             float(cfg.hit_ref_height),
+            time_range=tuple(getattr(cfg, "feeder_time_range", (0.8, 3.0))),
             physics_dt=self.physics_dt,
         )
+        self._feet_sensor = self.scene.sensors["feet_contact"]
+        # 前前一步的动作（a_{t-2}），二阶差分惩罚用；动作管理器自己只存当前和上一步
+        self._action_prev2 = torch.zeros_like(self.action_manager.action)
         print(
             f"[footwork] 发球机速度表 {self.feeder.shape}，有效格点 {self.feeder.valid_fraction:.1%}，"
             f"最大残差 {self.feeder.max_residual * 100:.2f} cm"
@@ -108,6 +125,38 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.arrive_event = torch.zeros(n, dtype=torch.bool, device=dev)
         self.arrive_distance = torch.zeros(n, device=dev)
         self.arrive_speed = torch.zeros(n, device=dev)
+        # 判定用的距离：arrive_mode = "torso" 时就是躯干距离，"capture" 时是捕获点距离（到位奖励读它）
+        self.arrive_judge_distance = torch.zeros(n, device=dev)
+        self.arrive_xi_distance = torch.zeros(n, device=dev)
+        # 结算后的保持（hold_time > 0 时用）：等待判定中、判定时刻、结算那一刻是否到位、保持事件和结果
+        self.hold_pending = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.hold_deadline = torch.zeros(n, device=dev)
+        self.hold_cross_success = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.hold_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.hold_ok = torch.zeros(n, dtype=torch.bool, device=dev)
+        # 这一步是否在保持期间摔倒（评测脚本据此把摔倒记在这一球上）
+        self.hold_failed = torch.zeros(n, dtype=torch.bool, device=dev)
+        # 击球前准备窗口（arrive_mode = "ready"，doc/12 L3）：窗口内一直满足条件才算到位。
+        # ready_cond 为这一步条件是否成立，ready_since 为条件连续成立的起点（算提前量），
+        # ready_step、ready_event 给奖励函数读（后者算完奖励后清零）
+        self.ready_ok = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.ready_cond = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.ready_since = torch.zeros(n, device=dev)
+        self.ready_step = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.ready_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.arrive_lead = torch.zeros(n, device=dev)
+        self.stat_lead_sum = torch.zeros(n, device=dev)
+        # 窗口长度 Δ 是全场共用的课程变量，按成功率在 ready_window_range 内调整
+        self.ready_delta = float(getattr(cfg, "ready_window_init", 0.25))
+        self._ready_balls = 0.0
+        self._ready_succ = 0.0
+        self._ready_last_rate = float("nan")
+        # 本球的实际飞行时间；网格课程下本球的来历和所在格子
+        self.launch_flight = torch.zeros(n, device=dev)
+        self.ball_kind = torch.zeros(n, dtype=torch.long, device=dev)
+        self.ball_cell = torch.zeros(n, dtype=torch.long, device=dev)
+        self.grid = GridCurriculum(cfg, dev) if getattr(cfg, "curriculum_mode", "window") == "grid" else None
+        self._grid_snapshot_step = -1
         # 课程
         levels = cfg.curriculum_levels
         self.level_radius = torch.tensor([lv["radius"] for lv in levels], device=dev)
@@ -138,6 +187,7 @@ class FootworkEnv(ManagerBasedRLEnv):
     # ------------------------------------------------------------------
 
     def step(self, action: torch.Tensor):
+        self._action_prev2.copy_(self.action_manager.prev_action)
         self.action_manager.process_action(action.to(self.device))
         self.recorder_manager.record_pre_step()
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
@@ -163,14 +213,24 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.reset_buf = self.termination_manager.compute()
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
-        # 摔倒按“正在接哪一级的球”归档；两球之间（没有来球时）摔的单独记
+        # 摔倒按“正在接哪一级的球”归档；两球之间（没有来球时）摔的单独记。保持期间摔倒算在这一球上
         incoming = self.ball_state == self.INCOMING
+        if self._hold_enabled():
+            failed = self.hold_pending & self.reset_terminated
+            self.hold_failed.copy_(failed)
+            if bool(failed.any()):
+                self.hold_ok &= ~failed
+                self._finish_ball(failed, torch.zeros_like(failed))
+                self.hold_pending &= ~failed
+            incoming = incoming | failed
         self.lvl_fell.index_add_(0, self.ball_level, (self.reset_terminated & incoming).float())
         self.idle_fell += (self.reset_terminated & ~incoming).float().sum()
         if self._amp_joint_ids is not None:
             self.extras["amp_fallen"] = self.reset_terminated.clone()
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
         self.arrive_event.zero_()
+        self.hold_event.zero_()
+        self.ready_event.zero_()
         reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:
             self.recorder_manager.record_pre_reset(reset_ids)
@@ -207,20 +267,48 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.target_progress.copy_(torch.where(incoming, self.target_distance - distance, torch.zeros_like(distance)))
         self.target_distance.copy_(torch.where(incoming, distance, self.target_distance))
 
+        if self._ready_enabled():
+            self._update_ready(base_xy, distance, incoming)
+
         # 到计划时刻：结算这一球
         cross = incoming & (self.ball_clock >= self.cross_time)
         if bool(cross.any()):
-            speed = torch.linalg.norm(self._robot.data.root_lin_vel_w[:, :2], dim=-1)
+            velocity = self._robot.data.root_lin_vel_w[:, :2]
+            speed = torch.linalg.norm(velocity, dim=-1)
             counted = cross & self.ball_valid
             self.arrive_event |= counted
             self.arrive_distance.copy_(torch.where(cross, distance, self.arrive_distance))
             self.arrive_speed.copy_(torch.where(cross, speed, self.arrive_speed))
-            success = distance < float(self.cfg.arrive_tolerance)
-            self.stat_arrivals += counted.float()
-            self.stat_successes += (counted & success).float()
-            self.stat_distance_sum += torch.where(counted, distance, torch.zeros_like(distance))
-            self._record_level_stats(counted, success, distance)
-            self._record_success(counted, success)
+            mode = getattr(self.cfg, "arrive_mode", "torso")
+            if mode in ("capture", "ready"):
+                # 捕获点（线性倒立摆）：这一步踩在哪里才能停住。速度 1.2 m/s 以上时，躯干压在目标上、ξ 也已出圈
+                xi = base_xy + velocity / float(self.cfg.capture_omega)
+                xi_dist = torch.linalg.norm(xi - self.stand_target, dim=-1)
+                self.arrive_xi_distance.copy_(torch.where(cross, xi_dist, self.arrive_xi_distance))
+            judge = xi_dist if mode == "capture" else distance
+            self.arrive_judge_distance.copy_(torch.where(cross, judge, self.arrive_judge_distance))
+            success = judge < float(self.cfg.arrive_tolerance)
+            if mode == "ready":
+                # 到位 = 击球前 Δ 秒到击球这段窗口里每一步都准备好（_update_ready 已把这一步算进去）
+                success = self.ready_ok.clone()
+                lead = torch.where(self.ready_cond, self.ball_clock - self.ready_since, torch.zeros_like(distance))
+                self.arrive_lead.copy_(torch.where(cross, lead, self.arrive_lead))
+                self.stat_lead_sum += torch.where(counted, lead, torch.zeros_like(lead))
+                self.ready_event |= counted & success
+                self._ready_record(counted, success)
+            if self._hold_enabled():
+                # 先不结算成败，hold_time 秒后再判一次（_resolve_hold）
+                self.hold_pending |= counted
+                self.hold_deadline.copy_(
+                    torch.where(counted, self.ball_clock + float(self.cfg.hold_time), self.hold_deadline)
+                )
+                self.hold_cross_success.copy_(torch.where(counted, success, self.hold_cross_success))
+            else:
+                self.stat_arrivals += counted.float()
+                self.stat_successes += (counted & success).float()
+                self.stat_distance_sum += torch.where(counted, distance, torch.zeros_like(distance))
+                self._record_level_stats(counted, success, distance)
+                self._record_success(counted, success)
             self.ball_state.copy_(torch.where(cross, torch.full_like(self.ball_state, self.DONE), self.ball_state))
             self.next_hitter.copy_(torch.where(cross, torch.ones_like(self.next_hitter), self.next_hitter))
             self.last_hitter.copy_(torch.where(cross, torch.zeros_like(self.last_hitter), self.last_hitter))
@@ -228,10 +316,86 @@ class FootworkEnv(ManagerBasedRLEnv):
             gap = gap_lo + (gap_hi - gap_lo) * torch.rand(self.num_envs, device=self.device)
             self.next_launch_time.copy_(torch.where(cross, self.ball_clock + gap, self.next_launch_time))
 
-        # 到发球时刻：发下一球
-        launch = (self.ball_state != self.INCOMING) & (self.ball_clock >= self.next_launch_time)
+        # 保持期满：判第二次
+        if self._hold_enabled():
+            resolve = self.hold_pending & (self.ball_clock >= self.hold_deadline)
+            if bool(resolve.any()):
+                self._resolve_hold(resolve, base_xy)
+
+        # 到发球时刻：发下一球（保持判定完之后）
+        launch = (self.ball_state != self.INCOMING) & ~self.hold_pending & (self.ball_clock >= self.next_launch_time)
         if bool(launch.any()):
             self._launch(launch.nonzero(as_tuple=False).squeeze(-1), base_xy)
+
+    def _ready_enabled(self) -> bool:
+        return getattr(self.cfg, "arrive_mode", "torso") == "ready"
+
+    def _update_ready(self, base_xy: torch.Tensor, distance: torch.Tensor, incoming: torch.Tensor):
+        """准备窗口：躯干和捕获点都在圈内、水平速度低于 ready_max_speed、至少一只脚着地、倾斜不超过 ready_max_tilt_deg。"""
+        cfg = self.cfg
+        tol = float(cfg.arrive_tolerance)
+        velocity = self._robot.data.root_lin_vel_w[:, :2]
+        speed = torch.linalg.norm(velocity, dim=-1)
+        xi = base_xy + velocity / float(cfg.capture_omega)
+        xi_dist = torch.linalg.norm(xi - self.stand_target, dim=-1)
+        grounded = (torch.linalg.norm(self._feet_sensor.data.net_forces_w, dim=-1) > 1.0).any(dim=-1)
+        upright = -self._robot.data.projected_gravity_b[:, 2] > math.cos(math.radians(float(cfg.ready_max_tilt_deg)))
+        cond = incoming & (distance < tol) & (xi_dist < tol) & (speed < float(cfg.ready_max_speed)) & grounded & upright
+        started = cond & ~self.ready_cond
+        self.ready_since.copy_(torch.where(started, self.ball_clock, self.ready_since))
+        self.ready_cond.copy_(cond)
+        in_window = incoming & (self.cross_time - self.ball_clock <= self.ready_delta + 1e-6)
+        self.ready_ok &= ~in_window | cond
+        self.ready_step.copy_(in_window & cond)
+
+    def _ready_record(self, counted: torch.Tensor, success: torch.Tensor):
+        """窗口长度的课程：每 ready_window_min_balls 个球评估一次成功率，高于 promote 就加长一档，低于 demote 就缩短一档。"""
+        cfg = self.cfg
+        if self.grid is not None:
+            counted = counted & ((self.ball_kind == WEIGHTED) | (self.ball_kind == REPLAY))
+        self._ready_balls += float(counted.sum())
+        self._ready_succ += float((counted & success).sum())
+        if self._ready_balls < float(cfg.ready_window_min_balls):
+            return
+        rate = self._ready_succ / self._ready_balls
+        lo, hi = (float(x) for x in cfg.ready_window_range)
+        step = float(cfg.ready_window_step)
+        if rate >= float(cfg.ready_window_promote):
+            self.ready_delta = min(hi, self.ready_delta + step)
+        elif rate <= float(cfg.ready_window_demote):
+            self.ready_delta = max(lo, self.ready_delta - step)
+        self._ready_last_rate = rate
+        self._ready_balls = 0.0
+        self._ready_succ = 0.0
+
+    def _hold_enabled(self) -> bool:
+        return float(getattr(self.cfg, "hold_time", 0.0)) > 0.0
+
+    def _resolve_hold(self, resolve: torch.Tensor, base_xy: torch.Tensor):
+        """结算 hold_time 秒后：结算时已到位，且现在仍在圈内、至少一只脚着地、水平速度低于 hold_max_speed，才算这一球到位。"""
+        cfg = self.cfg
+        distance = torch.linalg.norm(base_xy - self.stand_target, dim=-1)
+        speed = torch.linalg.norm(self._robot.data.root_lin_vel_w[:, :2], dim=-1)
+        grounded = (torch.linalg.norm(self._feet_sensor.data.net_forces_w, dim=-1) > 1.0).any(dim=-1)
+        ok = (
+            self.hold_cross_success
+            & (distance < float(cfg.arrive_tolerance))
+            & grounded
+            & (speed < float(cfg.hold_max_speed))
+        )
+        self.hold_event |= resolve
+        self.hold_ok.copy_(torch.where(resolve, ok, self.hold_ok))
+        self._finish_ball(resolve, ok)
+        self.hold_pending &= ~resolve
+
+    def _finish_ball(self, counted: torch.Tensor, success: torch.Tensor):
+        """记下一球的最终成败（保持判定之后）：训练日志的统计、分级别统计和课程。距离用判定用的距离。"""
+        distance = self.arrive_judge_distance
+        self.stat_arrivals += counted.float()
+        self.stat_successes += (counted & success).float()
+        self.stat_distance_sum += torch.where(counted, distance, torch.zeros_like(distance))
+        self._record_level_stats(counted, success, distance)
+        self._record_success(counted, success)
 
     def _record_level_stats(self, counted: torch.Tensor, success: torch.Tensor, distance: torch.Tensor):
         """按本球的级别累计：结算的球数、按时到位数、到位距离、“没动”的球数（比发球时只近了不到 still_threshold）。"""
@@ -247,6 +411,9 @@ class FootworkEnv(ManagerBasedRLEnv):
         """把这一球的成败记进课程；按 ``curriculum_mode`` 决定怎样升降级。"""
         if getattr(self.cfg, "curriculum_mode", "window") == "ema":
             self._record_success_ema(counted, success)
+            return
+        if self.grid is not None:
+            self._record_success_grid(counted, success)
             return
         # 原版：最近 ``window`` 球的记录，记满一轮就按到位率升降一级，升降级时清空记录
         slot = self.success_count % self.window
@@ -266,6 +433,26 @@ class FootworkEnv(ManagerBasedRLEnv):
             changed = up | down
             self.success_count.copy_(torch.where(changed, torch.zeros_like(self.success_count), self.success_count))
             self.success_hist &= ~changed.unsqueeze(-1)
+
+    def _record_success_grid(self, counted: torch.Tensor, success: torch.Tensor):
+        """网格课程：按权重抽的和回放的球计入所在格子的成功率，再看有没有格子达标解锁。"""
+        use = counted & ((self.ball_kind == WEIGHTED) | (self.ball_kind == REPLAY))
+        rows = use.nonzero(as_tuple=False).squeeze(-1)
+        if len(rows) == 0:
+            return
+        self.grid.record(self.ball_cell[rows], success[rows])
+        self.grid.update()
+
+    def _write_grid_snapshot(self, step: int):
+        """每 grid_snapshot_iters 轮把整张网格写进训练目录的 grid/，画热图用。"""
+        log_dir = getattr(self.cfg, "log_dir", None)
+        every = int(getattr(self.cfg, "grid_snapshot_iters", 50)) * int(getattr(self.cfg, "stats_window_steps", 24))
+        if not log_dir or (self._grid_snapshot_step >= 0 and step - self._grid_snapshot_step < every):
+            return
+        self._grid_snapshot_step = step
+        os.makedirs(os.path.join(log_dir, "grid"), exist_ok=True)
+        with open(os.path.join(log_dir, "grid", f"step_{step:08d}.json"), "w") as f:
+            json.dump({"step": step, **self.grid.snapshot()}, f)
 
     def _record_success_ema(self, counted: torch.Tensor, success: torch.Tensor):
         """滑动平均版课程：只用当前级别的球更新；升降级后滑动平均保留，但要在新级别打满 min_balls 球才能再变。"""
@@ -342,6 +529,8 @@ class FootworkEnv(ManagerBasedRLEnv):
             log["Footwork/fall_between_balls_share"] = idle_fell / falls_total
         if getattr(self.cfg, "curriculum_mode", "window") == "ema":
             log["Footwork/success_ema_mean"] = float(self.success_ema.mean())
+        if self.grid is not None:
+            self._write_grid_snapshot(step)
         for buffer in (self.lvl_settled, self.lvl_success, self.lvl_distance, self.lvl_still, self.lvl_fell):
             buffer.zero_()
         self.idle_fell.zero_()
@@ -361,6 +550,19 @@ class FootworkEnv(ManagerBasedRLEnv):
         """按课程给这些球场的下一球定级别、要站的位置和飞行时间。评测脚本会改写这一步，换成固定的考题。"""
         cfg = self.cfg
         count = len(ids)
+        if self.grid is not None:
+            # 网格课程：距离和飞行时间一起抽，方向均匀
+            distance, flight, kind = self.grid.sample(count)
+            angle = self._uniform((-math.pi, math.pi), count)
+            stand = base_xy[ids] + distance.unsqueeze(-1) * torch.stack((torch.cos(angle), torch.sin(angle)), dim=-1)
+            lo = torch.tensor((cfg.stand_region["x"][0], cfg.stand_region["y"][0]), device=self.device)
+            hi = torch.tensor((cfg.stand_region["x"][1], cfg.stand_region["y"][1]), device=self.device)
+            stand = torch.maximum(torch.minimum(stand, hi), lo)
+            travel = torch.linalg.norm(stand - base_xy[ids], dim=-1)
+            self.ball_kind[ids] = kind
+            # 分级别统计按距离归到旧课程的级别（各级半径的上沿）
+            level = torch.bucketize(travel, self.level_radius[:-1, 1].contiguous(), right=True)
+            return level, stand, flight
         # 一部分球从不高于当前级别的级别里随机抽，近处的球一直有，前面学会的不会丢
         level = self.level[ids]
         mix = torch.rand(count, device=self.device) < float(cfg.curriculum_mix_lower)
@@ -412,6 +614,12 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.target_distance[ids] = travel
         self.ball_level[ids] = level
         self.launch_distance[ids] = travel
+        # 发球机会把做不到的飞行时间夹进速度表的有效范围，按实际的时间记
+        self.launch_flight[ids] = flight
+        self.ready_ok[ids] = True
+        self.ready_cond[ids] = False
+        if self.grid is not None:
+            self.ball_cell[ids] = self.grid.cell_index(travel, flight)
 
     def _write_shuttle(self, ids: torch.Tensor, start_local: torch.Tensor, velocity: torch.Tensor):
         state = torch.zeros((len(ids), 13), device=self.device)
@@ -438,9 +646,18 @@ class FootworkEnv(ManagerBasedRLEnv):
                 ),
             }
             log.update(self._level_stats_log())
+            if self.grid is not None:
+                log.update(self.grid.log())
+            if self._ready_enabled():
+                log["Footwork/ready/window"] = self.ready_delta
+                log["Footwork/ready/lead_mean"] = float(self.stat_lead_sum[ids].sum() / arrivals)
+                if self._ready_last_rate == self._ready_last_rate:
+                    log["Footwork/ready/eval_success"] = self._ready_last_rate
         else:
             log = {}
         super()._reset_idx(env_ids)
+        if hasattr(self, "_action_prev2"):
+            self._action_prev2[torch.as_tensor(env_ids, device=self.device)] = 0.0
         if log:
             self.extras.setdefault("log", {}).update(log)
         if hasattr(self, "ball_state"):
@@ -461,6 +678,15 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.next_hitter[ids] = 1
         self.last_hitter[ids] = -1
         self.arrive_event[ids] = False
+        self.hold_pending[ids] = False
+        self.hold_event[ids] = False
+        self.hold_ok[ids] = False
+        self.ball_kind[ids] = WEIGHTED
+        self.ready_ok[ids] = False
+        self.ready_cond[ids] = False
+        self.ready_step[ids] = False
+        self.ready_event[ids] = False
+        self.stat_lead_sum[ids] = 0.0
         self.target_distance[ids] = 0.0
         self.target_progress[ids] = 0.0
         self.stat_arrivals[ids] = 0.0

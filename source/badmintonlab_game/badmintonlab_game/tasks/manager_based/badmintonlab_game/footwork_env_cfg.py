@@ -9,6 +9,7 @@ import dataclasses
 import math
 
 from isaaclab.envs import ManagerBasedRLEnvCfg
+from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
@@ -220,6 +221,50 @@ class FootworkEnvCfg(ManagerBasedRLEnvCfg):
     stats_window_steps = 24
     still_threshold = 0.1
 
+    # ---- 限时步法（doc/10 §6.11）的开关，默认关，旧任务不受影响 ----
+    # 发球机速度表的飞行时间范围（s）。出手点在 3.5–6 m 时，0.4 s 只能打到约 8 m 以内
+    feeder_time_range = (0.8, 3.0)
+    # 到位判定："torso" 为躯干离目标的距离；"capture" 为捕获点 ξ = 躯干位置 + 水平速度 / capture_omega 离目标的距离。
+    # capture_omega = √(g / 质心高度)，T1 默认站姿质心高约 0.588 m
+    arrive_mode = "torso"
+    capture_omega = 4.08
+    # 结算后保持：hold_time > 0 时，结算后再过 hold_time 秒判一次（仍在圈内、至少一只脚着地、
+    # 水平速度低于 hold_max_speed、没摔），两次都满足才算到位
+    hold_time = 0.0
+    hold_max_speed = 0.3
+    # 回中奖励等保持判定结束后才给
+    recover_after_hold = False
+    # “距离 × 时间”网格课程（curriculum_mode = "grid"，mdp/grid_curriculum.py）
+    grid_distance_edges = (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5)
+    grid_time_edges = (0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0, 2.2, 2.4, 2.6, 2.8)
+    # 初始开放的区域：飞行时间不短于“距离 / 1.6 m/s + 0.5 s”的格子（旧课程的下限之上，已经会的）
+    grid_init_floor = (1.6, 0.5)
+    grid_unlock_success = 0.8
+    grid_unlock_min_balls = 50
+    grid_unlock_step = 0.2
+    # 各类球的比例：回放掌握过的格子、明知做不到的题、原地站稳，其余按权重抽
+    grid_replay = 0.2
+    grid_infeasible = 0.1
+    grid_stand = 0.1
+    grid_stand_time = (1.8, 2.4)
+    # “做不到”：飞行时间短于 grid_infeasible_ratio × 最短可达时间（梯形速度曲线，速度、加速度上限为下面两个假设值）
+    grid_infeasible_ratio = 0.8
+    grid_tmin_speed = 2.3
+    grid_tmin_accel = 3.0
+    # 每隔多少轮把整张网格写进训练目录的 grid/
+    grid_snapshot_iters = 50
+    # 击球前准备窗口（arrive_mode = "ready"，doc/12 L3）：从击球前 Δ 秒到击球，每一步都满足躯干和捕获点在圈内、
+    # 水平速度 < ready_max_speed、至少一只脚着地、倾斜 < ready_max_tilt_deg，才算到位。
+    # Δ 从 ready_window_init 起，每 ready_window_min_balls 个球按成功率在 ready_window_range 内加减一档
+    ready_window_init = 0.25
+    ready_window_range = (0.25, 0.25)
+    ready_window_step = 0.05
+    ready_window_promote = 0.75
+    ready_window_demote = 0.3
+    ready_window_min_balls = 3000
+    ready_max_speed = 0.3
+    ready_max_tilt_deg = 20.0
+
     # 速度指令（修正线打开，供速度跟踪奖励和价值网络用）：
     # 来球时速度 = 剩余距离 ÷ (剩余时间 − time_margin)，夹在 [min_speed, max_speed]；
     # 结算后往准备位置走，速度 = 距离 ÷ recover_time，上限 recover_speed，只对升到 recover_min_level 级以上的球场给；
@@ -332,3 +377,147 @@ class FootworkFixEnvCfg(FootworkEnvCfg):
         {"radius": (1.0, 2.5), "flight_time": (1.3, 1.9)},
         {"radius": (1.5, 3.5), "flight_time": (1.2, 1.8)},
     ]
+
+
+# ---------------------------------------------------------------------------
+# 限时步法（doc/10 §6.11）：三条线各在前一条的基础上多改一处，都从 fw_big 的存档接着练。
+# P1   到位判定改成“捕获点在圈内，并在 0.3 s 后仍保持住”，“停稳”奖励换成“保持”奖励，回中推迟到保持之后；
+# P12  再把课程换成“距离 × 时间”网格，去掉“距离 / 1.6 m/s + 0.5 s”的飞行时间下限；
+# P123 再放开跑：去掉“双脚腾空”惩罚，换成落地冲击惩罚；迈步奖励不给负分，并修正落地漏检。
+# 策略观测（189 维）和价值网络观测（12 维）的维数都不变，存档可以整个加载。
+# ---------------------------------------------------------------------------
+
+
+@configclass
+class FootworkP1RewardsCfg(FootworkRewardsCfg):
+    arrive_settled = None
+    # 结算 0.3 s 后仍在圈内、脚着地、基本停住，得 2 分（初值，没有验证过）
+    hold = RewTerm(func=fw.hold_reward, weight=2.0)
+
+
+@configclass
+class FootworkP1EnvCfg(FootworkEnvCfg):
+    rewards: FootworkP1RewardsCfg = FootworkP1RewardsCfg()
+
+    arrive_mode = "capture"
+    hold_time = 0.3
+    recover_after_hold = True
+
+
+@configclass
+class FootworkP12EnvCfg(FootworkP1EnvCfg):
+    curriculum_mode = "grid"
+    # 价值网络的“课程级别”观测在网格课程下没有意义，固定为最高级（fw_big 结束时所有球场都在最高级）
+    curriculum_start_level = 4
+    feeder_time_range = (0.4, 3.0)
+    # 出手点可以更靠近网，短预算的球才打得到后场
+    feeder_start = {"x": (2.0, 6.0), "y": (-2.2, 2.2), "z": (1.6, 2.4)}
+
+
+@configclass
+class FootworkP123RewardsCfg(FootworkP1RewardsCfg):
+    both_feet_air = None
+    feet_air_time = RewTerm(
+        func=fw.feet_air_time_reward,
+        weight=1.0,
+        params={
+            "sensor_cfg": SceneEntityCfg("feet_contact", body_names=_FEET),
+            "asset_cfg": SceneEntityCfg("robot_0"),
+            "threshold": 0.25,
+            "clamp_negative": True,
+            "abs_tol": 0.0025,
+        },
+    )
+    # 落地时接触力超过 1.5 倍体重的部分（按体重计，封顶 1.5），每次落地扣 0.5 倍（初值，没有验证过）
+    landing_impact = RewTerm(
+        func=fw.landing_impact_penalty,
+        weight=-0.5,
+        params={"sensor_cfg": SceneEntityCfg("feet_contact", body_names=_FEET)},
+    )
+
+
+@configclass
+class FootworkP123EnvCfg(FootworkP12EnvCfg):
+    rewards: FootworkP123RewardsCfg = FootworkP123RewardsCfg()
+
+
+# ---------------------------------------------------------------------------
+# L3 击球前就位（doc/12 §4 L3）：在 P123 的基础上，把“结算时看捕获点、结算后保持 0.3 s”换成“击球前 Δ 秒起一直准备好”，
+# 击球后立刻回位。Δ 从 0.05 s 起，按成功率加到 0.25 s。
+# ---------------------------------------------------------------------------
+
+
+@configclass
+class FootworkL3RewardsCfg(FootworkP123RewardsCfg):
+    hold = None
+    # 窗口内每一步都准备好：每秒 4 分（Δ = 0.25 s 时每球最多 1 分）；击球时刻整个窗口都准备好：2 分（初值，没有验证过）
+    ready = RewTerm(func=fw.ready_reward, weight=4.0)
+    ready_event = RewTerm(func=fw.ready_event_reward, weight=2.0)
+
+
+@configclass
+class FootworkL3EnvCfg(FootworkP123EnvCfg):
+    rewards: FootworkL3RewardsCfg = FootworkL3RewardsCfg()
+
+    arrive_mode = "ready"
+    hold_time = 0.0
+    recover_after_hold = False
+    ready_window_init = 0.05
+    ready_window_range = (0.05, 0.25)
+
+
+# ---------------------------------------------------------------------------
+# L2 平稳行进（doc/12 §4 L2）：在 P123 的基础上加三类平滑项，权重按 Hwangbo 的课程从 0.3 倍升到 1 倍。
+# 只改奖励，观测不变；和 L3（准备窗口）分开验证，达标后再合并。
+# ---------------------------------------------------------------------------
+
+_LEGS_WAIST = [".*_Hip_.*", ".*_Knee_.*", ".*_Ankle_.*", "Waist"]
+_LEFT_ARM = ["Left_Shoulder_.*", "Left_Elbow_.*"]
+_RIGHT_ARM = ["Right_Shoulder_.*", "Right_Elbow_.*"]
+# 各平滑项的目标权重（初值，没有验证过）；课程项按这张表乘系数
+_L2_SMOOTHING_WEIGHTS = {
+    "action_second_diff": -0.08,
+    "still_joint_vel": -0.02,
+    "unnecessary_landing": -0.2,
+    "left_arm_pose": -0.2,
+    "right_arm_pose": -0.05,
+}
+
+
+@configclass
+class FootworkL2RewardsCfg(FootworkP123RewardsCfg):
+    # 二阶差分：与现有一阶项（动作变化率 −0.05）同量级
+    action_second_diff = RewTerm(func=fw.action_second_diff_l2, weight=_L2_SMOOTHING_WEIGHTS["action_second_diff"])
+    # 等球时：腿和腰的关节速度（L1）、每次不必要的落地扣 0.2 分
+    still_joint_vel = RewTerm(
+        func=fw.still_joint_vel_l1,
+        weight=_L2_SMOOTHING_WEIGHTS["still_joint_vel"],
+        params={"asset_cfg": SceneEntityCfg("robot_0", joint_names=_LEGS_WAIST)},
+    )
+    unnecessary_landing = RewTerm(
+        func=fw.unnecessary_landing,
+        weight=_L2_SMOOTHING_WEIGHTS["unnecessary_landing"],
+        params={"sensor_cfg": SceneEntityCfg("feet_contact", body_names=_FEET), "asset_cfg": SceneEntityCfg("robot_0")},
+    )
+    # 手臂姿态（偏离默认姿态的 L1）：左臂比右臂紧约 4 倍，比例取自同为 T1 的 PACE 开源配置
+    left_arm_pose = RewTerm(
+        func=mdp.joint_deviation_l1,
+        weight=_L2_SMOOTHING_WEIGHTS["left_arm_pose"],
+        params={"asset_cfg": SceneEntityCfg("robot_0", joint_names=_LEFT_ARM)},
+    )
+    right_arm_pose = RewTerm(
+        func=mdp.joint_deviation_l1,
+        weight=_L2_SMOOTHING_WEIGHTS["right_arm_pose"],
+        params={"asset_cfg": SceneEntityCfg("robot_0", joint_names=_RIGHT_ARM)},
+    )
+
+
+@configclass
+class FootworkL2CurriculumCfg:
+    smoothing_ramp = CurrTerm(func=fw.ramp_reward_weights, params={"terms": _L2_SMOOTHING_WEIGHTS})
+
+
+@configclass
+class FootworkL2EnvCfg(FootworkP123EnvCfg):
+    rewards: FootworkL2RewardsCfg = FootworkL2RewardsCfg()
+    curriculum: FootworkL2CurriculumCfg = FootworkL2CurriculumCfg()

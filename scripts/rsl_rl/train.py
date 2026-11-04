@@ -23,6 +23,12 @@ parser.add_argument("--distributed", action="store_true", help="Train using mult
 parser.add_argument("--video", action="store_true", help="Record training videos.")
 parser.add_argument("--video_length", type=int, default=200, help="Video length in control steps.")
 parser.add_argument("--video_interval", type=int, default=2000, help="Control steps between videos.")
+parser.add_argument(
+    "--critic_warmup",
+    type=int,
+    default=0,
+    help="续训换了奖励时，前这么多轮冻结策略网络（含探索噪声）、只训练价值网络，学习率不自适应；算在 max_iterations 里。",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -79,7 +85,32 @@ def set_init_noise_by_joint(runner, env) -> None:
         else:
             policy.std.copy_(std_t)
     print("[INFO] 初始探索噪声：" + "，".join(f"{n} {v:.2f}" for n, v in zip(names, std)))
+
+
 torch.backends.cudnn.allow_tf32 = True
+
+
+def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
+    """先冻结策略网络（除价值网络以外的参数，含探索噪声）训练 warmup 轮，只更新价值网络，再全部放开训练剩下的轮数。
+
+    冻结期间策略不变，KL 恒为 0，自适应学习率会一路升到上限，所以这段时间改成固定学习率（沿用存档里的值）。
+    """
+    policy = runner.alg.policy
+    frozen = [(name, p) for name, p in policy.named_parameters() if not name.startswith("critic")]
+    for _, p in frozen:
+        p.requires_grad_(False)
+    schedule = runner.alg.schedule
+    runner.alg.schedule = "fixed"
+    print(f"[INFO] 价值网络预热 {warmup} 轮：冻结 {len(frozen)} 组参数（{', '.join(n for n, _ in frozen[:4])} …）")
+    runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=True)
+    for _, p in frozen:
+        p.requires_grad_(True)
+    runner.alg.schedule = schedule
+    print(f"[INFO] 预热结束，全部参数一起训练 {total - warmup} 轮")
+    if total > warmup:
+        # learn() 结束时轮号停在最后一轮，接着从下一轮编号，免得日志里同一轮出现两次
+        runner.current_learning_iteration += 1
+        runner.learn(num_learning_iterations=total - warmup, init_at_random_ep_len=False)
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -140,6 +171,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             from badmintonlab_game.tasks.manager_based.badmintonlab_game.amp.runner import AMPOnPolicyRunner
 
             runner_class = AMPOnPolicyRunner
+        elif getattr(agent_cfg.algorithm, "class_name", "PPO") == "LCPPPO":
+            # LCP 对照线：导入时把 LCPPPO 注册给 RSL-RL
+            import badmintonlab_game.tasks.manager_based.badmintonlab_game.lcp_ppo  # noqa: F401
         runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         set_init_noise_by_joint(runner, env.unwrapped)
         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
@@ -149,7 +183,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             runner.load(resume_path)
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-        runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+        warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)
+        if warmup > 0:
+            learn_with_critic_warmup(runner, warmup, agent_cfg.max_iterations)
+        else:
+            runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
     finally:
         env.close()
 

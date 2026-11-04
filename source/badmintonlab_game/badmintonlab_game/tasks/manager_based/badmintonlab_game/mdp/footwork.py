@@ -42,9 +42,10 @@ def _incoming(env: ManagerBasedRLEnv) -> torch.Tensor:
 def arrive_reward(env: ManagerBasedRLEnv, tolerance: float = 0.3, sharpness: float = 4.0) -> torch.Tensor:
     """球下降到击球参考高度的那一刻结算一次：离要站的位置 d 米，得 exp(-sharpness·max(d-tolerance, 0))。
 
-    形式取自 BWB 的步法阶段：0.3 m 以内满分，正手、反手两侧都留有余地。
+    形式取自 BWB 的步法阶段：0.3 m 以内满分，正手、反手两侧都留有余地。d 是判定用的距离：
+    ``arrive_mode = "torso"`` 时是躯干离目标的距离，``"capture"`` 时是捕获点离目标的距离。
     """
-    outside = (env.arrive_distance - tolerance).clamp(min=0.0)
+    outside = (env.arrive_judge_distance - tolerance).clamp(min=0.0)
     return env.arrive_event.float() * torch.exp(-sharpness * outside) * _event_scale(env)
 
 
@@ -53,6 +54,76 @@ def arrive_settled_reward(env: ManagerBasedRLEnv, tolerance: float = 0.3, speed_
     inside = (env.arrive_distance <= tolerance).float()
     settled = torch.exp(-((env.arrive_speed / speed_sigma) ** 2))
     return env.arrive_event.float() * inside * settled * _event_scale(env)
+
+
+def hold_reward(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """结算 hold_time 秒后仍在圈内、脚着地、基本停住（环境里的 _resolve_hold 判定），得一次分：把“刹住”写进任务。"""
+    return (env.hold_event & env.hold_ok).float() * _event_scale(env)
+
+
+def ready_reward(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """击球前准备窗口里，这一步准备好（躯干和捕获点在圈内、基本停住、脚着地、站直）就给分，按每秒计。"""
+    return env.ready_step.float()
+
+
+def ready_event_reward(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """击球时刻结算一次：整个准备窗口都准备好，得一次分。"""
+    return env.ready_event.float() * _event_scale(env)
+
+
+def action_second_diff_l2(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """动作的二阶差分平方和 ||a_t - 2a_{t-1} + a_{t-2}||²：几乎不碰正常的移动，专压控制频率级的来回翻转（doc/12 L2）。"""
+    a = env.action_manager.action
+    a1 = env.action_manager.prev_action
+    return torch.sum((a - 2.0 * a1 + env._action_prev2) ** 2, dim=1)
+
+
+def _waiting(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, speed_threshold: float) -> torch.Tensor:
+    """“等球”：离当前目标（来球时是要站的位置，否则是准备位置）不到到位容差，且躯干水平速度低于阈值。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    goal = torch.where(_incoming(env).unsqueeze(-1), env.stand_target, env.ready_point)
+    near = torch.linalg.norm(_base_xy(env, asset_cfg) - goal, dim=-1) < float(env.cfg.arrive_tolerance)
+    slow = torch.linalg.norm(robot.data.root_lin_vel_w[:, :2], dim=-1) < speed_threshold
+    return near & slow
+
+
+def still_joint_vel_l1(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, speed_threshold: float = 0.2) -> torch.Tensor:
+    """等球时所选关节速度的 L1 范数。用不平方的范数：平方项在零附近梯度趋零，压不住毫弧度级的颤动。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    joint_vel = robot.data.joint_vel[:, asset_cfg.joint_ids].abs().sum(dim=1)
+    return joint_vel * _waiting(env, asset_cfg, speed_threshold).float()
+
+
+def unnecessary_landing(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg,
+    speed_threshold: float = 0.2,
+    abs_tol: float = 0.0025,
+) -> torch.Tensor:
+    """等球时的落地事件（每次落地结算一次）：不需要移动时没有理由重踩。躯干在动时不罚，免得惩罚恢复步。"""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = sensor.compute_first_contact(env.step_dt, abs_tol=abs_tol)[:, sensor_cfg.body_ids]
+    waiting = _waiting(env, asset_cfg, speed_threshold).float()
+    return first_contact.float().sum(dim=1) * waiting * _event_scale(env)
+
+
+def ramp_reward_weights(
+    env: ManagerBasedRLEnv,
+    env_ids,
+    terms: dict,
+    k0: float = 0.3,
+    kd: float = 0.997,
+    steps_per_iteration: int = 24,
+) -> float:
+    """课程项（Hwangbo 2019）：所列奖励项的权重乘系数 k = k0^(kd^轮数)，从 k0 慢慢升到 1，免得一开始惩罚太重学成站着不动。"""
+    iteration = int(env.common_step_counter) // int(steps_per_iteration)
+    k = float(k0) ** (float(kd) ** iteration)
+    for name, weight in terms.items():
+        term_cfg = env.reward_manager.get_term_cfg(name)
+        term_cfg.weight = float(weight) * k
+        env.reward_manager.set_term_cfg(name, term_cfg)
+    return k
 
 
 def progress_reward(env: ManagerBasedRLEnv, reference_speed: float = 1.5) -> torch.Tensor:
@@ -64,7 +135,11 @@ def progress_reward(env: ManagerBasedRLEnv, reference_speed: float = 1.5) -> tor
 def recover_reward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, sigma: float = 0.5) -> torch.Tensor:
     """这一球结算之后、下一球发出之前，回到准备位置（半场中心）。"""
     distance = torch.linalg.norm(_base_xy(env, asset_cfg) - env.ready_point, dim=-1)
-    return (~_incoming(env)).float() * torch.exp(-distance / sigma)
+    active = ~_incoming(env)
+    if getattr(env.cfg, "recover_after_hold", False):
+        # 保持判定结束之前不往回拉，免得把人从目标点拉走
+        active = active & ~env.hold_pending
+    return active.float() * torch.exp(-distance / sigma)
 
 
 def face_net_reward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
@@ -80,7 +155,9 @@ def fall_penalty(env: ManagerBasedRLEnv) -> torch.Tensor:
     return env.termination_manager.terminated.float() * _event_scale(env)
 
 
-def both_feet_air_penalty(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, force_threshold: float = 1.0) -> torch.Tensor:
+def both_feet_air_penalty(
+    env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, force_threshold: float = 1.0
+) -> torch.Tensor:
     """双脚同时离地。步法里不需要跳，腾空落地最容易摔。"""
     sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
     force = torch.linalg.norm(sensor.data.net_forces_w[:, sensor_cfg.body_ids], dim=-1)
@@ -93,20 +170,51 @@ def feet_air_time_reward(
     asset_cfg: SceneEntityCfg,
     threshold: float = 0.25,
     move_distance: float = 0.3,
+    clamp_negative: bool = False,
+    abs_tol: float | None = None,
 ) -> torch.Tensor:
     """需要移动时，鼓励迈出完整的步子：每只脚落地那一刻，得 (这一步腾空时长 - threshold)。
 
     写法同 Isaac Lab 行走任务的 feet_air_time，只是“需要移动”由离目标（或准备位置）的距离判断，
     而不是速度指令。站着不动时不给，免得原地踏步。
+
+    ``clamp_negative``：腾空时长不到 threshold 时记 0 而不是负分（不罚小碎步）。
+    ``abs_tol``：判断“刚落地”的容差。Isaac Lab 2.3.2 默认 1e-8，小于浮点计时误差，会漏掉一部分落地
+    （isaac-sim/IsaacLab#7283）；取半个物理步长可以避开。不给时沿用默认值，旧任务不受影响。
     """
     sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
-    first_contact = sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids]
+    if abs_tol is None:
+        first_contact = sensor.compute_first_contact(env.step_dt)[:, sensor_cfg.body_ids]
+    else:
+        first_contact = sensor.compute_first_contact(env.step_dt, abs_tol=abs_tol)[:, sensor_cfg.body_ids]
     last_air_time = sensor.data.last_air_time[:, sensor_cfg.body_ids]
-    reward = torch.sum((last_air_time - threshold) * first_contact, dim=1)
+    gain = last_air_time - threshold
+    if clamp_negative:
+        gain = gain.clamp(min=0.0)
+    reward = torch.sum(gain * first_contact, dim=1)
     base_xy = _base_xy(env, asset_cfg)
     goal = torch.where(_incoming(env).unsqueeze(-1), env.stand_target, env.ready_point)
     moving = torch.linalg.norm(base_xy - goal, dim=-1) > move_distance
     return reward * moving.float()
+
+
+def landing_impact_penalty(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    body_weight: float = 310.0,
+    free_ratio: float = 1.5,
+    max_ratio: float = 3.0,
+    abs_tol: float = 0.0025,
+) -> torch.Tensor:
+    """落地冲击：脚刚落地的那一步，接触力超过 free_ratio 倍体重的部分（按体重归一化，封顶），每次落地结算一次。
+
+    代替“禁止双脚腾空”：允许跑步的腾空相，只罚砸地。body_weight 为 T1（约 31.6 kg）的重力，单位 N。
+    """
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = sensor.compute_first_contact(env.step_dt, abs_tol=abs_tol)[:, sensor_cfg.body_ids]
+    force = torch.linalg.norm(sensor.data.net_forces_w[:, sensor_cfg.body_ids], dim=-1)
+    excess = (force / body_weight - free_ratio).clamp(min=0.0, max=max_ratio - free_ratio)
+    return torch.sum(excess * first_contact, dim=1) * _event_scale(env)
 
 
 def goal_velocity_tracking_reward(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, std: float = 0.25) -> torch.Tensor:
@@ -159,9 +267,14 @@ def ready_point_rel(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.
 
 
 def time_to_arrive(env: ManagerBasedRLEnv, max_time: float = 3.0) -> torch.Tensor:
-    """离本球结算还有几秒；没有来球时为 0（1 维）。"""
+    """离本球结算还有几秒；没有来球时为 0（1 维）。打开保持判定时，保持期间给离第二次判定还有几秒。"""
     remaining = (env.cross_time - env.ball_clock).clamp(0.0, max_time)
-    return (remaining * _incoming(env).float()).unsqueeze(-1)
+    out = remaining * _incoming(env).float()
+    if float(getattr(env.cfg, "hold_time", 0.0)) > 0.0:
+        # 保持期间：离第二次判定还有几秒
+        hold_left = (env.hold_deadline - env.ball_clock).clamp(0.0, max_time)
+        out = torch.where(env.hold_pending, hold_left, out)
+    return out.unsqueeze(-1)
 
 
 def ball_phase(env: ManagerBasedRLEnv) -> torch.Tensor:

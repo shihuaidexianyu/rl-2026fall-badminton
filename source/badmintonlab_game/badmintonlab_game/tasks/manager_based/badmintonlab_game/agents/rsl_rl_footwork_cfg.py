@@ -89,3 +89,35 @@ class FootworkAmpPPORunnerCfg(FootworkPPORunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+
+@configclass
+class LcpPpoAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    """LCP-PPO：PPO 加策略对观测的梯度惩罚，含义见 lcp_ppo.py。"""
+
+    class_name: str = "LCPPPO"
+    lcp_coef: float = 0.001
+    ramp_k0: float = 0.3
+    """系数爬升的起点（Hwangbo 课程，和 L2 平滑项相同）。"""
+    ramp_kd: float = 0.997
+
+
+@configclass
+class FootworkLcpPPORunnerCfg(FootworkPPORunnerCfg):
+    """L2 的 LCP 对照线（doc/12 §4 L2）：网络和其余参数同步法训练，只多一项梯度惩罚。"""
+
+    algorithm = LcpPpoAlgorithmCfg(
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.003,
+        num_learning_epochs=5,
+        num_mini_batches=8,
+        learning_rate=1.0e-3,
+        schedule="adaptive",
+        gamma=0.995,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+        lcp_coef=0.001,
+    )

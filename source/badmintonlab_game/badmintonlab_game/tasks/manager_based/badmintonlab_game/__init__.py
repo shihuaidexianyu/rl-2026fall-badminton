@@ -60,3 +60,62 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkAmpPPORunnerCfg",
     },
 )
+gym.register(
+    id="BadmintonLab-Footwork-P1",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkP1EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-P12",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkP12EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-P123",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkP123EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-L3",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkL3EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-L2",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkL2EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-P123-LCP",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkP123EnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkLcpPPORunnerCfg",
+    },
+)

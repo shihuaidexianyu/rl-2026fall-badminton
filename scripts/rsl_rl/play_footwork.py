@@ -22,6 +22,7 @@ parser = argparse.ArgumentParser(description="步法回放录像")
 parser.add_argument("run", help="训练名（如 fw_big）、训练目录，或 <训练名>@<轮数>")
 parser.add_argument("--distance", type=float, default=1.0, help="往返的距离（m）")
 parser.add_argument("--seconds", type=float, default=30.0, help="录多长（s）")
+parser.add_argument("--flight", type=float, default=None, help="每球的飞行时间（s）；默认按技能体检的宽松预算")
 parser.add_argument("--sheet_frames", type=int, default=16, help="拼图抽几帧")
 parser.add_argument("--seed", type=int, default=0)
 AppLauncher.add_app_launcher_args(parser)
@@ -52,13 +53,13 @@ from footwork_runs import find_run_dir, split_run_spec
 PHASE_NAMES = {0: "waiting", 1: "incoming", 2: "settled"}
 
 
-def build_video_plan(distance: float) -> dict:
+def build_video_plan(distance: float, flight: float | None = None) -> dict:
     """一个球场：8 个方向依次往返（去、回），共 16 球一轮。"""
     offsets, flights = [], []
     for theta in fe.DIRECTIONS_DEG:
         o = (distance * math.cos(math.radians(theta)), distance * math.sin(math.radians(theta)))
         offsets += [o, (-o[0], -o[1])]
-        flights += [fe.reach_flight_time(distance)] * 2
+        flights += [fe.reach_flight_time(distance) if flight is None else flight] * 2
     return {
         "spawn": torch.tensor([fe.CENTER], dtype=torch.float32),
         "offsets": torch.tensor([offsets], dtype=torch.float32),
@@ -119,7 +120,7 @@ def main() -> None:
         raise SystemExit(f"没有第 {iteration} 轮的存档；现有：{', '.join(map(str, sorted(checkpoints)))}")
     policy, _, num_obs, _ = load_policy(checkpoints[iteration])
     env_cfg = FootworkEnvCfg() if num_obs == 189 else FootworkSmallEnvCfg()
-    plan = build_video_plan(args.distance)
+    plan = build_video_plan(args.distance, args.flight)
     env_cfg = fe.prepare_eval_cfg(env_cfg, 1, episode_length_s=args.seconds + 5.0)
     env_cfg.seed = args.seed
     env_cfg.sim.device = args.device
@@ -135,7 +136,7 @@ def main() -> None:
 
     out_dir = run_dir / "videos"
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"footwork_{iteration}_{args.distance:g}m"
+    stem = f"footwork_{iteration}_{args.distance:g}m" + ("" if args.flight is None else f"_{args.flight:g}s")
     video_path = out_dir / f"{stem}.mp4"
     steps = int(round(args.seconds / env.step_dt))
     picks = set(np.linspace(0, steps - 1, args.sheet_frames).round().astype(int).tolist())
