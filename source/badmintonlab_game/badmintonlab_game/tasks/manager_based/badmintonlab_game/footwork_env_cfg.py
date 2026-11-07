@@ -521,3 +521,118 @@ class FootworkL2CurriculumCfg:
 class FootworkL2EnvCfg(FootworkP123EnvCfg):
     rewards: FootworkL2RewardsCfg = FootworkL2RewardsCfg()
     curriculum: FootworkL2CurriculumCfg = FootworkL2CurriculumCfg()
+
+
+# ---------------------------------------------------------------------------
+# 里程碑 1 第一批（doc/14 §3.4、doc/15 G1）：都从 fw_l3 第 9997 轮接着练，奖励各加一类，观测不变。
+#   M1-0 对照：就用 L3 任务；M1-a 按外生阶段罚落地、躯干速度、手臂速度；M1-b 归一化功率（始终生效）；
+#   M1-c 球拍准备位置；M1-d = M1-b + 力矩高频部分的功率。新加的项都按 Hwangbo 的课程从 0.3 倍升到 1 倍。
+# 功率按各关节 joint_effort_limits × joint_vel_limits 归一化（PhysX 层面的标称上限，不是执行器限幅用的 URDF 值）。
+# ---------------------------------------------------------------------------
+
+_ARMS = _LEFT_ARM + _RIGHT_ARM
+_M1_WINDOW = 0.25
+_M1_RECOVER = 0.5
+# 持拍偏移：和步法环境的 hit_offset 同一个定义（击球点 = 站位点 + 偏移）
+_HIT_OFFSET = (player_cfg._SERVE_CONTACT_FORWARD, -player_cfg._SERVE_CONTACT_RIGHT)
+# 权重按 fw_l3 第 9997 轮在 L3 训练环境里的实测校准（tmp/dev/m1_calib.json，11-05）：每秒正奖励约 2.69，
+# 每条线新加的项满权重时约占它的 20%（约 0.54/s），四条线约束力度相同；M1-a 三项、M1-d 两项平分。
+# 实测的原始值（权重 1 时每秒）：落地 0.57 次、躯干速度 0.066、手臂速度 13.0、功率 0.35、高频功率 0.13、球拍准备位置 0.097。
+_M1A_WEIGHTS = {"phase_landing": -0.32, "phase_base_speed": -2.7, "phase_arm_vel": -0.014}
+_M1B_WEIGHTS = {"power": -1.5}
+_M1C_WEIGHTS = {"racket_ready": 0.7}
+_M1D_WEIGHTS = {"power": -0.77, "power_hf": -2.1}
+
+
+@configclass
+class FootworkM1aRewardsCfg(FootworkL3RewardsCfg):
+    phase_landing = RewTerm(
+        func=fw.phase_landing,
+        weight=_M1A_WEIGHTS["phase_landing"],
+        params={
+            "sensor_cfg": SceneEntityCfg("feet_contact", body_names=_FEET),
+            "window": _M1_WINDOW,
+            "recover_time": _M1_RECOVER,
+        },
+    )
+    phase_base_speed = RewTerm(
+        func=fw.phase_base_speed_l1,
+        weight=_M1A_WEIGHTS["phase_base_speed"],
+        params={"asset_cfg": SceneEntityCfg("robot_0"), "window": _M1_WINDOW, "recover_time": _M1_RECOVER},
+    )
+    phase_arm_vel = RewTerm(
+        func=fw.phase_joint_vel_l1,
+        weight=_M1A_WEIGHTS["phase_arm_vel"],
+        params={"asset_cfg": SceneEntityCfg("robot_0", joint_names=_ARMS), "window": _M1_WINDOW},
+    )
+
+
+@configclass
+class FootworkM1bRewardsCfg(FootworkL3RewardsCfg):
+    power = RewTerm(
+        func=fw.normalized_power, weight=_M1B_WEIGHTS["power"], params={"asset_cfg": SceneEntityCfg("robot_0")}
+    )
+
+
+@configclass
+class FootworkM1cRewardsCfg(FootworkL3RewardsCfg):
+    racket_ready = RewTerm(
+        func=fw.racket_ready_reward,
+        weight=_M1C_WEIGHTS["racket_ready"],
+        params={
+            "asset_cfg": SceneEntityCfg("robot_0", body_names=["racket_sweet_spot"]),
+            "offset": _HIT_OFFSET,
+            "recover_time": _M1_RECOVER,
+        },
+    )
+
+
+@configclass
+class FootworkM1dRewardsCfg(FootworkM1bRewardsCfg):
+    power_hf = RewTerm(
+        func=fw.high_freq_power, weight=_M1D_WEIGHTS["power_hf"], params={"asset_cfg": SceneEntityCfg("robot_0")}
+    )
+
+
+@configclass
+class FootworkM1aCurriculumCfg:
+    m1_ramp = CurrTerm(func=fw.ramp_reward_weights, params={"terms": _M1A_WEIGHTS})
+
+
+@configclass
+class FootworkM1bCurriculumCfg:
+    m1_ramp = CurrTerm(func=fw.ramp_reward_weights, params={"terms": _M1B_WEIGHTS})
+
+
+@configclass
+class FootworkM1cCurriculumCfg:
+    m1_ramp = CurrTerm(func=fw.ramp_reward_weights, params={"terms": _M1C_WEIGHTS})
+
+
+@configclass
+class FootworkM1dCurriculumCfg:
+    m1_ramp = CurrTerm(func=fw.ramp_reward_weights, params={"terms": _M1D_WEIGHTS})
+
+
+@configclass
+class FootworkM1aEnvCfg(FootworkL3EnvCfg):
+    rewards: FootworkM1aRewardsCfg = FootworkM1aRewardsCfg()
+    curriculum: FootworkM1aCurriculumCfg = FootworkM1aCurriculumCfg()
+
+
+@configclass
+class FootworkM1bEnvCfg(FootworkL3EnvCfg):
+    rewards: FootworkM1bRewardsCfg = FootworkM1bRewardsCfg()
+    curriculum: FootworkM1bCurriculumCfg = FootworkM1bCurriculumCfg()
+
+
+@configclass
+class FootworkM1cEnvCfg(FootworkL3EnvCfg):
+    rewards: FootworkM1cRewardsCfg = FootworkM1cRewardsCfg()
+    curriculum: FootworkM1cCurriculumCfg = FootworkM1cCurriculumCfg()
+
+
+@configclass
+class FootworkM1dEnvCfg(FootworkL3EnvCfg):
+    rewards: FootworkM1dRewardsCfg = FootworkM1dRewardsCfg()
+    curriculum: FootworkM1dCurriculumCfg = FootworkM1dCurriculumCfg()

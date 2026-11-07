@@ -310,3 +310,119 @@ def episode_time_left(env: ManagerBasedRLEnv) -> torch.Tensor:
     """本局还剩几秒（1 维）。超时截断对价值估计是可见的，价值网络才不会把截断当成失败。"""
     left = (env.max_episode_length - env.episode_length_buf).float() * float(env.step_dt)
     return left.unsqueeze(-1)
+
+
+# ---------------------------------------------------------------------------
+# 里程碑 1 第一批（doc/14 §3、doc/15 G1）：压多余运动的四种做法。
+# 阶段一律按来球时间定（外生，策略改变不了），不用机器人自己的速度：
+#   准备窗口 = 来球途中、离击球不到 window 秒；回位 = 结算后 recover_time 秒内；等球 = 回位之后、下一球发出之前；
+#   移动 = 来球途中、离击球还有 window 秒以上。
+# ---------------------------------------------------------------------------
+
+
+def _time_to_hit(env: ManagerBasedRLEnv) -> torch.Tensor:
+    return env.cross_time - env.ball_clock
+
+
+def _phase_prepare(env: ManagerBasedRLEnv, window: float) -> torch.Tensor:
+    return _incoming(env) & (_time_to_hit(env) <= window + 1e-6)
+
+
+def _phase_recover(env: ManagerBasedRLEnv, recover_time: float) -> torch.Tensor:
+    return ~_incoming(env) & (env.ball_clock - env.cross_time < recover_time)
+
+
+def _phase_ready_wait(env: ManagerBasedRLEnv, recover_time: float) -> torch.Tensor:
+    return ~_incoming(env) & ~_phase_recover(env, recover_time)
+
+
+def phase_landing(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    window: float = 0.25,
+    recover_time: float = 0.5,
+    abs_tol: float = 0.0025,
+) -> torch.Tensor:
+    """M1-a：准备窗口和等球阶段里的每次落地（事件，每次结算一次）。这两段身体本该站着。"""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = sensor.compute_first_contact(env.step_dt, abs_tol=abs_tol)[:, sensor_cfg.body_ids]
+    gate = (_phase_prepare(env, window) | _phase_ready_wait(env, recover_time)).float()
+    return first_contact.float().sum(dim=1) * gate * _event_scale(env)
+
+
+def phase_base_speed_l1(
+    env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, window: float = 0.25, recover_time: float = 0.5
+) -> torch.Tensor:
+    """M1-a：准备窗口和等球阶段里躯干的水平速度（L1，不平方：小速度也有梯度）。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    speed = torch.linalg.norm(robot.data.root_lin_vel_w[:, :2], dim=-1)
+    gate = (_phase_prepare(env, window) | _phase_ready_wait(env, recover_time)).float()
+    return speed * gate
+
+
+def phase_joint_vel_l1(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, window: float = 0.25) -> torch.Tensor:
+    """M1-a：除“移动”以外各阶段所选关节（两臂）的速度 L1。移动时手臂可以摆动帮平衡，不罚。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    vel = robot.data.joint_vel[:, asset_cfg.joint_ids].abs().sum(dim=1)
+    moving = _incoming(env) & (_time_to_hit(env) > window + 1e-6)
+    return vel * (~moving).float()
+
+
+def _power_scale(robot: Articulation, joint_ids) -> torch.Tensor:
+    """各关节的功率上限 τ_max·v_max，用来把功率归一化：否则腿的力矩大，手臂乱甩几乎不花“钱”。"""
+    tau_max = robot.data.joint_effort_limits[:, joint_ids]
+    v_max = robot.data.joint_vel_limits[:, joint_ids]
+    scale = tau_max * v_max
+    return torch.where(torch.isfinite(scale) & (scale > 1e-3), scale, torch.full_like(scale, 1e3))
+
+
+def normalized_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    """M1-b：各关节机械功率 |τ·q̇| 除以 τ_max·v_max 后求和，始终生效。静止不花功率；没用的运动只花不赚。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    tau = robot.data.applied_torque[:, asset_cfg.joint_ids]
+    qd = robot.data.joint_vel[:, asset_cfg.joint_ids]
+    return ((tau * qd).abs() / _power_scale(robot, asset_cfg.joint_ids)).sum(dim=1)
+
+
+def high_freq_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg, alpha: float = 0.53) -> torch.Tensor:
+    """M1-d：力矩的高频部分做的功率。高频部分 = 力矩减去它的滑动平均（一阶低通，alpha=0.53 时截止约 6 Hz）。
+    滑动平均存在环境上，回合开始时重置为当时的力矩。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    tau = robot.data.applied_torque[:, asset_cfg.joint_ids]
+    qd = robot.data.joint_vel[:, asset_cfg.joint_ids]
+    ema = getattr(env, "_tau_ema", None)
+    if ema is None or ema.shape != tau.shape:
+        ema = tau.clone()
+    fresh = (env.episode_length_buf <= 1).unsqueeze(-1)
+    ema = torch.where(fresh, tau, ema)
+    ema = ema + float(alpha) * (tau - ema)
+    env._tau_ema = ema
+    high = tau - ema
+    return ((high * qd).abs() / _power_scale(robot, asset_cfg.joint_ids)).sum(dim=1)
+
+
+def racket_ready_reward(
+    env: ManagerBasedRLEnv,
+    asset_cfg: SceneEntityCfg,
+    offset: tuple[float, float] = (0.45, -0.45),
+    height: float = 1.0,
+    sigma_broad: float = 0.5,
+    sigma_fine: float = 0.1,
+    recover_time: float = 0.5,
+) -> torch.Tensor:
+    """M1-c：球拍准备位置。目标 = 躯干水平位置 + 持拍偏移（前 0.45、右 0.45，球场坐标）、高度 1.0 m，
+    即人站到位时拍面正对预计击球点（步法环境出题时“站位点 = 击球点 − 持拍偏移”）。回位阶段不算。
+    宽窄两个尺度各占一半（V1 §5.6）：默认姿态下甜区离目标约 0.7 m，只用窄核时奖励约为 0，没有梯度。"""
+    robot: Articulation = env.scene[asset_cfg.name]
+    origin = env.scene.env_origins
+    sweet = robot.data.body_pos_w[:, asset_cfg.body_ids[0]] - origin
+    root = robot.data.root_pos_w - origin
+    target = torch.cat(
+        [root[:, :2] + torch.tensor(offset, device=root.device), torch.full_like(root[:, :1], float(height))], dim=-1
+    )
+    distance = torch.linalg.norm(sweet - target, dim=-1)
+    gate = (~_phase_recover(env, recover_time)).float()
+    kernel = 0.5 * torch.exp(-((distance / float(sigma_broad)) ** 2)) + 0.5 * torch.exp(
+        -((distance / float(sigma_fine)) ** 2)
+    )
+    return kernel * gate

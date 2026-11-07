@@ -8,6 +8,16 @@
 import gymnasium as gym
 
 gym.register(
+    id="BadmintonLab-Strike-Command",
+    entry_point=f"{__name__}.strike_env:StrikeEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.strike_env_cfg:StrikeEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
     id="BadmintonLab-Game",
     entry_point=f"{__name__}.dual_agent_env:DualAgentBadmintonEnv",
     disable_env_checker=True,
@@ -117,5 +127,96 @@ gym.register(
     kwargs={
         "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkP123EnvCfg",
         "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkLcpPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1a",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkM1aEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1b",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkM1bEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1c",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkM1cEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1d",
+    entry_point=f"{__name__}.footwork_env:FootworkEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.footwork_env_cfg:FootworkM1dEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+# M1-b 后续：相同功率基线、提前就绪、连续两次到位。
+gym.register(
+    id="BadmintonLab-Footwork-M1b-Control",
+    entry_point=f"{__name__}.continuation_env:FootworkContinuationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.continuation_env_cfg:ContinuationControlCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1b-Time",
+    entry_point=f"{__name__}.continuation_env:FootworkContinuationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.continuation_env_cfg:ContinuationTimeCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1b-Sequence",
+    entry_point=f"{__name__}.continuation_env:FootworkContinuationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.continuation_env_cfg:ContinuationSequenceCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1b-Sequence-L4-Control",
+    entry_point=f"{__name__}.continuation_env:FootworkContinuationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.continuation_env_cfg:SequenceL4ControlCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
+    },
+)
+
+gym.register(
+    id="BadmintonLab-Footwork-M1b-Sequence-L4-Target",
+    entry_point=f"{__name__}.continuation_env:FootworkContinuationEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.continuation_env_cfg:SequenceL4TargetCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_footwork_cfg:FootworkPPORunnerCfg",
     },
 )

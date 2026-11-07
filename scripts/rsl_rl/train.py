@@ -18,11 +18,14 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badminton task.")
 parser.add_argument("--num_envs", type=int, default=None, help="Number of two-player courts.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
+parser.add_argument("--cpu_threads", type=int, default=None, help="限制 PyTorch CPU 线程数；不指定时沿用环境默认值。")
 parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
 parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
 parser.add_argument("--video", action="store_true", help="Record training videos.")
 parser.add_argument("--video_length", type=int, default=200, help="Video length in control steps.")
 parser.add_argument("--video_interval", type=int, default=2000, help="Control steps between videos.")
+parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
+parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
 parser.add_argument(
     "--critic_warmup",
     type=int,
@@ -102,7 +105,7 @@ def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
     schedule = runner.alg.schedule
     runner.alg.schedule = "fixed"
     print(f"[INFO] 价值网络预热 {warmup} 轮：冻结 {len(frozen)} 组参数（{', '.join(n for n, _ in frozen[:4])} …）")
-    runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=True)
+    runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=not hasattr(runner.env.unwrapped, "strike_target"))
     for _, p in frozen:
         p.requires_grad_(True)
     runner.alg.schedule = schedule
@@ -116,6 +119,10 @@ def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     """Collect both players' experience and update their shared policy."""
+    if args_cli.cpu_threads is not None:
+        if args_cli.cpu_threads < 1:
+            raise ValueError("--cpu_threads 必须为正整数")
+        torch.set_num_threads(args_cli.cpu_threads)
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
     if args_cli.num_envs is not None:
         env_cfg.scene.num_envs = args_cli.num_envs
@@ -181,13 +188,26 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             runner.load(resume_path)
+        if args_cli.transfer_policy:
+            if resume_path:
+                raise ValueError("--resume 与 --transfer_policy 不能同时使用")
+            import json
+            from strike_transfer import transfer_policy
+
+            report = transfer_policy(runner.alg.policy, args_cli.transfer_policy)
+            os.makedirs(log_dir, exist_ok=True)
+            with open(os.path.join(log_dir, "transfer.json"), "w") as output:
+                json.dump(report, output, ensure_ascii=False, indent=2)
+            print(f"[INFO] 指令策略迁移：{report}")
+        if args_cli.freeze_actor_normalizer:
+            runner.alg.policy.actor_obs_normalizer.until = 0
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
         warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)
         if warmup > 0:
             learn_with_critic_warmup(runner, warmup, agent_cfg.max_iterations)
         else:
-            runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+            runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not hasattr(env.unwrapped, "strike_target"))
     finally:
         env.close()
 
@@ -195,5 +215,11 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 if __name__ == "__main__":
     try:
         main()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stderr.flush()
+        raise
     finally:
         simulation_app.close()

@@ -351,7 +351,15 @@ def main() -> None:
     if args.steps is not None and not args.no_save:
         fail("--steps 只用于试跑，要和 --no_save 一起用：没跑满 20 s 的结果不能和别的存档比")
     spec, only = split_run_spec(args.run)
-    run_dir = find_run_dir(spec)
+    while True:
+        try:
+            run_dir = find_run_dir(spec)
+            break
+        except SystemExit:
+            # --watch 常和 bl-train 一起启动，训练目录要过几秒才建好；不 --watch 时照旧直接报错
+            if not args.watch:
+                raise
+            time.sleep(min(args.poll, 30))
     checkpoints = ready_checkpoints(run_dir)
     if not checkpoints and not args.watch:
         fail(f"{run_dir} 里还没有可用的存档")

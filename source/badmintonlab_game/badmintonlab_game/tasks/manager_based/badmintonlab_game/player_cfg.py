@@ -39,10 +39,9 @@ from isaaclab.envs.mdp import (
     reset_joints_by_scale,
 )
 from isaaclab.managers import EventTermCfg as EventTerm
-from isaaclab.managers import ManagerTermBase
+from isaaclab.managers import ManagerTermBase, SceneEntityCfg
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
-from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_euler_xyz, quat_mul, sample_uniform
 
@@ -413,3 +412,50 @@ class ObsCfg(ObsGroup):
     def __post_init__(self):
         self.enable_corruption = False
         self.concatenate_terms = True
+
+
+# 延迟导入确保旧189维player_cfg仍可单文件复制到官方评测包。
+def _strike_position(env, asset_cfg):
+    from .strike_terms import scheduled_ball_position
+    return scheduled_ball_position(env, asset_cfg)
+
+
+def _strike_velocity(env, asset_cfg):
+    from .strike_terms import scheduled_ball_velocity
+    return scheduled_ball_velocity(env, asset_cfg)
+
+
+def _strike_racket(env, asset_cfg):
+    from .strike_terms import racket_state
+    return racket_state(env, asset_cfg)
+
+
+def _strike_command(env, asset_cfg, side):
+    from .strike_terms import command_observation
+    return command_observation(env, asset_cfg, side)
+
+
+def _strike_reset(env, env_ids, asset_cfg, spread):
+    from .strike_terms import reset_standing_joints
+    return reset_standing_joints(env, env_ids, asset_cfg, spread)
+
+
+@configclass
+class StrikeObsCfg(ObsCfg):
+    """202维低层执行接口；未来上层规划器提供同样的10维指令。"""
+
+    shuttle_forecast = None
+    shuttle_pos_b = ObsTerm(func=_strike_position, params={"asset_cfg": SceneEntityCfg("robot_0")})
+    shuttle_vel_b = ObsTerm(func=_strike_velocity, params={"asset_cfg": SceneEntityCfg("robot_0")})
+    racket_state = ObsTerm(func=_strike_racket, params={"asset_cfg": SceneEntityCfg("robot_0")})
+    strike_command = ObsTerm(
+        func=_strike_command, params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0}
+    )
+
+
+@configclass
+class StrikeEventsCfg(EventsCfg):
+    reset_player_0_joints = EventTerm(
+        func=_strike_reset, mode="reset",
+        params={"asset_cfg": SceneEntityCfg("robot_0"), "spread": 0.03},
+    )
