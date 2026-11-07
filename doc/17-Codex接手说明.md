@@ -1,17 +1,17 @@
 <!-- PERSISTENT_GROUND_START -->
-**持续保持从零重训（2026-11-08T00:12:17.471505+08:00）：** training_b1_S0_default；小课S0_default；已完成0/24块；新增PPO步数24,576/4,718,616,576；最近考试0.00%。随机权重起步，旧预算另计；状态/考试：/personal_fast_storage/badminton/tmp/persistent_ground_scratch_20261108_001112。仅实现S0/S1。
+**持续保持从零重训（2026-11-08 01:28 用户要求停止）：** 已停在S0_default第2块的价值预热之后，共完成1/24块；第1块全程0成功（见[29审查报告](29-代码与训练课程审查报告.md)）。此前自动区显示的“最近考试0.00%”是零动作功能预检的结果，不是模型考试。队列状态：`/personal_fast_storage/badminton/results/queues/persistent_ground_1ms_20261108_0055/`；存档：`/personal_fast_storage/badminton/runs/badmintonlab_persistent_ground/`。目录已于同日整理，见[00 目录与数据地图](00-目录与数据地图.md)。
 <!-- PERSISTENT_GROUND_END -->
 
 <!-- GROUND_REWARD_AB_START -->
-**S0起步奖励对照（2026-11-07T23:32:21.137459+08:00）：** ab_complete_no_S0_pass；本轮PPO步数117,977,088/117,977,088；最近主考试98.97%；状态及考试：/personal_fast_storage/badminton/tmp/ground_s0_reward_ab_20261107_143713。旧队列另计，S0未验收前不启动S1。
+**S0起步奖励对照（2026-11-07T23:32:21.137459+08:00）：** ab_complete_no_S0_pass；本轮PPO步数117,977,088/117,977,088；最近主考试98.97%；状态及考试：/personal_fast_storage/badminton/results/queues/ground_s0_reward_ab_20261107_143713。旧队列另计，S0未验收前不启动S1。
 <!-- GROUND_REWARD_AB_END -->
 
 <!-- GROUND_DIAGNOSTIC_START -->
-**地面v2诊断（2026-11-07T15:38:27.177754+08:00）：** `diagnostic_budget_exhausted`，S0学习块 1/2；只训练全位置站稳，完整A/B尚未开训。状态/考试/资源记录：`/personal_fast_storage/badminton/tmp/ground_v2_recovery_20261107_1447`。
+**地面v2诊断（2026-11-07T15:38:27.177754+08:00）：** `diagnostic_budget_exhausted`，S0学习块 1/2；只训练全位置站稳，完整A/B尚未开训。状态/考试/资源记录：`/personal_fast_storage/badminton/results/queues/ground_v2_recovery_20261107_1447`。
 <!-- GROUND_DIAGNOSTIC_END -->
 
 <!-- STRIKE_QUEUE_START -->
-**指令击球队列（2026-11-07T04:08:02+08:00）：** 阶段 `complete`，课程 5（位置姿态泛化），本队列已完成 18 个训练块。状态与日志：`/personal_fast_storage/badminton/tmp/strike_direction_v2_20261106`。本轮最多 48 小时／35 个训练块；时间上限从原始开训时刻计算；旧队列记录独立保留。方向小课通过后仍须通过原第3级完整考题，当前不代表已具备比赛回球能力。
+**指令击球队列（2026-11-07T04:08:02+08:00）：** 阶段 `complete`，课程 5（位置姿态泛化），本队列已完成 18 个训练块。状态与日志：`/personal_fast_storage/badminton/results/queues/strike_direction_v2_20261106`。本轮最多 48 小时／35 个训练块；时间上限从原始开训时刻计算；旧队列记录独立保留。方向小课通过后仍须通过原第3级完整考题，当前不代表已具备比赛回球能力。
 <!-- STRIKE_QUEUE_END -->
 
 <!-- M1L4_CURRENT_START -->
@@ -20,7 +20,7 @@
 
 # 17 服务器 Codex 接手说明
 
-**最新物理入口（2026-11-08）：** 用户已要求训练与官方统一1ms，主分支配置已对齐`play@a5e0780`。首块5ms训练保留到正常完成，由`persistent-ground-1ms`自动接续正式末存档；沿用原预算/墙钟/课程次数，不恢复已停止的旧协调器。迁移目录`/personal_fast_storage/badminton/tmp/persistent_ground_1ms_20261108_0055`，交接状态和验证见[28](28-持续保持从零训练执行记录.md)。
+**最新物理入口（2026-11-08）：** 用户已要求训练与官方统一1ms，主分支配置已对齐`play@a5e0780`。首块5ms训练保留到正常完成，由`persistent-ground-1ms`自动接续正式末存档；沿用原预算/墙钟/课程次数，不恢复已停止的旧协调器。迁移目录`/personal_fast_storage/badminton/results/queues/persistent_ground_1ms_20261108_0055`，交接状态和验证见[28](28-持续保持从零训练执行记录.md)。
 
 **当前执行：** 用户要求按默认保持方案从零重训。新入口[28](28-持续保持从零训练执行记录.md)，203/238维接口、`BadmintonLab-Ground-Persistent-v3`与`queue_ground_persistent.py`；正式首块不能加载历史或预检权重。仅S0/S1自动队列，未通过实际考试不推进；24块/36小时新增预算单列。下方旧v2与奖励对照为历史，不能替代新模式的预检或恢复其结束队列。
 
@@ -29,7 +29,7 @@
 **当前实施入口：** S0失败后已按用户授权实现默认→半幅→全幅扰动课程、可学的稳定反馈、旧Critic字段语义迁移/价值预热、有界探索及严格考试晋级队列。执行细节和新增预算见[26](26-S0修订与持续课程笔记.md)；本段实际阶段由下方自动区状态及队列JSON为准。完整S0/S1之外不代表长距离、击球或A/B正式课程已实现。提交本地保存，不推送。
 
 <!-- GROUND_LEARNING_START -->
-**地面修订队列（2026-11-07T21:12:52.283163+08:00）：** `no_curriculum_progress_stop`，小课 `S0_full`，完成8/16块；运行`ground_A_S0_full_r1_b8_ground_revised_20261107_r2`；最近首试次成功率98.73%。本队列PPO步数1,573,060,608（另保留旧诊断411,305,472步）；状态/自动考试：`/personal_fast_storage/badminton/tmp/ground_revised_20261107_r2`。只推进S0/S1，完整A/B尚未开训。
+**地面修订队列（2026-11-07T21:12:52.283163+08:00）：** `no_curriculum_progress_stop`，小课 `S0_full`，完成8/16块；运行`ground_A_S0_full_r1_b8_ground_revised_20261107_r2`；最近首试次成功率98.73%。本队列PPO步数1,573,060,608（另保留旧诊断411,305,472步）；状态/自动考试：`/personal_fast_storage/badminton/results/queues/ground_revised_20261107_r2`。只推进S0/S1，完整A/B尚未开训。
 <!-- GROUND_LEARNING_END -->
 
 **2026-11-07进度已本地归档：** 用户本次授权commit，随后要求由用户之后统一推送。旧训练、评测和队列代码已提交为`ca588da`，本次文档与证据快照见[23](23-项目进度快照.md)。新全场任务仍未实现、未开训；下方“未提交/推送”为历史状态，本次没有推送。
@@ -40,7 +40,7 @@
 
 **2026-11-07最新入口：** 原指令击球队列已完成，结果与视频见[19](19-指令击球持续训练.md)；用户正细化全场多时限、高点击球、从头/续训双路线，调查和方案见[20](20-全场限时移动与高点击球方案.md)。已完成离线核算，未修改正式训练环境、未启动新两路训练。以下11-06及更早记录为历史，不能直接恢复旧队列。
 
-**2026-11-06 20:20 CST最新授权与变更：** 用户要求中断旧第3级、拆分方向小课并记录文档，已执行中断并保留旧产物。新队列 `strike-direction-v2` 按固定方向→±10°→±20°→±37°→原完整第3级推进，修复同种子回退重放；只有完整第3级验收通过才进入力度课。细节及预算见 [doc/19](19-指令击球持续训练.md)，新产物在 `/personal_fast_storage/badminton/tmp/strike_direction_v2_20261106`。自动状态反映真实运行阶段；以下11-05现场仅为历史背景。提交和推送仍须单独确认。
+**2026-11-06 20:20 CST最新授权与变更：** 用户要求中断旧第3级、拆分方向小课并记录文档，已执行中断并保留旧产物。新队列 `strike-direction-v2` 按固定方向→±10°→±20°→±37°→原完整第3级推进，修复同种子回退重放；只有完整第3级验收通过才进入力度课。细节及预算见 [doc/19](19-指令击球持续训练.md)，新产物在 `/personal_fast_storage/badminton/results/queues/strike_direction_v2_20261106`。自动状态反映真实运行阶段；以下11-05现场仅为历史背景。提交和推送仍须单独确认。
 
 **结论：下一轮以 M1-b 为首选，目标是更早完成准备，并让到达姿态便于下一次行动。用户已同意实施三条对照和算力排查。新代码已写入服务器，正在做真实仿真验证；新一轮正式三条训练尚未启动。请先接管已有验证，再继续实施、开训和评测。**
 
@@ -56,7 +56,7 @@
 - 新的重大方案、额外扩大实验范围仍先讨论；提交和推送仍须单独征得用户同意。本轮没有提交或推送。
 - 不停止原有 train-* 训练。长任务放 tmux，正式训练用 bl-train。中文沟通和记录，时间用服务器 CST。
 - 改策略观测或机器人初始化时，训练端与 player_cfg.py 必须同步并自检。本轮保持原 189 维策略观测、初始化和执行器不变。
-- 仓库有大量既有未提交修改，不能 reset、clean 或覆盖。本轮改前备份位于 /personal_fast_storage/badminton/tmp/m1_next_20261105/before_changes.tar.gz；它不是可直接覆盖整个仓库的恢复方案。
+- 仓库有大量既有未提交修改，不能 reset、clean 或覆盖。本轮改前备份位于 /personal_fast_storage/badminton/results/queues/m1_next_20261105/before_changes.tar.gz；它不是可直接覆盖整个仓库的恢复方案。
 
 先读 AGENTS.md、doc/11 本轮入口、本文及 [16 实验方案](16-M1b连续行动实验.md)，再按原顺序核对 [08](08-路线图.md)、[10](10-步法训练设计.md)、[09](09-提交配置设计.md)。分层架构背景见 [13](13-分层架构方案V1.md)、[14](14-实施计划.md)、[15](15-目标.md)；其中仍标为草案的内容不能当成全部已批准。
 
@@ -146,7 +146,7 @@ logs/rsl_rl/badmintonlab_footwork/2026-11-05_12-40-59_fw_m1b/model_11000.pt
 所有本轮临时产物在：
 
 ~~~text
-/personal_fast_storage/badminton/tmp/m1_next_20261105/
+/personal_fast_storage/badminton/results/queues/m1_next_20261105/
 ~~~
 
 ### validate-m1-next：验证串行队列
@@ -175,7 +175,7 @@ logs/rsl_rl/badmintonlab_footwork/2026-11-05_12-40-59_fw_m1b/model_11000.pt
 
 ### racket-m1：旧球拍监视仍未修好
 
-旧入口 /personal_fast_storage/badminton/tmp/dev/racket_watch.sh，仍在 sleep 600 循环，tmp/dev/racket_m1/ 没有结果。脚本使用特殊变量 LINES，可能受终端变量影响，但原因尚未证实，未修复。
+旧入口 /personal_fast_storage/badminton/results/diagnostics/dev_pipeline_20261104/racket_watch.sh，仍在 sleep 600 循环，tmp/dev/racket_m1/ 没有结果。脚本使用特殊变量 LINES，可能受终端变量影响，但原因尚未证实，未修复。
 
 旧 racket_window.py 读取 ready_event 的位置可能晚于环境清零，目前用最后一步 ready_ok 近似，不能盲目复制。球拍验收仍缺。需核查指标再决定复用还是修复，不能把空目录当作达标。
 
@@ -210,7 +210,7 @@ source /personal_fast_storage/badminton/activate.sh
 cd /personal_fast_storage/badminton/rl-2026fall-badminton
 export OMNI_KIT_ACCEPT_EULA=YES
 python -u scripts/rsl_rl/check_continuation.py fw_m1b@11000 --headless --repeats 4 \
-  --out /personal_fast_storage/badminton/tmp/m1_next_20261105/continuation_baseline.json
+  --out /personal_fast_storage/badminton/results/queues/m1_next_20261105/continuation_baseline.json
 ~~~
 
 4. 在原五条继续运行的前提下，按需要补采样/完整 PPO 短测，选择新三条统一场地数、线程数、种子、环境交互预算、价值网络预热参数，并在 doc/16 记录依据。不要为占满显卡而无限增开评测或训练。
@@ -222,7 +222,7 @@ python -u scripts/rsl_rl/check_continuation.py fw_m1b@11000 --headless --repeats
 ## 9. 文件、录像与历史记录
 
 - 当前 HEAD：d58e54e（交接时未提交）。大量 dirty 文件属于之前 Claude 的工作，包括 doc/10–15、调研资料、skill_check.py、footwork_env_cfg.py 和 mdp/footwork.py 等；本轮改动地图见第 5 节。不能把所有 dirty 都归为新代码。
-- 录像已经生成，不必为交接重做：/personal_fast_storage/badminton/tmp/m1_video_20261105_192303/。含五条 11000 轮单片、compare_6.mp4、compare_6.jpg、manifest 等；条件为 2 m / 2 s、seed 0、16 s，起点为 fw_l3@9997。
+- 录像已经生成，不必为交接重做：/personal_fast_storage/badminton/videos/m1_video_20261105_192303/。含五条 11000 轮单片、compare_6.mp4、compare_6.jpg、manifest 等；条件为 2 m / 2 s、seed 0、16 s，起点为 fw_l3@9997。
 - 起点视频：logs/rsl_rl/badmintonlab_footwork/2026-11-05_02-05-08_fw_l3/videos/footwork_9997_2m_2s.mp4。
 - 家中机器的 /tmp/badminton-m1-videos-20261105/ 有播放器及拷贝，不在服务器，不能把这一路径当服务器产物。
 - Claude 原会话仅在家中机器的 ~/.rec/claude/ 下；服务器接手以仓库文档和实测产物为准，不必等复制 30 MB 原对话才行动。

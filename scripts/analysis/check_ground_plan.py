@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DOCUMENT = ROOT / "doc/21-地面指令控制完整训练方案.md"
 SPECIFICATION = ROOT / "doc/方案/地面指令控制-v2.yaml"
 TASK = ROOT / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
-OLD_RESULTS = Path("/personal_fast_storage/badminton/tmp/strike_direction_v2_20261106")
+OLD_RESULTS = Path("/personal_fast_storage/badminton/results/queues/strike_direction_v2_20261106")
 
 
 def parameter_count(dimensions):
@@ -212,7 +212,7 @@ def validate():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=ROOT / "outputs/analysis/ground_plan_20261107/validation.json")
+    parser.add_argument("--out", type=Path, default=ROOT.parent / "results/diagnostics/ground_plan_20261107/validation.json")
     parser.add_argument("--require-training-ready", action="store_true")
     args = parser.parse_args()
     report = validate()

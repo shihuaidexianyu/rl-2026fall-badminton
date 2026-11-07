@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = Path("/personal_fast_storage/badminton/tmp/m1_l4_20261106")
+WORK = Path("/personal_fast_storage/badminton/results/queues/m1_l4_20261106")
 START_CHECKPOINT = (
     ROOT
     / "logs/rsl_rl/badmintonlab_footwork/2026-11-05_21-58-59_fw_m1b_seq/model_11499.pt"

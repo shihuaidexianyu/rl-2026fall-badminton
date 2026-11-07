@@ -16,3 +16,6 @@ tmp/
 .idea/
 .vscode/
 .DS_Store
+
+# 兼容链接：outputs -> ../runs/_hydra/repo（Hydra 自动参数快照），见 doc/00-目录与数据地图.md
+outputs

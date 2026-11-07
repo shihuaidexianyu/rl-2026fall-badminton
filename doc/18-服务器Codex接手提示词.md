@@ -2,7 +2,7 @@
 
 **用途：在服务器仓库里打开 Codex，把下面整段发给它即可。已确认的实验无需重新询问是否开始；现场以进程和产物复核为准。**
 
-**最新物理切换：** 用户已要求`main`训练也采用官方1ms；比赛/单机课程/执行器配置已统一，控制仍50Hz。首块5ms训练自然完成后，`persistent-ground-1ms`在`/personal_fast_storage/badminton/tmp/persistent_ground_1ms_20261108_0055`接正式末存档续训；核对`transition.json`/`state.json`、真实1ms预检和训练hook。原样本/小课/36小时预算继承，不能另开从零队列或恢复旧协调器；详见[28](28-持续保持从零训练执行记录.md)。
+**最新物理切换：** 用户已要求`main`训练也采用官方1ms；比赛/单机课程/执行器配置已统一，控制仍50Hz。首块5ms训练自然完成后，`persistent-ground-1ms`在`/personal_fast_storage/badminton/results/queues/persistent_ground_1ms_20261108_0055`接正式末存档续训；核对`transition.json`/`state.json`、真实1ms预检和训练hook。原样本/小课/36小时预算继承，不能另开从零队列或恢复旧协调器；详见[28](28-持续保持从零训练执行记录.md)。
 
 **当前从零重训：** 用户已要求按默认保持计划从头训练，执行入口[28](28-持续保持从零训练执行记录.md)，新203/238维接口与S0/S1后台队列；正式首块随机初始化，旧存档仅保留记录。核对新目录真实预检、首更存档与完成hook，不恢复下方旧队列；无需再次询问是否开始。
 
@@ -14,7 +14,7 @@
 
 **2026-11-07最新入口：** 原指令击球队列已经完成。用户现要求完整训练方案，见[21](21-地面指令控制完整训练方案.md)及其参数规格；新两路训练尚未启动，新任务模块尚待实现。不要把下方历史提示词里的“正在跑”当当前状态或恢复旧队列。
 
-**2026-11-06最新入口：** 用户已明确要求停止旧第3级、重排方向小课并继续训练，现用 `strike-direction-v2` 后台队列，详情和自动进度见 [doc/19](19-指令击球持续训练.md)。新状态目录 `/personal_fast_storage/badminton/tmp/strike_direction_v2_20261106`；旧 `strike-queue` 已停止，禁止按旧命令重启。下方提示词和末尾结果表保留为此前交接与旧队列快照，不代表当前现场。提交、推送仍须单独确认。
+**2026-11-06最新入口：** 用户已明确要求停止旧第3级、重排方向小课并继续训练，现用 `strike-direction-v2` 后台队列，详情和自动进度见 [doc/19](19-指令击球持续训练.md)。新状态目录 `/personal_fast_storage/badminton/results/queues/strike_direction_v2_20261106`；旧 `strike-queue` 已停止，禁止按旧命令重启。下方提示词和末尾结果表保留为此前交接与旧队列快照，不代表当前现场。提交、推送仍须单独确认。
 
 ~~~text
 你现在直接在服务器接手这个项目，工作目录是：
@@ -30,7 +30,7 @@
 3. 我已经同意你们按这套方案开始。请自主完成必要核查、修复、评测、吞吐排查，确定常规训练参数，并用 bl-train 实际启动三条正式训练。不必再次问我是否开始。新增重大方案或扩展范围仍先讨论。
 
 先接管现有任务，避免重复：
-- tmux validate-m1-next：本轮串行验证，入口与日志在 /personal_fast_storage/badminton/tmp/m1_next_20261105/。交接快照中，144 试次连续小测已输出、Control 试跑已保存末轮、Time 正在试跑，Sequence 随后进行；正式三条尚未启动。接手时重新检查进度。
+- tmux validate-m1-next：本轮串行验证，入口与日志在 /personal_fast_storage/badminton/results/queues/m1_next_20261105/。交接快照中，144 试次连续小测已输出、Control 试跑已保存末轮、Time 正在试跑，Sequence 随后进行；正式三条尚未启动。接手时重新检查进度。
 - tmux eval-m1-queue：等待原五条 11996 存档后串行跑最终考题；保留，不恢复原 10 个占 GPU 的常驻监视。
 - 原五条 train-fw_m1* 仍运行，不要停。旧 racket-m1 没有球拍结果，脚本与指标时序尚待核查。
 - 不要只相信 exit 0、tmux 名称或 validation.done；联合检查 traceback、JSON/原始记录、末轮号、存档与实际进程。

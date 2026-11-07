@@ -7,7 +7,7 @@ import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = Path("/personal_fast_storage/badminton/tmp/m1_next_20261105")
+WORK = Path("/personal_fast_storage/badminton/results/queues/m1_next_20261105")
 RUNS = {
     "Control": "2026-11-05_21-52-58_fw_m1b_ctrl",
     "Time": "2026-11-05_21-55-53_fw_m1b_time",

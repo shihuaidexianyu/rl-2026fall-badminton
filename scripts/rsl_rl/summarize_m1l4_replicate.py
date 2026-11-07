@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = Path("/personal_fast_storage/badminton/tmp/m1_l4_20261106")
+WORK = Path("/personal_fast_storage/badminton/results/queues/m1_l4_20261106")
 DOC16 = ROOT / "doc/16-M1b连续行动实验.md"
 DOC11 = ROOT / "doc/11-工作交接.md"
 DOC17 = ROOT / "doc/17-Codex接手说明.md"

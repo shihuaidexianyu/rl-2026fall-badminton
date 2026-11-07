@@ -14,7 +14,7 @@ import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = Path("/personal_fast_storage/badminton/tmp/m1_l4_20261106")
+WORK = Path("/personal_fast_storage/badminton/results/queues/m1_l4_20261106")
 PRIMARY_LOG = WORK / "queue.log"
 PRIMARY_STATUS = WORK / "m1l4_queue_status.json"
 STATUS = WORK / "m1l4_replicate_status.json"

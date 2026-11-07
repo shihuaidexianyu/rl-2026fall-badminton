@@ -12,6 +12,7 @@
 - 提交、推送之前先征得用户同意。提交说明用中文。
 - 不要停掉正在跑的训练（tmux 会话 `train-*`），除非用户要求。
 - 改观测或机器人初始化时，训练环境和提交用的 `player_cfg.py` 必须同步（`doc/09`）。
+- 数据和产物按 `doc/00-目录与数据地图.md` 放：训练数据 `runs/`，队列/诊断/评测 `results/`，视频 `videos/<主题_日期>/`，截图 `screenshots/`，控制台日志 `logs/`（都在 `/personal_fast_storage/badminton/` 下）。不要往 `tmp/`、仓库 `outputs/` 或工作区根目录放成果；不要删仓库里 `logs/rsl_rl`、`logs/eval`、`logs/skill`、`outputs` 这四个兼容链接。找过去的训练先查 `doc/索引/`，跑完一批后用 `python scripts/tools/build_index.py` 更新索引。
 
 ## 在哪里工作：服务器 Codex 直接接手（2026-11-05 更新）
 

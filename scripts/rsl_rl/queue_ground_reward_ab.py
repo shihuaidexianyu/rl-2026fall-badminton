@@ -14,7 +14,7 @@ from ground_command_gate import exam_passes
 from ground_command_run import atomic_json, engine_errors, source_hashes
 
 ROOT = Path(__file__).resolve().parents[2]
-PRIOR_STATE = ROOT.parent / "tmp/ground_revised_20261107_r2/state.json"
+PRIOR_STATE = ROOT.parent / "results/queues/ground_revised_20261107_r2/state.json"
 UPDATES = 75  # 前25轮等量Critic预热，随后50轮Actor更新。
 SMOKE_STEPS = 256 * 24 * 2
 STEPS_PER_ARM = 32768 * 24 * UPDATES

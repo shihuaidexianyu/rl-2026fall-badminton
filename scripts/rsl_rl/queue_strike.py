@@ -31,7 +31,7 @@ curriculum = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(curriculum)
 START = ROOT / "logs/rsl_rl/badmintonlab_footwork/2026-11-05_21-58-59_fw_m1b_seq/model_11499.pt"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--work", type=Path, default=Path("/personal_fast_storage/badminton/tmp/strike_20261106"))
+parser.add_argument("--work", type=Path, default=Path("/personal_fast_storage/badminton/results/queues/strike_20261106"))
 parser.add_argument("--max_hours", type=float, default=48)
 parser.add_argument("--max_batches", type=int, default=48)
 parser.add_argument("--iterations", type=int, default=500)

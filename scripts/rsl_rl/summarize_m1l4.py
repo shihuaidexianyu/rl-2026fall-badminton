@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORK = Path("/personal_fast_storage/badminton/tmp/m1_l4_20261106")
+WORK = Path("/personal_fast_storage/badminton/results/queues/m1_l4_20261106")
 SPECS = {
     "Control": "fw_m1b_l4_ctrl@11998",
     "L4 Target": "fw_m1b_l4_target@11998",
