@@ -175,7 +175,7 @@ logs/rsl_rl/badmintonlab_footwork/2026-11-05_12-40-59_fw_m1b/model_11000.pt
 
 ### racket-m1：旧球拍监视仍未修好
 
-旧入口 /personal_fast_storage/badminton/results/diagnostics/dev_pipeline_20261104/racket_watch.sh，仍在 sleep 600 循环，tmp/dev/racket_m1/ 没有结果。脚本使用特殊变量 LINES，可能受终端变量影响，但原因尚未证实，未修复。
+旧入口 /personal_fast_storage/badminton/results/diagnostics/dev_pipeline_20261104/racket_watch.sh，仍在 sleep 600 循环，results/diagnostics/dev_pipeline_20261104/racket_m1/ 没有结果。脚本使用特殊变量 LINES，可能受终端变量影响，但原因尚未证实，未修复。
 
 旧 racket_window.py 读取 ready_event 的位置可能晚于环境清零，目前用最后一步 ready_ok 近似，不能盲目复制。球拍验收仍缺。需核查指标再决定复用还是修复，不能把空目录当作达标。
 
