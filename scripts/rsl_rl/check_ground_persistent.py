@@ -32,7 +32,7 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game import ground_comma
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_persistent import PersistentGroundEnv
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_persistent_cfg import PersistentGroundCfg
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import PersistentGroundActorCritic
-from ground_command_run import EngineLogGuard, atomic_json, source_hashes
+from ground_command_run import EngineLogGuard, atomic_json, physics_signature, source_hashes
 from ground_command_gate import wilson
 
 
@@ -47,6 +47,8 @@ def main():
     env = PersistentGroundEnv(cfg)
     checks = {}
     try:
+        physics = physics_signature(env)
+        checks["official_1ms_physics_50hz_control_and_delay"] = True
         obs, _ = env.reset()
         assert obs["policy"].shape == (args.num_envs, 203)
         assert obs["critic"].shape == (args.num_envs, 238)
@@ -182,6 +184,7 @@ def main():
             "exam_config": {"hold": list(args.hold), "pose": args.pose, "yaw": args.yaw},
             "checkpoint": str(args.checkpoint) if args.checkpoint else None,
             "policy_interface": terms.INTERFACE, "source_sha256": source_hashes(),
+            "physics": physics,
             "functional_only": args.functional, "zero_action_diagnostic": policy is None,
             "scope": cfg.implementation_scope, "formal_training_ready": False})
         print(metrics, flush=True)

@@ -1,0 +1,92 @@
+{
+  "time_cst": "2026-11-08T00:58:44.710856+08:00",
+  "scope": "1ms_functional_preflight_only",
+  "queue_directory": "/personal_fast_storage/badminton/tmp/persistent_ground_1ms_20261108_0055",
+  "process_exit_code": 0,
+  "phase_at_recording": "waiting_5ms_block_to_finish",
+  "checks": {
+    "official_1ms_physics_50hz_control_and_delay": true,
+    "shared_player_cfg_observations": true,
+    "hold_has_no_horizon_or_age_input": true,
+    "hold_reward_independent_of_window_length": true,
+    "initial_urdf_sole_no_penetration": true,
+    "official_net_collision_enabled": true,
+    "new_command_no_body_or_history_reset": true,
+    "missing_packet_continues_active_task": true,
+    "sampling_timeout_true_terminal_observation": true,
+    "finite_tensors_and_no_engine_errors": true,
+    "all_first_windows_retained": true,
+    "function_checks_passed": true
+  },
+  "physics": {
+    "physics_dt_s": 0.001,
+    "control_dt_s": 0.02,
+    "decimation": 20,
+    "actuator_delay_steps": {
+      "arms": [
+        10,
+        40
+      ],
+      "waist": [
+        10,
+        40
+      ],
+      "legs": [
+        10,
+        40
+      ],
+      "feet": [
+        10,
+        40
+      ],
+      "head": [
+        10,
+        40
+      ]
+    },
+    "actuator_delay_s": [
+      0.01,
+      0.04
+    ],
+    "upstream_commit": "a5e0780"
+  },
+  "seed": 7311,
+  "num_envs": 64,
+  "functional_only": true,
+  "zero_action_diagnostic": true,
+  "source_sha256": {
+    "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+    "scripts/rsl_rl/check_ground_command.py": "fcf640548046539dc896bd9e9d5b95c4583ffc6ee7142c8f9ba256b1f3350c63",
+    "scripts/rsl_rl/check_ground_persistent.py": "e4f8fb12bc1b709f77c4bd33f0ba4472b3ba265b2f759543b1b672714f6874f9",
+    "scripts/rsl_rl/ground_command_gate.py": "9b5fee8a21dfcffe47bb7f499b6b13ffb360aa2ebf38f6c7b134b4d9051a5d4c",
+    "scripts/rsl_rl/ground_command_physics_transition.py": "50c0d3f491b6e3f25b3e087fcfc46c5b25fecbf70afccc91efa9a69d8dfd8e54",
+    "scripts/rsl_rl/ground_command_run.py": "1a3220fb70a4e399af0bfd3834812872811b6d8210013766c91adf55dce9707c",
+    "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+    "scripts/rsl_rl/ground_persistent_gate.py": "54af4d77c91f00786d592d81fc993196002e95e900a5e1f160e78a56810e68bb",
+    "scripts/rsl_rl/queue_ground_command.py": "f7e3a65c5795a094ded0b22ef1aedd6c859993cef800bc244cc6602fb93c3738",
+    "scripts/rsl_rl/queue_ground_learning.py": "5c8dfe7dc88f107665de412816aa48a1252616580d1f18c32d562bc508cd56e0",
+    "scripts/rsl_rl/queue_ground_persistent.py": "80ed9b1c1821f38351aef52b001c585bc2f101e0f2030cef69d7462f4868a82e",
+    "scripts/rsl_rl/queue_ground_reward_ab.py": "7446626b6b7ff4484d851e1f1072e4003901511bc373a7b9cca226108b8895bb",
+    "scripts/rsl_rl/start_ground_revised_queue.py": "89282d3634dffed2972bd7a46a03be8656fa6d32ae2ba16b34af0abb5b2b88e8",
+    "scripts/rsl_rl/train.py": "000c1c84a9278a8c2b48dde8c1f21b82e1a27a0ac8dd25347a81f8e79921600f",
+    "source/badmintonlab_game/badmintonlab_game/assets/robots/booster.py": "dceb2220a73604e81fd4e8ddab69f00070965d5f525753274a95d4745b6df99b",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/__init__.py": "a55acec909368ec9e10f23ff494a4707e9603c5f01409de1b5ef4da1d1639f89",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "57c9f69c949967ff668d8c63f04d68d9b784cedc0ea60033e911e8bec419299b",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/dual_agent_env_cfg.py": "e45e78672d46dc647772779dd8e00faae65438eb12ef4bd891731df998c0561e",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/footwork_env_cfg.py": "6f9bc06297ebc4e66034abfcb3097b4ba3bd1f26fa79289bfaeaf5d8da0978c1",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "3fe54a0715369541a710ad71031f00773f19f3ac5402d45bcc8617003806c147",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "8e45732681518313b21f34fcb63b73082f8ae69851c09c1fe41448cda5925ea5",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_persistent.py": "4f265b7ff0d934f64f00eb8e89a1484d16471b618354a6d0f7688309d2ca0bc2",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_persistent_cfg.py": "555998146c74858687540a66e16cd5edb845c39966544b0af8dc9fab5c340adf",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_persistent_terms.py": "57aeecd7f3957ad61fb61fd606ea6340f97f2dfa7f19927d62269210cd7c6069",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "664d9e3fc0912966e9ba66fa2e9d2688ab089993fcc1ac9b41d2d9f0864606f5",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "fb52b1077d6a46dd651b5eb44022da9e596d70587eb90c5b6c8f3157a7a94294",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "d08e26fe8e5e5433e9c0eafac8c1156c394aa494defaad0cbfcd1e30b8a20842",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "cb335cfdf5f4367b1fae8b07ada72d7e07e4068f22c49924fb75d2601961a9dc"
+  },
+  "ppo_preflight": "pending_after_original_block",
+  "formal_1ms_training_started": false
+}

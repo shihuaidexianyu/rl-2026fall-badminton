@@ -15,15 +15,13 @@ from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
 from isaaclab.managers import SceneEntityCfg
 from isaaclab.managers import TerminationTermCfg as DoneTerm
-from isaaclab.scene import InteractiveSceneCfg
 from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 
 from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_court
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 
-from . import mdp
-from . import player_cfg
+from . import mdp, player_cfg
 from .badminton_scene_cfg import DualAgentSceneCfg
 from .mdp import footwork as fw
 from .mdp.events import spawn_urdf_with_racket_material
@@ -288,9 +286,10 @@ class FootworkEnvCfg(ManagerBasedRLEnvCfg):
     )
 
     def __post_init__(self):
-        self.decimation = 4
+        # 单机课程也采用官方1ms物理；保持每20ms输出一次策略动作。
+        self.decimation = 20
         self.episode_length_s = 20.0
-        self.sim.dt = 0.005
+        self.sim.dt = 0.001
         self.sim.render_interval = self.decimation
         self.viewer.origin_type = "world"
         self.viewer.eye = (2.0, -7.0, 4.0)

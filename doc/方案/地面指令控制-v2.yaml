@@ -69,7 +69,11 @@ policy:
   critic_dim: 237
   critic_hidden: [1024, 512, 256]
   control_dt_s: 0.02
-  physics_dt_s: 0.005
+  physics_dt_s: 0.001
+  decimation: 20
+  actuator_delay_steps: [10, 40]
+  actuator_delay_s: [0.01, 0.04]
+  physics_upstream_commit: a5e0780
   action_interface: existing_delayed_pd_joint_position_offset
   normalization:
     type: per_channel_masked

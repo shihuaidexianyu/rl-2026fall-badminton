@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -55,9 +56,25 @@ def source_hashes():
     paths += [root / "scripts/rsl_rl/start_ground_revised_queue.py"]
     paths += [root / "scripts/rsl_rl/train.py"]
     task = root / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
-    paths += [task / name for name in ("__init__.py", "player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py")]
+    paths += [task / name for name in ("__init__.py", "player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py",
+                                      "dual_agent_env_cfg.py", "footwork_env_cfg.py")]
+    paths += [root / "source/badmintonlab_game/badmintonlab_game/assets/robots/booster.py"]
     paths += [root / "robots/T1/T1_23dof.urdf"]
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
+
+
+def physics_signature(env):
+    """检查真实仿真步长与已实例化执行器，防止单机课程覆盖官方配置。"""
+    dt = float(env.sim.get_physics_dt())
+    control = float(env.step_dt)
+    if not (math.isclose(dt, .001, abs_tol=1e-9) and env.cfg.decimation == 20
+            and math.isclose(control, .02, abs_tol=1e-9)):
+        raise RuntimeError(f"训练物理未对齐官方1ms/50Hz：{dt=}, {control=}, decimation={env.cfg.decimation}")
+    delays = {name: [act.cfg.min_delay, act.cfg.max_delay] for name, act in env.robot.actuators.items()}
+    if set(delays) != {"arms", "waist", "legs", "feet", "head"} or any(v != [10, 40] for v in delays.values()):
+        raise RuntimeError(f"执行器延迟未保持10–40ms：{delays}")
+    return {"physics_dt_s": dt, "control_dt_s": control, "decimation": env.cfg.decimation,
+            "actuator_delay_steps": delays, "actuator_delay_s": [.01, .04], "upstream_commit": "a5e0780"}
 
 
 def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None):
@@ -82,6 +99,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
 
     runner.alg.update = counted_update
     hashes = source_hashes()
+    physics = physics_signature(env)
     checkpoint_path = None
 
     def report(state, error=None):
@@ -93,6 +111,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "stage": env.cfg.ground_stage, "num_envs": env.num_envs,
             "critic_interface_version": env.cfg.critic_interface_version,
             "hold_reward_version": env.cfg.hold_reward_version,
+            "physics": physics,
             "initial_pose_scale": env.cfg.initial_pose_scale,
             "initial_yaw_range": env.cfg.initial_yaw_range,
             "hold_time_range": list(env.cfg.hold_time_range),
