@@ -1,3 +1,7 @@
+<!-- PERSISTENT_GROUND_START -->
+**持续保持从零重训（2026-11-08T00:12:17.471505+08:00）：** training_b1_S0_default；小课S0_default；已完成0/24块；新增PPO步数24,576/4,718,616,576；最近考试0.00%。随机权重起步，旧预算另计；状态/考试：/personal_fast_storage/badminton/tmp/persistent_ground_scratch_20261108_001112。仅实现S0/S1。
+<!-- PERSISTENT_GROUND_END -->
+
 <!-- GROUND_REWARD_AB_START -->
 **S0起步奖励对照（2026-11-07T23:32:21.137459+08:00）：** ab_complete_no_S0_pass；本轮PPO步数117,977,088/117,977,088；最近主考试98.97%；状态及考试：/personal_fast_storage/badminton/tmp/ground_s0_reward_ab_20261107_143713。旧队列另计，S0未验收前不启动S1。
 <!-- GROUND_REWARD_AB_END -->
