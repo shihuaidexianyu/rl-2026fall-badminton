@@ -13,7 +13,7 @@ parser.add_argument("--checkpoint", type=Path, required=True)
 parser.add_argument("--out", type=Path, required=True)
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--seed", type=int, default=3173)
-parser.add_argument("--mode", choices=("deterministic", "stochastic"), default="deterministic")
+parser.add_argument("--mode", choices=("deterministic", "stochastic", "zero"), default="deterministic")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 app = AppLauncher(args).app
@@ -72,7 +72,10 @@ def main():
         with torch.inference_mode():
             for step in range(310):
                 td = TensorDict(obs, [env.num_envs])
-                action = policy.act_inference(td) if args.mode == "deterministic" else policy.act(td)
+                if args.mode == "zero":
+                    action = torch.zeros((env.num_envs, 23), device=env.device)
+                else:
+                    action = policy.act_inference(td) if args.mode == "deterministic" else policy.act(td)
                 obs, *_ = env.step(action)
                 if step % 100 == 0:
                     print(f"{args.mode} {step}/310", flush=True)
