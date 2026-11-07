@@ -84,7 +84,7 @@ def main():
                    "--ground_completion_file", str(completion), "--resume", "--checkpoint", str(MODEL),
                    "--critic_warmup", "25", "--ground_revise_hold", "--ground_reset_action_std", ".06",
                    "agent.algorithm.num_mini_batches=4", "agent.save_interval=16", "env.ground_stage=0",
-                   "env.initial_pose_scale=0", "env.initial_yaw_range=0", "env.action_std_max=.10"]
+                   "env.initial_pose_scale=0.0", "env.initial_yaw_range=0.0", "env.action_std_max=.10"]
         atomic_json(out / "smoke_command.json", {"argv": command, "environment_steps": SMOKE_STEPS,
                                                  "checkpoint_quarantined": True})
         state("launching_256env_32update_PPO_smoke", expected_environment_steps=SMOKE_STEPS)
