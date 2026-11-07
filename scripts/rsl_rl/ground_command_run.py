@@ -50,6 +50,7 @@ def source_hashes():
     paths = list(root.glob("source/**/ground_command*.py"))
     paths += list((root / "scripts/rsl_rl").glob("*ground_command*.py"))
     paths += [root / "scripts/rsl_rl/queue_ground_learning.py"]
+    paths += [root / "scripts/rsl_rl/queue_ground_reward_ab.py"]
     paths += [root / "scripts/rsl_rl/start_ground_revised_queue.py"]
     paths += [root / "scripts/rsl_rl/train.py"]
     task = root / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"

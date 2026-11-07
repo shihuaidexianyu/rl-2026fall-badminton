@@ -75,6 +75,7 @@ class GroundCommandEnvCfg(FootworkEnvCfg):
     initial_yaw_range = math.pi / 12
     initial_pose_scale = 1.
     hold_time_range = (2., 6.)
+    s0_start_angular_weight = 0.
     action_std_min = .02
     action_std_max = .15
     hold_reward_version = "dense_v1"

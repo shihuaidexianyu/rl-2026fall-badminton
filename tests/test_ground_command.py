@@ -162,7 +162,7 @@ def test_move_recovery_and_timeout_cannot_claim_success():
         bad_condition_steps=torch.zeros(3, 6),
         deadline_ready=torch.ones(3, dtype=torch.bool), episode_length_buf=torch.tensor([65, 65, 1500]),
         max_episode_length=1500, task_done=torch.zeros(3, dtype=torch.bool), task_reward_integral=torch.zeros(3),
-        cfg=SimpleNamespace(task_scale=1.))
+        cfg=SimpleNamespace(task_scale=1., s0_start_angular_weight=0.))
     class Scene:
         env_origins = torch.zeros(3, 3)
         sensors = {"feet_contact": sensor([[[0, 0, 10]]] * 3),
@@ -188,6 +188,23 @@ def test_move_recovery_and_timeout_cannot_claim_success():
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
     assert float(env.task_reward_integral[0]) > 5
+    # 起步奖励只改变连续反馈，不改变严格成功判据；控制组权重为0。
+    env.clock[:] = .02
+    env.deadline[:] = 2.
+    env.deadline_scored[:] = False
+    env.robot.data.root_ang_vel_w[:, 0] = .6
+    env.cfg.s0_start_angular_weight = .25
+    env.hold_good_steps[:] = 0
+    env.hold_total_steps[:] = 0
+    namespace["_update_task"](env)
+    shaped = env.task_reward_integral.clone()
+    env.cfg.s0_start_angular_weight = 0.
+    env.hold_good_steps[:] = 0
+    env.hold_total_steps[:] = 0
+    namespace["_update_task"](env)
+    plain = env.task_reward_integral.clone()
+    torch.testing.assert_close(plain - shaped, torch.full((3,), .02 / .1 * .25 * ((.6 - .35) / .15) ** 2))
+    env.robot.data.root_ang_vel_w[:, 0] = 0
     assert float(env.task_reward_integral[1]) < .08
     env.clock[:] = 1
     env.hold_good_steps[:] = 0

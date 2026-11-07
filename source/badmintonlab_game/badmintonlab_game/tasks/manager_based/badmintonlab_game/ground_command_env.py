@@ -119,6 +119,11 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         # 每局有界的连续反馈：坏过的试次仍可学习恢复；严格成功条件保持99%。
         reward += self.step_dt / self.deadline * (4 * quality + 4 * stable.float()
                    - 2 * (1 - torch.exp(-(angular / .5).square())) - 2 * racket.float()) * ~moving * before
+        # S0短保持题只容许1个坏步：给起步角速度连续、每局有界的安全余量反馈。
+        if self.cfg.s0_start_angular_weight > 0:
+            start_margin = ((angular - .35) / .15).clamp(0, 2).square()
+            startup = (self.clock <= .1 + 1e-6) & before & ~moving
+            reward -= self.cfg.s0_start_angular_weight * self.step_dt / .1 * start_margin * startup
         window = (self.clock >= self.deadline - .6) & before
         reward += self.step_dt / .6 * quality * moving * window
         ready = (self.stable_time >= .3 - 1e-6) & ~self.ready_seen & before & moving
