@@ -1,0 +1,207 @@
+{
+  "time_cst": "2026-11-07T14:33:27.685281+08:00",
+  "formal_training_ready": false,
+  "offline_tests": {
+    "passed": 32,
+    "subtests_passed": 2
+  },
+  "validation": {
+    "check_256_s0": {
+      "checks": {
+        "shared_player_cfg_observations": true,
+        "actor_does_not_read_hidden_command_truth": true,
+        "initial_urdf_sole_no_penetration": true,
+        "official_net_collision_prim_enabled": true,
+        "finite_observations_rewards_actions": true,
+        "all_first_trials_retained": true,
+        "function_checks_passed": true
+      },
+      "metrics": {
+        "trials": 256,
+        "success_rate": 0.0,
+        "fall_rate": 0.98046875,
+        "unfinished_rate": 0.0,
+        "timeout_rate": 0.0,
+        "kind_0_trials": 256,
+        "kind_0_success_rate": 0.0,
+        "kind_1_trials": 0,
+        "kind_1_success_rate": null
+      },
+      "seed": 3173,
+      "stage": 0,
+      "checkpoint": "None",
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "b0f61c924e5c14fde3dc0e9898ccf9f57fdc02a04fc8657d4b4c3d020d5ade8f",
+        "scripts/rsl_rl/ground_command_run.py": "494f271aa1f3da63b05eddc589298b741a374544748f78ed4b0763b60d23abe5",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "ac40de6368d77112e8422232dae23459136b57d9c12f92fb501cac0273201d4a",
+        "scripts/rsl_rl/train.py": "37fbdb52eda88aa631acceb85dd2976307ad2aa68844e4fe283b5ed33c66317f",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "411f47491a21952fc9c74be2949f0c5bc316598c63a3c4359e771ec98b81d283",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "scope": "S0_S1_diagnostic_only",
+      "formal_training_ready": false,
+      "zero_action_diagnostic": true,
+      "max_terminal_reset_observation_difference": 0.0,
+      "remaining_validation": [
+        "dynamic_body_and_racket_net_contact",
+        "side1_deployment",
+        "S2_S8",
+        "B_retention",
+        "shared_exam_manifest"
+      ],
+      "raw_path": "/personal_fast_storage/badminton/tmp/ground_v2_diagnostic_20261107_1433/check_256_s0.json",
+      "raw_sha256": "e3d937416f2ada416301eba1e2c27a71550904e5335b43dfadba4b0b9aca553f"
+    },
+    "check_1024_s1": {
+      "checks": {
+        "shared_player_cfg_observations": true,
+        "actor_does_not_read_hidden_command_truth": true,
+        "initial_urdf_sole_no_penetration": true,
+        "official_net_collision_prim_enabled": true,
+        "finite_observations_rewards_actions": true,
+        "all_first_trials_retained": true,
+        "function_checks_passed": true
+      },
+      "metrics": {
+        "trials": 1024,
+        "success_rate": 0.0,
+        "fall_rate": 0.8740234375,
+        "unfinished_rate": 0.0,
+        "timeout_rate": 0.0,
+        "kind_0_trials": 190,
+        "kind_0_success_rate": 0.0,
+        "kind_1_trials": 834,
+        "kind_1_success_rate": 0.0
+      },
+      "seed": 3173,
+      "stage": 1,
+      "checkpoint": "None",
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "b0f61c924e5c14fde3dc0e9898ccf9f57fdc02a04fc8657d4b4c3d020d5ade8f",
+        "scripts/rsl_rl/ground_command_run.py": "494f271aa1f3da63b05eddc589298b741a374544748f78ed4b0763b60d23abe5",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "ac40de6368d77112e8422232dae23459136b57d9c12f92fb501cac0273201d4a",
+        "scripts/rsl_rl/train.py": "37fbdb52eda88aa631acceb85dd2976307ad2aa68844e4fe283b5ed33c66317f",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "411f47491a21952fc9c74be2949f0c5bc316598c63a3c4359e771ec98b81d283",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "scope": "S0_S1_diagnostic_only",
+      "formal_training_ready": false,
+      "zero_action_diagnostic": true,
+      "max_terminal_reset_observation_difference": 0.0,
+      "remaining_validation": [
+        "dynamic_body_and_racket_net_contact",
+        "side1_deployment",
+        "S2_S8",
+        "B_retention",
+        "shared_exam_manifest"
+      ],
+      "raw_path": "/personal_fast_storage/badminton/tmp/ground_v2_diagnostic_20261107_1433/check_1024_s1.json",
+      "raw_sha256": "85a3a6ac5f3875bc0b55506ef6af0839093b0d16bff06d614c76aecb38951821"
+    },
+    "check_timeout": {
+      "checks": {
+        "shared_player_cfg_observations": true,
+        "actor_does_not_read_hidden_command_truth": true,
+        "initial_urdf_sole_no_penetration": true,
+        "official_net_collision_prim_enabled": true,
+        "administrative_timeout_retains_true_terminal_observation": true,
+        "finite_observations_rewards_actions": true,
+        "all_first_trials_retained": true,
+        "function_checks_passed": true
+      },
+      "metrics": {
+        "trials": 64,
+        "success_rate": 0.0,
+        "fall_rate": 0.0,
+        "unfinished_rate": 0.0,
+        "timeout_rate": 1.0,
+        "kind_0_trials": 64,
+        "kind_0_success_rate": 0.0,
+        "kind_1_trials": 0,
+        "kind_1_success_rate": null
+      },
+      "seed": 3173,
+      "stage": 0,
+      "checkpoint": "None",
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "b0f61c924e5c14fde3dc0e9898ccf9f57fdc02a04fc8657d4b4c3d020d5ade8f",
+        "scripts/rsl_rl/ground_command_run.py": "494f271aa1f3da63b05eddc589298b741a374544748f78ed4b0763b60d23abe5",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "ac40de6368d77112e8422232dae23459136b57d9c12f92fb501cac0273201d4a",
+        "scripts/rsl_rl/train.py": "37fbdb52eda88aa631acceb85dd2976307ad2aa68844e4fe283b5ed33c66317f",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "411f47491a21952fc9c74be2949f0c5bc316598c63a3c4359e771ec98b81d283",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "scope": "S0_S1_diagnostic_only",
+      "formal_training_ready": false,
+      "zero_action_diagnostic": true,
+      "max_terminal_reset_observation_difference": 1.648376226425171,
+      "remaining_validation": [
+        "dynamic_body_and_racket_net_contact",
+        "side1_deployment",
+        "S2_S8",
+        "B_retention",
+        "shared_exam_manifest"
+      ],
+      "raw_path": "/personal_fast_storage/badminton/tmp/ground_v2_diagnostic_20261107_1433/check_timeout.json",
+      "raw_sha256": "377bac41fbbf0934cffa1b318de6a110d747e3d7ae6a046145408053703cdb37"
+    }
+  },
+  "B_conversion_only": {
+    "source": "logs/rsl_rl/badmintonlab_footwork/2026-11-07_03-42-14_striked2_b18_l5_s1059_a1/model_5728.pt",
+    "actor_max_abs_error_cpu": 1.9073486328125e-06,
+    "critic_new_columns": "zero",
+    "optimizer": "explicitly_reinitialized_dimension_change",
+    "source_iteration": 5728,
+    "normalization": "fixed_per_channel",
+    "source_sha256": {
+      "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+      "scripts/rsl_rl/check_ground_command.py": "c42a17a18511345e5b0683e8c74ee9934a57ba1b23fb512003c1043c4f3bd8e2",
+      "scripts/rsl_rl/ground_command_run.py": "dadaf5c0b733b796cfb8bc34d83ab7e196c09e6a79590682efd47e2c7f046c75",
+      "scripts/rsl_rl/ground_command_transfer.py": "c228f1393d735d41a8d88f043dd99b95c73336011f122ed0a6294bafc4aecba6",
+      "scripts/rsl_rl/train.py": "11dc04d0056ce9ebdac443adbf69b822c667fd56ce54ef4a7884da659d4c92fb",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "411f47491a21952fc9c74be2949f0c5bc316598c63a3c4359e771ec98b81d283",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "c8042d72c952e62ed3964978f1b76d784a0e250706de6310d501c599e9be68b8",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+    },
+    "scope": "conversion_only_not_B_retention_training",
+    "formal_training_ready": false
+  },
+  "queue_state_path": "/personal_fast_storage/badminton/tmp/ground_v2_diagnostic_20261107_1433/state.json"
+}

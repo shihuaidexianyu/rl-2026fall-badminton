@@ -1,0 +1,95 @@
+"""训练结束/存档时主动落盘；不依赖常驻模型轮询。"""
+
+import hashlib
+import json
+import os
+import random
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+
+
+def atomic_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(path.suffix + ".tmp")
+    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n")
+    temp.replace(path)
+
+
+def source_hashes():
+    root = Path(__file__).resolve().parents[2]
+    paths = list(root.glob("source/**/ground_command*.py"))
+    paths += list((root / "scripts/rsl_rl").glob("*ground_command*.py"))
+    paths += [root / "scripts/rsl_rl/train.py"]
+    task = root / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
+    paths += [task / name for name in ("player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py")]
+    paths += [root / "robots/T1/T1_23dof.urdf"]
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
+
+
+def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None):
+    start = time.monotonic()
+    prior_steps = 0
+    prior_updates = 0
+    if resume_path:
+        previous = torch.load(resume_path, map_location="cpu", weights_only=False).get("infos") or {}
+        previous = previous.get("ground_progress", {})
+        prior_steps = previous.get("cumulative_environment_steps", 0)
+        prior_updates = previous.get("completed_updates", 0)
+        # 保存RNG用于审计；恢复为新回合，绝不声称物理状态精确续接。
+    completed_updates = 0
+    update = runner.alg.update
+
+    def counted_update():
+        nonlocal completed_updates
+        result = update()
+        completed_updates += 1
+        return result
+
+    runner.alg.update = counted_update
+    hashes = source_hashes()
+    checkpoint_path = None
+
+    def report(state, error=None):
+        elapsed = time.monotonic() - start
+        steps = int(env.control_steps_executed * env.num_envs)
+        data = {
+            "time_cst": datetime.now().astimezone().isoformat(), "state": state,
+            "scope": env.cfg.implementation_scope, "formal_training_ready": False,
+            "stage": env.cfg.ground_stage, "num_envs": env.num_envs,
+            "environment_steps_this_process": steps,
+            "cumulative_environment_steps": prior_steps + steps,
+            "completed_updates": prior_updates + completed_updates,
+            "elapsed_seconds": elapsed, "environment_steps_per_second": steps / max(elapsed, 1e-6),
+            "outcomes_total_success_fall": env.outcome_counts.tolist(),
+            "source_sha256": hashes, "normalization": "fixed_per_channel_identity_after_physical_scale",
+            "checkpoint": checkpoint_path, "resume_source": resume_path,
+            "resume_semantics": "new_episodes_optimizer_restored_rng_logged_not_bitwise_sim_resume",
+            "error": error,
+            "training_pid": os.getpid(),
+            "process_start_ticks": Path(f"/proc/{os.getpid()}/stat").read_text().split()[21],
+        }
+        atomic_json(Path(log_dir) / "ground_progress.json", data)
+        if completion_file and state in ("completed", "failed"):
+            atomic_json(completion_file, data)
+        return data
+
+    save = runner.save
+
+    def save_with_progress(path, infos=None):
+        nonlocal checkpoint_path
+        checkpoint_path = str(path)
+        data = report("checkpoint")
+        info = dict(infos or {})
+        info["ground_progress"] = data
+        info["rng"] = {"torch": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state_all(),
+                       "numpy": np.random.get_state(), "python": random.getstate()}
+        save(path, info)
+
+    runner.save = save_with_progress
+    report("started")
+    return report

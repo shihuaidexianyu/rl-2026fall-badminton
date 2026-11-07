@@ -26,6 +26,7 @@ parser.add_argument("--video_length", type=int, default=200, help="Video length 
 parser.add_argument("--video_interval", type=int, default=2000, help="Control steps between videos.")
 parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
 parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
+parser.add_argument("--ground_completion_file", default=None, help="地面诊断结束hook的JSON路径，供后台队列接续。")
 parser.add_argument(
     "--critic_warmup",
     type=int,
@@ -181,6 +182,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         elif getattr(agent_cfg.algorithm, "class_name", "PPO") == "LCPPPO":
             # LCP 对照线：导入时把 LCPPPO 注册给 RSL-RL
             import badmintonlab_game.tasks.manager_based.badmintonlab_game.lcp_ppo  # noqa: F401
+        elif getattr(agent_cfg.algorithm, "class_name", "PPO") == "GroundPPO":
+            from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import register_runner_classes
+
+            register_runner_classes()
         runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         set_init_noise_by_joint(runner, env.unwrapped)
         if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
@@ -188,6 +193,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             runner.load(resume_path)
+            if hasattr(env.unwrapped, "control_steps_executed"):
+                runner.current_learning_iteration += 1
         if args_cli.transfer_policy:
             if resume_path:
                 raise ValueError("--resume 与 --transfer_policy 不能同时使用")
@@ -203,11 +210,22 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             runner.alg.policy.actor_obs_normalizer.until = 0
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+        ground_progress = None
+        if hasattr(env.unwrapped, "control_steps_executed"):
+            from ground_command_run import attach_progress
+
+            ground_progress = attach_progress(runner, env.unwrapped, log_dir, resume_path, args_cli.ground_completion_file)
         warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)
         if warmup > 0:
             learn_with_critic_warmup(runner, warmup, agent_cfg.max_iterations)
         else:
             runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not hasattr(env.unwrapped, "strike_target"))
+        if ground_progress is not None:
+            ground_progress("completed")
+    except BaseException as error:
+        if "ground_progress" in locals() and ground_progress is not None:
+            ground_progress("failed", repr(error))
+        raise
     finally:
         env.close()
 
@@ -215,11 +233,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 if __name__ == "__main__":
     try:
         main()
-    except BaseException:
+    except BaseException as error:
         import traceback
 
         traceback.print_exc()
         sys.stderr.flush()
+        if args_cli.ground_completion_file:
+            from ground_command_run import atomic_json
+
+            atomic_json(args_cli.ground_completion_file, {"state": "failed", "error": repr(error),
+                                                       "formal_training_ready": False})
         raise
     finally:
         simulation_app.close()

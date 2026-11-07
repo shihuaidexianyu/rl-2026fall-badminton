@@ -459,3 +459,29 @@ class StrikeEventsCfg(EventsCfg):
         func=_strike_reset, mode="reset",
         params={"asset_cfg": SceneEntityCfg("robot_0"), "spread": 0.03},
     )
+
+
+def _ground_observation(env, asset_cfg, side):
+    from .ground_command_terms import actor_observation
+    return actor_observation(env, asset_cfg, side)
+
+
+def _ground_reset(env, env_ids):
+    from .ground_command_terms import reset_standing
+    return reset_standing(env, env_ids)
+
+
+@configclass
+class GroundObsCfg(ObsGroup):
+    """地面v2的202维固定尺度接口；训练与部署使用同一观测函数。"""
+
+    observation = ObsTerm(func=_ground_observation, params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0})
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True
+
+
+@configclass
+class GroundEventsCfg:
+    reset_standing = EventTerm(func=_ground_reset, mode="reset")
