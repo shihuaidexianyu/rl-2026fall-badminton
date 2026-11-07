@@ -94,7 +94,8 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         angular = self.robot.data.root_ang_vel_w.norm(dim=-1)
         tilt = torch.acos((-self.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
         feet = self.scene.sensors["feet_contact"].data.net_forces_w.norm(dim=-1).amax(-1) > 3
-        racket = self.scene.sensors["racket_ground_contact_0"].data.net_forces_w.norm(dim=-1).amax(-1) > 3
+        # net_forces_w包含其他物体接触；撑地只读过滤到地面的接触矩阵。
+        racket = self.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1).amax(dim=(1, 2)) > 3
         stable = (d <= .20) & (speed <= .25) & (angular <= .5) & (tilt <= torch.pi / 12) & feet & ~racket
         self.stable_time.copy_(torch.where(stable, self.stable_time + self.step_dt, 0.))
         quality = torch.exp(-(d / .2).square() - (speed / .25).square() - (angular / .5).square()

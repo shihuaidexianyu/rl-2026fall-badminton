@@ -135,7 +135,8 @@ def test_move_recovery_and_timeout_cannot_claim_success():
     namespace = {"torch": torch, "gt": SimpleNamespace(fallen=lambda env: torch.zeros(3, dtype=torch.bool))}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "ground_reward", "exec"), namespace)
     def sensor(force):
-        return SimpleNamespace(data=SimpleNamespace(net_forces_w=torch.tensor(force).float()))
+        values = torch.tensor(force).float()
+        return SimpleNamespace(data=SimpleNamespace(net_forces_w=values, force_matrix_w=values.unsqueeze(2).clone()))
     env = SimpleNamespace(
         robot=SimpleNamespace(data=SimpleNamespace(root_pos_w=torch.zeros(3, 3), root_lin_vel_w=torch.zeros(3, 3),
               root_ang_vel_w=torch.zeros(3, 3), projected_gravity_b=torch.tensor([[0., 0., -1.]]).repeat(3, 1))),
@@ -152,6 +153,12 @@ def test_move_recovery_and_timeout_cannot_claim_success():
         sensors = {"feet_contact": sensor([[[0, 0, 10]]] * 3),
                    "racket_ground_contact_0": sensor([[[0, 0, 0]]] * 3)}
     env.scene = Scene()
+    # 非地面接触即使很大，也不能被标作撑地。
+    env.scene.sensors["racket_ground_contact_0"].data.net_forces_w[:] = 100
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
     torch.testing.assert_close(env.task_reward_integral, torch.tensor([8., -4., -4.]))
+    env.stable_time[:] = .58
+    env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w[1, 0, 0, 2] = 5
+    success, *_ = namespace["_update_task"](env)
+    assert success.tolist() == [True, False, False]

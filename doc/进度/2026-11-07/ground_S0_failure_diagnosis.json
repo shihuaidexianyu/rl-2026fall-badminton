@@ -1,0 +1,661 @@
+{
+  "time_cst": "2026-11-07T16:27:02.969295+08:00",
+  "policy_updated": false,
+  "formal_training_ready": false,
+  "diagnostics": {
+    "deterministic": {
+      "mode": "deterministic",
+      "seed": 3173,
+      "checkpoint": "logs/rsl_rl/badmintonlab_ground/2026-11-07_15-13-46_ground_A_S0_diag_b1_ground_v2_recovery_20261107_1447/model_224.pt",
+      "num_envs": 1024,
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "2df2a600361ba4695b532576f1335a3d5efece06a0c21753c33410ea028ea11e",
+        "scripts/rsl_rl/ground_command_run.py": "aff21c46cdef109e1edf3187ac22e07f85718bccead855bb42d0c55a4b900814",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "f7e3a65c5795a094ded0b22ef1aedd6c859993cef800bc244cc6602fb93c3738",
+        "scripts/rsl_rl/train.py": "374858dce5940bf35a485da53dad9ea86fcb7da6eef219b4b155ea6d8a75e698",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "aaa4ff6fbc74c36481109f9ba8003972ec8505ac80a5bf86378b8d755f48a83e",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "policy_updated": false,
+      "complete_first_trial_rows": 1024,
+      "successes": 25,
+      "falls": 0,
+      "recomputed_successes": 25,
+      "criteria_violation_trial_counts": {
+        "position": 0,
+        "horizontal_speed": 89,
+        "angular_speed": 1009,
+        "tilt": 0,
+        "no_foot_support": 16,
+        "racket_support": 751
+      },
+      "criteria_exceed_allowed_bad_steps_trial_counts": {
+        "position": 0,
+        "horizontal_speed": 81,
+        "angular_speed": 967,
+        "tilt": 0,
+        "no_foot_support": 0,
+        "racket_support": 604
+      },
+      "success_counts_if_one_criterion_ignored_diagnostic_only": {
+        "position": 25,
+        "horizontal_speed": 25,
+        "angular_speed": 412,
+        "tilt": 25,
+        "no_foot_support": 25,
+        "racket_support": 57
+      },
+      "time_bands": [
+        {
+          "seconds": [
+            0.0,
+            0.1
+          ],
+          "active_control_steps": 5120,
+          "bad_step_fraction": 0.421875,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.0,
+            "angular_speed": 0.4193359315395355,
+            "tilt": 0.0,
+            "no_foot_support": 0.0027343749534338713,
+            "racket_support": 0.0
+          }
+        },
+        {
+          "seconds": [
+            0.1,
+            0.3
+          ],
+          "active_control_steps": 10240,
+          "bad_step_fraction": 0.5951172113418579,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.01279296912252903,
+            "angular_speed": 0.5860351324081421,
+            "tilt": 0.0,
+            "no_foot_support": 0.00019531250291038305,
+            "racket_support": 0.01708984375
+          }
+        },
+        {
+          "seconds": [
+            0.3,
+            0.5
+          ],
+          "active_control_steps": 10240,
+          "bad_step_fraction": 0.32734376192092896,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.02402343787252903,
+            "angular_speed": 0.01630859449505806,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.3050781190395355
+          }
+        },
+        {
+          "seconds": [
+            0.5,
+            1.0
+          ],
+          "active_control_steps": 25600,
+          "bad_step_fraction": 0.2660156190395355,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.008007812313735485,
+            "angular_speed": 0.014960937201976776,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.2584765553474426
+          }
+        },
+        {
+          "seconds": [
+            1.0,
+            2.0
+          ],
+          "active_control_steps": 51200,
+          "bad_step_fraction": 0.14892578125,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 5.859374869032763e-05,
+            "angular_speed": 0.0,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.14888672530651093
+          }
+        },
+        {
+          "seconds": [
+            2.0,
+            6.01
+          ],
+          "active_control_steps": 99846,
+          "bad_step_fraction": 0.08736453950405121,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.0,
+            "angular_speed": 0.0,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.08736453950405121
+          }
+        }
+      ],
+      "good_fraction_median": 0.9166666666666666,
+      "last_bad_time_median_s": 0.8399999737739563,
+      "bad_steps_after_1s_trial_count": 343,
+      "initial_higher_foot_clearance_median_m": 0.002394258975982666,
+      "initial_higher_foot_clearance_max_m": 0.007674276828765869,
+      "bad_steps_median": 14.0,
+      "task_reward_sum_median": -2.3595492839813232,
+      "raw": "outputs/ground_v2/diagnose_hold_deterministic.pt",
+      "source_json": "/personal_fast_storage/badminton/rl-2026fall-badminton/outputs/ground_v2/diagnose_hold_deterministic.json",
+      "source_json_sha256": "2686b7097115f02e6d1d3c380d0bb0c652c0966b71defdfe6f79f6361328f536"
+    },
+    "stochastic": {
+      "mode": "stochastic",
+      "seed": 3173,
+      "checkpoint": "logs/rsl_rl/badmintonlab_ground/2026-11-07_15-13-46_ground_A_S0_diag_b1_ground_v2_recovery_20261107_1447/model_224.pt",
+      "num_envs": 256,
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "2df2a600361ba4695b532576f1335a3d5efece06a0c21753c33410ea028ea11e",
+        "scripts/rsl_rl/ground_command_run.py": "aff21c46cdef109e1edf3187ac22e07f85718bccead855bb42d0c55a4b900814",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "f7e3a65c5795a094ded0b22ef1aedd6c859993cef800bc244cc6602fb93c3738",
+        "scripts/rsl_rl/train.py": "374858dce5940bf35a485da53dad9ea86fcb7da6eef219b4b155ea6d8a75e698",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "aaa4ff6fbc74c36481109f9ba8003972ec8505ac80a5bf86378b8d755f48a83e",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "policy_updated": false,
+      "complete_first_trial_rows": 256,
+      "successes": 0,
+      "falls": 0,
+      "recomputed_successes": 0,
+      "criteria_violation_trial_counts": {
+        "position": 28,
+        "horizontal_speed": 246,
+        "angular_speed": 256,
+        "tilt": 254,
+        "no_foot_support": 250,
+        "racket_support": 234
+      },
+      "criteria_exceed_allowed_bad_steps_trial_counts": {
+        "position": 27,
+        "horizontal_speed": 231,
+        "angular_speed": 256,
+        "tilt": 254,
+        "no_foot_support": 231,
+        "racket_support": 187
+      },
+      "success_counts_if_one_criterion_ignored_diagnostic_only": {
+        "position": 0,
+        "horizontal_speed": 0,
+        "angular_speed": 0,
+        "tilt": 0,
+        "no_foot_support": 0,
+        "racket_support": 0
+      },
+      "time_bands": [
+        {
+          "seconds": [
+            0.0,
+            0.1
+          ],
+          "active_control_steps": 1280,
+          "bad_step_fraction": 0.85546875,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.0007812500116415322,
+            "angular_speed": 0.8531249761581421,
+            "tilt": 0.0,
+            "no_foot_support": 0.02734375,
+            "racket_support": 0.00390625
+          }
+        },
+        {
+          "seconds": [
+            0.1,
+            0.3
+          ],
+          "active_control_steps": 2560,
+          "bad_step_fraction": 0.9808593988418579,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.014843749813735485,
+            "angular_speed": 0.977734386920929,
+            "tilt": 0.02031249925494194,
+            "no_foot_support": 0.05312500149011612,
+            "racket_support": 0.01875000074505806
+          }
+        },
+        {
+          "seconds": [
+            0.3,
+            0.5
+          ],
+          "active_control_steps": 2560,
+          "bad_step_fraction": 0.973828136920929,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.06484375149011612,
+            "angular_speed": 0.9652343988418579,
+            "tilt": 0.11992187798023224,
+            "no_foot_support": 0.03945312649011612,
+            "racket_support": 0.01914062537252903
+          }
+        },
+        {
+          "seconds": [
+            0.5,
+            1.0
+          ],
+          "active_control_steps": 6400,
+          "bad_step_fraction": 0.975781261920929,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.05937499925494194,
+            "angular_speed": 0.9662500023841858,
+            "tilt": 0.1796875,
+            "no_foot_support": 0.03828125074505806,
+            "racket_support": 0.019218750298023224
+          }
+        },
+        {
+          "seconds": [
+            1.0,
+            2.0
+          ],
+          "active_control_steps": 12800,
+          "bad_step_fraction": 0.9803125262260437,
+          "violation_fractions": {
+            "position": 0.0017187499906867743,
+            "horizontal_speed": 0.04828124865889549,
+            "angular_speed": 0.9694530963897705,
+            "tilt": 0.2889062464237213,
+            "no_foot_support": 0.038750000298023224,
+            "racket_support": 0.020078124478459358
+          }
+        },
+        {
+          "seconds": [
+            2.0,
+            6.01
+          ],
+          "active_control_steps": 24352,
+          "bad_step_fraction": 0.9840670228004456,
+          "violation_fractions": {
+            "position": 0.03593134135007858,
+            "horizontal_speed": 0.04948258772492409,
+            "angular_speed": 0.9712960124015808,
+            "tilt": 0.3697437644004822,
+            "no_foot_support": 0.03203022480010986,
+            "racket_support": 0.022503284737467766
+          }
+        }
+      ],
+      "good_fraction_median": 0.020833333333333332,
+      "last_bad_time_median_s": 3.879999876022339,
+      "bad_steps_after_1s_trial_count": 256,
+      "initial_higher_foot_clearance_median_m": 0.002413928508758545,
+      "initial_higher_foot_clearance_max_m": 0.007101178169250488,
+      "bad_steps_median": 190.0,
+      "task_reward_sum_median": -3.972224473953247,
+      "raw": "outputs/ground_v2/diagnose_hold_stochastic.pt",
+      "source_json": "/personal_fast_storage/badminton/rl-2026fall-badminton/outputs/ground_v2/diagnose_hold_stochastic.json",
+      "source_json_sha256": "62e26effb05fc3d1e23a5dd300eefaba9f59cb5e0a9846f58dc5734838a2ca6e"
+    },
+    "contact_audit": {
+      "mode": "deterministic",
+      "seed": 3173,
+      "checkpoint": "logs/rsl_rl/badmintonlab_ground/2026-11-07_15-13-46_ground_A_S0_diag_b1_ground_v2_recovery_20261107_1447/model_224.pt",
+      "num_envs": 1024,
+      "source_sha256": {
+        "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+        "scripts/rsl_rl/check_ground_command.py": "2df2a600361ba4695b532576f1335a3d5efece06a0c21753c33410ea028ea11e",
+        "scripts/rsl_rl/ground_command_run.py": "aff21c46cdef109e1edf3187ac22e07f85718bccead855bb42d0c55a4b900814",
+        "scripts/rsl_rl/ground_command_transfer.py": "d03a0cdac1aabff22ab42f3580074fc5646fc3f9848e507ef3e2d3e1cd5d3811",
+        "scripts/rsl_rl/queue_ground_command.py": "f7e3a65c5795a094ded0b22ef1aedd6c859993cef800bc244cc6602fb93c3738",
+        "scripts/rsl_rl/train.py": "374858dce5940bf35a485da53dad9ea86fcb7da6eef219b4b155ea6d8a75e698",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/agents/rsl_rl_ground_cfg.py": "98a26d9382b5a0e49f1d45004c2a0e24751b17d7f4e9785fa6db1a050688c928",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/badminton_scene_cfg.py": "322b65545d9836c0db3ad92542f6660c495b2e259c22c9ce486aa9c447e83aa9",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py": "9f58cfebfc3d86bf6fc8b74ba3c94f18a5eec781f2a1a74a8151341de0fcf374",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py": "0e853d6601623be4be8526e41106b9066df56e4b91f09bb003a27acf2f0ecc26",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py": "aaa4ff6fbc74c36481109f9ba8003972ec8505ac80a5bf86378b8d755f48a83e",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_interface.py": "65004295605e67eeadd7cfc42cd45114ac5f9f8e142eb5fbd782f69d831facc1",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_policy.py": "d4ab7a1fba8a428d90e855678cb2b999cfc7dc1d91948536641cda3aa021607b",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py": "e2cb447e6d696a3466298cbe79aae55977107c7464f95e5a0f8881ed444337ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py": "1fee9fb3dad171201547ab8ed874b26a4a347934f9a069574e9464ac2635b1ad",
+        "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/player_cfg.py": "a03fb1421a17f41a3cd6d9ba8be9c9220fcdda30378f4ae7ab47e8ff30048708"
+      },
+      "policy_updated": false,
+      "complete_first_trial_rows": 1024,
+      "successes": 25,
+      "falls": 0,
+      "recomputed_successes": 25,
+      "criteria_violation_trial_counts": {
+        "position": 0,
+        "horizontal_speed": 89,
+        "angular_speed": 1009,
+        "tilt": 0,
+        "no_foot_support": 16,
+        "racket_support": 751
+      },
+      "criteria_exceed_allowed_bad_steps_trial_counts": {
+        "position": 0,
+        "horizontal_speed": 81,
+        "angular_speed": 967,
+        "tilt": 0,
+        "no_foot_support": 0,
+        "racket_support": 604
+      },
+      "success_counts_if_one_criterion_ignored_diagnostic_only": {
+        "position": 25,
+        "horizontal_speed": 25,
+        "angular_speed": 412,
+        "tilt": 25,
+        "no_foot_support": 25,
+        "racket_support": 57
+      },
+      "time_bands": [
+        {
+          "seconds": [
+            0.0,
+            0.1
+          ],
+          "active_control_steps": 5120,
+          "bad_step_fraction": 0.421875,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.0,
+            "angular_speed": 0.4193359315395355,
+            "tilt": 0.0,
+            "no_foot_support": 0.0027343749534338713,
+            "racket_support": 0.0
+          }
+        },
+        {
+          "seconds": [
+            0.1,
+            0.3
+          ],
+          "active_control_steps": 10240,
+          "bad_step_fraction": 0.5951172113418579,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.01279296912252903,
+            "angular_speed": 0.5860351324081421,
+            "tilt": 0.0,
+            "no_foot_support": 0.00019531250291038305,
+            "racket_support": 0.01708984375
+          }
+        },
+        {
+          "seconds": [
+            0.3,
+            0.5
+          ],
+          "active_control_steps": 10240,
+          "bad_step_fraction": 0.32734376192092896,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.02402343787252903,
+            "angular_speed": 0.01630859449505806,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.3050781190395355
+          }
+        },
+        {
+          "seconds": [
+            0.5,
+            1.0
+          ],
+          "active_control_steps": 25600,
+          "bad_step_fraction": 0.2660156190395355,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.008007812313735485,
+            "angular_speed": 0.014960937201976776,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.2584765553474426
+          }
+        },
+        {
+          "seconds": [
+            1.0,
+            2.0
+          ],
+          "active_control_steps": 51200,
+          "bad_step_fraction": 0.14892578125,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 5.859374869032763e-05,
+            "angular_speed": 0.0,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.14888672530651093
+          }
+        },
+        {
+          "seconds": [
+            2.0,
+            6.01
+          ],
+          "active_control_steps": 99846,
+          "bad_step_fraction": 0.08736453950405121,
+          "violation_fractions": {
+            "position": 0.0,
+            "horizontal_speed": 0.0,
+            "angular_speed": 0.0,
+            "tilt": 0.0,
+            "no_foot_support": 0.0,
+            "racket_support": 0.08736453950405121
+          }
+        }
+      ],
+      "good_fraction_median": 0.9166666666666666,
+      "last_bad_time_median_s": 0.8399999737739563,
+      "bad_steps_after_1s_trial_count": 343,
+      "initial_higher_foot_clearance_median_m": 0.002394258975982666,
+      "initial_higher_foot_clearance_max_m": 0.007674276828765869,
+      "bad_steps_median": 14.0,
+      "task_reward_sum_median": -2.3595492839813232,
+      "racket_net_force_false_positive_trials": 0,
+      "racket_net_force_false_positive_steps": 0,
+      "actual_ground_contact_trials": 751,
+      "actual_ground_contact_steps": 26262,
+      "counterfactual_filtered_contact_success_count_same_trajectory": 25,
+      "raw": "outputs/ground_v2/diagnose_hold_contact_audit.pt",
+      "source_json": "/personal_fast_storage/badminton/rl-2026fall-badminton/outputs/ground_v2/diagnose_hold_contact_audit.json",
+      "source_json_sha256": "ab0d5eaa7f2435c0e4e2b60bfadb325057b2ec939ceb487255834d8f072ba70b"
+    }
+  },
+  "training_history": {
+    "Ground/success": [
+      {
+        "iteration": 0,
+        "value": 0.0
+      },
+      {
+        "iteration": 49,
+        "value": 0.0
+      },
+      {
+        "iteration": 99,
+        "value": 0.0
+      },
+      {
+        "iteration": 149,
+        "value": 0.0
+      },
+      {
+        "iteration": 199,
+        "value": 0.0
+      },
+      {
+        "iteration": 224,
+        "value": 0.0
+      }
+    ],
+    "Ground/fall": [
+      {
+        "iteration": 0,
+        "value": 1.0
+      },
+      {
+        "iteration": 49,
+        "value": 0.9977738857269287
+      },
+      {
+        "iteration": 99,
+        "value": 0.9965581893920898
+      },
+      {
+        "iteration": 149,
+        "value": 0.9420045018196106
+      },
+      {
+        "iteration": 199,
+        "value": 0.004014297854155302
+      },
+      {
+        "iteration": 224,
+        "value": 0.001110752928070724
+      }
+    ],
+    "Train/mean_reward": [
+      {
+        "iteration": 0,
+        "value": -40.89585494995117
+      },
+      {
+        "iteration": 49,
+        "value": -42.36894989013672
+      },
+      {
+        "iteration": 99,
+        "value": -43.164268493652344
+      },
+      {
+        "iteration": 149,
+        "value": -42.403255462646484
+      },
+      {
+        "iteration": 199,
+        "value": -13.56347942352295
+      },
+      {
+        "iteration": 224,
+        "value": -12.871368408203125
+      }
+    ],
+    "Policy/mean_noise_std": [
+      {
+        "iteration": 0,
+        "value": 0.5504598021507263
+      },
+      {
+        "iteration": 49,
+        "value": 0.6016461253166199
+      },
+      {
+        "iteration": 99,
+        "value": 0.6863981485366821
+      },
+      {
+        "iteration": 149,
+        "value": 0.7153679728507996
+      },
+      {
+        "iteration": 199,
+        "value": 0.6363826394081116
+      },
+      {
+        "iteration": 224,
+        "value": 0.6024145483970642
+      }
+    ],
+    "Loss/value_function": [
+      {
+        "iteration": 0,
+        "value": 0.05158580094575882
+      },
+      {
+        "iteration": 49,
+        "value": 95.1310806274414
+      },
+      {
+        "iteration": 99,
+        "value": 31.485923767089844
+      },
+      {
+        "iteration": 149,
+        "value": 3.488330364227295
+      },
+      {
+        "iteration": 199,
+        "value": 1.4982668161392212
+      },
+      {
+        "iteration": 224,
+        "value": 0.5942285060882568
+      }
+    ],
+    "Loss/learning_rate": [
+      {
+        "iteration": 0,
+        "value": 0.0003000000142492354
+      },
+      {
+        "iteration": 49,
+        "value": 0.0010000000474974513
+      },
+      {
+        "iteration": 99,
+        "value": 0.00019753086962737143
+      },
+      {
+        "iteration": 149,
+        "value": 0.0001316872367169708
+      },
+      {
+        "iteration": 199,
+        "value": 3.9018443203531206e-05
+      },
+      {
+        "iteration": 224,
+        "value": 8.77914935699664e-05
+      }
+    ]
+  },
+  "interpretation": {
+    "confirmed": "原考试结果被同seed同模型逐步诊断复现：25/1024。967次因角速度超标步数超预算；604次因真实拍地超预算；两项会重叠。",
+    "contact_field_bug": "原net_forces_w未过滤碰撞对象，现改force_matrix_w；本次审计所有首试次控制步阈值mask一致，0误判，故未影响原25/1024。",
+    "stochastic_probe_caveat": "256环境随机动作与1024环境均值动作使用同分布但非逐题配对；用于诊断探索影响，不作为两条模型的正式对照或阶段验收。",
+    "course_implementation_gap": "方案规定先默认姿态再渐增扰动，本轮实现从第一次reset起全部扰动；尚未做默认姿态消融，不能把早期角速度单独归咎于初始化。",
+    "counterfactual_caveat": "去掉某条件后的计数只解释失败归属，不修改正式门槛，不代表实际掌握了对应能力。",
+    "remaining_uncertainty": "尚未量化初始化、随机探索、奖励权重及训练长度各自贡献；不能把225轮末期仍改善视为已证明收敛或网络容量不足。"
+  }
+}
