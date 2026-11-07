@@ -37,9 +37,38 @@
 %   build 2 (2026-11-05, appended):
 %     research_notes/机器人动作抖动的成因与抑制/{reward_regularization, shaping_lineage}.md
 %     reports/机器人动作抖动的成因与抑制.md
-%   Note: the two reports share their stems with the note folders; cited_in names the report files as
-%   人形机器人步法稳定性与课程设计.md and 机器人动作抖动的成因与抑制.md.
+%   build 3 (2026-11-05, appended):
+%     reports/运动神经科学对抑制抖动的启示.md (only the sources this report cites; cited_in also names the notes in
+%         research_notes/运动神经科学对抑制抖动的启示/{basal_ganglia_disorders, bioinspired_robotics_rl,
+%         cerebellum_spinal_tremor, computational_motor_control}.md that cite the same source; those notes were not
+%         processed in full). Metadata checked with Crossref (DOIs), DataCite (arXiv) and Europe PMC (PMC ids).
+%   build 4 (2026-11-05, appended):
+%     reports/分层羽毛球方案文献核查.md (only the sources this report cites; cited_in also names the notes in
+%         research_notes/分层羽毛球方案文献核查/{hierarchical_rl_methods, humanoid_badminton_papers,
+%         racket_sport_robots, reward_curriculum_tooling}.md that cite the same source; those notes were not
+%         processed in full). Metadata checked with the arXiv export API, Crossref, the GitHub API, the RSS
+%         proceedings page and the Kent Academic Repository; liu2025humanoid and cui2026humanoid gained
+%         related_urls and a note.
+%   Note: the three reports share their stems with the note folders; cited_in names the report files as
+%   人形机器人步法稳定性与课程设计.md, 机器人动作抖动的成因与抑制.md and 运动神经科学对抑制抖动的启示.md;
+%   the fourth report (build 4) is named 分层羽毛球方案文献核查.md.
 
+
+@article{abadia2021cerebellarbased,
+  author = {Abadía, Ignacio and Naveros, Francisco and Ros, Eduardo and Carrillo, Richard R. and Luque, Niceto R.},
+  title = {{A cerebellar-based solution to the nondeterministic time delay problem in robotic control}},
+  journal = {Science Robotics},
+  volume = {6},
+  number = {58},
+  pages = {eabf2756},
+  year = {2021},
+  doi = {10.1126/scirobotics.abf2756},
+  url = {https://doi.org/10.1126/scirobotics.abf2756},
+  urldate = {2026-11-05},
+  related_urls = {https://acn.ugr.es/publication/abadia2021/},
+  keywords = {cerebellum, delay-compensation, robot-control},
+  cited_in = {运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
+}
 
 @inproceedings{abdolhosseini2019learning,
   author = {Abdolhosseini, Farzad and Ling, Hung Yu and Xie, Zhaoming and Peng, Xue Bin and van de Panne, Michiel},
@@ -55,6 +84,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @misc{abukubanni8972,
   title = {{[Record 123456789/8972, Ahmadu Bello University institutional repository (KubaNni)]}},
   howpublished = {Institutional repository record},
@@ -65,6 +95,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @software{airlabkhuasap,
   author = {{AIRLABkhu}},
   title = {{ASAP}},
@@ -73,6 +104,37 @@
   urldate = {2026-11-05},
   keywords = {jitter, smoothness, code},
   cited_in = {policy_architecture.md}
+}
+
+
+@article{albin1989functional,
+  author = {Albin, Roger L. and Young, Anne B. and Penney, John B.},
+  title = {{The functional anatomy of basal ganglia disorders}},
+  journal = {Trends in Neurosciences},
+  volume = {12},
+  number = {10},
+  pages = {366--375},
+  year = {1989},
+  doi = {10.1016/0166-2236(89)90074-X},
+  url = {https://doi.org/10.1016/0166-2236(89)90074-X},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, rate-model, movement-disorders},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{albin1992preferential,
+  author = {Albin, Roger L. and Reiner, Anton and Anderson, Keith D. and Dure, Leon S. and Handelin, Barbara and Balfour, Rosemary and Whetsell, William O. and Penney, John B. and Young, Anne B.},
+  title = {{Preferential loss of striato‐external pallidal projection neurons in presymptomatic Huntington's disease}},
+  journal = {Annals of Neurology},
+  volume = {31},
+  number = {4},
+  pages = {425--430},
+  year = {1992},
+  doi = {10.1002/ana.410310412},
+  url = {https://doi.org/10.1002/ana.410310412},
+  urldate = {2026-11-05},
+  keywords = {huntington, indirect-pathway, neuropathology},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @article{aractingi2023controlling,
@@ -93,6 +155,22 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
+@article{asai2009model,
+  author = {Asai, Yoshiyuki and Tasaka, Yuichi and Nomura, Kunihiko and Nomura, Taishin and Casadio, Maura and Morasso, Pietro},
+  title = {{A Model of Postural Control in Quiet Standing: Robust Compensation of Delay-Induced Instability Using Intermittent Activation of Feedback Control}},
+  journal = {PLoS ONE},
+  volume = {4},
+  number = {7},
+  pages = {e6169},
+  year = {2009},
+  doi = {10.1371/journal.pone.0006169},
+  url = {https://doi.org/10.1371/journal.pone.0006169},
+  urldate = {2026-11-05},
+  keywords = {standing, intermittent-control, delay},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md}
+}
+
 @inproceedings{atanassov2026gecco,
   author = {Vassil Atanassov and Wanming Yu and Siddhant Gangapurwala and James Wilson and Ioannis Havoutis},
   title = {{GeCCo -- a Generalist Contact-Conditioned Policy for Loco-Manipulation Skills on Legged Robots}},
@@ -107,6 +185,7 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{badmintonfanatikerbadminton,
   title = {{Badminton Court: Size, Height, and all you need to know}},
   howpublished = {Badminton Fanatiker (web guide)},
@@ -114,6 +193,87 @@
   urldate = {2026-11-05},
   keywords = {badminton, court},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@inproceedings{baisero2022unbiased,
+  author = {Andrea Baisero and Christopher Amato},
+  title = {{Unbiased Asymmetric Reinforcement Learning under Partial Observability}},
+  booktitle = {International Conference on Autonomous Agents and Multiagent Systems (AAMAS)},
+  pages = {44--52},
+  year = {2022},
+  eprint = {2105.11674},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  doi = {10.5555/3535850.3535857},
+  url = {https://arxiv.org/abs/2105.11674},
+  urldate = {2026-11-05},
+  note = {Venue, pages and DOI from the arXiv journal_ref and DOI fields},
+  keywords = {asymmetric-actor-critic, partial-observability, theory},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@article{baldissera1998motoneuronal,
+  author = {Baldissera, Fausto and Cavallari, Paolo and Cerri, Gabriella},
+  title = {{Motoneuronal pre‐compensation for the low‐pass filter characteristics of muscle. A quantitative appraisal in cat muscle units}},
+  journal = {The Journal of Physiology},
+  volume = {511},
+  number = {2},
+  pages = {611--627},
+  year = {1998},
+  doi = {10.1111/j.1469-7793.1998.611bh.x},
+  url = {https://doi.org/10.1111/j.1469-7793.1998.611bh.x},
+  urldate = {2026-11-05},
+  keywords = {muscle, low-pass, motoneuron},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{bastian1996cerebellar,
+  author = {Bastian, A. J. and Martin, T. A. and Keating, J. G. and Thach, W. T.},
+  title = {{Cerebellar ataxia: abnormal control of interaction torques across multiple joints}},
+  journal = {Journal of Neurophysiology},
+  volume = {76},
+  number = {1},
+  pages = {492--509},
+  year = {1996},
+  doi = {10.1152/jn.1996.76.1.492},
+  url = {https://doi.org/10.1152/jn.1996.76.1.492},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, ataxia, interaction-torque},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{bastian2006learning,
+  author = {Bastian, Amy J.},
+  title = {{Learning to predict the future: the cerebellum adapts feedforward movement control}},
+  journal = {Current Opinion in Neurobiology},
+  volume = {16},
+  number = {6},
+  pages = {645--649},
+  year = {2006},
+  doi = {10.1016/j.conb.2006.08.016},
+  url = {https://doi.org/10.1016/j.conb.2006.08.016},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, prediction, feedforward},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{becker2019cerebellar,
+  author = {Becker, Matthew I. and Person, Abigail L.},
+  title = {{Cerebellar Control of Reach Kinematics for Endpoint Precision}},
+  journal = {Neuron},
+  volume = {103},
+  number = {2},
+  pages = {335--348.e5},
+  year = {2019},
+  doi = {10.1016/j.neuron.2019.05.007},
+  pmcid = {PMC6790131},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC6790131},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1016/j.neuron.2019.05.007},
+  keywords = {cerebellum, braking, reach-endpoint},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @inproceedings{bengio2009curriculum,
@@ -128,6 +288,65 @@
   related_urls = {https://bibtex.github.io/ICML-2009-BengioLCW.html, https://stagecf.scispace.com/papers/curriculum-learning-a335v5etyf},
   keywords = {curriculum, history},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+
+@article{berardelli1998pathophysiology,
+  author = {Berardelli, A.},
+  title = {{The pathophysiology of primary dystonia}},
+  journal = {Brain},
+  volume = {121},
+  number = {7},
+  pages = {1195--1212},
+  year = {1998},
+  doi = {10.1093/brain/121.7.1195},
+  url = {https://doi.org/10.1093/brain/121.7.1195},
+  urldate = {2026-11-05},
+  keywords = {dystonia, cocontraction, overflow},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@inproceedings{berg2023sar,
+  author = {Cameron Berg and Vittorio Caggiano and Vikash Kumar},
+  title = {{SAR: Generalization of Physiological Agility and Dexterity via Synergistic Action Representation}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2023},
+  eprint = {2307.03716},
+  archivePrefix = {arXiv},
+  doi = {10.15607/RSS.2023.XIX.007},
+  url = {https://arxiv.org/abs/2307.03716},
+  urldate = {2026-11-05},
+  note = {RSS proceedings title omits "Agility" (SAR: Generalization of Physiological Dexterity via Synergistic Action Representation); title here follows arXiv},
+  keywords = {muscle-synergy, action-representation, musculoskeletal},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md, bioinspired_robotics_rl.md}
+}
+
+@article{bhanpuri2014predicting,
+  author = {Bhanpuri, Nasir H. and Okamura, Allison M. and Bastian, Amy J.},
+  title = {{Predicting and correcting ataxia using a model of cerebellar function}},
+  journal = {Brain},
+  volume = {137},
+  number = {7},
+  pages = {1931--1944},
+  year = {2014},
+  doi = {10.1093/brain/awu115},
+  url = {https://doi.org/10.1093/brain/awu115},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, ataxia, internal-model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@inproceedings{biedenkapp2021temporl,
+  author = {André Biedenkapp and Raghu Rajan and Frank Hutter and Marius Lindauer},
+  title = {{TempoRL: Learning When to Act}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  year = {2021},
+  eprint = {2106.05262},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/2106.05262},
+  urldate = {2026-11-05},
+  keywords = {action-repetition, when-to-act},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
 
 @article{blickhan1989springmass,
@@ -146,6 +365,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{boosterrobotics,
   author = {{BoosterRobotics}},
   title = {{BoosterRobotics (GitHub account page)}},
@@ -155,6 +375,7 @@
   keywords = {booster-t1, code},
   cited_in = {framework_rewards.md}
 }
+
 
 @software{boosterroboticsboostergym,
   author = {{BoosterRobotics}},
@@ -166,8 +387,9 @@
   urldate = {2026-11-05},
   addendum = {Also cited at the main branch},
   keywords = {framework, booster-t1, humanoid, reward, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @software{boosterroboticsboostertrain,
   author = {{BoosterRobotics}},
@@ -181,6 +403,37 @@
   note = {The notes give the short hash 83037fd; full hash resolved with the GitHub API},
   keywords = {framework, booster-t1, isaac-lab, motion-tracking, code},
   cited_in = {framework_rewards.md, reward_regularization.md}
+}
+
+
+@article{bottaro2005body,
+  author = {Bottaro, Alessandra and Casadio, Maura and Morasso, Pietro G. and Sanguineti, Vittorio},
+  title = {{Body sway during quiet standing: Is it the residual chattering of an intermittent stabilization process?}},
+  journal = {Human Movement Science},
+  volume = {24},
+  number = {4},
+  pages = {588--615},
+  year = {2005},
+  doi = {10.1016/j.humov.2005.07.006},
+  url = {https://doi.org/10.1016/j.humov.2005.07.006},
+  urldate = {2026-11-05},
+  keywords = {standing, intermittent-control, chattering},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{burdet2001central,
+  author = {Burdet, Etienne and Osu, Rieko and Franklin, David W. and Milner, Theodore E. and Kawato, Mitsuo},
+  title = {{The central nervous system stabilizes unstable dynamics by learning optimal impedance}},
+  journal = {Nature},
+  volume = {414},
+  number = {6862},
+  pages = {446--449},
+  year = {2001},
+  doi = {10.1038/35106566},
+  url = {https://doi.org/10.1038/35106566},
+  urldate = {2026-11-05},
+  keywords = {impedance, cocontraction, motor-learning},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @article{burns2023assessing,
@@ -197,6 +450,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @misc{bwflaws,
   author = {{Badminton World Federation}},
   title = {{BWF Statutes, Section 4.1: Laws of Badminton (Version 2.1, in force 29 May 2023)}},
@@ -206,6 +460,7 @@
   keywords = {badminton, rules, court},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @misc{caluwaerts2023barkour,
   author = {Ken Caluwaerts and Atil Iscen and J. Chase Kew and Wenhao Yu and Tingnan Zhang and Daniel Freeman and Kuang-Huei Lee and Lisa Lee and Stefano Saliceti and Vincent Zhuang and Nathan Batchelor and Steven Bohez and Federico Casarini and Jose Enrique Chen and Omar Cortes and Erwin Coumans and Adil Dostmohamed and Gabriel Dulac-Arnold and Alejandro Escontrela and Erik Frey and Roland Hafner and Deepali Jain and Bauyrjan Jyenis and Yuheng Kuang and Edward Lee and Linda Luu and Ofir Nachum and Ken Oslund and Jason Powell and Diego Reyes and Francesco Romano and Feresteh Sadeghi and Ron Sloat and Baruch Tabanpour and Daniel Zheng and Michael Neunert and Raia Hadsell and Nicolas Heess and Francesco Nori and Jeff Seto and Carolina Parada and Vikas Sindhwani and Vincent Vanhoucke and Jie Tan},
@@ -220,6 +475,22 @@
   cited_in = {time_constrained_curriculum.md}
 }
 
+
+@article{casadio2005direct,
+  author = {Casadio, Maura and Morasso, Pietro G. and Sanguineti, Vittorio},
+  title = {{Direct measurement of ankle stiffness during quiet standing: implications for control modelling and clinical application}},
+  journal = {Gait \& Posture},
+  volume = {21},
+  number = {4},
+  pages = {410--424},
+  year = {2005},
+  doi = {10.1016/j.gaitpost.2004.05.005},
+  url = {https://doi.org/10.1016/j.gaitpost.2004.05.005},
+  urldate = {2026-11-05},
+  keywords = {standing, ankle-stiffness, balance},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @article{cenanndanalysis,
   author = {Cenan, Burak and Pamuk, Ömer},
   title = {{RETRACTED: Analysis of Tokyo Summer Olympic Games Badminton Men's Singles Competition}},
@@ -231,6 +502,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{chanesane2024cat,
   author = {Elliot Chane-Sane and Pierre-Alexandre Leziart and Thomas Flayols and Olivier Stasse and Philippe Souères and Nicolas Mansard},
   title = {{CaT: Constraints as Terminations for Legged Locomotion Reinforcement Learning}},
@@ -241,8 +513,9 @@
   url = {https://arxiv.org/abs/2403.18765},
   urldate = {2026-11-05},
   keywords = {constraints, termination, legged-locomotion},
-  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
 }
+
 
 @article{chen2009study,
   author = {Chen, Lung-Ming and Pan, Yi-Hsiang and Chen, Yung-Jen},
@@ -257,6 +530,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @inproceedings{chen2025learning,
   author = {Zixuan Chen and Xialin He and Yen-Jen Wang and Qiayuan Liao and Yanjie Ze and Zhongyu Li and S. Shankar Sastry and Jiajun Wu and Koushil Sreenath and Saurabh Gupta and Xue Bin Peng},
   title = {{Learning Smooth Humanoid Locomotion through Lipschitz-Constrained Policies}},
@@ -270,8 +544,9 @@
   url = {https://arxiv.org/abs/2410.11825},
   urldate = {2026-11-05},
   keywords = {humanoid, jitter, smoothness, lipschitz},
-  cited_in = {policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
+
 
 @misc{chen2026hierkick,
   author = {Yizhi Chen and Zheng Zhang and Zhanxiang Cao and Yihe Chen and Shengcheng Fu and Liyun Yan and Yang Zhang and Jiali Liu and Haoyang Li and Yue Gao},
@@ -283,8 +558,9 @@
   url = {https://arxiv.org/abs/2603.00948},
   urldate = {2026-11-05},
   keywords = {humanoid, booster-t1, soccer, hierarchical-rl},
-  cited_in = {sports_robot_precedents.md}
+  cited_in = {sports_robot_precedents.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
 }
+
 
 @misc{chen2026learning,
   author = {Yeke Chen and Shihao Dong and Xiaoyu Ji and Jingkai Sun and Zeren Luo and Liu Zhao and Jiahui Zhang and Wanyue Li and Ji Ma and Bowen Xu and Yimin Han and Xuanyi Li and Yudong Zhao and Liyun Li and Peng Lu},
@@ -296,8 +572,9 @@
   url = {https://arxiv.org/abs/2602.08370},
   urldate = {2026-11-05},
   keywords = {humanoid, badminton, curriculum, distillation},
-  cited_in = {sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, humanoid_badminton_papers.md, racket_sport_robots.md}
 }
+
 
 @misc{cheng2023extreme,
   author = {Xuxin Cheng and Kexin Shi and Ananye Agarwal and Deepak Pathak},
@@ -310,6 +587,23 @@
   urldate = {2026-11-05},
   keywords = {quadruped, parkour, reward},
   cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+
+@inproceedings{chiappa2023latent,
+  author = {Alberto Silvio Chiappa and Alessandro Marin Vargas and Ann Zixiang Huang and Alexander Mathis},
+  title = {{Latent Exploration for Reinforcement Learning}},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  volume = {36},
+  pages = {56508--56530},
+  year = {2023},
+  eprint = {2305.20065},
+  archivePrefix = {arXiv},
+  doi = {10.52202/075280-2466},
+  url = {https://arxiv.org/abs/2305.20065},
+  urldate = {2026-11-05},
+  keywords = {exploration, correlated-noise, musculoskeletal},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
 
 @article{chiu2020feasibility,
@@ -328,6 +622,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @inproceedings{christmann2024benchmarking,
   author = {Guilherme Christmann and Ying-Sheng Luo and Hanjaya Mandala and Wei-Chao Chen},
   title = {{Benchmarking Smoothness and Reducing High-Frequency Oscillations in Continuous Control Policies}},
@@ -341,6 +636,7 @@
   keywords = {jitter, smoothness, benchmark, lipschitz},
   cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @article{cohen2015physics,
   author = {Cohen, Caroline and Texier, Baptiste Darbois and Quéré, David and Clanet, Christophe},
@@ -358,6 +654,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{collet2026shuttlecock,
   author = {Eric Collet},
   title = {{Shuttlecock velocity decay after smash and slice shots in badminton}},
@@ -370,6 +667,7 @@
   keywords = {badminton, shuttlecock, aerodynamics},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @article{collins2005efficient,
   author = {Collins, Steve and Ruina, Andy and Tedrake, Russ and Wisse, Martijn},
@@ -387,6 +685,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @article{collins2009dynamic,
   author = {Collins, Steven H. and Adamczyk, Peter G. and Kuo, Arthur D.},
   title = {{Dynamic arm swinging in human walking}},
@@ -400,8 +699,9 @@
   url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC2817299},
   urldate = {2026-11-05},
   keywords = {biomechanics, arm-swing, gait},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
+
 
 @article{colombetti1996behavior,
   author = {Colombetti, M. and Dorigo, M. and Borghi, G.},
@@ -419,6 +719,7 @@
   cited_in = {shaping_lineage.md}
 }
 
+
 @book{cooper2020applied,
   author = {Cooper, John O. and Heron, Timothy E. and Heward, William L.},
   title = {{Applied Behavior Analysis}},
@@ -432,6 +733,7 @@
   cited_in = {shaping_lineage.md}
 }
 
+
 @misc{cornellchroniclerobots,
   title = {{Robots that simulate life by walking with close-to-human efficiency described by researchers at Cornell, MIT and Delft}},
   howpublished = {Cornell Chronicle (news story)},
@@ -441,6 +743,22 @@
   related_urls = {https://news.cornell.edu/stories/2005/02/robots-walk-close-human-efficiency},
   keywords = {biped, passive-dynamics, energy},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@article{crone1994central,
+  author = {Crone, C. and Nielsen, J.},
+  title = {{Central control of disynaptic reciprocal inhibition in humans}},
+  journal = {Acta Physiologica Scandinavica},
+  volume = {152},
+  number = {4},
+  pages = {351--363},
+  year = {1994},
+  doi = {10.1111/j.1748-1716.1994.tb09817.x},
+  url = {https://doi.org/10.1111/j.1748-1716.1994.tb09817.x},
+  urldate = {2026-11-05},
+  keywords = {reciprocal-inhibition, spinal-cord, cocontraction},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @inproceedings{crowley2023optimizing,
@@ -459,6 +777,22 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
 
+
+@article{cui2013concurrent,
+  author = {Cui, Guohong and Jun, Sang Beom and Jin, Xin and Pham, Michael D. and Vogel, Steven S. and Lovinger, David M. and Costa, Rui M.},
+  title = {{Concurrent activation of striatal direct and indirect pathways during action initiation}},
+  journal = {Nature},
+  volume = {494},
+  number = {7436},
+  pages = {238--242},
+  year = {2013},
+  doi = {10.1038/nature11846},
+  url = {https://doi.org/10.1038/nature11846},
+  urldate = {2026-11-05},
+  keywords = {striatum, direct-indirect-pathway, coactivation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @article{cui2022biomechanical,
   author = {Cui, Xinze and Lam, Wing Kai and Gao, Qiang and Wang, Xin and Zhao, Tianyu},
   title = {{Biomechanical Analysis on Skilled Badminton Players during Take-Off Phase in Forehand Overhead Strokes: A Pilot Study}},
@@ -475,6 +809,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @inproceedings{cui2026humanoid,
   author = {Jingzhi Cui and Zhexiong Wang and Bangjie Xu and Pengyu Zhao and Youyuan Li and Zhi Su and Peng Ren and Mengdi Xu and Chao Yu and Yi Wu and Luyang Wang and Zhongyu Li},
   title = {{Humanoid Badminton: Learning Dynamic Racket Skills from Limited Human Motion Data}},
@@ -485,9 +820,12 @@
   primaryClass = {cs.RO},
   url = {https://arxiv.org/abs/2609.31840},
   urldate = {2026-11-05},
+  related_urls = {https://arxiv.org/html/2609.31840v2, https://sunlight02.github.io/humanoid-badminton/, https://github.com/sunlight02/humanoid-badminton},
+  note = {未核实 (unverified): CoRL 2026 acceptance is stated only in the arXiv comments field and on the project page; no OpenReview record or CoRL 2026 proceedings entry was found (search on 2026-11-04)},
   keywords = {humanoid, badminton, racket-sports},
-  cited_in = {sports_robot_precedents.md}
+  cited_in = {sports_robot_precedents.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, humanoid_badminton_papers.md, racket_sport_robots.md}
 }
+
 
 @article{curtze2024notes,
   author = {Curtze, Carolin and Buurke, Tom J.W. and McCrum, Christopher},
@@ -505,6 +843,84 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
+@misc{dambrosio2024achieving,
+  author = {David B. D'Ambrosio and Saminda Abeyruwan and Laura Graesser and Atil Iscen and Heni Ben Amor and Alex Bewley and Barney J. Reed and Krista Reymann and Leila Takayama and Yuval Tassa and Krzysztof Choromanski and Erwin Coumans and Deepali Jain and Navdeep Jaitly and Natasha Jaques and Satoshi Kataoka and Yuheng Kuang and Nevena Lazic and Reza Mahjourian and Sherry Moore and Kenneth Oslund and Anish Shankar and Vikas Sindhwani and Vincent Vanhoucke and Grace Vesom and Peng Xu and Pannag R. Sanketi},
+  title = {{Achieving Human Level Competitive Robot Table Tennis}},
+  year = {2024},
+  eprint = {2408.03906},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2408.03906},
+  urldate = {2026-11-05},
+  related_urls = {https://arxiv.org/html/2408.03906v3, https://arxiv.org/html/2408.03906},
+  note = {Cited at v3 (2025-05-01). The notes mention an ICLR 2025 Workshop version (mlanthology record) that was not checked, so no venue is recorded},
+  keywords = {table-tennis, hierarchical, racket-sports, skill-selection},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, racket_sport_robots.md}
+}
+
+
+@article{davella2003combinations,
+  author = {d'Avella, Andrea and Saltiel, Philippe and Bizzi, Emilio},
+  title = {{Combinations of muscle synergies in the construction of a natural motor behavior}},
+  journal = {Nature Neuroscience},
+  volume = {6},
+  number = {3},
+  pages = {300--308},
+  year = {2003},
+  doi = {10.1038/nn1010},
+  url = {https://doi.org/10.1038/nn1010},
+  urldate = {2026-11-05},
+  keywords = {muscle-synergy, motor-primitives},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{delong1990primate,
+  author = {DeLong, Mahlon R.},
+  title = {{Primate models of movement disorders of basal ganglia origin}},
+  journal = {Trends in Neurosciences},
+  volume = {13},
+  number = {7},
+  pages = {281--285},
+  year = {1990},
+  doi = {10.1016/0166-2236(90)90110-V},
+  url = {https://doi.org/10.1016/0166-2236(90)90110-V},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, rate-model, movement-disorders},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{desmurget2010motor,
+  author = {Desmurget, Michel and Turner, Robert S.},
+  title = {{Motor Sequences and the Basal Ganglia: Kinematics, Not Habits}},
+  journal = {The Journal of Neuroscience},
+  volume = {30},
+  number = {22},
+  pages = {7685--7690},
+  year = {2010},
+  doi = {10.1523/JNEUROSCI.0163-10.2010},
+  url = {https://pubmed.ncbi.nlm.nih.gov/20519543/},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.0163-10.2010},
+  keywords = {basal-ganglia, kinematics, inactivation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{diedrichsen2010coordination,
+  author = {Diedrichsen, Jörn and Shadmehr, Reza and Ivry, Richard B.},
+  title = {{The coordination of movement: optimal feedback control and beyond}},
+  journal = {Trends in Cognitive Sciences},
+  volume = {14},
+  number = {1},
+  pages = {31--39},
+  year = {2010},
+  doi = {10.1016/j.tics.2009.11.004},
+  url = {https://doi.org/10.1016/j.tics.2009.11.004},
+  urldate = {2026-11-05},
+  keywords = {optimal-feedback-control, coordination, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
 @misc{ding2026shuttlearena,
   author = {Peize Ding},
   title = {{ShuttleArena: Interpretable Self-Play in Physics-Based Badminton}},
@@ -517,6 +933,7 @@
   keywords = {badminton, self-play, simulation},
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
+
 
 @article{dorigo1994robot,
   author = {Dorigo, Marco and Colombetti, Marco},
@@ -535,6 +952,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{dorigo1997precis,
   author = {Dorigo, Marco and Colombetti, Marco},
   title = {{Précis of Robot Shaping: An Experiment in Behavior Engineering}},
@@ -551,6 +969,7 @@
   cited_in = {shaping_lineage.md}
 }
 
+
 @book{dorigo1997robot,
   author = {Dorigo, Marco and Colombetti, Marco},
   title = {{Robot Shaping: An Experiment in Behavior Engineering}},
@@ -564,6 +983,7 @@
   keywords = {shaping, robotics, history},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @inproceedings{duan2022simtoreal,
   author = {Duan, Helei and Malik, Ashish and Dao, Jeremy and Saxena, Aseem and Green, Kevin and Siekmann, Jonah and Fern, Alan and Hurst, Jonathan},
@@ -579,6 +999,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @misc{dugar2025no,
   author = {Pranay Dugar and Mohitvishnu S. Gadde and Jonah Siekmann and Yesh Godse and Aayam Shrestha and Alan Fern},
   title = {{No More Marching: Learning Humanoid Locomotion for Short-Range SE(2) Targets}},
@@ -592,6 +1013,7 @@
   cited_in = {time_constrained_curriculum.md}
 }
 
+
 @inproceedings{eberhard2023pink,
   author = {Eberhard, Onno and Hollenstein, Jakob and Pinneri, Cristina and Martius, Georg},
   title = {{Pink Noise Is All You Need: Colored Noise Exploration in Deep Reinforcement Learning}},
@@ -601,6 +1023,54 @@
   urldate = {2026-11-05},
   keywords = {exploration, colored-noise, jitter},
   cited_in = {policy_architecture.md}
+}
+
+
+@article{ebner2008cerebellum,
+  author = {Ebner, Timothy J. and Pasalar, Siavash},
+  title = {{Cerebellum Predicts the Future Motor State}},
+  journal = {The Cerebellum},
+  volume = {7},
+  number = {4},
+  pages = {583--588},
+  year = {2008},
+  doi = {10.1007/s12311-008-0059-3},
+  url = {https://doi.org/10.1007/s12311-008-0059-3},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, prediction, internal-model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{elble2003characteristics,
+  author = {Elble, Rodger J.},
+  title = {{Characteristics of physiologic tremor in young and elderly adults}},
+  journal = {Clinical Neurophysiology},
+  volume = {114},
+  number = {4},
+  pages = {624--635},
+  year = {2003},
+  doi = {10.1016/S1388-2457(03)00006-3},
+  url = {https://doi.org/10.1016/S1388-2457(03)00006-3},
+  urldate = {2026-11-05},
+  keywords = {tremor, physiological-tremor, central-oscillator},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{enjin2017developmental,
+  author = {Enjin, Anders and Perry, Sharn and Hilscher, Markus M. and Nagaraja, Chetan and Larhammar, Martin and Gezelius, Henrik and Eriksson, Anders and Leão, Katarina E. and Kullander, Klas},
+  title = {{Developmental Disruption of Recurrent Inhibitory Feedback Results in Compensatory Adaptation in the Renshaw Cell–Motor Neuron Circuit}},
+  journal = {The Journal of Neuroscience},
+  volume = {37},
+  number = {23},
+  pages = {5634--5647},
+  year = {2017},
+  doi = {10.1523/JNEUROSCI.0949-16.2017},
+  pmcid = {PMC6596475},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC6596475},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.0949-16.2017},
+  keywords = {renshaw-cell, knockout, compensation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @article{ferigo2021emergence,
@@ -621,6 +1091,54 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
 
+
+@article{fischer2021reinforcement,
+  author = {Fischer, Florian and Bachinski, Miroslav and Klar, Markus and Fleig, Arthur and Müller, Jörg},
+  title = {{Reinforcement learning control of a biomechanical model of the upper extremity}},
+  journal = {Scientific Reports},
+  volume = {11},
+  number = {1},
+  pages = {14445},
+  year = {2021},
+  doi = {10.1038/s41598-021-93760-1},
+  pmcid = {PMC8280157},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC8280157/},
+  urldate = {2026-11-05},
+  related_urls = {https://epub.uni-bayreuth.de/5873/1/s41598-021-93760-1.pdf, https://doi.org/10.1038/s41598-021-93760-1},
+  keywords = {reinforcement-learning, signal-dependent-noise, musculoskeletal},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{flament1986movement,
+  author = {Flament, D. and Hore, J.},
+  title = {{Movement and electromyographic disorders associated with cerebellar dysmetria}},
+  journal = {Journal of Neurophysiology},
+  volume = {55},
+  number = {6},
+  pages = {1221--1233},
+  year = {1986},
+  doi = {10.1152/jn.1986.55.6.1221},
+  url = {https://doi.org/10.1152/jn.1986.55.6.1221},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, dysmetria, antagonist-burst},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{flash1985coordination,
+  author = {Flash, T. and Hogan, N.},
+  title = {{The coordination of arm movements: an experimentally confirmed mathematical model}},
+  journal = {The Journal of Neuroscience},
+  volume = {5},
+  number = {7},
+  pages = {1688--1703},
+  year = {1985},
+  doi = {10.1523/JNEUROSCI.05-07-01688.1985},
+  url = {https://doi.org/10.1523/JNEUROSCI.05-07-01688.1985},
+  urldate = {2026-11-05},
+  keywords = {minimum-jerk, arm-movement, trajectory},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
 @inproceedings{florensa2017reverse,
   author = {Carlos Florensa and David Held and Markus Wulfmeier and Michael Zhang and Pieter Abbeel},
   title = {{Reverse Curriculum Generation for Reinforcement Learning}},
@@ -635,6 +1153,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @inproceedings{florensa2018automatic,
   author = {Carlos Florensa and David Held and Xinyang Geng and Pieter Abbeel},
   title = {{Automatic Goal Generation for Reinforcement Learning Agents}},
@@ -648,7 +1167,23 @@
   url = {https://arxiv.org/abs/1705.06366},
   urldate = {2026-11-05},
   keywords = {curriculum, goal-generation, replay},
-  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md, 分层羽毛球方案文献核查.md}
+}
+
+
+@article{frank2006hold,
+  author = {Frank, Michael J.},
+  title = {{Hold your horses: A dynamic computational role for the subthalamic nucleus in decision making}},
+  journal = {Neural Networks},
+  volume = {19},
+  number = {8},
+  pages = {1120--1136},
+  year = {2006},
+  doi = {10.1016/j.neunet.2006.03.006},
+  url = {https://doi.org/10.1016/j.neunet.2006.03.006},
+  urldate = {2026-11-05},
+  keywords = {subthalamic-nucleus, decision-threshold, model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @inproceedings{fu2021minimizing,
@@ -662,8 +1197,35 @@
   url = {https://arxiv.org/abs/2111.01674},
   urldate = {2026-11-05},
   keywords = {energy, gait, quadruped, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, 运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
+
+
+@inproceedings{galashov2019information,
+  author = {Alexandre Galashov and Siddhant M. Jayakumar and Leonard Hasenclever and Dhruva Tirumala and Jonathan Schwarz and Guillaume Desjardins and Wojciech M. Czarnecki and Yee Whye Teh and Razvan Pascanu and Nicolas Heess},
+  title = {{Information asymmetry in KL-regularized RL}},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year = {2019},
+  eprint = {1905.01240},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/1905.01240},
+  urldate = {2026-11-05},
+  keywords = {default-policy, kl-regularization, information-asymmetry},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@software{galaxygeneralroboticslatent,
+  author = {{GalaxyGeneralRobotics}},
+  title = {{LATENT}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/GalaxyGeneralRobotics/LATENT},
+  urldate = {2026-11-05},
+  addendum = {Cited at the default branch (not pinned)},
+  note = {Official implementation of zhang2026learning (repository description checked with the GitHub API); the API reports no license},
+  keywords = {humanoid, tennis, racket-sports, code},
+  cited_in = {分层羽毛球方案文献核查.md, racket_sport_robots.md}
+}
+
 
 @inproceedings{gangapurwala2023learning,
   author = {Siddhant Gangapurwala and Luigi Campanaro and Ioannis Havoutis},
@@ -680,6 +1242,22 @@
   cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
+@article{gawthrop2011intermittent,
+  author = {Gawthrop, Peter and Loram, Ian and Lakie, Martin and Gollee, Henrik},
+  title = {{Intermittent control: a computational theory of human control}},
+  journal = {Biological Cybernetics},
+  volume = {104},
+  number = {1-2},
+  pages = {31--51},
+  year = {2011},
+  doi = {10.1007/s00422-010-0416-4},
+  url = {https://doi.org/10.1007/s00422-010-0416-4},
+  urldate = {2026-11-05},
+  keywords = {intermittent-control, theory, human-control},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md, bioinspired_robotics_rl.md}
+}
+
 @misc{generationroboticsbooster,
   title = {{Booster T1: the humanoid development platform for researchers and developers}},
   howpublished = {Génération Robots blog},
@@ -688,6 +1266,22 @@
   keywords = {booster-t1, specs},
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
+
+
+@inproceedings{grzes2017reward,
+  author = {Grze{\'s}, Marek},
+  title = {{Reward Shaping in Episodic Reinforcement Learning}},
+  booktitle = {International Conference on Autonomous Agents and Multiagent Systems (AAMAS)},
+  publisher = {ACM},
+  year = {2017},
+  url = {https://www.cs.kent.ac.uk/people/staff/mg483/documents/grzes17goals-in-pbrs.pdf},
+  urldate = {2026-11-05},
+  related_urls = {https://kar.kent.ac.uk/60614},
+  note = {Title, author and venue checked on the Kent Academic Repository record; page numbers (565-573 in the notes, from a search summary) not verified and omitted},
+  keywords = {reward-shaping, potential-based, episodic, theory},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
 
 @inproceedings{gu2024humanoidgym,
   author = {Xinyang Gu and Yen-Jen Wang and Jianyu Chen},
@@ -703,6 +1297,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @inproceedings{gullapalli1992shaping,
   author = {Gullapalli, V. and Barto, A.G.},
   title = {{Shaping as a method for accelerating reinforcement learning}},
@@ -717,6 +1312,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{guo2025using,
   author = {Guo, Zhenxiang and Jiang, Leyi and Liu, Chunlong and Yang, Zhihua and Qin, Shenglei and Jiang, Dongting and Bao, Dapeng and Dai, Jin and Liu, Haoyang},
   title = {{Using Inertial Measurement Units to Quantify External Load in Men's Singles Badminton Matches: Insights from Set Outcomes and Score Gaps}},
@@ -730,6 +1326,25 @@
   keywords = {badminton, match-load, imu},
   cited_in = {biomechanics_metrics.md}
 }
+
+
+@inproceedings{gurtler2021hierarchical,
+  author = {Nico G{\"u}rtler and Dieter B{\"u}chler and Georg Martius},
+  title = {{Hierarchical Reinforcement Learning with Timed Subgoals}},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  volume = {34},
+  pages = {21732--21743},
+  year = {2021},
+  eprint = {2112.03100},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2112.03100},
+  urldate = {2026-11-05},
+  related_urls = {https://papers.nips.cc/paper/2021/hash/b59c21a078fde074a6750e91ed19fb21-Abstract.html},
+  keywords = {hierarchical-rl, timed-subgoals},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
 
 @article{haarnoja2024learning,
   author = {Tuomas Haarnoja and Ben Moran and Guy Lever and Sandy H. Huang and Dhruva Tirumala and Jan Humplik and Markus Wulfmeier and Saran Tunyasuvunakool and Noah Y. Siegel and Roland Hafner and Michael Bloesch and Kristian Hartikainen and Arunkumar Byravan and Leonard Hasenclever and Yuval Tassa and Fereshteh Sadeghi and Nathan Batchelor and Federico Casarini and Stefano Saliceti and Charles Game and Neil Sreendra and Kushal Patel and Marlon Gwira and Andrea Huber and Nicole Hurley and Francesco Nori and Raia Hadsell and Nicolas Heess},
@@ -746,7 +1361,55 @@
   url = {https://arxiv.org/abs/2304.13653},
   urldate = {2026-11-05},
   keywords = {humanoid, soccer, reward, distillation, stability},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, paper_reward_shaping.md, sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, paper_reward_shaping.md, sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@article{hamada1992excitotoxica,
+  author = {Hamada, I. and DeLong, M. R.},
+  title = {{Excitotoxic acid lesions of the primate subthalamic nucleus result in transient dyskinesias of the contralateral limbs}},
+  journal = {Journal of Neurophysiology},
+  volume = {68},
+  number = {5},
+  pages = {1850--1858},
+  year = {1992},
+  doi = {10.1152/jn.1992.68.5.1850},
+  url = {https://doi.org/10.1152/jn.1992.68.5.1850},
+  urldate = {2026-11-05},
+  note = {Key suffix a/b distinguishes the two Hamada & DeLong 1992 papers with the same first title word},
+  keywords = {subthalamic-nucleus, hemiballism, lesion},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{hamada1992excitotoxicb,
+  author = {Hamada, I. and DeLong, M. R.},
+  title = {{Excitotoxic acid lesions of the primate subthalamic nucleus result in reduced pallidal neuronal activity during active holding}},
+  journal = {Journal of Neurophysiology},
+  volume = {68},
+  number = {5},
+  pages = {1859--1866},
+  year = {1992},
+  doi = {10.1152/jn.1992.68.5.1859},
+  url = {https://doi.org/10.1152/jn.1992.68.5.1859},
+  urldate = {2026-11-05},
+  note = {Key suffix a/b distinguishes the two Hamada & DeLong 1992 papers with the same first title word},
+  keywords = {subthalamic-nucleus, pallidum, tonic-inhibition},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{harris1998signaldependent,
+  author = {Harris, Christopher M. and Wolpert, Daniel M.},
+  title = {{Signal-dependent noise determines motor planning}},
+  journal = {Nature},
+  volume = {394},
+  number = {6695},
+  pages = {780--784},
+  year = {1998},
+  doi = {10.1038/29528},
+  url = {https://doi.org/10.1038/29528},
+  urldate = {2026-11-05},
+  keywords = {signal-dependent-noise, motor-planning, smoothness},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md}
 }
 
 @inproceedings{he2024agile,
@@ -760,8 +1423,9 @@
   url = {https://arxiv.org/abs/2401.17583},
   urldate = {2026-11-05},
   keywords = {quadruped, high-speed, time-budget, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
 }
+
 
 @misc{he2024omnih2o,
   author = {Tairan He and Zhengyi Luo and Xialin He and Wenli Xiao and Chong Zhang and Weinan Zhang and Kris Kitani and Changliu Liu and Guanya Shi},
@@ -776,6 +1440,24 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
+@inproceedings{he2025hover,
+  author = {Tairan He and Wenli Xiao and Toru Lin and Zhengyi Luo and Zhenjia Xu and Zhenyu Jiang and Jan Kautz and Changliu Liu and Guanya Shi and Xiaolong Wang and Linxi Fan and Yuke Zhu},
+  title = {{HOVER: Versatile Neural Whole-Body Controller for Humanoid Robots}},
+  booktitle = {IEEE International Conference on Robotics and Automation (ICRA)},
+  year = {2025},
+  eprint = {2410.21229},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2410.21229},
+  urldate = {2026-11-05},
+  related_urls = {https://arxiv.org/html/2410.21229v2, https://hover-versatile-humanoid.github.io/},
+  note = {Venue from the arXiv comment ("Published at ICRA 2025"); proceedings pages not checked},
+  keywords = {humanoid, whole-body-control, distillation, mocap},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
 @software{hellod035leggedlab,
   author = {{Hellod035}},
   title = {{LeggedLab}},
@@ -787,6 +1469,7 @@
   keywords = {framework, isaac-lab, humanoid, reward, code},
   cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md}
 }
+
 
 @article{herr2008angular,
   author = {Herr, Hugh and Popovic, Marko},
@@ -804,6 +1487,38 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
+@article{hidler2000limit,
+  author = {Hidler, J.M. and Rymer, W.Z.},
+  title = {{Limit cycle behavior in spasticity: analysis and evaluation}},
+  journal = {IEEE Transactions on Biomedical Engineering},
+  volume = {47},
+  number = {12},
+  pages = {1565--1575},
+  year = {2000},
+  doi = {10.1109/10.887937},
+  url = {https://doi.org/10.1109/10.887937},
+  urldate = {2026-11-05},
+  note = {Crossref lists the authors as Rymer, Hidler; the published order is Hidler, Rymer},
+  keywords = {clonus, spasticity, limit-cycle},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{hikosaka2000role,
+  author = {Hikosaka, Okihide and Takikawa, Yoriko and Kawagoe, Reiko},
+  title = {{Role of the Basal Ganglia in the Control of Purposive Saccadic Eye Movements}},
+  journal = {Physiological Reviews},
+  volume = {80},
+  number = {3},
+  pages = {953--978},
+  year = {2000},
+  doi = {10.1152/physrev.2000.80.3.953},
+  url = {https://doi.org/10.1152/physrev.2000.80.3.953},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, disinhibition, saccade},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @article{hoeller2024anymal,
   author = {David Hoeller and Nikita Rudin and Dhionis Sako and Marco Hutter},
   title = {{ANYmal Parkour: Learning Agile Navigation for Quadrupedal Robots}},
@@ -819,8 +1534,9 @@
   url = {https://arxiv.org/abs/2306.14874},
   urldate = {2026-11-05},
   keywords = {quadruped, time-budget, navigation, parkour},
-  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
 }
+
 
 @article{hof2005condition,
   author = {Hof, A.L. and Gazendam, M.G.J. and Sinke, W.E.},
@@ -838,6 +1554,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @inproceedings{hoffmann2018does,
   author = {Hoffmann, Daniel and Vogt, Tobias},
   title = {{Does a decade of rally-point-system impact match characteristics in elite badminton?}},
@@ -850,6 +1567,7 @@
   keywords = {badminton, rally, match-analysis},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @inproceedings{hollenstein2024colored,
   author = {Jakob Hollenstein and Georg Martius and Justus Piater},
@@ -869,6 +1587,7 @@
   cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{hong2014kinetics,
   author = {Hong, Youlian and Wang, Shao Jun and Lam, Wing Kai and Cheung, Jason Tak-Man},
   title = {{Kinetics of Badminton Lunges in Four Directions}},
@@ -885,6 +1604,37 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
+@article{hore1986evidence,
+  author = {Hore, J. and Flament, D.},
+  title = {{Evidence that a disordered servo-like mechanism contributes to tremor in movements during cerebellar dysfunction}},
+  journal = {Journal of Neurophysiology},
+  volume = {56},
+  number = {1},
+  pages = {123--136},
+  year = {1986},
+  doi = {10.1152/jn.1986.56.1.123},
+  url = {https://doi.org/10.1152/jn.1986.56.1.123},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, tremor, servo-loop},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{hore1991cerebellar,
+  author = {Hore, J. and Wild, B. and Diener, H. C.},
+  title = {{Cerebellar dysmetria at the elbow, wrist, and fingers}},
+  journal = {Journal of Neurophysiology},
+  volume = {65},
+  number = {3},
+  pages = {563--571},
+  year = {1991},
+  doi = {10.1152/jn.1991.65.3.563},
+  url = {https://doi.org/10.1152/jn.1991.65.3.563},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, dysmetria, overshoot},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @inproceedings{hsueh2016hop,
   author = {Hsueh, Yi-Chang and Pan, Kuang-Min and Tsai, Chien-Lu},
   title = {{Hop Timing of Split Step and Kinetics Analysis of Lower Extremities in Badminton Start Footwork}},
@@ -897,6 +1647,7 @@
   keywords = {badminton, split-step, footwork, ground-reaction-force},
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
+
 
 @inproceedings{hu2026pace,
   author = {Muqun Hu and Wenxi Chen and Wenjing Li and Falak Mandali and Zijian He and Renhong Zhang and Praveen Krisna and Katherine Christian and Leo Benaharon and Dizhi Ma and Karthik Ramani and Yan Gu},
@@ -911,8 +1662,9 @@
   url = {https://arxiv.org/abs/2509.21690},
   urldate = {2026-11-05},
   keywords = {humanoid, booster-t1, table-tennis, racket-sports},
-  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, humanoid_badminton_papers.md, racket_sport_robots.md}
 }
+
 
 @inproceedings{huang2025learning,
   author = {Tao Huang and Junli Ren and Huayi Wang and Zirui Wang and Qingwei Ben and Muning Wen and Xiao Chen and Jianan Li and Jiangmiao Pang},
@@ -927,6 +1679,7 @@
   keywords = {humanoid, standing-up, smoothness, lipschitz},
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @article{hulsdunker2021auditory,
   author = {Hülsdünker, Thorben and Riedel, David and Käsbauer, Hannes and Ruhnow, Diemo and Mierau, Andreas},
@@ -943,6 +1696,37 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
+@article{hultborn1979changes,
+  author = {Hultborn, H. and Pierrot‐Deseilligny, E.},
+  title = {{Changes in recurrent inhibition during voluntary soleus contractions in man studied by an H‐reflex technique.}},
+  journal = {The Journal of Physiology},
+  volume = {297},
+  number = {1},
+  pages = {229--251},
+  year = {1979},
+  doi = {10.1113/jphysiol.1979.sp013037},
+  url = {https://doi.org/10.1113/jphysiol.1979.sp013037},
+  urldate = {2026-11-05},
+  keywords = {renshaw-cell, recurrent-inhibition, h-reflex},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{hultborn1979function,
+  author = {Hultborn, H. and Lindström, S. and Wigström, H.},
+  title = {{On the function of recurrent inhibition in the spinal cord}},
+  journal = {Experimental Brain Research},
+  volume = {37},
+  number = {2},
+  pages = {399--403},
+  year = {1979},
+  doi = {10.1007/BF00237722},
+  url = {https://doi.org/10.1007/BF00237722},
+  urldate = {2026-11-05},
+  keywords = {renshaw-cell, recurrent-inhibition, gain},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @misc{humanoidgymissue8,
   author = {{xzbreeze}},
   title = {{The function \texttt{compute\_ref\_state()} in \texttt{humanoid\_env.py}}},
@@ -954,6 +1738,7 @@
   keywords = {humanoid-gym, gait-clock, reference-trajectory},
   cited_in = {framework_rewards.md}
 }
+
 
 @article{hwangbo2019learning,
   author = {Jemin Hwangbo and Joonho Lee and Alexey Dosovitskiy and Dario Bellicoso and Vassilios Tsounis and Vladlen Koltun and Marco Hutter},
@@ -970,8 +1755,9 @@
   url = {https://arxiv.org/abs/1901.08652},
   urldate = {2026-11-05},
   keywords = {quadruped, curriculum, reward, sim2real},
-  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
+
 
 @software{hybridroboticsisaacberkeleyhumanoid,
   author = {{HybridRobotics}},
@@ -985,6 +1771,7 @@
   cited_in = {framework_rewards.md}
 }
 
+
 @software{hybridroboticswholebodytracking,
   author = {{HybridRobotics}},
   title = {{whole\_body\_tracking}},
@@ -995,6 +1782,7 @@
   keywords = {motion-tracking, pd-gains, actuator, code},
   cited_in = {sim_actuator_causes.md}
 }
+
 
 @article{iizuka2020changes,
   author = {Iizuka, Taro and Hirano, Kanako and Atomi, Tomoaki and Shimizu, Miho and Atomi, Yoriko},
@@ -1013,6 +1801,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @software{improbableaiwalktheseways,
   author = {{Improbable-AI}},
   title = {{walk-these-ways}},
@@ -1021,8 +1810,9 @@
   urldate = {2026-11-05},
   addendum = {Cited at the master branch (not pinned)},
   keywords = {quadruped, curriculum, reward, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, time_constrained_curriculum.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, time_constrained_curriculum.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @misc{isaacgymsimulation,
   author = {{NVIDIA}},
@@ -1034,6 +1824,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @misc{isaaclabactuatorsdevelop,
   author = {{Isaac Lab Project Developers}},
   title = {{Actuators (Isaac Lab Documentation, develop branch)}},
@@ -1044,6 +1835,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @misc{isaaclabactuatorsv230,
   author = {{Isaac Lab Project Developers}},
   title = {{Actuators (Isaac Lab Documentation, v2.3.0)}},
@@ -1053,6 +1845,7 @@
   keywords = {isaac-lab, actuator, simulation, documentation},
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @misc{isaaclabdiscussion139,
   author = {{annan-tang}},
@@ -1066,6 +1859,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @misc{isaaclabdiscussion2682,
   author = {{FranRFH}},
   title = {{Unitree G1 not stable}},
@@ -1077,6 +1871,7 @@
   keywords = {isaac-lab, humanoid, jitter, standing},
   cited_in = {sim_actuator_causes.md}
 }
+
 
 @misc{isaaclabissue1078,
   author = {{Holiclife-KTH}},
@@ -1090,6 +1885,7 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{isaaclabissue1698,
   author = {{fan-ziqi}},
   title = {{[Bug Report] \texttt{base\_height\_l2} for rough terrain is wrong!}},
@@ -1101,6 +1897,7 @@
   keywords = {isaac-lab, reward, bug},
   cited_in = {framework_rewards.md}
 }
+
 
 @misc{isaaclabissue1955,
   author = {{ClaudioChiariello}},
@@ -1114,6 +1911,7 @@
   cited_in = {framework_rewards.md}
 }
 
+
 @misc{isaaclabissue2074,
   author = {{hojae-io}},
   title = {{[Question] Contact Sensor force not showing x,y directional force}},
@@ -1125,6 +1923,7 @@
   keywords = {isaac-lab, contact, sensor},
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @misc{isaaclabissue458,
   author = {{RainJCloude}},
@@ -1138,6 +1937,7 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{isaaclabissue7283,
   author = {{bbjyzzwwy}},
   title = {{[Bug Report] \texttt{compute\_first\_contact} / \texttt{compute\_first\_air} miss most transitions: default \texttt{abs\_tol} is far below the float32 timer error}},
@@ -1149,6 +1949,7 @@
   keywords = {isaac-lab, contact, air-time, bug},
   cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md}
 }
+
 
 @misc{isaaclabissue7574,
   author = {{AntoineRichard}},
@@ -1163,6 +1964,7 @@
   cited_in = {framework_rewards.md}
 }
 
+
 @misc{isaaclabissue8294,
   author = {{NeoZng}},
   title = {{[Bug Report] Warp \texttt{feet\_slide} indexes the articulation body velocities with the contact sensor's body ids}},
@@ -1175,6 +1977,7 @@
   cited_in = {framework_rewards.md}
 }
 
+
 @misc{isaaclabtune,
   author = {{Isaac Lab Project Developers}},
   title = {{Tune the PhysX Solver (Isaac Lab Documentation, main branch)}},
@@ -1184,6 +1987,7 @@
   keywords = {isaac-lab, physx, solver, jitter, documentation},
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @software{isaacsimisaaclab,
   author = {{isaac-sim}},
@@ -1197,7 +2001,51 @@
   addendum = {Also cited at the main branch},
   note = {The notes give tag v2.3.2 (short hash 37ddf62); full hash resolved with the GitHub API},
   keywords = {framework, isaac-lab, simulation, reward, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, time_constrained_curriculum.md, curriculum_and_sports.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, time_constrained_curriculum.md, curriculum_and_sports.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, racket_sport_robots.md, reward_curriculum_tooling.md}
+}
+
+
+@inproceedings{jacq2022lazymdps,
+  author = {Alexis Jacq and Johan Ferret and Olivier Pietquin and Matthieu Geist},
+  title = {{Lazy-MDPs: Towards Interpretable Reinforcement Learning by Learning When to Act}},
+  booktitle = {International Conference on Autonomous Agents and Multiagent Systems (AAMAS)},
+  year = {2022},
+  eprint = {2203.08542},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/2203.08542},
+  urldate = {2026-11-05},
+  keywords = {lazy-mdp, default-policy, when-to-act},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md, computational_motor_control.md}
+}
+
+@article{jaskir2023normative,
+  author = {Jaskir, Alana and Frank, Michael J.},
+  title = {{On the normative advantages of dopamine and striatal opponency for learning and choice}},
+  journal = {eLife},
+  volume = {12},
+  pages = {e85107},
+  year = {2023},
+  doi = {10.7554/eLife.85107},
+  url = {https://elifesciences.org/articles/85107},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.7554/eLife.85107},
+  keywords = {dopamine, opponent-pathways, reinforcement-learning},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{ji2022concurrent,
+  author = {Ji, Gwanghyeon and Mun, Juhyeok and Kim, Hyeongjun and Hwangbo, Jemin},
+  title = {{Concurrent Training of a Control Policy and a State Estimator for Dynamic and Robust Legged Locomotion}},
+  journal = {IEEE Robotics and Automation Letters},
+  volume = {7},
+  number = {2},
+  pages = {4630--4637},
+  year = {2022},
+  doi = {10.1109/LRA.2022.3151396},
+  url = {https://doi.org/10.1109/LRA.2022.3151396},
+  urldate = {2026-11-05},
+  keywords = {state-estimation, legged-locomotion, sim2real},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @inproceedings{jiang2021prioritized,
@@ -1215,8 +2063,9 @@
   urldate = {2026-11-05},
   related_urls = {https://proceedings.mlr.press/v139/jiang21b.html},
   keywords = {curriculum, level-replay},
-  cited_in = {time_constrained_curriculum.md}
+  cited_in = {time_constrained_curriculum.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @misc{kanitscheider2021multitask,
   author = {Ingmar Kanitscheider and Joost Huizinga and David Farhi and William Hebgen Guss and Brandon Houghton and Raul Sampedro and Peter Zhokhov and Bowen Baker and Adrien Ecoffet and Jie Tang and Oleg Klimov and Jeff Clune},
@@ -1229,6 +2078,37 @@
   urldate = {2026-11-05},
   keywords = {curriculum, learning-progress},
   cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+}
+
+
+@article{katsikopoulos2003markov,
+  author = {Katsikopoulos, K.V. and Engelbrecht, S.E.},
+  title = {{Markov decision processes with delays and asynchronous cost collection}},
+  journal = {IEEE Transactions on Automatic Control},
+  volume = {48},
+  number = {4},
+  pages = {568--574},
+  year = {2003},
+  doi = {10.1109/TAC.2003.809799},
+  url = {https://doi.org/10.1109/TAC.2003.809799},
+  urldate = {2026-11-05},
+  keywords = {mdp, action-delay, state-augmentation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{kaufman2014cortical,
+  author = {Kaufman, Matthew T. and Churchland, Mark M. and Ryu, Stephen I. and Shenoy, Krishna V.},
+  title = {{Cortical activity in the null space: permitting preparation without movement}},
+  journal = {Nature Neuroscience},
+  volume = {17},
+  number = {3},
+  pages = {440--448},
+  year = {2014},
+  doi = {10.1038/nn.3643},
+  url = {https://doi.org/10.1038/nn.3643},
+  urldate = {2026-11-05},
+  keywords = {motor-cortex, null-space, preparation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
 
 @article{kim2024not,
@@ -1248,6 +2128,7 @@
   cited_in = {paper_reward_shaping.md, reward_regularization.md}
 }
 
+
 @inproceedings{kobayashi2022l2c2,
   author = {Taisuke Kobayashi},
   title = {{L2C2: Locally Lipschitz Continuous Constraint towards Stable and Smooth Reinforcement Learning}},
@@ -1263,6 +2144,7 @@
   keywords = {jitter, smoothness, lipschitz, regularization},
   cited_in = {policy_architecture.md}
 }
+
 
 @article{kram1997effect,
   author = {Kram, Rodger and Domingo, Antoinette and Ferriss, Daniel P.},
@@ -1281,6 +2163,23 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
+@article{kravitz2010regulation,
+  author = {Kravitz, Alexxai V. and Freeze, Benjamin S. and Parker, Philip R. L. and Kay, Kenneth and Thwin, Myo T. and Deisseroth, Karl and Kreitzer, Anatol C.},
+  title = {{Regulation of parkinsonian motor behaviours by optogenetic control of basal ganglia circuitry}},
+  journal = {Nature},
+  volume = {466},
+  number = {7306},
+  pages = {622--626},
+  year = {2010},
+  doi = {10.1038/nature09159},
+  url = {https://pubmed.ncbi.nlm.nih.gov/20613723/},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1038/nature09159},
+  keywords = {parkinson, optogenetics, direct-indirect-pathway},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @article{krueger2009flexible,
   author = {Krueger, Kai A. and Dayan, Peter},
   title = {{Flexible shaping: How learning in small steps helps}},
@@ -1295,6 +2194,22 @@
   urldate = {2026-11-05},
   keywords = {shaping, curriculum, cognition},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+}
+
+
+@article{kuhn2006reduction,
+  author = {Kühn, Andrea A. and Kupsch, Andreas and Schneider, Gerd‐Helge and Brown, Peter},
+  title = {{Reduction in subthalamic 8–35 Hz oscillatory activity correlates with clinical improvement in Parkinson's disease}},
+  journal = {European Journal of Neuroscience},
+  volume = {23},
+  number = {7},
+  pages = {1956--1960},
+  year = {2006},
+  doi = {10.1111/j.1460-9568.2006.04717.x},
+  url = {https://doi.org/10.1111/j.1460-9568.2006.04717.x},
+  urldate = {2026-11-05},
+  keywords = {parkinson, beta-oscillation, subthalamic-nucleus},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @article{kuntze2010biomechanical,
@@ -1313,6 +2228,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @article{kuo2001simple,
   author = {Kuo, Arthur D.},
   title = {{A Simple Model of Bipedal Walking Predicts the Preferred Speed–Step Length Relationship}},
@@ -1329,6 +2245,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @inproceedings{kwak2026enhancing,
   author = {Kyoleen Kwak and Hyoseok Hwang},
   title = {{Enhancing Control Policy Smoothness by Aligning Actions with Predictions from Preceding States}},
@@ -1343,6 +2260,7 @@
   cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{laffaye2015changes,
   author = {Laffaye, Guillaume and Phomsoupha, Michael and Dor, Frédéric},
   title = {{Changes in the Game Characteristics of a Badminton Match: A Longitudinal Study through the Olympic Game Finals Analysis in Men's Singles}},
@@ -1354,6 +2272,22 @@
   urldate = {2026-11-05},
   keywords = {badminton, rally, match-analysis},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@article{lakie2015increased,
+  author = {Lakie, M. and Vernooij, C. A. and Osler, C. J. and Stevenson, A. T. and Scott, J. P. R. and Reynolds, R. F.},
+  title = {{Increased gravitational force reveals the mechanical, resonant nature of physiological tremor}},
+  journal = {The Journal of Physiology},
+  volume = {593},
+  number = {19},
+  pages = {4411--4422},
+  year = {2015},
+  doi = {10.1113/JP270464},
+  url = {https://doi.org/10.1113/JP270464},
+  urldate = {2026-11-05},
+  keywords = {tremor, physiological-tremor, resonance},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @article{lam2018understanding,
@@ -1372,6 +2306,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @software{lecarlabasap,
   author = {{LeCAR-Lab}},
   title = {{ASAP}},
@@ -1382,6 +2317,7 @@
   keywords = {humanoid, motion-tracking, reward, code},
   cited_in = {reward_regularization.md}
 }
+
 
 @software{lecarlabhumanoidverse,
   author = {{LeCAR-Lab}},
@@ -1394,6 +2330,7 @@
   keywords = {framework, humanoid, reward, code},
   cited_in = {framework_rewards.md, reward_regularization.md}
 }
+
 
 @article{lee2020learning,
   author = {Joonho Lee and Jemin Hwangbo and Lorenz Wellhausen and Vladlen Koltun and Marco Hutter},
@@ -1410,8 +2347,9 @@
   url = {https://arxiv.org/abs/2010.11251},
   urldate = {2026-11-05},
   keywords = {quadruped, curriculum, terrain, sim2real},
-  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
 }
+
 
 @misc{lee2023evaluation,
   author = {Joonho Lee and Lukas Schroth and Victor Klemm and Marko Bjelonic and Alexander Reske and Marco Hutter},
@@ -1423,8 +2361,9 @@
   url = {https://arxiv.org/abs/2309.15430},
   urldate = {2026-11-05},
   keywords = {constraints, constrained-rl, legged-locomotion},
-  cited_in = {paper_reward_shaping.md, reward_regularization.md}
+  cited_in = {paper_reward_shaping.md, reward_regularization.md, 运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
+
 
 @inproceedings{lee2024gradientbased,
   author = {I Lee and Hoang-Giang Cao and Cong-Tinh Dao and Yu-Cheng Chen and I-Chen Wu},
@@ -1437,8 +2376,9 @@
   url = {https://arxiv.org/abs/2407.04315},
   urldate = {2026-11-05},
   keywords = {jitter, smoothness, regularization},
-  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md}
 }
+
 
 @misc{lee2025learning,
   author = {Ho Jae Lee and Se Hwan Jeon and Sangbae Kim},
@@ -1453,6 +2393,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
 
+
 @software{leggedroboticsleggedgym,
   author = {{leggedrobotics}},
   title = {{legged\_gym}},
@@ -1463,8 +2404,9 @@
   urldate = {2026-11-05},
   addendum = {Also cited at the master branch},
   keywords = {framework, legged-gym, reward, curriculum, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, reward_regularization.md, shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, reward_regularization.md, shaping_lineage.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md, bioinspired_robotics_rl.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @software{leggedroboticsrslrl,
   author = {{leggedrobotics}},
@@ -1478,8 +2420,26 @@
   addendum = {Also cited at the main branch},
   note = {The notes cite tag v3.1.2; commit hash of the tag resolved with the GitHub API},
   keywords = {ppo, symmetry, framework, code},
-  cited_in = {paper_reward_shaping.md, policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {paper_reward_shaping.md, policy_architecture.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, racket_sport_robots.md, reward_curriculum_tooling.md}
 }
+
+
+@inproceedings{li2020subpolicy,
+  author = {Alexander C. Li and Carlos Florensa and Ignasi Clavera and Pieter Abbeel},
+  title = {{Sub-policy Adaptation for Hierarchical Reinforcement Learning}},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year = {2020},
+  eprint = {1906.05862},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1906.05862},
+  urldate = {2026-11-05},
+  related_urls = {https://iclr.cc/virtual/2020/poster/1924},
+  note = {HiPPO; venue from the arXiv comment},
+  keywords = {hierarchical-rl, ppo, time-commitment},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
 
 @misc{li2025clfrl,
   author = {Kejun Li and Zachary Olkin and Yisong Yue and Aaron D. Ames},
@@ -1493,6 +2453,7 @@
   keywords = {humanoid, reward, lyapunov, stability},
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
+
 
 @article{li2025reinforcement,
   author = {Zhongyu Li and Xue Bin Peng and Pieter Abbeel and Sergey Levine and Glen Berseth and Koushil Sreenath},
@@ -1512,6 +2473,7 @@
   cited_in = {paper_reward_shaping.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{li2025run,
   author = {Qingpeng Li and Chengrui Zhu and Yanming Wu and Xin Yuan and Zhen Zhang and Jian Yang and Yong Liu},
   title = {{RuN: Residual Policy for Natural Humanoid Locomotion}},
@@ -1523,6 +2485,54 @@
   urldate = {2026-11-05},
   keywords = {humanoid, running, residual-policy},
   cited_in = {time_constrained_curriculum.md}
+}
+
+
+@article{lippold1970oscillation,
+  author = {Lippold, O. C. J.},
+  title = {{Oscillation in the stretch reflex arc and the origin of the rhythmical, 8–12 c/s component of physiological tremor}},
+  journal = {The Journal of Physiology},
+  volume = {206},
+  number = {2},
+  pages = {359--382},
+  year = {1970},
+  doi = {10.1113/jphysiol.1970.sp009018},
+  url = {https://doi.org/10.1113/jphysiol.1970.sp009018},
+  urldate = {2026-11-05},
+  keywords = {tremor, stretch-reflex, physiological-tremor},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{little2013adaptive,
+  author = {Little, Simon and Pogosyan, Alex and Neal, Spencer and Zavala, Baltazar and Zrinzo, Ludvic and Hariz, Marwan and Foltynie, Thomas and Limousin, Patricia and Ashkan, Keyoumars and FitzGerald, James and Green, Alexander L. and Aziz, Tipu Z. and Brown, Peter},
+  title = {{Adaptive deep brain stimulation in advanced Parkinson disease}},
+  journal = {Annals of Neurology},
+  volume = {74},
+  number = {3},
+  pages = {449--457},
+  year = {2013},
+  doi = {10.1002/ana.23951},
+  url = {https://pubmed.ncbi.nlm.nih.gov/23852650/},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1002/ana.23951},
+  keywords = {parkinson, adaptive-dbs, closed-loop},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{liu2007evidence,
+  author = {Liu, Dan and Todorov, Emanuel},
+  title = {{Evidence for the Flexible Sensorimotor Strategies Predicted by Optimal Feedback Control}},
+  journal = {The Journal of Neuroscience},
+  volume = {27},
+  number = {35},
+  pages = {9354--9368},
+  year = {2007},
+  doi = {10.1523/JNEUROSCI.1110-06.2007},
+  url = {https://www.cs.washington.edu/homes/todorov/courses/amath533/LiuTodorov07.pdf},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.1110-06.2007},
+  keywords = {optimal-feedback-control, stability-accuracy, interception},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
 
 @misc{liu2025framework,
@@ -1538,6 +2548,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @misc{liu2025humanoid,
   author = {Chenhao Liu and Leyun Jiang and Ningyuan Tian and Yibo Wang and Kairan Yao and Jinchen Fu and Xiaoyu Ren},
   title = {{Humanoid Whole-Body Badminton via an Annealed Reinforcement Learning Curriculum}},
@@ -1547,9 +2558,12 @@
   primaryClass = {cs.RO},
   url = {https://arxiv.org/abs/2511.11218},
   urldate = {2026-11-05},
+  related_urls = {https://arxiv.org/html/2511.11218v4, https://arxiv.org/html/2511.11218v1, https://humanoid-badminton.github.io/Humanoid-Whole-Body-Badminton-via-Multi-Stage-Reinforcement-Learning/, https://github.com/humanoid-badminton/Humanoid-Whole-Body-Badminton-via-Multi-Stage-Reinforcement-Learning},
+  note = {Title and author list follow v4 (2026-09-14). v1-v3 were titled "Humanoid Whole-Body Badminton via Multi-Stage Reinforcement Learning" and did not list Ningyuan Tian; the project page and its GitHub repository still use the old title and contain no training code},
   keywords = {humanoid, badminton, curriculum, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, humanoid_badminton_papers.md, racket_sport_robots.md}
 }
+
 
 @misc{liu2026recoverformer,
   author = {Zihui Liu},
@@ -1565,6 +2579,52 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
+@article{loram2002direct,
+  author = {Loram, Ian D. and Lakie, Martin},
+  title = {{Direct measurement of human ankle stiffness during quiet standing: the intrinsic mechanical stiffness is insufficient for stability}},
+  journal = {The Journal of Physiology},
+  volume = {545},
+  number = {3},
+  pages = {1041--1053},
+  year = {2002},
+  doi = {10.1113/jphysiol.2002.025049},
+  url = {https://doi.org/10.1113/jphysiol.2002.025049},
+  urldate = {2026-11-05},
+  keywords = {standing, ankle-stiffness, balance},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md}
+}
+
+@article{loram2005human,
+  author = {Loram, Ian D. and Maganaris, Constantinos N. and Lakie, Martin},
+  title = {{Human postural sway results from frequent, ballistic bias impulses by soleus and gastrocnemius}},
+  journal = {The Journal of Physiology},
+  volume = {564},
+  number = {1},
+  pages = {295--311},
+  year = {2005},
+  doi = {10.1113/jphysiol.2004.076307},
+  url = {https://doi.org/10.1113/jphysiol.2004.076307},
+  urldate = {2026-11-05},
+  keywords = {standing, intermittent-control, sway},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{louis2007neuropathological,
+  author = {Louis, E. D. and Faust, P. L. and Vonsattel, J.-P. G. and Honig, L. S. and Rajput, A. and Robinson, C. A. and Rajput, A. and Pahwa, R. and Lyons, K. E. and Ross, G.W. and Borden, S. and Moskowitz, C. B. and Lawton, A. and Hernandez, N.},
+  title = {{Neuropathological changes in essential tremor: 33 cases compared with 21 controls}},
+  journal = {Brain},
+  volume = {130},
+  number = {12},
+  pages = {3297--3307},
+  year = {2007},
+  doi = {10.1093/brain/awm266},
+  url = {https://doi.org/10.1093/brain/awm266},
+  urldate = {2026-11-05},
+  keywords = {essential-tremor, purkinje-cell, neuropathology},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @misc{lu2026unified,
   author = {Yidan Lu and Yichao Zhong and Liu Zhao and Wanyue Li and Peng Lu},
   title = {{Unified Walking, Running, and Recovery for Humanoids via State-Dependent Adversarial Motion Priors}},
@@ -1578,6 +2638,7 @@
   cited_in = {paper_reward_shaping.md, time_constrained_curriculum.md}
 }
 
+
 @misc{lyu2026adapt,
   author = {Bofan Lyu and Jindou Jia and Kuangji Zuo and Yanshuo Lu and Shijia Han and Gen Li and Boyu Ma and Jingliang Li and Geng Li and Jianfei Yang},
   title = {{ADAPT: Analytical Disturbance-Aware Policy Training for Humanoid Locomotion}},
@@ -1590,6 +2651,7 @@
   keywords = {humanoid, foot-impact, contact},
   cited_in = {sim_actuator_causes.md}
 }
+
 
 @article{ma2025learning,
   author = {Yuntao Ma and Andrei Cramariuc and Farbod Farshidian and Marco Hutter},
@@ -1606,8 +2668,9 @@
   url = {https://arxiv.org/abs/2505.22974},
   urldate = {2026-11-05},
   keywords = {badminton, quadruped, legged-manipulator, time-budget, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, racket_sport_robots.md}
 }
+
 
 @misc{maiorana2026visionbased,
   author = {Flavio Maiorana and Valerio Spagnoli and Eugenio Bugli and Flavio Volpi and Daniele Affinita and Vincenzo Suriani and Daniele Nardi and Luca Iocchi},
@@ -1620,6 +2683,54 @@
   urldate = {2026-11-05},
   keywords = {humanoid, booster-t1, soccer, dribbling},
   cited_in = {sports_robot_precedents.md}
+}
+
+
+@article{mallet2016arkypallidal,
+  author = {Mallet, Nicolas and Schmidt, Robert and Leventhal, Daniel and Chen, Fujun and Amer, Nada and Boraud, Thomas and Berke, Joshua D.},
+  title = {{Arkypallidal Cells Send a Stop Signal to Striatum}},
+  journal = {Neuron},
+  volume = {89},
+  number = {2},
+  pages = {308--316},
+  year = {2016},
+  doi = {10.1016/j.neuron.2015.12.017},
+  pmcid = {PMC4871723},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC4871723},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1016/j.neuron.2015.12.017},
+  keywords = {stop-signal, arkypallidal, globus-pallidus},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{maltenfort1998decorrelating,
+  author = {Maltenfort, Mitchell G. and Heckman, C. J. and Rymer, W. Zev},
+  title = {{Decorrelating Actions of Renshaw Interneurons on the Firing of Spinal Motoneurons Within a Motor Nucleus: A Simulation Study}},
+  journal = {Journal of Neurophysiology},
+  volume = {80},
+  number = {1},
+  pages = {309--323},
+  year = {1998},
+  doi = {10.1152/jn.1998.80.1.309},
+  url = {https://doi.org/10.1152/jn.1998.80.1.309},
+  urldate = {2026-11-05},
+  keywords = {renshaw-cell, decorrelation, simulation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{mannard1973determination,
+  author = {Mannard, Allan and Stein, Richard B.},
+  title = {{Determination of the frequency response of isometric soleus muscle in the cat using random nerve stimulation}},
+  journal = {The Journal of Physiology},
+  volume = {229},
+  number = {2},
+  pages = {275--296},
+  year = {1973},
+  doi = {10.1113/jphysiol.1973.sp010138},
+  url = {https://doi.org/10.1113/jphysiol.1973.sp010138},
+  urldate = {2026-11-05},
+  keywords = {muscle, frequency-response, low-pass},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @inproceedings{margolis2022rapid,
@@ -1636,6 +2747,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
 }
 
+
 @inproceedings{margolis2022walk,
   author = {Gabriel B Margolis and Pulkit Agrawal},
   title = {{Walk These Ways: Tuning Robot Control for Generalization with Multiplicity of Behavior}},
@@ -1650,6 +2762,22 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md, time_constrained_curriculum.md}
 }
 
+
+@article{marsden1994functions,
+  author = {Marsden, C. D. and Obeso, J. A.},
+  title = {{The functions of the basal ganglia and the paradox of stereotaxic surgery in Parkinson's disease}},
+  journal = {Brain},
+  volume = {117},
+  number = {4},
+  pages = {877--897},
+  year = {1994},
+  doi = {10.1093/brain/117.4.877},
+  url = {https://doi.org/10.1093/brain/117.4.877},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, parkinson, surgery-paradox},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @software{martiuslabpinknoiserl,
   author = {{martius-lab}},
   title = {{pink-noise-rl}},
@@ -1659,6 +2787,7 @@
   keywords = {exploration, colored-noise, code},
   cited_in = {policy_architecture.md}
 }
+
 
 @inproceedings{mataric1994reward,
   author = {Mataric, Maja J},
@@ -1672,6 +2801,7 @@
   keywords = {reward-shaping, robotics, history},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @article{matiisen2020teacherstudent,
   author = {Tambet Matiisen and Avital Oliver and Taco Cohen and John Schulman},
@@ -1688,7 +2818,56 @@
   url = {https://arxiv.org/abs/1707.00183},
   urldate = {2026-11-05},
   keywords = {curriculum, teacher-student, learning-progress},
-  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@article{mazzoni2007why,
+  author = {Mazzoni, Pietro and Hristova, Anna and Krakauer, John W.},
+  title = {{Why Don't We Move Faster? Parkinson's Disease, Movement Vigor, and Implicit Motivation}},
+  journal = {The Journal of Neuroscience},
+  volume = {27},
+  number = {27},
+  pages = {7105--7116},
+  year = {2007},
+  doi = {10.1523/JNEUROSCI.0264-07.2007},
+  url = {https://pubmed.ncbi.nlm.nih.gov/17611263/},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.0264-07.2007},
+  keywords = {parkinson, vigor, effort-cost},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{mcauley2000physiological,
+  author = {McAuley, J. H.},
+  title = {{Physiological and pathological tremors and rhythmic central motor control}},
+  journal = {Brain},
+  volume = {123},
+  number = {8},
+  pages = {1545--1567},
+  year = {2000},
+  doi = {10.1093/brain/123.8.1545},
+  url = {https://doi.org/10.1093/brain/123.8.1545},
+  urldate = {2026-11-05},
+  keywords = {tremor, classification, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{mccairn2009neurophysiological,
+  author = {McCairn, Kevin W. and Bronfeld, Maya and Belelovsky, Katya and Bar-Gad, Izhar},
+  title = {{The neurophysiological correlates of motor tics following focal striatal disinhibition}},
+  journal = {Brain},
+  volume = {132},
+  number = {8},
+  pages = {2125--2138},
+  year = {2009},
+  doi = {10.1093/brain/awp142},
+  url = {https://pubmed.ncbi.nlm.nih.gov/19506070/},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1093/brain/awp142},
+  note = {Cited in the notes by PMID 19506070 only; DOI found via Crossref bibliographic search},
+  keywords = {tics, striatum, disinhibition},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @article{mcmahon1987groucho,
@@ -1707,6 +2886,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @article{mcmahon1990mechanics,
   author = {McMahon, Thomas A. and Cheng, George C.},
   title = {{The mechanics of running: How does stiffness couple with speed?}},
@@ -1722,6 +2902,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @article{mecheri2019relationship,
   author = {Mecheri, Sami and Laffaye, Guillaume and Triolet, Céline and Leroy, David and Dicks, Matt and Choukou, Mohamed A. and Benguigui, Nicolas},
   title = {{Relationship between split-step timing and leg stiffness in world-class tennis players when returning fast serves}},
@@ -1735,6 +2916,38 @@
   urldate = {2026-11-05},
   keywords = {tennis, split-step, timing, leg-stiffness},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@article{miall1993cerebellum,
+  author = {Miall, R. C. and Weir, D. J. and Wolpert, D. M. and Stein, J. F.},
+  title = {{Is the Cerebellum a Smith Predictor?}},
+  journal = {Journal of Motor Behavior},
+  volume = {25},
+  number = {3},
+  pages = {203--216},
+  year = {1993},
+  doi = {10.1080/00222895.1993.9942050},
+  url = {https://doi.org/10.1080/00222895.1993.9942050},
+  urldate = {2026-11-05},
+  related_urls = {https://research.birmingham.ac.uk/en/publications/is-the-cerebellum-a-smith-predictor/},
+  keywords = {cerebellum, smith-predictor, internal-model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@article{miall2007disruption,
+  author = {Miall, R. Chris and Christensen, Lars O. D. and Cain, Owen and Stanley, James},
+  title = {{Disruption of State Estimation in the Human Lateral Cerebellum}},
+  journal = {PLoS Biology},
+  volume = {5},
+  number = {11},
+  pages = {e316},
+  year = {2007},
+  doi = {10.1371/journal.pbio.0050316},
+  url = {https://doi.org/10.1371/journal.pbio.0050316},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, state-estimation, tms},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @article{miki2022learning,
@@ -1755,6 +2968,52 @@
   cited_in = {framework_rewards.md}
 }
 
+
+@article{mink1991basal,
+  author = {Mink, J. W. and Thach, W. T.},
+  title = {{Basal ganglia motor control. III. Pallidal ablation: normal reaction time, muscle cocontraction, and slow movement}},
+  journal = {Journal of Neurophysiology},
+  volume = {65},
+  number = {2},
+  pages = {330--351},
+  year = {1991},
+  doi = {10.1152/jn.1991.65.2.330},
+  url = {https://doi.org/10.1152/jn.1991.65.2.330},
+  urldate = {2026-11-05},
+  keywords = {pallidum, lesion, cocontraction},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{mink1996basal,
+  author = {Mink, Jonathan W.},
+  title = {{The basal ganglia: focused selection and inhibition of competing motor programs}},
+  journal = {Progress in Neurobiology},
+  volume = {50},
+  number = {4},
+  pages = {381--425},
+  year = {1996},
+  doi = {10.1016/S0301-0082(96)00042-1},
+  url = {https://doi.org/10.1016/S0301-0082(96)00042-1},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, action-selection, surround-inhibition},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{mink2018basal,
+  author = {Mink, Jonathan W.},
+  title = {{Basal ganglia mechanisms in action selection, plasticity, and dystonia}},
+  journal = {European Journal of Paediatric Neurology},
+  volume = {22},
+  number = {2},
+  pages = {225--229},
+  year = {2018},
+  doi = {10.1016/j.ejpn.2018.01.005},
+  url = {https://doi.org/10.1016/j.ejpn.2018.01.005},
+  urldate = {2026-11-05},
+  keywords = {basal-ganglia, action-selection, dystonia},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @inproceedings{mittal2024symmetry,
   author = {Mayank Mittal and Nikita Rudin and Victor Klemm and Arthur Allshire and Marco Hutter},
   title = {{Symmetry Considerations for Learning Task Symmetric Robot Policies}},
@@ -1769,6 +3028,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
 
+
 @misc{mjlabissue1101,
   author = {{bbjyzzwwy}},
   title = {{Air-time tracking inherits float32 sim-clock quantization error; \texttt{compute\_first\_contact} misses touchdowns as sim time grows}},
@@ -1781,6 +3041,7 @@
   keywords = {mjlab, contact, air-time, bug},
   cited_in = {framework_rewards.md}
 }
+
 
 @misc{mjlabissue1103,
   author = {{kevinzakka}},
@@ -1795,6 +3056,7 @@
   cited_in = {framework_rewards.md}
 }
 
+
 @misc{mujococomputation,
   author = {{MuJoCo Developers}},
   title = {{Computation (MuJoCo Documentation, stable)}},
@@ -1805,6 +3067,7 @@
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @software{mujocolabmjlab,
   author = {{mujocolab}},
   title = {{mjlab}},
@@ -1814,8 +3077,9 @@
   url = {https://github.com/mujocolab/mjlab},
   urldate = {2026-11-05},
   keywords = {framework, mujoco, reward, curriculum, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, reward_regularization.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, reward_regularization.md, 分层羽毛球方案文献核查.md, racket_sport_robots.md}
 }
+
 
 @misc{mujocomodeling,
   author = {{MuJoCo Developers}},
@@ -1826,6 +3090,7 @@
   keywords = {mujoco, simulation, contact, documentation},
   cited_in = {sim_actuator_causes.md}
 }
+
 
 @inproceedings{mysore2021regularizing,
   author = {Siddharth Mysore and Bassel Mabsout and Renato Mancuso and Kate Saenko},
@@ -1839,7 +3104,38 @@
   urldate = {2026-11-05},
   related_urls = {http://ai.bu.edu/caps, https://ai.bu.edu/caps/index.html},
   keywords = {jitter, smoothness, caps, regularization},
-  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md, bioinspired_robotics_rl.md}
+}
+
+
+@misc{nachum2019why,
+  author = {Ofir Nachum and Haoran Tang and Xingyu Lu and Shixiang Gu and Honglak Lee and Sergey Levine},
+  title = {{Why Does Hierarchy (Sometimes) Work So Well in Reinforcement Learning?}},
+  year = {2019},
+  eprint = {1909.10618},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1909.10618},
+  urldate = {2026-11-05},
+  note = {arXiv comment: presented as an oral at the NeurIPS 2019 Deep RL Workshop},
+  keywords = {hierarchical-rl, exploration},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@article{nambu2002functional,
+  author = {Nambu, Atsushi and Tokuno, Hironobu and Takada, Masahiko},
+  title = {{Functional significance of the cortico–subthalamo–pallidal ‘hyperdirect’ pathway}},
+  journal = {Neuroscience Research},
+  volume = {43},
+  number = {2},
+  pages = {111--117},
+  year = {2002},
+  doi = {10.1016/S0168-0102(02)00027-5},
+  url = {https://doi.org/10.1016/S0168-0102(02)00027-5},
+  urldate = {2026-11-05},
+  keywords = {hyperdirect-pathway, subthalamic-nucleus},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @article{narvekar2020curriculum,
@@ -1860,6 +3156,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{negishi2023regulation,
   author = {Negishi, Takuo and Ogihara, Naomichi},
   title = {{Regulation of whole-body angular momentum during human walking}},
@@ -1876,6 +3173,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{newsfilebooster,
   author = {{Booster Robotics}},
   title = {{Booster Robotics Powers Science Robotics Research Article on Vision-Driven Humanoid Soccer Skills}},
@@ -1886,6 +3184,7 @@
   keywords = {booster-t1, soccer, press-release},
   cited_in = {sports_robot_precedents.md}
 }
+
 
 @inproceedings{ng1999policy,
   author = {Ng, Andrew Y. and Harada, Daishi and Russell, Stuart},
@@ -1898,8 +3197,9 @@
   related_urls = {https://mlanthology.org/icml/1999/ng1999icml-policy/},
   note = {Pages 278-287 verified on the ML Anthology record (the notes had left them unverified)},
   keywords = {reward-shaping, potential-based, theory},
-  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @article{nieminen2014effects,
   author = {Nieminen, Marko J. J. and Piirainen, Jarmo M. and Salmi, Jukka A. and Linnamo, Vesa},
@@ -1917,6 +3217,22 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
+@article{niv2007tonic,
+  author = {Niv, Yael and Daw, Nathaniel D. and Joel, Daphna and Dayan, Peter},
+  title = {{Tonic dopamine: opportunity costs and the control of response vigor}},
+  journal = {Psychopharmacology},
+  volume = {191},
+  number = {3},
+  pages = {507--520},
+  year = {2007},
+  doi = {10.1007/s00213-006-0502-4},
+  url = {https://doi.org/10.1007/s00213-006-0502-4},
+  urldate = {2026-11-05},
+  keywords = {dopamine, vigor, opportunity-cost},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @misc{nvidiaforumdof,
   title = {{DOF Velocity Offset at Rest}},
   howpublished = {NVIDIA Developer Forums, Isaac Gym category},
@@ -1926,6 +3242,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @misc{nvidiaforumimplicit,
   title = {{Implicit vs. Explicit Actuators in Isaac Lab: Why does the model remain stable regardless of Gains?}},
   howpublished = {NVIDIA Developer Forums, Isaac Sim category},
@@ -1933,6 +3250,22 @@
   urldate = {2026-11-05},
   keywords = {isaac-lab, actuator, forum},
   cited_in = {sim_actuator_causes.md}
+}
+
+
+@article{obeso2011past,
+  author = {Obeso, José A. and Lanciego, José L.},
+  title = {{Past, Present, and Future of the Pathophysiological Model of the Basal Ganglia}},
+  journal = {Frontiers in Neuroanatomy},
+  volume = {5},
+  pages = {39},
+  year = {2011},
+  doi = {10.3389/fnana.2011.00039},
+  url = {https://www.frontiersin.org/articles/10.3389/fnana.2011.00039},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.3389/fnana.2011.00039},
+  keywords = {basal-ganglia, model, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @misc{olkin2026chasing,
@@ -1948,6 +3281,7 @@
   cited_in = {paper_reward_shaping.md, time_constrained_curriculum.md}
 }
 
+
 @misc{openai2019solving,
   author = {{OpenAI} and Ilge Akkaya and Marcin Andrychowicz and Maciek Chociej and Mateusz Litwin and Bob McGrew and Arthur Petron and Alex Paino and Matthias Plappert and Glenn Powell and Raphael Ribas and Jonas Schneider and Nikolas Tezak and Jerry Tworek and Peter Welinder and Lilian Weng and Qiming Yuan and Wojciech Zaremba and Lei Zhang},
   title = {{Solving Rubik's Cube with a Robot Hand}},
@@ -1961,6 +3295,54 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
+@article{pan2020cerebellar,
+  author = {Pan, Ming-Kai and Li, Yong-Shi and Wong, Shi-Bing and Ni, Chun-Lun and Wang, Yi-Mei and Liu, Wen-Chuan and Lu, Liang-Yin and Lee, Jye-Chang and Cortes, Etty P. and Vonsattel, Jean-Paul G. and Sun, Qian and Louis, Elan D. and Faust, Phyllis L. and Kuo, Sheng-Han},
+  title = {{Cerebellar oscillations driven by synaptic pruning deficits of cerebellar climbing fibers contribute to tremor pathophysiology}},
+  journal = {Science Translational Medicine},
+  volume = {12},
+  number = {526},
+  pages = {eaay1769},
+  year = {2020},
+  doi = {10.1126/scitranslmed.aay1769},
+  url = {https://doi.org/10.1126/scitranslmed.aay1769},
+  urldate = {2026-11-05},
+  keywords = {essential-tremor, cerebellum, oscillation},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
+@misc{panchal2026smoothness,
+  author = {Utsav Panchal and Denis Kleyko and Unal Artan and Amy Loutfi},
+  title = {{Smoothness as a Constraint for Stable Humanoid Locomotion}},
+  year = {2026},
+  eprint = {2609.24552},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/2609.24552},
+  urldate = {2026-11-05},
+  note = {Preprint; robot model and task-performance numbers not verified},
+  keywords = {smoothness, constraints, humanoid},
+  cited_in = {运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
+}
+
+@inproceedings{pardo2018time,
+  author = {Fabio Pardo and Arash Tavakoli and Vitaly Levdik and Petar Kormushev},
+  title = {{Time Limits in Reinforcement Learning}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {80},
+  pages = {4042--4051},
+  year = {2018},
+  eprint = {1712.00378},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/1712.00378},
+  urldate = {2026-11-05},
+  note = {Pages from the arXiv journal_ref (the notes had 4045-4054 from memory)},
+  keywords = {time-limits, bootstrapping, theory},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
 @misc{park2020understanding,
   author = {Hwangpil Park and Ri Yu and Yoonsang Lee and Kyungho Lee and Jehee Lee},
   title = {{Understanding the Stability of Deep Control Policies for Biped Locomotion}},
@@ -1973,6 +3355,7 @@
   keywords = {biped, stability, push-recovery, evaluation},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @article{patrizi2026rlaugmented,
   author = {Andrea Patrizi and Carlo Rizzardo and Arturo Laurenzi and Francesco Ruscelli and Luca Rossini and Nikos G. Tsagarakis},
@@ -1992,6 +3375,7 @@
   cited_in = {sim_actuator_causes.md}
 }
 
+
 @article{peastrel1980terminal,
   author = {Peastrel, Mark and Lynch, Rosemary and Armenti, Angelo},
   title = {{Terminal velocity of a shuttlecock in vertical fall}},
@@ -2007,6 +3391,7 @@
   keywords = {badminton, shuttlecock, aerodynamics, secondary},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @inproceedings{peng2017learning,
   author = {Xue Bin Peng and Michiel van de Panne},
@@ -2024,6 +3409,7 @@
   cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @inproceedings{peng2020learning,
   author = {Xue Bin Peng and Erwin Coumans and Tingnan Zhang and Tsang-Wei Lee and Jie Tan and Sergey Levine},
   title = {{Learning Agile Robotic Locomotion Skills by Imitating Animals}},
@@ -2040,6 +3426,7 @@
   cited_in = {policy_architecture.md}
 }
 
+
 @misc{peng2025gaitconditioned,
   author = {Tianhu Peng and Lingfan Bao and Chengxu Zhou},
   title = {{Gait-Conditioned Reinforcement Learning with Multi-Phase Curriculum for Humanoid Locomotion}},
@@ -2052,6 +3439,7 @@
   keywords = {humanoid, curriculum, gait, running},
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
+
 
 @article{peterson2004day,
   author = {Peterson, Gail B.},
@@ -2069,6 +3457,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @article{phomsoupha2019vertical,
   author = {Phomsoupha, M. and Deslauriers, S. and Tanneau, M. and Ibrahime, S.},
   title = {{Vertical ground reactions of two types of lunges according to foot axis}},
@@ -2085,6 +3474,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{physxadvanced,
   author = {{NVIDIA}},
   title = {{Advanced Collision Detection (PhysX 5.4.0 Documentation)}},
@@ -2094,6 +3484,25 @@
   keywords = {physx, contact, jitter, simulation, documentation},
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
+
+
+@inproceedings{pinto2018asymmetric,
+  author = {Lerrel Pinto and Marcin Andrychowicz and Peter Welinder and Wojciech Zaremba and Pieter Abbeel},
+  title = {{Asymmetric Actor Critic for Image-Based Robot Learning}},
+  booktitle = {Robotics: Science and Systems (RSS)},
+  year = {2018},
+  eprint = {1710.06542},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  doi = {10.15607/RSS.2018.XIV.008},
+  url = {https://arxiv.org/abs/1710.06542},
+  urldate = {2026-11-05},
+  related_urls = {https://www.roboticsproceedings.org/rss14/p08.html},
+  note = {Venue verified on the RSS XIV proceedings page and via Crossref (the notes had left it unverified)},
+  keywords = {asymmetric-actor-critic, privileged-critic, sim-to-real},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
 
 @inproceedings{portelas2019teacher,
   author = {Rémy Portelas and Cédric Colas and Katja Hofmann and Pierre-Yves Oudeyer},
@@ -2106,8 +3515,9 @@
   url = {https://arxiv.org/abs/1910.07224},
   urldate = {2026-11-05},
   keywords = {curriculum, teacher-algorithm, alp-gmm},
-  cited_in = {time_constrained_curriculum.md}
+  cited_in = {time_constrained_curriculum.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @inproceedings{posa2017balancing,
   author = {Posa, Michael and Koolen, Twan and Tedrake, Russ},
@@ -2119,6 +3529,23 @@
   urldate = {2026-11-05},
   keywords = {stability, capturability, push-recovery},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@article{postuma2003hemiballism,
+  author = {Postuma, Ronald B. and Lang, Anthony E.},
+  title = {{Hemiballism: revisiting a classic disorder}},
+  journal = {The Lancet Neurology},
+  volume = {2},
+  number = {11},
+  pages = {661--668},
+  year = {2003},
+  doi = {10.1016/S1474-4422(03)00554-4},
+  url = {https://doi.org/10.1016/S1474-4422(03)00554-4},
+  urldate = {2026-11-05},
+  note = {Crossref spells the first author "Posturna"; the published name is Postuma},
+  keywords = {hemiballism, subthalamic-nucleus, clinical},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @inproceedings{pratt2006capture,
@@ -2135,6 +3562,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
 @misc{pryor2004when,
   author = {Pryor, Karen},
   title = {{When B.F. Skinner Discovered Shaping}},
@@ -2148,6 +3576,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @software{purduetracelabpaceicra2026,
   author = {{purdue-tracelab}},
   title = {{PACE-ICRA2026}},
@@ -2158,8 +3587,58 @@
   addendum = {Cited at the main branch (not pinned)},
   note = {The notes also link github.com/purdue-tracelab/TTRL-ICRA2026; the GitHub API resolves that name to this repository (renamed), so both links are one entry},
   keywords = {booster-t1, table-tennis, reward, code},
-  cited_in = {curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, racket_sport_robots.md}
 }
+
+
+@software{pytorchpytorch,
+  author = {{pytorch}},
+  title = {{pytorch}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/pytorch/pytorch},
+  urldate = {2026-11-05},
+  related_urls = {https://raw.githubusercontent.com/pytorch/pytorch/v2.9.0/torch/jit/_script.py, https://raw.githubusercontent.com/pytorch/pytorch/v2.10.0/torch/jit/_script.py, https://raw.githubusercontent.com/pytorch/pytorch/main/torch/jit/_serialization.py},
+  addendum = {Cited at tags v2.9.0 and v2.10.0 and at the main branch (torch/jit/_script.py, torch/jit/_serialization.py)},
+  keywords = {pytorch, torchscript, deprecation, code},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@misc{pytorchtorchscriptv27,
+  author = {{PyTorch Contributors}},
+  title = {{TorchScript (PyTorch 2.7 documentation)}},
+  howpublished = {PyTorch documentation},
+  url = {https://docs.pytorch.org/docs/2.7/jit.html},
+  urldate = {2026-11-05},
+  note = {No overall deprecation notice on this page (re-checked 2026-11-05)},
+  keywords = {pytorch, torchscript, deprecation, documentation},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@misc{pytorchtorchscriptv28,
+  author = {{PyTorch Contributors}},
+  title = {{TorchScript (PyTorch 2.8 documentation)}},
+  howpublished = {PyTorch documentation},
+  url = {https://docs.pytorch.org/docs/2.8/jit.html},
+  urldate = {2026-11-05},
+  note = {No overall deprecation notice on this page (re-checked 2026-11-05)},
+  keywords = {pytorch, torchscript, deprecation, documentation},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@misc{pytorchtorchscriptv29,
+  author = {{PyTorch Contributors}},
+  title = {{TorchScript (PyTorch 2.9 documentation)}},
+  howpublished = {PyTorch documentation},
+  url = {https://docs.pytorch.org/docs/2.9/jit.html},
+  urldate = {2026-11-05},
+  note = {The page carries the banner "TorchScript is deprecated, please use torch.export instead." (re-checked 2026-11-05)},
+  keywords = {pytorch, torchscript, deprecation, documentation},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
 
 @misc{quakelogicqlbooster,
   title = {{QL-Booster-T1 Humanoid Robot for Developers}},
@@ -2168,6 +3647,25 @@
   urldate = {2026-11-05},
   keywords = {booster-t1, specs},
   cited_in = {biomechanics_metrics.md}
+}
+
+
+@article{quartarone2013emerging,
+  author = {Quartarone, Angelo and Hallett, Mark},
+  title = {{Emerging concepts in the physiological basis of dystonia}},
+  journal = {Movement Disorders},
+  volume = {28},
+  number = {7},
+  pages = {958--967},
+  year = {2013},
+  doi = {10.1002/mds.25532},
+  pmcid = {PMC4159671},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC4159671},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1002/mds.25532},
+  note = {The note cites this PMC page as an unnamed "2018 review"; Europe PMC identifies PMC4159671 as Quartarone & Hallett 2013},
+  keywords = {dystonia, surround-inhibition, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @inproceedings{raffin2021smooth,
@@ -2184,8 +3682,9 @@
   url = {https://arxiv.org/abs/2005.05719},
   urldate = {2026-11-05},
   keywords = {exploration, gsde, jitter, smoothness},
-  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md, bioinspired_robotics_rl.md}
 }
+
 
 @inproceedings{randlov1998learning,
   author = {Randløv, Jette and Alstrøm, Preben},
@@ -2199,6 +3698,7 @@
   keywords = {shaping, reward-shaping, history},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @inproceedings{reda2020learning,
   author = {Daniele Reda and Tianxin Tao and Michiel van de Panne},
@@ -2216,6 +3716,7 @@
   cited_in = {sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{redditprevent,
   title = {{Prevent jittery motions on robot}},
   howpublished = {Reddit r/reinforcementlearning thread, via redlib mirror},
@@ -2225,6 +3726,7 @@
   keywords = {jitter, reward, forum},
   cited_in = {curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @misc{redditreward,
   author = {{u/Obvious-Mixture-6607}},
@@ -2236,6 +3738,24 @@
   note = {Year is the snapshot date; original post date not stated on the snapshot page},
   keywords = {jitter, reward, forum, quadruped},
   cited_in = {sim_actuator_causes.md}
+}
+
+
+@article{reiner1988differential,
+  author = {Reiner, A. and Albin, R. L. and Anderson, K. D. and D'Amato, C. J. and Penney, J. B. and Young, A. B.},
+  title = {{Differential loss of striatal projection neurons in Huntington disease.}},
+  journal = {Proceedings of the National Academy of Sciences},
+  volume = {85},
+  number = {15},
+  pages = {5733--5737},
+  year = {1988},
+  doi = {10.1073/pnas.85.15.5733},
+  pmcid = {PMC281835},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC281835},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1073/pnas.85.15.5733},
+  keywords = {huntington, indirect-pathway, neuropathology},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @misc{ren2025humanoid,
@@ -2251,6 +3771,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md}
 }
 
+
 @misc{ren2026smash,
   author = {Junli Ren and Yinghui Li and Kai Zhang and Penglin Fu and Haoran Jiang and Yixuan Pan and Guangjun Zeng and Tao Huang and Weizhong Guo and Peng Lu and Tianyu Li and Jingbo Wang and Li Chen and Hongyang Li and Ping Luo},
   title = {{SMASH: Mastering Scalable Whole-Body Skills for Humanoid Ping-Pong with Egocentric Vision}},
@@ -2264,6 +3785,7 @@
   cited_in = {sports_robot_precedents.md, curriculum_and_sports.md}
 }
 
+
 @software{roboteraxhumanoidgym,
   author = {{roboterax}},
   title = {{humanoid-gym}},
@@ -2274,8 +3796,9 @@
   urldate = {2026-11-05},
   addendum = {Also cited at the main branch},
   keywords = {framework, humanoid, reward, code},
-  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, paper_reward_shaping.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @misc{robotshopbooster,
   title = {{Booster T1 Humanoid Robot (Standard)}},
@@ -2286,6 +3809,7 @@
   keywords = {booster-t1, specs},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @inproceedings{rudin2021learning,
   author = {Nikita Rudin and David Hoeller and Philipp Reist and Marco Hutter},
@@ -2298,8 +3822,9 @@
   url = {https://arxiv.org/abs/2109.11978},
   urldate = {2026-11-05},
   keywords = {framework, legged-gym, curriculum, quadruped, reward},
-  cited_in = {framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, shaping_lineage.md}
+  cited_in = {framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, shaping_lineage.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
 }
+
 
 @inproceedings{rudin2022advanced,
   author = {Nikita Rudin and David Hoeller and Marko Bjelonic and Marco Hutter},
@@ -2317,6 +3842,56 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
+@article{schmidt2013canceling,
+  author = {Schmidt, Robert and Leventhal, Daniel K. and Mallet, Nicolas and Chen, Fujun and Berke, Joshua D.},
+  title = {{Canceling actions involves a race between basal ganglia pathways}},
+  journal = {Nature Neuroscience},
+  volume = {16},
+  number = {8},
+  pages = {1118--1124},
+  year = {2013},
+  doi = {10.1038/nn.3456},
+  pmcid = {PMC3733500},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC3733500},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1038/nn.3456},
+  keywords = {stop-signal, basal-ganglia, race-model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
+@article{scholz1999uncontrolled,
+  author = {Scholz, J. P. and Schöner, Gregor},
+  title = {{The uncontrolled manifold concept: identifying control variables for a functional task}},
+  journal = {Experimental Brain Research},
+  volume = {126},
+  number = {3},
+  pages = {289--306},
+  year = {1999},
+  doi = {10.1007/s002210050738},
+  url = {https://doi.org/10.1007/s002210050738},
+  urldate = {2026-11-05},
+  keywords = {uncontrolled-manifold, motor-variability},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{selen2009impedance,
+  author = {Selen, Luc P. J. and Franklin, David W. and Wolpert, Daniel M.},
+  title = {{Impedance Control Reduces Instability That Arises from Motor Noise}},
+  journal = {The Journal of Neuroscience},
+  volume = {29},
+  number = {40},
+  pages = {12606--12616},
+  year = {2009},
+  doi = {10.1523/JNEUROSCI.2826-09.2009},
+  pmcid = {PMC2784227},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC2784227},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.2826-09.2009},
+  keywords = {impedance, signal-dependent-noise, stability},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @inproceedings{selfridge1985training,
   author = {Selfridge, Oliver G. and Sutton, Richard S. and Barto, Andrew G.},
   title = {{Training and Tracking in Robotics}},
@@ -2332,6 +3907,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @inproceedings{seyde2021bangbang,
   author = {Tim Seyde and Igor Gilitschenski and Wilko Schwarting and Bartolomeo Stellato and Martin Riedmiller and Markus Wulfmeier and Daniela Rus},
   title = {{Is Bang-Bang Control All You Need? Solving Continuous Control with Bernoulli Policies}},
@@ -2346,7 +3922,42 @@
   urldate = {2026-11-05},
   related_urls = {https://sites.google.com/view/bang-bang-rl},
   keywords = {bang-bang, exploration, jitter},
-  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {policy_architecture.md, sim_actuator_causes.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md, bioinspired_robotics_rl.md}
+}
+
+
+@article{shadmehr2016representation,
+  author = {Shadmehr, Reza and Huang, Helen J. and Ahmed, Alaa A.},
+  title = {{A Representation of Effort in Decision-Making and Motor Control}},
+  journal = {Current Biology},
+  volume = {26},
+  number = {14},
+  pages = {1929--1934},
+  year = {2016},
+  doi = {10.1016/j.cub.2016.05.065},
+  pmcid = {PMC7912535},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC7912535},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1016/j.cub.2016.05.065},
+  keywords = {effort, vigor, decision-making},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{shadmehr2019movement,
+  author = {Shadmehr, Reza and Reppert, Thomas R. and Summerside, Erik M. and Yoon, Tehrim and Ahmed, Alaa A.},
+  title = {{Movement Vigor as a Reflection of Subjective Economic Utility}},
+  journal = {Trends in Neurosciences},
+  volume = {42},
+  number = {5},
+  pages = {323--336},
+  year = {2019},
+  doi = {10.1016/j.tins.2019.02.003},
+  pmcid = {PMC6486867},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC6486867},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1016/j.tins.2019.02.003},
+  keywords = {vigor, utility, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @misc{shafieeashtiani2017push,
@@ -2362,6 +3973,37 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
+@inproceedings{shah2022value,
+  author = {Dhruv Shah and Peng Xu and Yao Lu and Ted Xiao and Alexander Toshev and Sergey Levine and Brian Ichter},
+  title = {{Value Function Spaces: Skill-Centric State Abstractions for Long-Horizon Reasoning}},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year = {2022},
+  eprint = {2111.03189},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2111.03189},
+  urldate = {2026-11-05},
+  note = {Venue from the arXiv comment},
+  keywords = {hierarchical-rl, skills, value-function, affordance},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@inproceedings{sharma2017learning,
+  author = {Sahil Sharma and Aravind Srinivas and Balaraman Ravindran},
+  title = {{Learning to Repeat: Fine Grained Action Repetition for Deep Reinforcement Learning}},
+  booktitle = {International Conference on Learning Representations (ICLR)},
+  year = {2017},
+  eprint = {1702.06054},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/1702.06054},
+  urldate = {2026-11-05},
+  note = {The notes list the second author as A. S. Lakshminarayanan; arXiv lists Aravind Srinivas},
+  keywords = {action-repetition, figar},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md, computational_motor_control.md, bioinspired_robotics_rl.md}
+}
+
 @article{shishido2025characteristics,
   author = {Shishido, Hidehiko and Nishijima, Takeshi},
   title = {{Characteristics of split-step skills of the world’s top athletes in badminton}},
@@ -2375,8 +4017,9 @@
   url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC11698525/},
   urldate = {2026-11-05},
   keywords = {badminton, split-step, footwork, timing},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, 运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
+
 
 @inproceedings{siekmann2021simtoreal,
   author = {Jonah Siekmann and Yesh Godse and Alan Fern and Jonathan Hurst},
@@ -2391,6 +4034,7 @@
   keywords = {biped, gait-clock, reward, sim2real},
   cited_in = {paper_reward_shaping.md}
 }
+
 
 @article{silder2015running,
   author = {Silder, Amy and Besier, Thor and Delp, Scott L.},
@@ -2408,6 +4052,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @inproceedings{singh2022learning,
   author = {Singh, Rohan P. and Benallegue, Mehdi and Morisawa, Mitsuharu and Cisneros, Rafael and Kanehiro, Fumio},
   title = {{Learning Bipedal Walking On Planned Footsteps For Humanoid Robots}},
@@ -2422,6 +4067,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @misc{skillsmpshaping,
   title = {{Shaping (agentic-behavior-analysis skill page by ccashwell)}},
   howpublished = {skillsmp.com},
@@ -2431,6 +4077,7 @@
   keywords = {shaping, behavior-analysis, non-authoritative},
   cited_in = {shaping_lineage.md}
 }
+
 
 @book{skinner1938behavior,
   author = {Skinner, B. F.},
@@ -2443,6 +4090,7 @@
   keywords = {shaping, behavior-analysis, history, secondary},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @article{skinner1948superstition,
   author = {Skinner, B. F.},
@@ -2458,6 +4106,7 @@
   keywords = {shaping, superstition, behavior-analysis, reinforcement-timing},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @article{skinner1962two,
   author = {Skinner, B. F.},
@@ -2475,6 +4124,7 @@
   cited_in = {shaping_lineage.md}
 }
 
+
 @misc{smithsonianmagbf,
   title = {{B.F. Skinner: The Man Who Taught Pigeons to Play Ping-Pong and Rats to Pull Levers}},
   howpublished = {Smithsonian Magazine},
@@ -2483,6 +4133,22 @@
   note = {unverified: page blocked automated access (HTTP 403 bot challenge on 2026-11-05); title derived from the URL slug},
   keywords = {shaping, history, popular-source},
   cited_in = {shaping_lineage.md}
+}
+
+
+@article{sohn2004disturbed,
+  author = {Sohn, Young H. and Hallett, Mark},
+  title = {{Disturbed surround inhibition in focal hand dystonia}},
+  journal = {Annals of Neurology},
+  volume = {56},
+  number = {4},
+  pages = {595--599},
+  year = {2004},
+  doi = {10.1002/ana.20270},
+  url = {https://doi.org/10.1002/ana.20270},
+  urldate = {2026-11-05},
+  keywords = {dystonia, surround-inhibition, tms},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @inproceedings{song2023lipsnet,
@@ -2501,6 +4167,7 @@
   cited_in = {policy_architecture.md}
 }
 
+
 @inproceedings{song2025lipsnet,
   author = {Song, Xujie and Chen, Liangfa and Liu, Tong and Wang, Wenxuan and Wang, Yinuo and Qin, Shentao and Ma, Yinsong and Duan, Jingliang and Li, Shengbo Eben},
   title = {{LipsNet++: Unifying Filter and Controller into a Policy Network}},
@@ -2517,6 +4184,7 @@
   cited_in = {policy_architecture.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @inproceedings{spoljaric2025variable,
   author = {Dario Spoljaric and Yashuai Yan and Dongheui Lee},
   title = {{Variable Stiffness for Robust Locomotion through Reinforcement Learning}},
@@ -2528,8 +4196,9 @@
   url = {https://arxiv.org/abs/2502.09436},
   urldate = {2026-11-05},
   keywords = {push-recovery, evaluation, variable-stiffness},
-  cited_in = {biomechanics_metrics.md}
+  cited_in = {biomechanics_metrics.md, 运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, bioinspired_robotics_rl.md}
 }
+
 
 @article{staddon1971superstition,
   author = {Staddon, J. E. and Simmelhag, Virginia L.},
@@ -2548,6 +4217,7 @@
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @inproceedings{su2024leveraging,
   author = {Zhi Su and Xiaoyu Huang and Daniel Ordoñez-Apraez and Yunfei Li and Zhongyu Li and Qiayuan Liao and Giulio Turrisi and Massimiliano Pontil and Claudio Semini and Yi Wu and Koushil Sreenath},
   title = {{Leveraging Symmetry in RL-based Legged Locomotion Control}},
@@ -2564,6 +4234,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @misc{su2025hitter,
   author = {Zhi Su and Bike Zhang and Nima Rahmanian and Yuman Gao and Qiayuan Liao and Caitlin Regan and Koushil Sreenath and S. Shankar Sastry},
   title = {{HITTER: A HumanoId Table TEnnis Robot via Hierarchical Planning and Learning}},
@@ -2574,8 +4245,9 @@
   url = {https://arxiv.org/abs/2508.21043},
   urldate = {2026-11-05},
   keywords = {humanoid, table-tennis, racket-sports, time-budget},
-  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 分层羽毛球方案文献核查.md, hierarchical_rl_methods.md, humanoid_badminton_papers.md, racket_sport_robots.md}
 }
+
 
 @misc{su2025lipmguided,
   author = {Haokai Su and Haoxiang Luo and Shunpeng Yang and Kaiwen Jiang and Wei Zhang and Hua Chen},
@@ -2588,6 +4260,71 @@
   urldate = {2026-11-05},
   keywords = {biped, lipm, stability, reward},
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+
+@misc{sun2025ulc,
+  author = {Wandong Sun and Luying Feng and Baoshi Cao and Yang Liu and Yaochu Jin and Zongwu Xie},
+  title = {{ULC: A Unified and Fine-Grained Controller for Humanoid Loco-Manipulation}},
+  year = {2025},
+  eprint = {2507.06905},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.RO},
+  url = {https://arxiv.org/abs/2507.06905},
+  urldate = {2026-11-05},
+  related_urls = {https://arxiv.org/html/2507.06905v2},
+  note = {Cited at v2 (2026-03-02); author order follows the arXiv metadata (one note lists Yang Liu before Baoshi Cao)},
+  keywords = {humanoid, loco-manipulation, curriculum, whole-body-control},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@misc{suo2024whats,
+  author = {Michael Suo},
+  title = {{What's the difference between torch.export / torchserve / executorch / aotinductor?}},
+  howpublished = {PyTorch Developer Mailing List (dev-discuss.pytorch.org), reply \#15},
+  year = {2024},
+  url = {https://dev-discuss.pytorch.org/t/whats-the-difference-between-torch-export-torchserve-executorch-aotinductor/1642/15},
+  urldate = {2026-11-05},
+  note = {Thread started 2023-11-07; the cited reply \#15 by Michael Suo is dated 2024-02-28 and states that TorchScript will not be deprecated without a suitable, technically superior replacement},
+  keywords = {pytorch, torchscript, torch-export, forum},
+  cited_in = {分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+}
+
+
+@article{sutton1999between,
+  author = {Sutton, Richard S. and Precup, Doina and Singh, Satinder},
+  title = {{Between MDPs and semi-MDPs: A framework for temporal abstraction in reinforcement learning}},
+  journal = {Artificial Intelligence},
+  volume = {112},
+  number = {1--2},
+  pages = {181--211},
+  year = {1999},
+  doi = {10.1016/S0004-3702(99)00052-1},
+  url = {https://doi.org/10.1016/S0004-3702(99)00052-1},
+  urldate = {2026-11-05},
+  note = {Metadata verified via Crossref; the option-discounting formula the report cites was not checked against the full text},
+  keywords = {options, smdp, hierarchical-rl, theory},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@article{takazawa2024how,
+  author = {Takazawa, Tomoki and Suzuki, Yasuyuki and Nakamura, Akihiro and Matsuo, Risa and Morasso, Pietro and Nomura, Taishin},
+  title = {{How the brain can be trained to achieve an intermittent control strategy for stabilizing quiet stance by means of reinforcement learning}},
+  journal = {Biological Cybernetics},
+  volume = {118},
+  number = {3-4},
+  pages = {229--248},
+  year = {2024},
+  doi = {10.1007/s00422-024-00993-0},
+  pmcid = {PMC11289178},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC11289178/},
+  urldate = {2026-11-05},
+  related_urls = {https://www.researchsquare.com/article/rs-4221173/v1, https://doi.org/10.1007/s00422-024-00993-0},
+  note = {Research Square preprint rs-4221173 (DOI 10.21203/rs.3.rs-4221173/v1) is this paper; the computational note mistakenly links that preprint to Zhao et al. 2024},
+  keywords = {intermittent-control, reinforcement-learning, standing},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
 
 @misc{thibault2024learning,
@@ -2603,6 +4340,52 @@
   cited_in = {curriculum_and_sports.md}
 }
 
+
+@article{todorov2002optimal,
+  author = {Todorov, Emanuel and Jordan, Michael I.},
+  title = {{Optimal feedback control as a theory of motor coordination}},
+  journal = {Nature Neuroscience},
+  volume = {5},
+  number = {11},
+  pages = {1226--1235},
+  year = {2002},
+  doi = {10.1038/nn963},
+  url = {https://doi.org/10.1038/nn963},
+  urldate = {2026-11-05},
+  keywords = {optimal-feedback-control, minimal-intervention},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md, computational_motor_control.md}
+}
+
+@article{todorov2004optimality,
+  author = {Todorov, Emanuel},
+  title = {{Optimality principles in sensorimotor control}},
+  journal = {Nature Neuroscience},
+  volume = {7},
+  number = {9},
+  pages = {907--915},
+  year = {2004},
+  doi = {10.1038/nn1309},
+  url = {https://doi.org/10.1038/nn1309},
+  urldate = {2026-11-05},
+  keywords = {optimal-control, sensorimotor, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{tresch2009case,
+  author = {Tresch, Matthew C. and Jarc, Anthony},
+  title = {{The case for and against muscle synergies}},
+  journal = {Current Opinion in Neurobiology},
+  volume = {19},
+  number = {6},
+  pages = {601--607},
+  year = {2009},
+  doi = {10.1016/j.conb.2009.09.002},
+  url = {https://doi.org/10.1016/j.conb.2009.09.002},
+  urldate = {2026-11-05},
+  keywords = {muscle-synergy, controversy, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
 @misc{ualbertapsych,
   title = {{PSYCH 282: Shaping}},
   howpublished = {University of Alberta course notes},
@@ -2611,6 +4394,7 @@
   keywords = {shaping, behavior-analysis, lecture-notes},
   cited_in = {shaping_lineage.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @misc{unitreerlgymissue100,
   author = {{adamrhoyn}},
@@ -2624,6 +4408,7 @@
   cited_in = {reward_regularization.md}
 }
 
+
 @misc{unitreerlgymissue73,
   author = {{clyde-7}},
   title = {{H1身体在一定幅度的摇晃而不是稳定的站立}},
@@ -2636,6 +4421,7 @@
   cited_in = {framework_rewards.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{unitreerlgymissue89,
   author = {{seokju-lee}},
   title = {{G1 sim2real}},
@@ -2647,6 +4433,7 @@
   keywords = {humanoid, sim2real, jitter},
   cited_in = {reward_regularization.md}
 }
+
 
 @software{unitreeroboticsunitreerlgym,
   author = {{unitreerobotics}},
@@ -2661,6 +4448,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, paper_reward_shaping.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @software{unitreeroboticsunitreerllab,
   author = {{unitreerobotics}},
   title = {{unitree\_rl\_lab}},
@@ -2671,6 +4459,37 @@
   urldate = {2026-11-05},
   keywords = {framework, isaac-lab, humanoid, reward, code},
   cited_in = {人形机器人步法稳定性与课程设计.md, framework_rewards.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+}
+
+
+@article{uno1989formation,
+  author = {Uno, Y. and Kawato, M. and Suzuki, R.},
+  title = {{Formation and control of optimal trajectory in human multijoint arm movement}},
+  journal = {Biological Cybernetics},
+  volume = {61},
+  number = {2},
+  pages = {89--101},
+  year = {1989},
+  doi = {10.1007/BF00204593},
+  url = {https://doi.org/10.1007/BF00204593},
+  urldate = {2026-11-05},
+  keywords = {minimum-torque-change, arm-movement, trajectory},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
+}
+
+@article{uzu2009splitstep,
+  author = {Uzu, Ryota and Shinya, Masahiro and Oda, Shingo},
+  title = {{A split-step shortens the time to perform a choice reaction step-and-reach movement in a simulated tennis task}},
+  journal = {Journal of Sports Sciences},
+  volume = {27},
+  number = {12},
+  pages = {1233--1240},
+  year = {2009},
+  doi = {10.1080/02640410903233222},
+  url = {https://doi.org/10.1080/02640410903233222},
+  urldate = {2026-11-05},
+  keywords = {split-step, tennis, reaction-time},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
 
 @inproceedings{vanmarum2024revisiting,
@@ -2684,8 +4503,9 @@
   url = {https://arxiv.org/abs/2404.19173},
   urldate = {2026-11-05},
   keywords = {humanoid, reward, stability, evaluation},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
 }
+
 
 @misc{wang2025booster,
   author = {Yushi Wang and Penghui Chen and Xinyu Han and Feng Wu and Mingguo Zhao},
@@ -2697,8 +4517,9 @@
   url = {https://arxiv.org/abs/2506.15132},
   urldate = {2026-11-05},
   keywords = {framework, humanoid, booster-t1, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, sports_robot_precedents.md, time_constrained_curriculum.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, sports_robot_precedents.md, time_constrained_curriculum.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
 }
+
 
 @article{wang2026learning,
   author = {Yushi Wang and Changsheng Luo and Penghui Chen and Jianran Liu and Weijian Sun and Tong Guo and Kechang Yang and Biao Hu and Yangang Zhang and Mingguo Zhao},
@@ -2718,6 +4539,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, curriculum_and_sports.md}
 }
 
+
 @misc{wang2026tactilestep,
   author = {Zizhuo Wang and Ming-ju Lee and Shaoting Zhu and Haozhe Lou and Hang Zhao and Yiming Li},
   title = {{TactileStep: Sole Tactile Learning for Regulating Foot-Terrain Interaction in Humanoid Locomotion}},
@@ -2730,6 +4552,34 @@
   keywords = {humanoid, contact, foot-impact, tactile},
   cited_in = {sim_actuator_causes.md}
 }
+
+
+@misc{watonomouscriticoriented,
+  author = {{Sean (WATonomous Humanoid Team)}},
+  title = {{Critic-Oriented Bimanual Badminton Receive in Simulation}},
+  howpublished = {WATonomous Humanoid documentation blog},
+  year = {2026},
+  url = {https://watonomous.github.io/humanoid-docs/blog/badminton-bimanual-rl},
+  urldate = {2026-11-05},
+  note = {Blog post dated 2026-10-28; the author is given only as "Sean", so the key follows the site scheme. Title, date, author and the reward table re-checked on 2026-11-05},
+  keywords = {badminton, bimanual, reward, mjlab},
+  cited_in = {分层羽毛球方案文献核查.md, racket_sport_robots.md}
+}
+
+
+@software{watonomouspioneerhumanoid,
+  author = {{WATonomous}},
+  title = {{pioneer\_humanoid}},
+  howpublished = {GitHub repository},
+  url = {https://github.com/WATonomous/pioneer_humanoid},
+  urldate = {2026-11-05},
+  related_urls = {https://github.com/WATonomous/humanoid},
+  addendum = {Cited at the default branch (not pinned); the notes point to the subdirectory src/simulation/badminton},
+  note = {The notes link github.com/WATonomous/humanoid; the GitHub API resolves that name to WATonomous/pioneer\_humanoid (renamed, Apache-2.0), so both links are one entry. The badminton code itself was not read},
+  keywords = {badminton, bimanual, mjlab, code},
+  cited_in = {分层羽毛球方案文献核查.md, racket_sport_robots.md}
+}
+
 
 @article{watson2021use,
   author = {Watson, Fraje and Fino, Peter C. and Thornton, Matthew and Heracleous, Constantinos and Loureiro, Rui and Leong, Julian J. H.},
@@ -2747,6 +4597,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{wei2026sprint,
   author = {Yantong Wei and Kaihong Huang and Hainan Pan and Jiawei Luo and Jiawei Zhou and Ziyan Mai and Zhiwen Zeng and Yaonan Wang and Huimin Lu},
   title = {{SPRINT: Efficient Spectral Priors for Humanoid Athletic Sprints}},
@@ -2759,6 +4610,7 @@
   keywords = {humanoid, running, high-speed, curriculum},
   cited_in = {time_constrained_curriculum.md}
 }
+
 
 @misc{werner2026tasknpoint,
   author = {Blake Werner and Ilona Demler and Pietro Perona and Aaron D. Ames},
@@ -2773,6 +4625,24 @@
   cited_in = {sports_robot_precedents.md}
 }
 
+
+@article{wessel2017globality,
+  author = {Wessel, Jan R. and Aron, Adam R.},
+  title = {{On the Globality of Motor Suppression: Unexpected Events and Their Influence on Behavior and Cognition}},
+  journal = {Neuron},
+  volume = {93},
+  number = {2},
+  pages = {259--280},
+  year = {2017},
+  doi = {10.1016/j.neuron.2016.12.013},
+  pmcid = {PMC5260803},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC5260803},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1016/j.neuron.2016.12.013},
+  keywords = {motor-suppression, stop-signal, review},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
+}
+
 @misc{wikipediapassive,
   title = {{Passive dynamics}},
   howpublished = {Wikipedia},
@@ -2782,6 +4652,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @misc{wikipediatransition,
   title = {{Transition from walking to running}},
   howpublished = {Wikipedia},
@@ -2789,6 +4660,24 @@
   urldate = {2026-11-05},
   keywords = {biomechanics, walk-run-transition, froude-number},
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
+}
+
+
+@article{williams2009renshaw,
+  author = {Williams, Elizabeth R. and Baker, Stuart N.},
+  title = {{Renshaw Cell Recurrent Inhibition Improves Physiological Tremor by Reducing Corticomuscular Coupling at 10 Hz}},
+  journal = {The Journal of Neuroscience},
+  volume = {29},
+  number = {20},
+  pages = {6616--6624},
+  year = {2009},
+  doi = {10.1523/JNEUROSCI.0272-09.2009},
+  pmcid = {PMC2690978},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC2690978},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1523/JNEUROSCI.0272-09.2009},
+  keywords = {renshaw-cell, tremor, model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
 }
 
 @misc{williams2018gait,
@@ -2802,6 +4691,7 @@
   keywords = {biomechanics, gait, double-support},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @article{williams2019gait,
   author = {Williams, Daniel S. and Martin, Anne E.},
@@ -2817,6 +4707,41 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
 
+
+@inproceedings{wolczyk2024finetuning,
+  author = {Maciej Wo{\l}czyk and Bart{\l}omiej Cupia{\l} and Mateusz Ostaszewski and Micha{\l} Bortkiewicz and Micha{\l} Zaj{\k{a}}c and Razvan Pascanu and {\L}ukasz Kuci{\'n}ski and Piotr Mi{\l}o{\'s}},
+  title = {{Fine-tuning Reinforcement Learning Models is Secretly a Forgetting Mitigation Problem}},
+  booktitle = {International Conference on Machine Learning (ICML)},
+  series = {Proceedings of Machine Learning Research},
+  volume = {235},
+  pages = {53039--53078},
+  year = {2024},
+  eprint = {2402.02868},
+  archivePrefix = {arXiv},
+  primaryClass = {cs.LG},
+  url = {https://arxiv.org/abs/2402.02868},
+  urldate = {2026-11-05},
+  related_urls = {https://proceedings.mlr.press/v235/wolczyk24a.html, https://arxiv.org/html/2402.02868v2},
+  keywords = {fine-tuning, forgetting, kl-regularization, behavior-cloning},
+  cited_in = {分层羽毛球方案文献核查.md, hierarchical_rl_methods.md}
+}
+
+
+@article{wolpert1998internal,
+  author = {Wolpert, Daniel M. and Miall, R.Chris and Kawato, Mitsuo},
+  title = {{Internal models in the cerebellum}},
+  journal = {Trends in Cognitive Sciences},
+  volume = {2},
+  number = {9},
+  pages = {338--347},
+  year = {1998},
+  doi = {10.1016/S1364-6613(98)01221-2},
+  url = {https://doi.org/10.1016/S1364-6613(98)01221-2},
+  urldate = {2026-11-05},
+  keywords = {cerebellum, internal-model, forward-model},
+  cited_in = {运动神经科学对抑制抖动的启示.md, cerebellum_spinal_tremor.md}
+}
+
 @misc{worldbadmintonlaws,
   title = {{Laws of Badminton}},
   howpublished = {worldbadminton.com},
@@ -2825,6 +4750,7 @@
   keywords = {badminton, rules, court},
   cited_in = {biomechanics_metrics.md}
 }
+
 
 @article{xie2025lower,
   author = {Xie, Zhonghao and Pan, Jing and Wu, Xingyu and Liang, Huiting and Chen, Bosi and Tan, Dongping and Wu, Meng and Huang, Zhiguan},
@@ -2841,6 +4767,7 @@
   cited_in = {biomechanics_metrics.md}
 }
 
+
 @software{xjsong99lipsnet,
   author = {{xjsong99}},
   title = {{LipsNet}},
@@ -2852,6 +4779,7 @@
   cited_in = {policy_architecture.md}
 }
 
+
 @software{xjsong99lipsnetv2,
   author = {{xjsong99}},
   title = {{LipsNet\_v2}},
@@ -2861,6 +4789,7 @@
   keywords = {jitter, lipschitz, filter, code},
   cited_in = {policy_architecture.md}
 }
+
 
 @misc{xu2025learning,
   author = {Zifan Xu and Myoungkyu Seo and Dongmyeong Lee and Hao Fu and Jiaheng Hu and Jiaxun Cui and Yuqian Jiang and Zhihan Wang and Anastasiia Brund and Joydeep Biswas and Peter Stone},
@@ -2875,6 +4804,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{xu2025ut,
   author = {Xu, Zifan and Jiang, Yuqian and Hu, Jiaheng and Lee, Dongmyeong and Zhu, Yifeng and Brund, Anastasiia and Cui, Jiaxun and Biswas, Joydeep and Stone, Peter},
   title = {{UT Austin Villa 2025 AdultSize Team Specification}},
@@ -2885,6 +4815,7 @@
   keywords = {booster-t1, specs, robocup},
   cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md}
 }
+
 
 @inproceedings{xue2025unified,
   author = {Yufei Xue and Wentao Dong and Minghuan Liu and Weinan Zhang and Jiangmiao Pang},
@@ -2900,6 +4831,7 @@
   cited_in = {paper_reward_shaping.md}
 }
 
+
 @inproceedings{yang2018learning,
   author = {Chuanyu Yang and Kai Yuan and Wolfgang Merkt and Taku Komura and Sethu Vijayakumar and Zhibin Li},
   title = {{Learning Whole-body Motor Skills for Humanoids}},
@@ -2914,6 +4846,24 @@
   urldate = {2026-11-05},
   keywords = {humanoid, stability, capture-point, push-recovery, reward},
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
+}
+
+
+@article{yttri2016opponent,
+  author = {Yttri, Eric A. and Dudman, Joshua T.},
+  title = {{Opponent and bidirectional control of movement velocity in the basal ganglia}},
+  journal = {Nature},
+  volume = {533},
+  number = {7603},
+  pages = {402--406},
+  year = {2016},
+  doi = {10.1038/nature17639},
+  pmcid = {PMC4873380},
+  url = {https://pmc.ncbi.nlm.nih.gov/articles/PMC4873380},
+  urldate = {2026-11-05},
+  related_urls = {https://doi.org/10.1038/nature17639},
+  keywords = {basal-ganglia, vigor, movement-velocity},
+  cited_in = {运动神经科学对抑制抖动的启示.md, basal_ganglia_disorders.md}
 }
 
 @article{yu2018learning,
@@ -2934,6 +4884,20 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, paper_reward_shaping.md}
 }
 
+
+@inproceedings{yu2021taac,
+  author = {Haonan Yu and Wei Xu and Haichao Zhang},
+  title = {{TAAC: Temporally Abstract Actor-Critic for Continuous Control}},
+  booktitle = {Advances in Neural Information Processing Systems (NeurIPS)},
+  year = {2021},
+  eprint = {2104.06521},
+  archivePrefix = {arXiv},
+  url = {https://arxiv.org/abs/2104.06521},
+  urldate = {2026-11-05},
+  keywords = {action-repetition, continuous-control, temporal-abstraction},
+  cited_in = {运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
+}
+
 @inproceedings{zhang2024learning,
   author = {Chong Zhang and Nikita Rudin and David Hoeller and Marco Hutter},
   title = {{Learning Agile Locomotion on Risky Terrains}},
@@ -2950,6 +4914,7 @@
   cited_in = {人形机器人步法稳定性与课程设计.md, time_constrained_curriculum.md}
 }
 
+
 @misc{zhang2024wococo,
   author = {Chong Zhang and Wenli Xiao and Tairan He and Guanya Shi},
   title = {{WoCoCo: Learning Whole-Body Humanoid Control with Sequential Contacts}},
@@ -2963,6 +4928,7 @@
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
 
+
 @misc{zhang2026learning,
   author = {Zhikai Zhang and Haofei Lu and Yunrui Lian and Ziqing Chen and Yun Liu and Chenghuai Lin and Han Xue and Zicheng Zeng and Zekun Qi and Shaolin Zheng and Qing Luan and Jingbo Wang and Junliang Xing and He Wang and Li Yi},
   title = {{Learning Athletic Humanoid Tennis Skills from Imperfect Human Motion Data}},
@@ -2973,7 +4939,24 @@
   url = {https://arxiv.org/abs/2603.12686},
   urldate = {2026-11-05},
   keywords = {humanoid, tennis, racket-sports, footwork},
-  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, humanoid_badminton_papers.md, racket_sport_robots.md}
+}
+
+
+@article{zhao2024delayed,
+  author = {Zhao, Yongkun and Hodossy, Balint K. and Jing, Shibo and Todoh, Masahiro and Farina, Dario},
+  title = {{Delayed reinforcement learning converges to intermittent control for human quiet stance}},
+  journal = {Medical Engineering \& Physics},
+  volume = {130},
+  number = {1},
+  pages = {104197},
+  year = {2024},
+  doi = {10.1016/j.medengphy.2024.104197},
+  url = {https://doi.org/10.1016/j.medengphy.2024.104197},
+  urldate = {2026-11-05},
+  note = {Metadata verified via Crossref; the computational note links a Research Square preprint (rs-4221173) that belongs to Takazawa et al. 2024, not to this paper; content known only from the title and the note},
+  keywords = {intermittent-control, delayed-rl, standing},
+  cited_in = {运动神经科学对抑制抖动的启示.md, computational_motor_control.md}
 }
 
 @misc{zhu2026clot,
@@ -2988,6 +4971,7 @@
   keywords = {humanoid, teleoperation, curriculum, regularization},
   cited_in = {reward_regularization.md, 机器人动作抖动的成因与抑制.md}
 }
+
 
 @software{zixuan417smoothhumanoidlocomotion,
   author = {{zixuan417}},

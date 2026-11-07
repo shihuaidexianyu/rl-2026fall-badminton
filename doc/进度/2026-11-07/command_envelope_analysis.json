@@ -1,0 +1,437 @@
+{
+  "created_at": "2026-11-07T12:22:36.248319+08:00",
+  "scope": "离线几何/简化弹道/假设时间模型，不代表已验证动态可行",
+  "source_sha256": {
+    "robots/T1/T1_23dof.urdf": "1cfc206e2739720dda9b8346cb147b9a7e84f4cdc1d431308480541c6897aa7e",
+    "scripts/analysis/analyze_command_envelope.py": "ccb1aca2dc1350ef5ef6f02e272bd4b2458600ea9759eca6a734a41c9dc4c8bb",
+    "source/badmintonlab_game/badmintonlab_game/assets/robots/booster.py": "d509de812403f7b95c10088363c3dd40cd0eabdfc55c0fe0e28c28e4aaeefcc3",
+    "source/badmintonlab_game/badmintonlab_game/assets/court.py": "ba0c0b6ff98df513d17861808aadf55dfb9ae7d9b71723c4be3739ce9b6a355e",
+    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/strike_env.py": "ebcdb018e90ccaffb477edb1b0625b6f24d3c91ff36148805f69355c702b4a51"
+  },
+  "geometry": {
+    "reference": "脚底碰撞盒最低点贴z=0，默认腿姿、躯干竖直、基座不动；无自碰撞/平衡/力矩/速度检查",
+    "default_root_z_m": 0.7,
+    "default_foot_collision_min_z_m": 0.02089656492315308,
+    "grounded_root_z_m": 0.6791034350768469,
+    "grounded_body_visual_min_z_m": -0.000249198748302433,
+    "grounded_head_top_z_m": 1.1722020992175481,
+    "body_visual_extent_z_m": 1.1724512979658506,
+    "shoulder_joint_xyz_m": [
+      0.0575,
+      -0.1063,
+      0.8981034350768469
+    ],
+    "default_sweet_spot_xyz_m": [
+      0.5448646485737808,
+      -0.29992263669139246,
+      0.26099144445698674
+    ],
+    "arm_vs_full_fk_max_error_m": 0.0,
+    "arm_triangle_inequality_upper_bound_z_m": 1.8927039516035675,
+    "max_reach_root_0_7_soft": {
+      "joint_position_rad": {
+        "Right_Shoulder_Pitch": -3.066159999775609,
+        "Right_Shoulder_Roll": 1.4981499995688412,
+        "Right_Elbow_Pitch": 0.7633638406758697,
+        "Right_Elbow_Yaw": -0.45375829209103835
+      },
+      "sweet_spot_xyz_m": [
+        0.07303580850204225,
+        -0.16837031538379665,
+        1.8187122148366566
+      ],
+      "racket_normal_xyz": [
+        0.692855181124436,
+        0.7210767628907624,
+        2.8292874925477086e-06
+      ],
+      "joint_limit_factor": 0.9,
+      "directed_constraint": false,
+      "directed_normal_target_xyz": null,
+      "directed_normal_tolerance_deg": null,
+      "directed_alignment_abs_cos": 0.6510699333026029,
+      "directed_constraint_satisfied": null,
+      "optimizer_success": true,
+      "optimizer_message": "Optimization terminated successfully."
+    },
+    "max_reach_grounded_soft": {
+      "joint_position_rad": {
+        "Right_Shoulder_Pitch": -3.066159999775609,
+        "Right_Shoulder_Roll": 1.4981499995688412,
+        "Right_Elbow_Pitch": 0.7633638406758697,
+        "Right_Elbow_Yaw": -0.45375829209103835
+      },
+      "sweet_spot_xyz_m": [
+        0.07303580850204225,
+        -0.16837031538379665,
+        1.7978156499135036
+      ],
+      "racket_normal_xyz": [
+        0.692855181124436,
+        0.7210767628907624,
+        2.8292874925477086e-06
+      ],
+      "joint_limit_factor": 0.9,
+      "directed_constraint": false,
+      "directed_normal_target_xyz": null,
+      "directed_normal_tolerance_deg": null,
+      "directed_alignment_abs_cos": 0.6510699333026029,
+      "directed_constraint_satisfied": null,
+      "optimizer_success": true,
+      "optimizer_message": "Optimization terminated successfully."
+    },
+    "max_reach_grounded_hard": {
+      "joint_position_rad": {
+        "Right_Shoulder_Pitch": -3.1412720065539927,
+        "Right_Shoulder_Roll": 1.5707927976783038,
+        "Right_Elbow_Pitch": 0.35926752628935843,
+        "Right_Elbow_Yaw": -0.5579424815560756
+      },
+      "sweet_spot_xyz_m": [
+        0.05749806778394814,
+        -0.1533025262063386,
+        1.7989469257578241
+      ],
+      "racket_normal_xyz": [
+        0.350956335424817,
+        0.9363918253676232,
+        3.1421476661539676e-06
+      ],
+      "joint_limit_factor": 1.0,
+      "directed_constraint": false,
+      "directed_normal_target_xyz": null,
+      "directed_normal_tolerance_deg": null,
+      "directed_alignment_abs_cos": 0.3297900039389695,
+      "directed_constraint_satisfied": null,
+      "optimizer_success": true,
+      "optimizer_message": "Optimization terminated successfully."
+    },
+    "directed_forward_down_reach_grounded_soft": {
+      "joint_position_rad": {
+        "Right_Shoulder_Pitch": -2.881240853218824,
+        "Right_Shoulder_Roll": 1.4981499999999999,
+        "Right_Elbow_Pitch": -1.5686355256069313,
+        "Right_Elbow_Yaw": -0.6313718134898431
+      },
+      "sweet_spot_xyz_m": [
+        0.2901669055140877,
+        -0.1686075430793391,
+        1.7678150757547684
+      ],
+      "racket_normal_xyz": [
+        -0.9659215289021242,
+        0.0014798705855793258,
+        0.2588308520760863
+      ],
+      "joint_limit_factor": 0.9,
+      "directed_constraint": true,
+      "directed_normal_target_xyz": [
+        0.9396926207859084,
+        0.0,
+        -0.3420201433256687
+      ],
+      "directed_normal_tolerance_deg": 5.0,
+      "directed_alignment_abs_cos": 0.9961946980917367,
+      "directed_constraint_satisfied": true,
+      "optimizer_success": true,
+      "optimizer_message": "Optimization terminated successfully"
+    },
+    "arm_chain": [
+      {
+        "name": "Right_Shoulder_Pitch",
+        "origin": {
+          "xyz": "0.0575 -0.1063 0.219",
+          "rpy": "0 0.00088113 0"
+        },
+        "axis": "0 1 0",
+        "limit": {
+          "lower": "-3.29",
+          "upper": "1.1868",
+          "effort": "18",
+          "velocity": "18"
+        }
+      },
+      {
+        "name": "Right_Shoulder_Roll",
+        "origin": {
+          "xyz": "0 -0.047 0",
+          "rpy": "0 0 0"
+        },
+        "axis": "1 0 0",
+        "limit": {
+          "lower": "0",
+          "upper": "1.577",
+          "effort": "18",
+          "velocity": "18"
+        }
+      },
+      {
+        "name": "Right_Elbow_Pitch",
+        "origin": {
+          "xyz": "0.00025 -0.0605 0",
+          "rpy": "0 0 0"
+        },
+        "axis": "0 1 0",
+        "limit": {
+          "lower": "-2.234",
+          "upper": "2.234",
+          "effort": "18",
+          "velocity": "18"
+        }
+      },
+      {
+        "name": "Right_Elbow_Yaw",
+        "origin": {
+          "xyz": "0 -0.1471 0",
+          "rpy": "0 0 0"
+        },
+        "axis": "0 0 1",
+        "limit": {
+          "lower": "-1.6844",
+          "upper": "2.1402",
+          "effort": "18",
+          "velocity": "18"
+        }
+      },
+      {
+        "name": "right_hand_to_racket",
+        "origin": {
+          "xyz": "0 -0.22 0",
+          "rpy": "0.7854 1.57 0"
+        },
+        "axis": null,
+        "limit": null
+      },
+      {
+        "name": "racket_to_sweet_spot",
+        "origin": {
+          "xyz": "0 0 0.52",
+          "rpy": "0 0 0"
+        },
+        "axis": null,
+        "limit": null
+      }
+    ]
+  },
+  "timing": {
+    "assumptions_unmeasured": true,
+    "start_at_rest_end_at_rest": true,
+    "acceleration_mps2": 1.0,
+    "braking_mps2": 1.0,
+    "speed_cap_mps": 1.5,
+    "startup_s": 0.2,
+    "settle_s": 0.3,
+    "extra_turn_and_arm_preparation_s": "按方向/姿态实测校准；本表为0，不含击球准备",
+    "court_diagonal_m": 8.46890783985751,
+    "example_center_margin_m": 0.35,
+    "example_center_diagonal_m": 7.488017093997582,
+    "rows": [
+      {
+        "distance_m": 0.0,
+        "ideal_travel_s": 0.0,
+        "reference_including_start_and_settle_s": 0.5,
+        "fast_s": 0.5,
+        "normal_s": 0.5,
+        "relaxed_s": 0.5
+      },
+      {
+        "distance_m": 0.5,
+        "ideal_travel_s": 1.4142135623730951,
+        "reference_including_start_and_settle_s": 1.9142135623730951,
+        "fast_s": 2.126345596729059,
+        "normal_s": 2.621320343559643,
+        "relaxed_s": 3.3284271247461903
+      },
+      {
+        "distance_m": 1.0,
+        "ideal_travel_s": 2.0,
+        "reference_including_start_and_settle_s": 2.5,
+        "fast_s": 2.8,
+        "normal_s": 3.5,
+        "relaxed_s": 4.5
+      },
+      {
+        "distance_m": 1.5,
+        "ideal_travel_s": 2.449489742783178,
+        "reference_including_start_and_settle_s": 2.949489742783178,
+        "fast_s": 3.316913204200654,
+        "normal_s": 4.174234614174766,
+        "relaxed_s": 5.398979485566356
+      },
+      {
+        "distance_m": 3.0,
+        "ideal_travel_s": 3.5,
+        "reference_including_start_and_settle_s": 4.0,
+        "fast_s": 4.5249999999999995,
+        "normal_s": 5.75,
+        "relaxed_s": 7.5
+      },
+      {
+        "distance_m": 5.0,
+        "ideal_travel_s": 4.833333333333333,
+        "reference_including_start_and_settle_s": 5.333333333333333,
+        "fast_s": 6.058333333333333,
+        "normal_s": 7.75,
+        "relaxed_s": 10.166666666666666
+      },
+      {
+        "distance_m": 7.488017093997582,
+        "ideal_travel_s": 6.492011395998388,
+        "reference_including_start_and_settle_s": 6.992011395998388,
+        "fast_s": 7.965813105398145,
+        "normal_s": 10.23801709399758,
+        "relaxed_s": 13.484022791996775
+      },
+      {
+        "distance_m": 8.46890783985751,
+        "ideal_travel_s": 7.145938559905006,
+        "reference_including_start_and_settle_s": 7.645938559905006,
+        "fast_s": 8.717829343890756,
+        "normal_s": 11.21890783985751,
+        "relaxed_s": 14.791877119810012
+      }
+    ]
+  },
+  "flight_examples": [
+    {
+      "start_xyz_m": [
+        -3,
+        0,
+        1
+      ],
+      "post_hit_velocity_mps": [
+        8,
+        0,
+        0
+      ],
+      "net_crossing": null,
+      "landing_xyz_m": [
+        -0.15817038466513178,
+        0.0,
+        0.0
+      ],
+      "landing_time_s": 0.49693933689124176,
+      "landing_in_opponent_singles": false
+    },
+    {
+      "start_xyz_m": [
+        -3,
+        0,
+        1
+      ],
+      "post_hit_velocity_mps": [
+        8,
+        0,
+        6
+      ],
+      "net_crossing": {
+        "xyz_m": [
+          0.0,
+          0.0,
+          2.0173408362900846
+        ],
+        "time_s": 0.5544278036908985,
+        "net_height_m": 1.524,
+        "clearance_m": 0.49334083629008463,
+        "center_over_net": true
+      },
+      "landing_xyz_m": [
+        1.815864652315947,
+        0.0,
+        0.0
+      ],
+      "landing_time_s": 1.1551465844141402,
+      "landing_in_opponent_singles": true
+    },
+    {
+      "start_xyz_m": [
+        -1,
+        0,
+        1.7
+      ],
+      "post_hit_velocity_mps": [
+        12,
+        0,
+        -1
+      ],
+      "net_crossing": {
+        "xyz_m": [
+          0.0,
+          0.0,
+          1.5742859713303903
+        ],
+        "time_s": 0.09361676834892187,
+        "net_height_m": 1.524,
+        "clearance_m": 0.050285971330390256,
+        "center_over_net": true
+      },
+      "landing_xyz_m": [
+        3.286831395672156,
+        0.0,
+        0.0
+      ],
+      "landing_time_s": 0.6043543953976016,
+      "landing_in_opponent_singles": true
+    },
+    {
+      "start_xyz_m": [
+        -3,
+        0,
+        1.7
+      ],
+      "post_hit_velocity_mps": [
+        12,
+        0,
+        -1
+      ],
+      "net_crossing": {
+        "xyz_m": [
+          0.0,
+          0.0,
+          0.936863652417892
+        ],
+        "time_s": 0.35563497438869673,
+        "net_height_m": 1.524,
+        "clearance_m": -0.587136347582108,
+        "center_over_net": false
+      },
+      "landing_xyz_m": [
+        1.2868313956721582,
+        0.0,
+        0.0
+      ],
+      "landing_time_s": 0.6043543953976016,
+      "landing_in_opponent_singles": true
+    },
+    {
+      "start_xyz_m": [
+        -3,
+        0,
+        1.8
+      ],
+      "post_hit_velocity_mps": [
+        25,
+        0,
+        -1
+      ],
+      "net_crossing": {
+        "xyz_m": [
+          0.0,
+          0.0,
+          1.557994950030175
+        ],
+        "time_s": 0.1714530802203826,
+        "net_height_m": 1.524,
+        "clearance_m": 0.03399495003017505,
+        "center_over_net": true
+      },
+      "landing_xyz_m": [
+        4.057736802803323,
+        0.0,
+        0.0
+      ],
+      "landing_time_s": 0.6861105982631507,
+      "landing_in_opponent_singles": true
+    }
+  ]
+}

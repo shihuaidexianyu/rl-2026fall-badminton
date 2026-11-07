@@ -1,0 +1,630 @@
+{
+  "created_at": "2026-11-07T14:03:16.917051+08:00",
+  "scope": "仅检查设计、离线公式和既有模型证据；不执行新环境仿真，不证明开训就绪",
+  "check_count": 85,
+  "checks": [
+    {
+      "name": "规格仍明确为设计，非现有任务配置",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "Actor字段维数",
+      "passed": true,
+      "detail": [
+        2,
+        3,
+        3,
+        3,
+        3,
+        3,
+        3,
+        69,
+        23,
+        69,
+        2,
+        3,
+        3,
+        3,
+        2,
+        3,
+        1,
+        3,
+        1
+      ]
+    },
+    {
+      "name": "新增Critic特权维数",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "Critic总维数",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "Actor均值网络参数",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "Critic网络参数",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "控制和物理步长",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "历史时刻",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "归一化逐通道且冻结需覆盖检查",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "无效通道不用S0零方差",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "逻辑和单位向量恒等处理",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "任务混合_S0",
+      "passed": true,
+      "detail": [
+        1.0
+      ]
+    },
+    {
+      "name": "任务混合_S1",
+      "passed": true,
+      "detail": [
+        0.2,
+        0.8
+      ]
+    },
+    {
+      "name": "任务混合_S2",
+      "passed": true,
+      "detail": [
+        0.1,
+        0.9
+      ]
+    },
+    {
+      "name": "任务混合_S3",
+      "passed": true,
+      "detail": [
+        0.1,
+        0.35,
+        0.55
+      ]
+    },
+    {
+      "name": "任务混合_S4",
+      "passed": true,
+      "detail": [
+        0.05,
+        0.25,
+        0.7
+      ]
+    },
+    {
+      "name": "任务混合_S5",
+      "passed": true,
+      "detail": [
+        0.05,
+        0.25,
+        0.15,
+        0.55
+      ]
+    },
+    {
+      "name": "任务混合_S6",
+      "passed": true,
+      "detail": [
+        0.05,
+        0.25,
+        0.15,
+        0.55
+      ]
+    },
+    {
+      "name": "任务混合_S7",
+      "passed": true,
+      "detail": [
+        0.05,
+        0.2,
+        0.1,
+        0.35,
+        0.3
+      ]
+    },
+    {
+      "name": "任务混合_S8",
+      "passed": true,
+      "detail": [
+        0.05,
+        0.2,
+        0.1,
+        0.35,
+        0.3
+      ]
+    },
+    {
+      "name": "课程S0到S8连续",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每路线阶段预算48块",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "环境混合_position",
+      "passed": true,
+      "detail": [
+        0.5,
+        0.3,
+        0.2
+      ]
+    },
+    {
+      "name": "环境混合_height",
+      "passed": true,
+      "detail": [
+        0.15,
+        0.5,
+        0.2,
+        0.15
+      ]
+    },
+    {
+      "name": "环境混合_distance",
+      "passed": true,
+      "detail": [
+        0.4,
+        0.3,
+        0.2,
+        0.1
+      ]
+    },
+    {
+      "name": "来球混合",
+      "passed": true,
+      "detail": [
+        0.4,
+        0.4,
+        0.2
+      ]
+    },
+    {
+      "name": "噪声等级混合",
+      "passed": true,
+      "detail": [
+        0.3,
+        0.3,
+        0.3,
+        0.1
+      ]
+    },
+    {
+      "name": "噪声相关形式混合",
+      "passed": true,
+      "detail": [
+        0.5,
+        0.35,
+        0.15
+      ]
+    },
+    {
+      "name": "时间宽范围混合",
+      "passed": true,
+      "detail": [
+        0.3,
+        0.3,
+        0.3,
+        0.1
+      ]
+    },
+    {
+      "name": "B前置课保留比例",
+      "passed": true,
+      "detail": [
+        0.2,
+        0.8
+      ]
+    },
+    {
+      "name": "B前置课范围",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "B实际任务混合_S0",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "B实际任务混合_S1",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "B实际任务混合_S2",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "B实际任务混合_S3",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "B实际任务混合_S4",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "实际最大距离与距离档一致",
+      "passed": true,
+      "detail": 7.488017093997582
+    },
+    {
+      "name": "36位置格分为16内部16边缘4角",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "高度档无缝且涵盖目标域",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "不改比赛物理、不练跳击/边界战术",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "网碰撞继承风险明确列入验证",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "高点必须实测",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "禁止未来预测真值进入Actor",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "三角/梯形参考时间连续",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "理论时间示例与Markdown一致",
+      "passed": true,
+      "detail": [
+        {
+          "distance_m": 0.5,
+          "motion_s": 0.5773502691896257,
+          "arrival_s": 0.6173502691896258,
+          "including_hold_s": 0.9173502691896258
+        },
+        {
+          "distance_m": 1,
+          "motion_s": 0.8164965809277259,
+          "arrival_s": 0.856496580927726,
+          "including_hold_s": 1.156496580927726
+        },
+        {
+          "distance_m": 1.5,
+          "motion_s": 1.0,
+          "arrival_s": 1.04,
+          "including_hold_s": 1.34
+        },
+        {
+          "distance_m": 3,
+          "motion_s": 1.5,
+          "arrival_s": 1.54,
+          "including_hold_s": 1.84
+        },
+        {
+          "distance_m": 5,
+          "motion_s": 2.166666666666667,
+          "arrival_s": 2.206666666666667,
+          "including_hold_s": 2.506666666666667
+        },
+        {
+          "distance_m": 7.488017093997582,
+          "motion_s": 2.996005697999194,
+          "arrival_s": 3.036005697999194,
+          "including_hold_s": 3.3360056979991937
+        }
+      ]
+    },
+    {
+      "name": "时间示例不冒充测量或极限",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "无T95发行距离表有序且覆盖最大距离",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "无T95表_fast_candidate_s",
+      "passed": true,
+      "detail": [
+        0.8,
+        1.0,
+        1.5,
+        1.8,
+        2.2,
+        2.8,
+        3.5,
+        4.2,
+        5.5
+      ]
+    },
+    {
+      "name": "无T95表_medium_s",
+      "passed": true,
+      "detail": [
+        1.5,
+        2.0,
+        3.0,
+        4.0,
+        5.0,
+        6.0,
+        7.0,
+        8.0,
+        10.0
+      ]
+    },
+    {
+      "name": "无T95表_slow_s",
+      "passed": true,
+      "detail": [
+        3.0,
+        5.0,
+        7.0,
+        9.0,
+        10.0,
+        12.0,
+        14.0,
+        16.0,
+        20.0
+      ]
+    },
+    {
+      "name": "无T95快中慢严格有序",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "无T95时发行比例",
+      "passed": true,
+      "detail": [
+        0.1,
+        0.35,
+        0.55
+      ]
+    },
+    {
+      "name": "未标定时依旧从早期包含短预算",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "未标定时启边界的样本/成功门槛",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "启动表20ms插值且候选不冒称T95",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "A/B冻结共同绝对时间考试",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "空慢区间有显式回退和缺口报告",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "长预算不会被行政上限截断",
+      "passed": true,
+      "detail": {
+        "maximum_planned_sequence_s": 63.75,
+        "sequence_cap_s": 75.0
+      }
+    },
+    {
+      "name": "宽快慢有行为验收而非只看等候",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "球拍项锚定收到的预约并整任务封顶",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "奖励事件积分单位和接触去重明确",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "终止bootstrap和最后观测规则明确",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "失败分母和恢复保留",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "准备窗口与成功标准一致",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每进程每块环境步_single32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每小批样本_single32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "进程限制_single32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每进程每块环境步_dual16k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每小批样本_dual16k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "进程限制_dual16k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每进程每块环境步_dual32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "每小批样本_dual32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "进程限制_dual32k",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "正式双路线总步数",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "预热预算计入块并可整轮执行",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "最终考试12544试次",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "训练开发最终seed分离",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "两类零失败置信区间不混用",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "Markdown表格和相对链接_21-地面指令控制完整训练方案.md",
+      "passed": true,
+      "detail": []
+    },
+    {
+      "name": "Markdown表格和相对链接_20-全场限时移动与高点击球方案.md",
+      "passed": true,
+      "detail": []
+    },
+    {
+      "name": "Markdown表格和相对链接_22-训练方案复审与开训检查.md",
+      "passed": true,
+      "detail": []
+    },
+    {
+      "name": "Markdown表格和相对链接_README.md",
+      "passed": true,
+      "detail": []
+    },
+    {
+      "name": "历史checkpoint的202维Actor及参数量",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "历史checkpoint的207维Critic",
+      "passed": true,
+      "detail": null
+    },
+    {
+      "name": "历史最终失败分母与成绩可复现",
+      "passed": true,
+      "detail": null
+    }
+  ],
+  "all_passed": true,
+  "specification_checks_passed": true,
+  "implementation": {
+    "planned_file_count": 8,
+    "missing_files": [
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env.py",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_env_cfg.py",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_curriculum.py",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_terms.py",
+      "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/ground_command_sampling.py",
+      "scripts/rsl_rl/ground_command_transfer.py",
+      "scripts/rsl_rl/check_ground_command.py",
+      "scripts/rsl_rl/queue_ground_command.py"
+    ],
+    "all_files_present": false
+  },
+  "runtime_validation": "not_performed_by_this_script",
+  "formal_training_ready": false,
+  "training_blockers": [
+    "新环境/共享接口/迁移/评测/队列尚未完成",
+    "尚无当前接口与配置下的真实仿真、计分及迁移证据",
+    "尚无当前任务的动态时间/高点校准、学习及资源试跑产物",
+    "尚无双方共享并冻结的实际考试manifest"
+  ],
+  "environment_steps_96_blocks": 18874368000,
+  "files_sha256": {
+    "doc/21-地面指令控制完整训练方案.md": "ae11814038e1750a07fea1d32e8ff776c93908250897eaf2285a969ecd063678",
+    "doc/方案/地面指令控制-v2.yaml": "40d88f772a5214c92eb96a5666539753dc75e64ef297657203bc97e151fc0ea3",
+    "scripts/analysis/check_ground_plan.py": "d143c99075cf218cfb5db5f1ce7b883e1e0e73003913ba37e898c30079ff2d0f"
+  },
+  "historical_baseline_checkpoint": "/personal_fast_storage/badminton/rl-2026fall-badminton/logs/rsl_rl/badmintonlab_footwork/2026-11-07_03-42-14_striked2_b18_l5_s1059_a1/model_5728.pt"
+}

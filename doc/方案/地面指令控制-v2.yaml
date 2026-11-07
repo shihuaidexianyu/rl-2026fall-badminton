@@ -1,0 +1,237 @@
+# 配套 doc/21 的设计参数；这是实施规格，不是现有 Hydra 配置或可直接启动的任务。
+schema_version: ground_command_plan_v2
+status: design_only
+timezone: Asia/Shanghai
+scope: ground_supported_strike
+policy:
+  actor_dim: 202
+  actor_hidden: [512, 512, 256, 128]
+  action_dim: 23
+  activation: elu
+  history_control_offsets: [0, 1, 5]
+  existing_critic_extra_dim: 5
+  new_critic_extra_dim: 30
+  critic_dim: 237
+  critic_hidden: [1024, 512, 256]
+  control_dt_s: 0.02
+  physics_dt_s: 0.005
+  action_interface: existing_delayed_pd_joint_position_offset
+  normalization:
+    type: per_channel_masked
+    inactive_command_and_ball_channels: fixed_scale_identity_or_full_domain_calibration
+    logical_and_unit_vector_channels: identity
+    body_history_initial_update_blocks_max: 2
+    freeze_requires_channel_coverage_check: true
+    affine_actor_equivalence_atol: 0.00001
+timing:
+  parameters_measured: false
+  mode: calibrated_fast_frontier_with_independent_slow_range
+  theoretical_example_not_robot_limit:
+    acceleration_mps2: 6.0
+    braking_mps2: 6.0
+    speed_mps: 3.0
+    response_s: 0.04
+  ready_hold_s: 0.30
+  extra_strike_preparation_s_initial: 0.15
+  movement_time_multipliers_relative_to_verified_fast:
+    fast: [1.00, 1.20]
+    medium_log_uniform: [1.20, 3.00]
+    slow_log_uniform: [3.00, 8.00]
+  boundary_total_time_multiplier: [0.90, 1.00]
+  budget_mixture: {fast: 0.30, medium: 0.30, slow: 0.30, boundary: 0.10}
+  maximum_move_task_budget_s: 20.0
+  empty_slow_interval_fallback:
+    lower: max_T95_plus_0_5_or_0_8_Tcap
+    upper: Tcap
+    still_empty: report_uncovered_and_train_neighbor_cells
+  frontier_tighten_fraction: 0.05
+  time_grid_min_step_s: 0.02
+  initial_half_meter_time_sweep_s: [0.6, 0.8, 1.0, 1.2, 2.0, 3.0, 5.0]
+  unverified_frontier_bootstrap:
+    distance_knots_m: [0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.488017093997582]
+    fast_candidate_s: [0.8, 1.0, 1.5, 1.8, 2.2, 2.8, 3.5, 4.2, 5.5]
+    medium_s: [1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0]
+    slow_s: [3.0, 5.0, 7.0, 9.0, 10.0, 12.0, 14.0, 16.0, 20.0]
+    interpolation: linear_then_ceil_to_control_dt
+    task_mixture_before_frontier: {fast_candidate: 0.10, medium: 0.35, slow: 0.55}
+    measured_frontier_required_to_label_reliable: true
+    minimum_complete_trials_to_add_boundary: 128
+    minimum_medium_slow_success_to_add_boundary: 0.80
+  exam_timing:
+    shared_reference_snapshot_before_formal_training: true
+    store_absolute_seconds_per_trial: true
+    runtime_lookup_route_T95: false
+    final_manifest_frozen_before_formal_training: true
+    same_manifest_sha256_for_both_routes: true
+  live_calibration_required: true
+environment:
+  court_half_length_m: 6.70
+  singles_half_width_m: 2.59
+  initial_center_margin_m: 0.35
+  position_grid: [6, 6]
+  position_mixture: {interior: 0.50, edge: 0.30, corner: 0.20}
+  maximum_ready_height_m: 1.65
+  ready_height_requires_dynamic_validation: true
+  minimum_hit_height_m: 0.65
+  height_bins_m: [[0.65, 0.85], [0.85, 1.15], [1.15, 1.40], [1.40, 1.65]]
+  height_mixture: [0.15, 0.50, 0.20, 0.15]
+  distance_bins_m: [[0.0, 1.5], [1.5, 3.0], [3.0, 5.0], [5.0, 7.488017093997582]]
+  distance_mixture: [0.40, 0.30, 0.20, 0.10]
+  fixed_drop_lead_s: 0.23
+  later_ball_lead_s: [0.35, 0.65]
+  final_ball_mixture: {B0: 0.40, B1: 0.40, B2: 0.20}
+  hit_recovery_s: 0.70
+  movement_recovery_s: 0.30
+  hard_physics_timeout_s: 30.0
+  sequence_hard_timeout_s: 75.0
+  sequence_gap_after_recovery_s: [0.0, 0.3, 0.6]
+  change_competition_physics: false
+  restore_and_probe_official_net_collision: true
+  train_boundary_tactics: false
+  train_jump_strike: false
+impulse:
+  delta_v_norm_mps: [5.0, 14.0]
+  delta_v_forward_min_mps: 1.0
+  delta_v_azimuth_max_deg: 57.0
+  post_hit_forward_min_mps: 1.0
+  post_hit_speed_reference_mps: [5.0, 14.0]
+  post_hit_elevation_by_height_deg:
+    low: [10.0, 50.0]
+    middle: [-5.0, 35.0]
+    high: [-15.0, 25.0]
+noise:
+  # 标准差；位置为m，时间为s，方向为度，大小为相对误差；截断在3倍标准差。
+  levels:
+    N0: {xy_m: 0.0, z_m: 0.0, time_s: 0.0, angle_deg: 0.0, magnitude_fraction: 0.0, latency_max_s: 0.0}
+    N1: {xy_m: 0.01, z_m: 0.01, time_s: 0.01, angle_deg: 1.0, magnitude_fraction: 0.02, latency_max_s: 0.02}
+    N2: {xy_m: 0.03, z_m: 0.02, time_s: 0.025, angle_deg: 3.0, magnitude_fraction: 0.05, latency_max_s: 0.04}
+    N3: {xy_m: 0.05, z_m: 0.03, time_s: 0.04, angle_deg: 5.0, magnitude_fraction: 0.08, latency_max_s: 0.06}
+    N4_stress: {xy_m: 0.10, z_m: 0.06, time_s: 0.08, angle_deg: 10.0, magnitude_fraction: 0.15, latency_max_s: 0.12}
+  final_mixture: {N0: 0.30, N1: 0.30, N2: 0.30, N3: 0.10}
+  noise_form_mixture: {constant_bias: 0.50, correlated_drift: 0.35, packet_jitter: 0.15}
+  packet_interval_s_initial: 0.10
+  packet_interval_s_later: [0.05, 0.20]
+  correlated_time_constant_s: 0.50
+  filter_time_constant_s: 0.06
+  forecast_oracle_allowed: false
+rewards:
+  task_scale_initial: 1.0
+  progress_potential: 2.0
+  progress_potential_final_candidate: 1.0
+  hold_shaping_cap: 2.0
+  ready_shaping_cap: 1.0
+  racket_shaping_cap: 2.0
+  ready_event: 2.0
+  first_contact_event: 4.0
+  quality: {time: 2.0, direction: 4.0, magnitude: 2.0}
+  success: {hold: 5.0, move: 8.0, contact: 8.0, impulse: 8.0}
+  sequence_success_event: 2.0
+  continuous_cost_rate: {upright: -1.0, normalized_power: -1.5, action_rate: -0.05, joint_limits: -2.0, racket_ground: -2.0}
+  failure_event: {fall: -40.0, double_hit: -12.0, body_ball_contact: -10.0, unfinished: -4.0}
+  ready_window_s: 0.60
+  racket_window_s: 0.60
+  racket_window_anchor: currently_received_appointment
+  racket_shaping_lifetime_cap_per_task: 2.0
+ppo:
+  rollout_steps: 24
+  gamma: 0.999
+  gae_lambda: 0.95
+  clip: 0.20
+  epochs: 5
+  value_coef: 1.0
+  entropy_coef: 0.003
+  initial_lr: 0.0003
+  adaptive_kl: 0.01
+  lr_min: 0.00001
+  lr_max: 0.001
+  max_grad_norm: 1.0
+  minibatch_samples: 12288
+  actor_warmup_updates: 0
+  critic_only_warmup_rollout_samples_on_change: 19660800
+resources:
+  environment_steps_per_block: 196608000
+  candidate_profiles:
+    - {name: single32k, processes: 1, envs_each: 32768, cpu_threads_each: 4, minibatches_each: 64, iterations_per_block_each: 250}
+    - {name: dual16k, processes: 2, envs_each: 16384, cpu_threads_each: 4, minibatches_each: 32, iterations_per_block_each: 500}
+    - {name: dual32k, processes: 2, envs_each: 32768, cpu_threads_each: 4, minibatches_each: 64, iterations_per_block_each: 250}
+  max_active_simulation_processes: 2
+  benchmark_max_hours: 1.0
+  resource_headroom_fraction: 0.20
+  light_exam_trials: 1024
+  max_evaluation_and_reporting_time_fraction: 0.15
+budget:
+  design_budget_not_launched: true
+  routes: [scratch, continuation]
+  max_blocks_each_route: 48
+  total_wall_hours_cap: 72
+  stop_after_no_progress_blocks: 4
+  training_seeds_initial: {scratch: 2042, continuation: 3042}
+  development_eval_seeds: [4173, 4271]
+  final_eval_seeds: [5941, 6953]
+  final_eval_trials_each_seed: 12544
+continuation_retention:
+  # B在新前置课中仍保留旧击球分布；A从零开始按正常阶段表。
+  early_stage_ids: [S0, S1, S2, S3, S4]
+  old_impulse_fraction: 0.20
+  current_stage_tasks_scale: 0.80
+stages:
+  # 混合比例为按“已完成试次”统计的目标占比，调度器还要记录环境步占比。
+  - id: S0
+    name: 全位置站稳与初始化验收
+    cap_blocks: 2
+    tasks: {hold: 1.0}
+  - id: S1
+    name: 短距多时限到位
+    cap_blocks: 6
+    tasks: {hold: 0.20, move: 0.80}
+  - id: S2
+    name: 全场距离逐格扩展
+    cap_blocks: 8
+    tasks: {hold: 0.10, move: 0.90}
+  - id: S3
+    name: 多高度定点单次触球
+    cap_blocks: 5
+    tasks: {hold: 0.10, move: 0.35, contact: 0.55}
+  - id: S4
+    name: 移动后单次触球
+    cap_blocks: 7
+    tasks: {hold: 0.05, move: 0.25, contact: 0.70}
+  - id: S5
+    name: 方向与大小的冲量小课
+    cap_blocks: 7
+    tasks: {hold: 0.05, move: 0.25, contact: 0.15, impulse: 0.55}
+  - id: S6
+    name: 全场冲量与指令噪声
+    cap_blocks: 5
+    tasks: {hold: 0.05, move: 0.25, contact: 0.15, impulse: 0.55}
+  - id: S7
+    name: 无重置连续衔接
+    cap_blocks: 4
+    tasks: {hold: 0.05, move: 0.20, contact: 0.10, impulse: 0.35, sequence: 0.30}
+  - id: S8
+    name: 固化接口与最终验收
+    cap_blocks: 4
+    tasks: {hold: 0.05, move: 0.20, contact: 0.10, impulse: 0.35, sequence: 0.30}
+acceptance:
+  ready_position_m: 0.20
+  ready_speed_mps: 0.25
+  ready_angular_speed_radps: 0.50
+  ready_tilt_deg: 15.0
+  ready_continuous_s: 0.30
+  pre_strike_ready_window_end_s: -0.15
+  hit_body_position_m: 0.25
+  hit_body_speed_mps: 0.40
+  hit_point_error_m: 0.10
+  hit_time_error_s: 0.06
+  impulse_angle_error_deg: 30.0
+  impulse_magnitude_relative_error: 0.35
+  observed_final_clean_move_success: 0.95
+  observed_final_clean_contact_success: 0.95
+  observed_final_clean_impulse_success: 0.90
+  observed_final_N2_impulse_success: 0.85
+  observed_final_N3_impulse_success: 0.75
+  observed_final_sequence_pair_success: 0.90
+  observed_final_fall_rate_max: 0.005
+  observed_final_double_hit_rate_max: 0.005
+  original_exam_success_drop_max: 0.02
+  report_confidence_intervals: true

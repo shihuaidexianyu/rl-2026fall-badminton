@@ -1,0 +1,45 @@
+{
+  "stage": 5,
+  "direction_step": -1,
+  "course_spec": {
+    "name": "位置姿态泛化",
+    "radius": 1.5,
+    "time": [
+      2.0,
+      3.5
+    ],
+    "yaw": 0.4,
+    "pose": 0.12,
+    "hit": true,
+    "azimuth": 1.0,
+    "speed": [
+      5.0,
+      14.0
+    ],
+    "timing": 0.06,
+    "gate": 0.6
+  },
+  "seed": 941,
+  "checkpoint": "/personal_fast_storage/badminton/rl-2026fall-badminton/logs/rsl_rl/badmintonlab_footwork/2026-11-07_03-42-14_striked2_b18_l5_s1059_a1/model_5728.pt",
+  "metrics": {
+    "trials": 768,
+    "hit_trials": 558,
+    "old_trials": 210,
+    "task_success_rate": 0.9605734767025089,
+    "old_success_rate": 1.0,
+    "fall_rate": 0.0,
+    "invalid_initial_rate": 0.0,
+    "unfinished_rate": 0.0,
+    "contact_rate": 1.0,
+    "time_error_median_on_contact": 0.009880781173706055,
+    "angle_error_median_on_contact": 4.133275508880615,
+    "magnitude_error_median_on_contact": 0.04400758817791939,
+    "position_error_median_on_contact": 0.052103977650403976
+  },
+  "checks": {
+    "course_sampling_and_initialization": true,
+    "finite_observations_rewards_actions": true,
+    "all_trials_retained": true
+  },
+  "raw": "/personal_fast_storage/badminton/tmp/strike_direction_v2_20261106/final_unseen_seed.pt"
+}
