@@ -1,8 +1,51 @@
 # 配套 doc/21 的设计参数；这是实施规格，不是现有 Hydra 配置或可直接启动的任务。
 schema_version: ground_command_plan_v2
+revision: default_hold_v1
 status: design_only
 timezone: Asia/Shanghai
 scope: ground_supported_strike
+default_hold:
+  # 第27篇修订：以下是设计要求，当前训练环境尚未实现。
+  runtime_validated: false
+  applies_to_all_stages: true
+  no_initial_command: hold_initial_valid_position
+  no_update_during_active_task: continue_current_accepted_task
+  after_move_or_hit_recovery: hold_last_accepted_stand_target
+  target_follows_body_drift: false
+  end_on_new_valid_task: true
+  reset_body_on_subtask_completion: false
+  actor_receives_hold_horizon_or_age: false
+  hold_time_expression: fixed_independent_of_sampling_window
+  mode_encoding: freeze_versioned_protocol_before_implementation_preflight
+  timed_move_and_hit_deadline_preserved: true
+  semantic_migration_required: true
+  training_windows_s: [[2.0, 6.0], [6.0, 20.0], [20.0, 60.0]]
+  window_mixture_after_unlock: [0.40, 0.40, 0.20]
+  short_replay_retained: true
+  command_reveal: exogenous_without_future_target_leak
+  stable_reward_units: fixed_rate_per_second
+  divide_reward_by_hold_window: false
+  window_end_success_reward: 0.0
+  sampling_truncation: true_terminal_observation_bootstrap_not_task_outcome
+  episode_timeout_requires_hold_duration_audit: true
+  curriculum:
+    S0a: short_default_hold_without_end_countdown
+    S0b: progressively_mixed_short_medium_long_hold
+    S0c_with_first_S1: hold_move_hold_without_body_reset
+    later_stages: task_recovery_hold_next_command_without_body_reset
+  development_acceptance_candidate:
+    window_s: [20.0, 60.0]
+    trials_per_window_each_seed_min: 1024
+    independent_seeds_required: 2
+    observed_success_min: 0.99
+    observed_fall_max: 0.005
+    stable_control_step_fraction_min: 0.99
+    minimum_trials_per_start_cell: 8
+    start_cell_success_min: 0.90
+    report_survival_curve_and_max_continuous_instability: true
+    next_command_response_and_task_success_required: true
+  stress_window_s: 120.0
+  final_exam_manifest_and_budget_require_revision: true
 policy:
   actor_dim: 202
   actor_hidden: [512, 512, 256, 128]
@@ -118,13 +161,13 @@ rewards:
   task_scale_initial: 1.0
   progress_potential: 2.0
   progress_potential_final_candidate: 1.0
-  hold_shaping_cap: 2.0
+  hold_shaping_cap: null  # 默认保持按固定每秒反馈，系数待短测标定。
   ready_shaping_cap: 1.0
   racket_shaping_cap: 2.0
   ready_event: 2.0
   first_contact_event: 4.0
   quality: {time: 2.0, direction: 4.0, magnitude: 2.0}
-  success: {hold: 5.0, move: 8.0, contact: 8.0, impulse: 8.0}
+  success: {hold: 0.0, move: 8.0, contact: 8.0, impulse: 8.0}
   sequence_success_event: 2.0
   continuous_cost_rate: {upright: -1.0, normalized_power: -1.5, action_rate: -0.05, joint_limits: -2.0, racket_ground: -2.0}
   failure_event: {fall: -40.0, double_hit: -12.0, body_ball_contact: -10.0, unfinished: -4.0}
@@ -177,11 +220,11 @@ continuation_retention:
 stages:
   # 混合比例为按“已完成试次”统计的目标占比，调度器还要记录环境步占比。
   - id: S0
-    name: 全位置站稳与初始化验收
+    name: 全位置默认保持与长短窗口稳定
     cap_blocks: 2
     tasks: {hold: 1.0}
   - id: S1
-    name: 短距多时限到位
+    name: 短距多时限到位与持续保持再启动
     cap_blocks: 6
     tasks: {hold: 0.20, move: 0.80}
   - id: S2
