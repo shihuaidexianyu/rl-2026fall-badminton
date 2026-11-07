@@ -11,7 +11,7 @@ from isaaclab.envs import ManagerBasedRLEnv
 from . import ground_command_terms as gt
 from .ground_command_curriculum import bootstrap_budget
 from .ground_command_interface import CommandFrontend
-from .ground_command_sampling import target_from_start
+from .ground_command_sampling import target_from_start_mixed
 
 
 class GroundCommandEnv(ManagerBasedRLEnv):
@@ -29,6 +29,9 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.task_kind = torch.zeros(n, device=device, dtype=torch.long)
         self.budget_category = torch.zeros_like(self.task_kind)
         self.contact_count = torch.zeros_like(self.task_kind)
+        self.bad_condition_steps = torch.zeros((n, 6), device=device)
+        self.start_cell = torch.zeros_like(self.task_kind)
+        self.move_direction = torch.zeros_like(self.task_kind)
         self.physics_ticks = torch.zeros_like(self.task_kind)
         self.trial_id = torch.full_like(self.task_kind, -1)
         self.stand_target = torch.zeros((n, 2), device=device)
@@ -57,16 +60,24 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.trial_id[ids] += 1
         self.task_kind[ids] = (torch.rand(n, device=self.device) >= .2).long() if self.cfg.ground_stage else 0
         self.stand_target[ids] = root[:, :2]
+        cell_x = torch.floor(root[:, 0] + 6.35).long().clamp(0, 5)
+        cell_y = torch.floor((root[:, 1] + 2.24) / (4.48 / 6)).long().clamp(0, 5)
+        self.start_cell[ids] = cell_x * 6 + cell_y
         moves = ids[self.task_kind[ids] == 1]
         if len(moves):
-            target, _ = target_from_start(self.stand_target[moves], *self.cfg.ground_distance_range)
-            self.stand_target[moves] = target
+            targets, _ = target_from_start_mixed(self.stand_target[moves], *self.cfg.ground_distance_range,
+                                                 self.cfg.ground_distance_short_mix)
+            self.stand_target[moves] = targets
         for name in ("clock", "stable_time", "hit_time", "previous_potential", "hold_good_steps", "hold_total_steps",
                      "task_reward_integral", "physics_ticks", "contact_count", "racket_shaping_integral"):
             getattr(self, name)[ids] = 0
         for name in ("task_done", "require_hit", "released", "hit_seen", "ready_seen", "deadline_scored", "deadline_ready"):
             getattr(self, name)[ids] = False
         distance = (self.stand_target[ids] - root[:, :2]).norm(dim=-1)
+        delta = self.stand_target[ids] - root[:, :2]
+        self.move_direction[ids] = torch.floor((torch.atan2(delta[:, 1], delta[:, 0]) + torch.pi)
+                                               / (torch.pi / 4)).long().remainder(8)
+        self.bad_condition_steps[ids] = 0
         self.initial_distance[ids] = distance
         category = torch.multinomial(torch.tensor((.10, .35, .55), device=self.device), n, replacement=True)
         self.budget_category[ids] = category
@@ -105,7 +116,9 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         potential = 1 - (d / self.initial_distance.clamp_min(.5)).clamp(0, 1)
         reward = 2 * (potential - self.previous_potential) * moving * before
         self.previous_potential.copy_(potential)
-        reward += 2 * self.step_dt / self.deadline * quality * ~moving * before
+        # 每局有界的连续反馈：坏过的试次仍可学习恢复；严格成功条件保持99%。
+        reward += self.step_dt / self.deadline * (4 * quality + 4 * stable.float()
+                   - 2 * (1 - torch.exp(-(angular / .5).square())) - 2 * racket.float()) * ~moving * before
         window = (self.clock >= self.deadline - .6) & before
         reward += self.step_dt / .6 * quality * moving * window
         ready = (self.stable_time >= .3 - 1e-6) & ~self.ready_seen & before & moving
@@ -113,8 +126,11 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         reward += 2 * ready
         self.hold_good_steps += (stable & before).float()
         self.hold_total_steps += before.float()
+        self.bad_condition_steps += torch.stack((d > .2, speed > .25, angular > .5,
+                                                 tilt > torch.pi / 12, ~feet, racket), -1) * before[:, None]
         due = (self.clock >= self.deadline - 1e-6) & ~self.deadline_scored
-        hold_ok = self.hold_good_steps / self.hold_total_steps.clamp_min(1) >= .99
+        good_fraction = self.hold_good_steps / self.hold_total_steps.clamp_min(1)
+        hold_ok = good_fraction >= .99
         self.deadline_ready[due] = torch.where(moving, self.stable_time >= .3 - 1e-6, hold_ok)[due]
         self.deadline_scored |= due
         finished = self.clock >= self.deadline + torch.where(moving, .3, 0.) - 1e-6
@@ -125,7 +141,7 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         success = finished & self.deadline_ready & recovery_ok & ~fell & ~administrative_timeout
         self.task_done.copy_(finished)
         reward += torch.where(moving, 8., 5.) * success
-        reward -= 4 * (finished & ~success & ~fell)
+        reward -= 4 * torch.where(moving, 1., 1 - good_fraction) * (finished & ~success & ~fell)
         reward -= 40 * fell
         self.task_reward_integral.copy_(reward * self.cfg.task_scale)
         return success, fell, d, speed, tilt
@@ -172,6 +188,8 @@ class GroundCommandEnv(ManagerBasedRLEnv):
                     "end_speed": speed, "end_tilt": tilt, "timeout": self.reset_time_outs,
                     "stable_time": self.stable_time, "hold_good_steps": self.hold_good_steps,
                     "hold_total_steps": self.hold_total_steps,
+                    "bad_condition_steps": self.bad_condition_steps,
+                    "start_cell": self.start_cell, "direction": self.move_direction,
                 }.items()})
             self.recorder_manager.record_pre_reset(ids)
             self._reset_idx(ids)

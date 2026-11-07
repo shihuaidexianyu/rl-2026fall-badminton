@@ -65,6 +65,20 @@ def test_sampling_preserves_distance_and_covers_court():
         sampling.target_from_start(torch.tensor([[-3., 0.]]), 10., 11., generator)
 
 
+def test_mixed_distance_sampler_keeps_both_declared_ranges_and_ratio():
+    start = torch.tensor([[-3., 0.]]).repeat(12000, 1)
+    generator = torch.Generator().manual_seed(777)
+    target, _ = sampling.target_from_start_mixed(start, .5, 1., .5, generator=generator)
+    distance = (target - start).norm(dim=-1)
+    short = (distance >= .25) & (distance <= .5)
+    main = (distance > .5) & (distance <= 1.)
+    assert abs(float(short.float().mean()) - .5) < .02
+    assert bool((short | main).all())
+    assert float(distance.min()) >= .25 - 1e-6 and float(distance.max()) <= 1. + 1e-6
+    with pytest.raises(ValueError, match="混合概率"):
+        sampling.target_from_start_mixed(start[:1], 0., 1., 1.5)
+
+
 def test_frontend_rejects_stale_packets_and_resets_new_task():
     frontend = interface.CommandFrontend(1, "cpu")
     ids = torch.tensor([0])
@@ -145,6 +159,7 @@ def test_move_recovery_and_timeout_cannot_claim_success():
         clock=torch.full((3,), 1.3), deadline=torch.ones(3), initial_distance=torch.ones(3),
         previous_potential=torch.ones(3), ready_seen=torch.ones(3, dtype=torch.bool),
         hold_good_steps=torch.ones(3), hold_total_steps=torch.ones(3), deadline_scored=torch.ones(3, dtype=torch.bool),
+        bad_condition_steps=torch.zeros(3, 6),
         deadline_ready=torch.ones(3, dtype=torch.bool), episode_length_buf=torch.tensor([65, 65, 1500]),
         max_episode_length=1500, task_done=torch.zeros(3, dtype=torch.bool), task_reward_integral=torch.zeros(3),
         cfg=SimpleNamespace(task_scale=1.))
@@ -162,3 +177,43 @@ def test_move_recovery_and_timeout_cannot_claim_success():
     env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w[1, 0, 0, 2] = 5
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
+    # 99/100过关，98/100仍失败；恢复后的合格步仍获连续反馈。
+    env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w[:] = 0
+    env.task_kind[:] = 0
+    env.clock[:] = 2
+    env.deadline[:] = 2
+    env.hold_good_steps[:] = torch.tensor([98., 97., 99.])
+    env.hold_total_steps[:] = 99
+    env.deadline_scored[:] = False
+    success, *_ = namespace["_update_task"](env)
+    assert success.tolist() == [True, False, False]
+    assert float(env.task_reward_integral[0]) > 5
+    assert float(env.task_reward_integral[1]) < .08
+    env.clock[:] = 1
+    env.hold_good_steps[:] = 0
+    env.hold_total_steps[:] = 50
+    namespace["_update_task"](env)
+    assert bool((env.task_reward_integral > 0).all())
+
+
+def test_hold_semantic_migration_preserves_actor_and_resets_exploration_after_load():
+    policy = make_policy()
+    algorithm = policy_module.GroundPPO(policy)
+    cfg = SimpleNamespace(action_std_min=.02, action_std_max=.10, critic_interface_version="hold_history_v1")
+    obs = TensorDict({"policy": torch.randn(2, 202)}, [2])
+    with torch.no_grad():
+        before = policy.act_inference(obs).clone()
+        policy.log_std.fill_(math.log(.602))
+    with pytest.raises(ValueError, match="语义不兼容"):
+        policy_module.prepare_hold_revision(algorithm, cfg, "legacy_zero_history")
+    report = policy_module.prepare_hold_revision(algorithm, cfg, "legacy_zero_history", True, .06)
+    torch.testing.assert_close(policy.act_inference(obs), before, atol=0, rtol=0)
+    assert not policy.critic[0].weight[:, [224, 232]].any()
+    assert report["migrated_columns"] == [224, 232]
+    torch.testing.assert_close(policy.log_std.exp(), torch.full((23,), .06))
+    with torch.no_grad():
+        policy.log_std[:2] = torch.tensor([-100., 100.])
+    policy_module.clamp_action_std(policy)
+    torch.testing.assert_close(policy.log_std.exp()[:2], torch.tensor([.02, .10]))
+    with pytest.raises(ValueError, match="重复清零"):
+        policy_module.prepare_hold_revision(algorithm, cfg, "hold_history_v1", True)

@@ -59,6 +59,25 @@ def target_from_start(start, lower, upper, generator=None):
     return result, attempts
 
 
+def target_from_start_mixed(start, lower, upper, short_mix=0., short_range=(.25, .5), generator=None):
+    """按试次混合短距和当前距离档；两个分布都独立拒绝边界外目标。"""
+    if not 0 <= short_mix <= 1:
+        raise ValueError("短距混合概率必须在0–1")
+    if short_mix == 0:
+        return target_from_start(start, lower, upper, generator)
+    if short_mix == 1:
+        return target_from_start(start, *short_range, generator)
+    use_short = torch.rand(len(start), device=start.device, generator=generator) < short_mix
+    result = torch.empty_like(start)
+    attempts = torch.zeros(len(start), dtype=torch.long, device=start.device)
+    if bool(use_short.any()):
+        result[use_short], attempts[use_short] = target_from_start(start[use_short], *short_range, generator)
+    use_main = ~use_short
+    if bool(use_main.any()):
+        result[use_main], attempts[use_main] = target_from_start(start[use_main], lower, upper, generator)
+    return result, attempts
+
+
 def _rpy(values, device):
     roll, pitch, yaw = values
     cr, sr, cp, sp, cy, sy = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch), math.cos(yaw), math.sin(yaw)

@@ -49,6 +49,8 @@ def source_hashes():
     root = Path(__file__).resolve().parents[2]
     paths = list(root.glob("source/**/ground_command*.py"))
     paths += list((root / "scripts/rsl_rl").glob("*ground_command*.py"))
+    paths += [root / "scripts/rsl_rl/queue_ground_learning.py"]
+    paths += [root / "scripts/rsl_rl/start_ground_revised_queue.py"]
     paths += [root / "scripts/rsl_rl/train.py"]
     task = root / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
     paths += [task / name for name in ("player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py")]
@@ -87,9 +89,16 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "time_cst": datetime.now().astimezone().isoformat(), "state": state,
             "scope": env.cfg.implementation_scope, "formal_training_ready": False,
             "stage": env.cfg.ground_stage, "num_envs": env.num_envs,
+            "critic_interface_version": env.cfg.critic_interface_version,
+            "hold_reward_version": env.cfg.hold_reward_version,
+            "initial_pose_scale": env.cfg.initial_pose_scale,
+            "initial_yaw_range": env.cfg.initial_yaw_range,
+            "hold_time_range": list(env.cfg.hold_time_range),
+            "hold_revision": getattr(env, "hold_revision_report", None),
             "environment_steps_this_process": steps,
             "cumulative_environment_steps": prior_steps + steps,
             "completed_updates": prior_updates + completed_updates,
+            "completed_updates_this_process": completed_updates,
             "elapsed_seconds": elapsed, "environment_steps_per_second": steps / max(elapsed, 1e-6),
             "outcomes_total_success_fall": env.outcome_counts.tolist(),
             "source_sha256": hashes, "normalization": "fixed_per_channel_identity_after_physical_scale",

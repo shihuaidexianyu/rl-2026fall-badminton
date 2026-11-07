@@ -27,6 +27,8 @@ parser.add_argument("--video_interval", type=int, default=2000, help="Control st
 parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
 parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
 parser.add_argument("--ground_completion_file", default=None, help="地面诊断结束hook的JSON路径，供后台队列接续。")
+parser.add_argument("--ground_revise_hold", action="store_true", help="显式迁移旧S0 Critic字段语义；必须价值预热。")
+parser.add_argument("--ground_reset_action_std", type=float, help="load之后显式重设探索标准差并记录；不改变均值动作。")
 parser.add_argument(
     "--critic_warmup",
     type=int,
@@ -215,6 +217,21 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             with open(os.path.join(log_dir, "transfer.json"), "w") as output:
                 json.dump(report, output, ensure_ascii=False, indent=2)
             print(f"[INFO] 指令策略迁移：{report}")
+        if hasattr(env.unwrapped, "control_steps_executed"):
+            from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import prepare_hold_revision
+            from ground_command_run import atomic_json
+
+            source_version = None
+            if resume_path:
+                saved = torch.load(resume_path, map_location="cpu", weights_only=False)
+                source_version = (saved.get("infos") or {}).get("ground_progress", {}).get("critic_interface_version", "legacy_zero_history")
+            if args_cli.ground_revise_hold and (not resume_path or args_cli.critic_warmup < 25):
+                raise ValueError("旧S0语义迁移要求明确resume及至少25轮价值预热")
+            report = prepare_hold_revision(runner.alg, env_cfg, source_version,
+                                           args_cli.ground_revise_hold, args_cli.ground_reset_action_std)
+            env.unwrapped.hold_revision_report = report
+            atomic_json(os.path.join(log_dir, "hold_revision.json"), report)
+            print(f"[INFO] S0学习修订：{report}", flush=True)
         if args_cli.freeze_actor_normalizer:
             runner.alg.policy.actor_obs_normalizer.until = 0
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)

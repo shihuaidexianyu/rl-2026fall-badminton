@@ -467,6 +467,7 @@ def _ground_observation(env, asset_cfg, side):
 
 
 def _ground_reset(env, env_ids):
+    # 与训练共享initial_pose_scale/yaw；缺省完整分布，无物理暖机或脚本扶稳。
     from .ground_command_terms import reset_standing
     return reset_standing(env, env_ids)
 

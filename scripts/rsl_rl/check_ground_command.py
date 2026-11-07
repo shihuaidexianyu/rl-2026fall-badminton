@@ -13,6 +13,11 @@ parser.add_argument("--stage", type=int, choices=(0, 1), default=0)
 parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument("--steps", type=int, default=500)
 parser.add_argument("--seed", type=int, default=3173)
+parser.add_argument("--pose_scale", type=float, default=1.)
+parser.add_argument("--yaw_range", type=float, default=0.2617993877991494)
+parser.add_argument("--hold_time", type=float, nargs=2, default=(2., 6.))
+parser.add_argument("--distance", type=float, nargs=2, default=(.25, .5))
+parser.add_argument("--short_mix", type=float, default=0.)
 parser.add_argument("--timeout_probe", action="store_true")
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -30,12 +35,16 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_env_
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import GroundActorCritic
 from badmintonlab_game.tasks.manager_based.badmintonlab_game import ground_command_terms as gt
 from ground_command_run import EngineLogGuard, atomic_json, source_hashes
+from ground_command_gate import summarize_rows
 
 
 def main():
     torch.set_num_threads(4)
     cfg = GroundCommandEnvCfg()
     cfg.scene.num_envs, cfg.seed, cfg.ground_stage, cfg.evaluation = args.num_envs, args.seed, args.stage, True
+    cfg.initial_pose_scale, cfg.initial_yaw_range = args.pose_scale, args.yaw_range
+    cfg.hold_time_range, cfg.ground_distance_range = tuple(args.hold_time), tuple(args.distance)
+    cfg.ground_distance_short_mix = args.short_mix
     if args.timeout_probe:
         cfg.episode_length_s = .1
     engine_guard = EngineLogGuard(carb.settings.get_settings().get("/log/file"))
@@ -84,7 +93,12 @@ def main():
         initial_kind = env.task_kind.cpu().tolist()
         initial_budget = env.deadline.cpu().tolist()
         initial_trial = env.trial_id.cpu().tolist()
+        manifest = {"root_state": env.robot.data.root_state_w.cpu().tolist(),
+                    "joint_positions": env.robot.data.joint_pos.cpu().tolist(),
+                    "target": env.stand_target.cpu().tolist(), "budget": initial_budget,
+                    "kind": initial_kind, "start_cell": env.start_cell.cpu().tolist()}
         rows = [{"id": i, "kind": initial_kind[i], "budget": initial_budget[i], "success": False,
+                 "start_cell": manifest["start_cell"][i],
                  "fall": False, "timeout": False, "unfinished": True} for i in range(env.num_envs)]
         max_terminal_difference = 0.
         with torch.inference_mode():
@@ -113,13 +127,22 @@ def main():
         checks["finite_observations_rewards_actions"] = True
         checks["all_first_trials_retained"] = len(rows) == args.num_envs
         checks["function_checks_passed"] = True
-        metrics = {"trials": len(rows), **{key + "_rate": sum(bool(r[key]) for r in rows) / len(rows)
-                                          for key in ("success", "fall", "unfinished", "timeout")}}
+        metrics = summarize_rows(rows)
         for kind in (0, 1):
             group = [r for r in rows if r["kind"] == kind]
             metrics[f"kind_{kind}_trials"] = len(group)
             metrics[f"kind_{kind}_success_rate"] = sum(bool(r["success"]) for r in group) / len(group) if group else None
+        groups = {}
+        for label, field, moving_only in (("start_cell", "start_cell", False), ("move_category", "category", True),
+                                          ("move_direction", "direction", True)):
+            selected = [row for row in rows if (not moving_only or row["kind"] == 1)]
+            groups[label] = {str(value): summarize_rows([r for r in selected if r.get(field) == value])
+                             for value in sorted({r[field] for r in selected if field in r})}
         atomic_json(args.out, {"checks": checks, "metrics": metrics, "rows": rows,
+                               "groups": groups, "manifest": manifest,
+                               "exam_config": {"pose_scale": args.pose_scale, "yaw_range": args.yaw_range,
+                                               "hold_time": args.hold_time, "distance": args.distance,
+                                               "short_mix": args.short_mix},
                                "seed": args.seed, "stage": args.stage, "checkpoint": str(args.checkpoint),
                                "source_sha256": source_hashes(), "scope": cfg.implementation_scope,
                                "formal_training_ready": False, "zero_action_diagnostic": policy is None,

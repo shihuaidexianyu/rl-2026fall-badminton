@@ -71,11 +71,17 @@ class GroundCommandEnvCfg(FootworkEnvCfg):
     curriculum = None
     ground_stage = 0
     ground_distance_range = (.25, .5)
+    ground_distance_short_mix = 0.
     initial_yaw_range = math.pi / 12
+    initial_pose_scale = 1.
     hold_time_range = (2., 6.)
+    action_std_min = .02
+    action_std_max = .15
+    hold_reward_version = "dense_v1"
+    critic_interface_version = "hold_history_v1"
     evaluation = False
     task_scale = 1.
-    implementation_scope = "S0_S1_diagnostic_only"
+    implementation_scope = "S0_S1_revised_curriculum_only"
 
     def __post_init__(self):
         super().__post_init__()

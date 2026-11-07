@@ -45,6 +45,7 @@ class GroundPPO(PPO):
         result = super().update()
         if not all(math.isfinite(float(value)) for value in result.values()):
             raise FloatingPointError("PPO损失含非有限数，终止本诊断")
+        clamp_action_std(self.policy)
         return result
 
     @property
@@ -68,6 +69,44 @@ class GroundPPO(PPO):
                 terminal = TensorDict({"critic": extras["ground_terminal_critic"]}, batch_size=[len(ids)])
                 rewards[ids] += self.gamma * self.policy.evaluate(terminal).squeeze(-1)
         super().process_env_step(obs, rewards, dones, extras)
+
+
+def clamp_action_std(policy):
+    bounds = getattr(policy, "ground_std_bounds", None)
+    if bounds is not None:
+        with torch.no_grad():
+            policy.log_std.clamp_(math.log(bounds[0]), math.log(bounds[1]))
+
+
+def prepare_hold_revision(algorithm, cfg, source_version=None, migrate=False, reset_std=None):
+    """旧237维Critic保留形状但显式迁移224/232列；Actor均值及输入完全不变。"""
+    policy = algorithm.policy
+    if not 0 < cfg.action_std_min <= cfg.action_std_max:
+        raise ValueError("探索标准差上下界无效")
+    if source_version not in (None, cfg.critic_interface_version) and not migrate:
+        raise ValueError("旧Critic字段语义不兼容，须显式--ground_revise_hold并做价值预热")
+    if migrate:
+        if source_version == cfg.critic_interface_version:
+            raise ValueError("当前Critic已经迁移，拒绝重复清零")
+        with torch.no_grad():
+            policy.critic[0].weight[:, [224, 232]] = 0
+        for parameter in policy.critic.parameters():
+            algorithm.optimizer.state.pop(parameter, None)
+    before = policy.log_std.detach().exp().cpu().tolist()
+    policy.ground_std_bounds = (cfg.action_std_min, cfg.action_std_max)
+    if reset_std is not None:
+        if not cfg.action_std_min <= reset_std <= cfg.action_std_max:
+            raise ValueError("显式探索标准差不在配置上下界内")
+        with torch.no_grad():
+            policy.log_std.fill_(math.log(reset_std))
+        algorithm.optimizer.state.pop(policy.log_std, None)
+    clamp_action_std(policy)
+    return {"critic_interface_version": cfg.critic_interface_version,
+            "migrated_columns": [224, 232] if migrate else [],
+            "critic_optimizer": "reset_on_semantic_change" if migrate else "preserved",
+            "actor_mean": "unchanged", "std_before": before,
+            "std_after": policy.log_std.detach().exp().cpu().tolist(),
+            "std_bounds": list(policy.ground_std_bounds), "explicit_std_reset": reset_std}
 
 
 def register_runner_classes():

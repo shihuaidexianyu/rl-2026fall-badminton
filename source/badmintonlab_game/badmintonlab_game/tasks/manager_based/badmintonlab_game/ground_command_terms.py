@@ -16,17 +16,20 @@ def reset_standing(env, env_ids):
     if not hasattr(env, "standing_kinematics"):
         env.standing_kinematics = StandingKinematics(robot.joint_names, env.device)
     q = robot.data.default_joint_pos[ids].clone()
+    scale = float(getattr(env.cfg, "initial_pose_scale", 1.))
+    if not 0 <= scale <= 1:
+        raise ValueError("站姿扰动强度必须在0–1；0为默认姿态，1为原完整分布")
     spread = torch.full_like(q, .015)
     for j, name in enumerate(robot.joint_names):
         if "Shoulder" in name or "Elbow" in name:
             spread[:, j] = .03
-    q += (torch.rand_like(q) * 2 - 1) * spread
+    q += (torch.rand_like(q) * 2 - 1) * spread * scale
     limits = robot.data.soft_joint_pos_limits[ids]
     q = q.clamp(limits[..., 0], limits[..., 1])
     state = robot.data.default_root_state[ids].clone()
     positions, _ = court_points(len(ids), env.device)
     state[:, :2] = positions + env.scene.env_origins[ids, :2]
-    roll, pitch = ((torch.rand(len(ids), device=env.device) * 2 - 1) * .01 for _ in range(2))
+    roll, pitch = ((torch.rand(len(ids), device=env.device) * 2 - 1) * .01 * scale for _ in range(2))
     yaw = (torch.rand(len(ids), device=env.device) * 2 - 1) * float(env.cfg.initial_yaw_range)
     state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
     state[:, 2] = env.standing_kinematics.grounded_height(q, matrix_from_quat(state[:, 3:7])) + env.scene.env_origins[ids, 2]
@@ -89,13 +92,17 @@ def critic_observation(env):
                              (env.strike_target - root) / torch.tensor((8.5, 8.5, 1.8), device=env.device),
                              ((env.deadline - env.clock) / 15)[:, None], env.target_delta_v / 20), -1)
     masks = torch.stack((env.require_hit, env.require_hit, env.task_kind == 3, env.task_kind == 3), -1).float()
+    bad = env.hold_total_steps - env.hold_good_steps
+    bad_fraction = bad / env.hold_total_steps.clamp_min(1)
+    allowed = torch.floor(.01 * torch.round(env.deadline / env.step_dt) + 1e-5)
+    remaining = ((allowed - bad) / allowed.clamp_min(1)).clamp(-10, 1)
     state = torch.stack((env.stable_time / .3, env.ready_seen.float(), env.contact_count.float(),
-                         torch.where(env.hit_seen, env.clock - env.hit_time, 0.), torch.zeros_like(env.clock)), -1)
+                         torch.where(env.hit_seen, env.clock - env.hit_time, 0.), bad_fraction), -1)
     phases = torch.zeros((env.num_envs, 5), device=env.device)
     phase = torch.where(env.clock >= env.deadline, 4,
                         torch.where((env.stand_target - root[:, :2]).norm(dim=-1) > .2, 1, 2))
     phases.scatter_(1, phase[:, None], 1.)
-    schedule = torch.stack((env.initial_distance / 8.5, env.deadline / 15, torch.zeros_like(env.clock)), -1)
+    schedule = torch.stack((env.initial_distance / 8.5, env.deadline / 15, remaining), -1)
     noise = torch.zeros((env.num_envs, 4), device=env.device)
     return torch.cat((actor, previous, true_target, masks, state, phases, schedule, noise), -1)
 
