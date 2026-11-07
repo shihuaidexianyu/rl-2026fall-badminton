@@ -19,6 +19,7 @@ args = parser.parse_args()
 app = AppLauncher(args).app
 
 import torch
+import carb.settings
 from pxr import Usd, UsdPhysics
 from tensordict import TensorDict
 from isaaclab.managers import ObservationManager
@@ -28,7 +29,7 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_env 
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_env_cfg import GroundCommandEnvCfg
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import GroundActorCritic
 from badmintonlab_game.tasks.manager_based.badmintonlab_game import ground_command_terms as gt
-from ground_command_run import atomic_json, source_hashes
+from ground_command_run import EngineLogGuard, atomic_json, source_hashes
 
 
 def main():
@@ -37,8 +38,10 @@ def main():
     cfg.scene.num_envs, cfg.seed, cfg.ground_stage, cfg.evaluation = args.num_envs, args.seed, args.stage, True
     if args.timeout_probe:
         cfg.episode_length_s = .1
+    engine_guard = EngineLogGuard(carb.settings.get_settings().get("/log/file"))
     env = GroundCommandEnv(cfg)
     try:
+        engine_guard.check()
         obs, _ = env.reset()
         checks = {}
         assert obs["policy"].shape == (args.num_envs, 202)
@@ -101,6 +104,8 @@ def main():
                 if rows[index]["unfinished"] and int(batch["trial_id"][k]) == initial_trial[index]:
                     rows[index] = {key: value[k].tolist() for key, value in batch.items()}
                     rows[index]["unfinished"] = False
+        engine_guard.check()
+        checks["no_physics_engine_errors"] = True
         if args.timeout_probe:
             assert all(r["timeout"] and not r["success"] for r in rows)
             assert max_terminal_difference > 0

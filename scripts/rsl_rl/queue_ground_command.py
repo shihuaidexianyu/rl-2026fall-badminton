@@ -14,7 +14,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from ground_command_run import atomic_json, source_hashes
+from ground_command_run import atomic_json, engine_errors, source_hashes
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -22,18 +22,34 @@ ROOT = Path(__file__).resolve().parents[2]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--recover-from", type=Path, help="归档目录；等待旧训练自然退出并扣除已用步数/墙钟")
+    parser.add_argument("--drain-pid", type=int)
+    parser.add_argument("--drain-start-ticks")
+    parser.add_argument("--external-diagnostic-steps", type=int, default=0, help="本次修复小测已花费的额外PPO步数")
     args = parser.parse_args()
+    if args.external_diagnostic_steps < 0:
+        raise ValueError("额外诊断步数不能为负")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     lock = (out / "queue.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if (out / "state.json").exists():
         raise RuntimeError("已有队列状态；禁止覆盖或重复启动，请显式检查后使用新目录")
-    started = time.monotonic()
+    history = None
+    prior_steps = 0
+    original_start = datetime.now().astimezone()
+    if args.recover_from:
+        if not args.drain_pid or not args.drain_start_ticks:
+            raise ValueError("恢复必须明确等待已有训练PID及其启动标识")
+        events = [json.loads(line) for line in (args.recover_from / "events.jsonl").read_text().splitlines()]
+        original_start = datetime.fromisoformat(events[0]["time"])
+        history = str(args.recover_from)
     state = {"scope": "S0_diagnostic_only", "formal_training_ready": False, "pid": os.getpid(),
              "completed_blocks": 0, "max_blocks": 2, "budget_seconds": 4 * 3600,
              "source_sha256": source_hashes(), "profile_steps": 2 * 9437184,
-             "max_learning_environment_steps": 2 * 196608000}
+             "max_learning_environment_steps": 2 * 196608000,
+             "max_total_environment_steps": 412090368, "prior_environment_steps": 0,
+             "environment_steps_this_queue": 0, "recovered_from": history}
 
     def update(phase, **data):
         state.update(phase=phase, time_cst=datetime.now().astimezone().isoformat(), **data)
@@ -70,7 +86,10 @@ def main():
         return data
 
     def train(name, count, iterations, checkpoint=None):
-        if time.monotonic() - started >= state["budget_seconds"]:
+        expected = count * 24 * iterations
+        if prior_steps + state["environment_steps_this_queue"] + expected > state["max_total_environment_steps"]:
+            raise RuntimeError("下一任务将超过原始总步数预算，不发新任务")
+        if (datetime.now().astimezone() - original_start).total_seconds() >= state["budget_seconds"]:
             raise RuntimeError("诊断墙钟预算用尽，不发新任务")
         if shutil.disk_usage(out).free < 8 * 1024**3:
             raise RuntimeError("可用磁盘小于8GiB，不发新任务")
@@ -91,7 +110,6 @@ def main():
         data = json.loads(completion.read_text())
         if data.get("state") != "completed":
             raise RuntimeError(f"训练失败：{name}，{data.get('error')}")
-        expected = count * 24 * iterations
         if data["environment_steps_this_process"] != expected:
             raise RuntimeError(f"实际步数不符：{name}")
         if not Path(data["checkpoint"]).is_file():
@@ -109,9 +127,36 @@ def main():
             if time.monotonic() > exit_deadline:
                 raise RuntimeError(f"结束hook后训练PID仍未退出：{name}，不发重复任务")
             time.sleep(2)
+        log_dir = Path(data["checkpoint"]).parent
+        run_name = log_dir.name[20:]
+        logs = list(Path("/personal_fast_storage/badminton/logs").glob(f"train-{run_name}-*.log"))
+        if len(logs) != 1:
+            raise RuntimeError(f"训练日志不唯一/缺失：{name}")
+        errors = engine_errors(logs[0].read_text(errors="replace"))
+        if errors:
+            raise RuntimeError(f"训练日志含底层错误：{name}，{errors[:2]}")
+        state["environment_steps_this_queue"] += expected
         return data
 
     try:
+        if args.recover_from:
+            update("waiting_for_existing_training_to_finish", drain_pid=args.drain_pid)
+            proc = Path(f"/proc/{args.drain_pid}/stat")
+            while proc.exists():
+                try:
+                    fields = proc.read_text().split()
+                except FileNotFoundError:
+                    break
+                if fields[21] != args.drain_start_ticks or fields[2] == "Z":
+                    break
+                time.sleep(5)
+            completed = list(args.recover_from.glob("*_completion.json"))
+            records = [json.loads(path.read_text()) for path in completed]
+            if not any(record.get("training_pid") == args.drain_pid for record in records):
+                raise RuntimeError("旧训练退出但缺少结束hook；预算不明，禁止重跑")
+            prior_steps = sum(record.get("environment_steps_this_process", 0) for record in records) + args.external_diagnostic_steps
+            state["prior_environment_steps"] = prior_steps
+            update("prior_training_finished_results_quarantined", prior_environment_steps=prior_steps)
         update("validation")
         check("check_256_s0", "--num_envs", 256)
         check("check_1024_s1", "--num_envs", 1024, "--stage", 1)
@@ -128,8 +173,13 @@ def main():
                                                    "selection_scope": "short_S0_profile_not_full_curriculum_optimum"})
         checkpoint = None
         for block in range(1, 3):
+            remaining = state["max_total_environment_steps"] - prior_steps - state["environment_steps_this_queue"]
+            iterations = min(8192000 // count, remaining // (count * 24))
+            if iterations < 1:
+                update("diagnostic_budget_exhausted", diagnostic_gate_passed=False)
+                return
             update("train_S0_diagnostic", block=block, selected_num_envs=count)
-            data = train(f"ground_A_S0_diag_b{block}_{out.name}", count, 8192000 // count, checkpoint)
+            data = train(f"ground_A_S0_diag_b{block}_{out.name}", count, iterations, checkpoint)
             checkpoint = data["checkpoint"]
             update("exam_S0_diagnostic", completed_blocks=block, latest_checkpoint=checkpoint)
             exam = check(f"exam_b{block}_s3173", "--num_envs", 1024, "--checkpoint", checkpoint)

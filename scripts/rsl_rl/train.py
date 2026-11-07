@@ -139,6 +139,12 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         agent_cfg.device = env_cfg.sim.device
         agent_cfg.seed += app_launcher.local_rank
     env_cfg.seed = agent_cfg.seed
+    ground_guard = None
+    if args_cli.task == "BadmintonLab-Ground-Command-v2":
+        import carb.settings
+        from ground_command_run import EngineLogGuard
+
+        ground_guard = EngineLogGuard(carb.settings.get_settings().get("/log/file"))
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     resume_path = None
@@ -157,6 +163,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     try:
+        if ground_guard is not None:
+            ground_guard.check()
+            env.unwrapped.ground_engine_guard = ground_guard
         if args_cli.video:
             env = gym.wrappers.RecordVideo(
                 env,
@@ -221,6 +230,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         else:
             runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not hasattr(env.unwrapped, "strike_target"))
         if ground_progress is not None:
+            ground_guard.check()
             ground_progress("completed")
     except BaseException as error:
         if "ground_progress" in locals() and ground_progress is not None:

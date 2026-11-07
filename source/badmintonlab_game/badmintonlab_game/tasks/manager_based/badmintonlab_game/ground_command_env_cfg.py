@@ -80,6 +80,8 @@ class GroundCommandEnvCfg(FootworkEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.episode_length_s = 30.
+        # 32768场景初始化实测需>=360448个patch；这是内存容量，不改变接触物理。
+        self.sim.physx.gpu_max_rigid_patch_count = 2**20
         # 覆盖FootworkEnvCfg跳过Collision的旧行为，使用官方相同的资产配置。
         for name, asset in create_badminton_court(self.court).items():
             setattr(self.scene, name, asset)

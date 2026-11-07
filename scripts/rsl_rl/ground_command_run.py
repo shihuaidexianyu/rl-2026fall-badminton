@@ -4,12 +4,37 @@ import hashlib
 import json
 import os
 import random
+import re
 import time
 from datetime import datetime
 from pathlib import Path
 
 import numpy as np
 import torch
+
+
+def engine_errors(text):
+    """底层物理错误不能被Python exit=0或有限张量掩盖。"""
+    return [line for line in text.splitlines() if re.search(
+        r"PhysX error:|(?:patch|contact|pair|collision).*buffer.*overflow|"
+        r"\[Error\].*\[omni\.physx|CUDA error:|CUDA.*illegal memory|device-side assert|Traceback \(most recent call last\)",
+        line, re.IGNORECASE)]
+
+
+class EngineLogGuard:
+    def __init__(self, path):
+        if not path:
+            raise RuntimeError("缺少本进程Kit日志路径，不能验证物理引擎状态")
+        self.path = Path(path)
+        self.offset = 0
+
+    def check(self):
+        with self.path.open(errors="replace") as file:
+            file.seek(self.offset)
+            errors = engine_errors(file.read())
+            self.offset = file.tell()
+        if errors:
+            raise RuntimeError("物理引擎错误，拒绝验收/接续：" + " | ".join(errors[:3]))
 
 
 def atomic_json(path, data):
@@ -46,6 +71,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
 
     def counted_update():
         nonlocal completed_updates
+        env.ground_engine_guard.check()
         result = update()
         completed_updates += 1
         return result
@@ -72,6 +98,8 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "error": error,
             "training_pid": os.getpid(),
             "process_start_ticks": Path(f"/proc/{os.getpid()}/stat").read_text().split()[21],
+            "engine_log_path": str(env.ground_engine_guard.path),
+            "run_name": Path(log_dir).name[20:],
         }
         atomic_json(Path(log_dir) / "ground_progress.json", data)
         if completion_file and state in ("completed", "failed"):
@@ -82,6 +110,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
 
     def save_with_progress(path, infos=None):
         nonlocal checkpoint_path
+        env.ground_engine_guard.check()
         checkpoint_path = str(path)
         data = report("checkpoint")
         info = dict(infos or {})
