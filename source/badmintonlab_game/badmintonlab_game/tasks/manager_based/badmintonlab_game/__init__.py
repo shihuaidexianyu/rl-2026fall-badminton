@@ -8,6 +8,16 @@
 import gymnasium as gym
 
 gym.register(
+    id="BadmintonLab-Ground-Persistent-v3",
+    entry_point=f"{__name__}.ground_command_persistent:PersistentGroundEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.ground_command_persistent_cfg:PersistentGroundCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_ground_cfg:PersistentGroundPPORunnerCfg",
+    },
+)
+
+gym.register(
     id="BadmintonLab-Ground-Command-v2",
     entry_point=f"{__name__}.ground_command_env:GroundCommandEnv",
     disable_env_checker=True,

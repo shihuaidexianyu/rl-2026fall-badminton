@@ -17,3 +17,10 @@ class GroundPPORunnerCfg(FootworkPPORunnerCfg):
         num_mini_batches=32, learning_rate=.0003, schedule="adaptive",
         gamma=.999, lam=.95, desired_kl=.01, max_grad_norm=1.,
     )
+
+
+@configclass
+class PersistentGroundPPORunnerCfg(GroundPPORunnerCfg):
+    experiment_name = "badmintonlab_persistent_ground"
+    policy = _policy([512, 512, 256, 128])
+    policy.class_name = "PersistentGroundActorCritic"

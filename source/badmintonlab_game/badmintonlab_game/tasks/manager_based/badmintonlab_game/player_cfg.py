@@ -486,3 +486,15 @@ class GroundObsCfg(ObsGroup):
 @configclass
 class GroundEventsCfg:
     reset_standing = EventTerm(func=_ground_reset, mode="reset")
+
+
+def _persistent_ground_observation(env, asset_cfg, side):
+    from .ground_command_persistent_terms import actor_observation
+    return actor_observation(env, asset_cfg, side)
+
+
+@configclass
+class PersistentGroundObsCfg(GroundObsCfg):
+    """v3：203维，共享默认保持模式、占位与固定尺度。"""
+    observation = ObsTerm(func=_persistent_ground_observation,
+                          params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0})

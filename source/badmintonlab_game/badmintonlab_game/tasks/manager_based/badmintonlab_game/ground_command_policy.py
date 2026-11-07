@@ -40,6 +40,14 @@ class GroundActorCritic(ActorCritic):
         self.critic_obs_normalizer = FixedChannelNormalization(237)
 
 
+class PersistentGroundActorCritic(ActorCritic):
+    """从零训练的新接口；显式拒绝把旧202维权重当作同语义模型。"""
+    def __init__(self, obs, obs_groups, num_actions, **kwargs):
+        super().__init__(obs, obs_groups, num_actions, **kwargs)
+        self.actor_obs_normalizer = FixedChannelNormalization(203)
+        self.critic_obs_normalizer = FixedChannelNormalization(238)
+
+
 class GroundPPO(PPO):
     def update(self):
         result = super().update()
@@ -113,6 +121,7 @@ def register_runner_classes():
     import rsl_rl.runners.on_policy_runner as module
 
     module.GroundActorCritic = GroundActorCritic
+    module.PersistentGroundActorCritic = PersistentGroundActorCritic
     module.GroundPPO = GroundPPO
 
 

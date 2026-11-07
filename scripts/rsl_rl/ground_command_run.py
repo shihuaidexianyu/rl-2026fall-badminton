@@ -51,10 +51,11 @@ def source_hashes():
     paths += list((root / "scripts/rsl_rl").glob("*ground_command*.py"))
     paths += [root / "scripts/rsl_rl/queue_ground_learning.py"]
     paths += [root / "scripts/rsl_rl/queue_ground_reward_ab.py"]
+    paths += list((root / "scripts/rsl_rl").glob("*ground_persistent*.py"))
     paths += [root / "scripts/rsl_rl/start_ground_revised_queue.py"]
     paths += [root / "scripts/rsl_rl/train.py"]
     task = root / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
-    paths += [task / name for name in ("player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py")]
+    paths += [task / name for name in ("__init__.py", "player_cfg.py", "agents/rsl_rl_ground_cfg.py", "badminton_scene_cfg.py")]
     paths += [root / "robots/T1/T1_23dof.urdf"]
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
 
@@ -95,6 +96,10 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "initial_pose_scale": env.cfg.initial_pose_scale,
             "initial_yaw_range": env.cfg.initial_yaw_range,
             "hold_time_range": list(env.cfg.hold_time_range),
+            "policy_interface": getattr(env.cfg, "critic_interface_version", None),
+            "hold_windows": getattr(env.cfg, "hold_windows", None),
+            "hold_window_weights": getattr(env.cfg, "hold_window_weights", None),
+            "lineage_origin": "random_initialization" if not resume_path else "checkpoint_continuation",
             "hold_revision": getattr(env, "hold_revision_report", None),
             "environment_steps_this_process": steps,
             "cumulative_environment_steps": prior_steps + steps,

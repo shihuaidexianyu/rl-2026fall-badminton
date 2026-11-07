@@ -142,7 +142,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         agent_cfg.seed += app_launcher.local_rank
     env_cfg.seed = agent_cfg.seed
     ground_guard = None
-    if args_cli.task == "BadmintonLab-Ground-Command-v2":
+    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3"):
         import carb.settings
         from ground_command_run import EngineLogGuard
 

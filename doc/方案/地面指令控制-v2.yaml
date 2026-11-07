@@ -46,6 +46,18 @@ default_hold:
     next_command_response_and_task_success_required: true
   stress_window_s: 120.0
   final_exam_manifest_and_budget_require_revision: true
+  resolved_scratch_implementation:
+    task: BadmintonLab-Ground-Persistent-v3
+    actor_dim: 203
+    critic_dim: 238
+    explicit_hold_mode_last_channel: true
+    interface_version: persistent_hold_203_v1
+    start: random_initialization_no_legacy_weights
+    scope: S0_S1_only
+    execution_record: doc/28-持续保持从零训练执行记录.md
+    queue_blocks_cap: 24
+    queue_wall_hours_cap: 36
+    queue_environment_steps_cap_including_smoke: 4718616576
 policy:
   actor_dim: 202
   actor_hidden: [512, 512, 256, 128]
