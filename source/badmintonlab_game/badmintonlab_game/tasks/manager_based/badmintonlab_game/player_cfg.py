@@ -498,3 +498,15 @@ class PersistentGroundObsCfg(GroundObsCfg):
     """v3：203维，共享默认保持模式、占位与固定尺度。"""
     observation = ObsTerm(func=_persistent_ground_observation,
                           params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0})
+
+
+def _pipeline_observation(env, asset_cfg, side):
+    from .pipeline_terms import actor_observation
+    return actor_observation(env, asset_cfg, side)
+
+
+@configclass
+class PipelineObsCfg(GroundObsCfg):
+    """206维v4；比赛须显式安装提供规范坐标/因果指令与历史的provider。"""
+    observation = ObsTerm(func=_pipeline_observation,
+                          params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0})

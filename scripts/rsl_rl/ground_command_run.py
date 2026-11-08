@@ -48,6 +48,16 @@ def atomic_json(path, data):
 
 def source_hashes():
     root = Path(__file__).resolve().parents[2]
+    # 新训练记录完整源依赖，不能漏掉球拍/奖励/碰撞/执行器等间接导入。
+    paths = list(root.glob("source/**/*.py")) + list((root / "scripts/rsl_rl").glob("*.py"))
+    paths += [p for p in (root / 'robots').rglob('*') if p.is_file()]
+    # 外部bl-train真实入口单独签名，队列启动时再次比对。
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(set(paths))}
+
+
+def legacy_source_hashes():
+    """历史口径仅供追溯；新队列不使用不完整依赖表。"""
+    root = Path(__file__).resolve().parents[2]
     paths = list(root.glob("source/**/ground_command*.py"))
     paths += list((root / "scripts/rsl_rl").glob("*ground_command*.py"))
     paths += [root / "scripts/rsl_rl/queue_ground_learning.py"]
@@ -88,6 +98,18 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
         prior_updates = previous.get("completed_updates", 0)
         # 保存RNG用于审计；恢复为新回合，绝不声称物理状态精确续接。
     completed_updates = 0
+    def tensor_hashes():
+        state = runner.alg.policy.state_dict()
+        result = {}
+        for prefix in ("actor", "critic", "log_std"):
+            digest = hashlib.sha256()
+            for name, value in sorted(state.items()):
+                if name == prefix or name.startswith(prefix + "."):
+                    digest.update(name.encode())
+                    digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+            result[prefix] = digest.hexdigest()
+        return result
+    initial_hashes = tensor_hashes()
     update = runner.alg.update
 
     def counted_update():
@@ -105,10 +127,12 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
     def report(state, error=None):
         elapsed = time.monotonic() - start
         steps = int(env.control_steps_executed * env.num_envs)
+        current_hashes = tensor_hashes()
         data = {
             "time_cst": datetime.now().astimezone().isoformat(), "state": state,
             "scope": env.cfg.implementation_scope, "formal_training_ready": False,
             "stage": env.cfg.ground_stage, "num_envs": env.num_envs,
+            "pipeline_lesson": getattr(env.cfg, "pipeline_lesson", None),
             "critic_interface_version": env.cfg.critic_interface_version,
             "hold_reward_version": env.cfg.hold_reward_version,
             "physics": physics,
@@ -127,6 +151,8 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "elapsed_seconds": elapsed, "environment_steps_per_second": steps / max(elapsed, 1e-6),
             "outcomes_total_success_fall": env.outcome_counts.tolist(),
             "source_sha256": hashes, "normalization": "fixed_per_channel_identity_after_physical_scale",
+            "tensor_hashes": current_hashes, "initial_tensor_hashes": initial_hashes,
+            "actor_changed_since_start": current_hashes["actor"] != initial_hashes["actor"],
             "checkpoint": checkpoint_path, "resume_source": resume_path,
             "resume_semantics": "new_episodes_optimizer_restored_rng_logged_not_bitwise_sim_resume",
             "error": error,

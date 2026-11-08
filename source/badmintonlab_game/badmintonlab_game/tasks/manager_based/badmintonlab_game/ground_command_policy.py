@@ -48,6 +48,13 @@ class PersistentGroundActorCritic(ActorCritic):
         self.critic_obs_normalizer = FixedChannelNormalization(238)
 
 
+class PipelineActorCritic(ActorCritic):
+    def __init__(self, obs, obs_groups, num_actions, **kwargs):
+        super().__init__(obs, obs_groups, num_actions, **kwargs)
+        self.actor_obs_normalizer = FixedChannelNormalization(206)
+        self.critic_obs_normalizer = FixedChannelNormalization(238)
+
+
 class GroundPPO(PPO):
     def update(self):
         result = super().update()
@@ -122,6 +129,7 @@ def register_runner_classes():
 
     module.GroundActorCritic = GroundActorCritic
     module.PersistentGroundActorCritic = PersistentGroundActorCritic
+    module.PipelineActorCritic = PipelineActorCritic
     module.GroundPPO = GroundPPO
 
 

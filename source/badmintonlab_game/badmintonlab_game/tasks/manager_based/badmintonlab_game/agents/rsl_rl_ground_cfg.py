@@ -24,3 +24,10 @@ class PersistentGroundPPORunnerCfg(GroundPPORunnerCfg):
     experiment_name = "badmintonlab_persistent_ground"
     policy = _policy([512, 512, 256, 128])
     policy.class_name = "PersistentGroundActorCritic"
+
+
+@configclass
+class PipelinePPORunnerCfg(GroundPPORunnerCfg):
+    experiment_name = "badmintonlab_pipeline_v4"
+    policy = _policy([512, 512, 256, 128])
+    policy.class_name = "PipelineActorCritic"

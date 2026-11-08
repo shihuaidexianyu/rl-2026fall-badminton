@@ -107,6 +107,10 @@ def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
         p.requires_grad_(False)
     schedule = runner.alg.schedule
     runner.alg.schedule = "fixed"
+    # 预热的真实优化器学习率必须和日志一致，不能偷偷沿用存档的自适应LR。
+    runner.alg.learning_rate = .0003
+    for group in runner.alg.optimizer.param_groups:
+        group["lr"] = runner.alg.learning_rate
     print(f"[INFO] 价值网络预热 {warmup} 轮：冻结 {len(frozen)} 组参数（{', '.join(n for n, _ in frozen[:4])} …）")
     runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=not hasattr(runner.env.unwrapped, "strike_target"))
     for _, p in frozen:
@@ -142,7 +146,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         agent_cfg.seed += app_launcher.local_rank
     env_cfg.seed = agent_cfg.seed
     ground_guard = None
-    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3"):
+    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4"):
         import carb.settings
         from ground_command_run import EngineLogGuard
 
