@@ -25,6 +25,17 @@ bl-train stand_resume --task BadmintonLab-Pipeline-v4-StrictHold \
 
 存档、TensorBoard 和参数保存在 `runs/<实验>/<时间_运行名>/`，后台控制台日志在 `logs/train-*.log`。训练入口不依赖队列、审批、指纹、账本或考试报告。
 
+要在当前站稳训练结束后自动跑完后续课程，在仓库目录启动：
+
+```bash
+tmux new-session -d -s train-v4-full \
+  'bash scripts/rsl_rl/auto_resume_train.sh 12345 /path/to/current_run/model_1043.pt'
+```
+
+将 PID 和存档路径换成当前训练的实际值。第二个参数是这轮训练**结束时**的存档，可以尚未生成；从 `model_443.pt` 新增600次更新，最终是 `model_1043.pt`。
+
+脚本等当前进程结束，再依次训练 Pipeline v4 的课程2–15：移动到位、击球接触与高度、方向、力度和合法落点、移动击球、噪声与连续任务。每课8192环境、352次更新，从上一课最终存档继续，课程2–4开启已有的旧课回放。成功率只记录，不作为换课门槛；运行报错或没有生成最终存档时停止。后台日志为 `logs/auto-v4_full_*.log`。这会覆盖后续课程一遍，实际学会多少仍需评测。
+
 ## 评测和导出
 
 ```bash
