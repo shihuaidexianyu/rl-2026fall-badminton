@@ -1,6 +1,7 @@
 """v4真实预检/固定manifest独立考试/真实渲染；结果类型严格分开。"""
 import argparse
 from pathlib import Path
+from pipeline_exam import validate_replay_mode
 from isaaclab.app import AppLauncher
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('--out',type=Path,required=True)
@@ -16,8 +17,16 @@ p.add_argument('--video',type=Path)
 p.add_argument('--paired',action='store_true')
 p.add_argument('--time_pairs',action='store_true')
 p.add_argument('--video_seconds',type=float,default=8.)
+p.add_argument('--exam_spec',type=Path,help='正式考试的预注册身份JSON；功能预检/录像/诊断不得冒充课程考试')
+p.add_argument('--diagnostic',action='store_true',help='只做长窗外推诊断，不参与课程晋级')
+p.add_argument('--operation_id',help='队列唯一操作身份；功能预检和录像也必须绑定')
+p.add_argument('--replay',action='store_true',help='仅用于S1混合功能预检；正式考试/录像禁止开启')
 AppLauncher.add_app_launcher_args(p)
-a=p.parse_args();a.headless=True
+a=p.parse_args()
+validate_replay_mode(a.functional,a.replay,a.video,a.diagnostic,a.spawn_clearance,a.exam_spec)
+if a.time_pairs and (a.paired or a.lesson!=2):
+    raise ValueError('时间响应考试只批准lesson2，且不能与冲量配对模式混用')
+a.headless=True
 if a.video:a.enable_cameras=True
 aunch=AppLauncher(a);app=aunch.app
 import time,json,hashlib
@@ -30,13 +39,34 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.pipeline_cfg import
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.pipeline_spec import INTERFACE
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import PipelineActorCritic
 from badmintonlab_game.tasks.manager_based.badmintonlab_game import pipeline_terms,player_cfg
-from ground_command_run import atomic_json,physics_signature,source_hashes,EngineLogGuard
-from pipeline_exam import fixture,summarize
+from ground_command_run import atomic_json,physics_signature,source_hashes,EngineLogGuard,runtime_provenance
+from pipeline_exam import fixture,summarize,passes,time_response_fixture,manifest_window
 
 
 def main():
     torch.set_num_threads(4);cfg=PipelineCfg()
-    cfg.scene.num_envs=a.num_envs;cfg.seed=a.seed;cfg.pipeline_lesson=a.lesson;cfg.evaluation=True
+    formal=not (a.functional or a.video or a.diagnostic or a.spawn_clearance)
+    bound_exam=formal or a.diagnostic
+    runtime=runtime_provenance(Path(__file__).resolve().parents[2])
+    exam_spec=None
+    exam_kind='time_response' if a.time_pairs else ('fixed_hold' if a.lesson<2 else 'movement')
+    if bound_exam:
+        if not a.exam_spec or not a.checkpoint:raise ValueError('正式考试/诊断必须提供--exam_spec和--checkpoint')
+        if formal and a.num_envs!=720:raise ValueError('正式模型考试固定720环境')
+        if a.lesson<2 and a.hold<=0:raise ValueError('S0a/S0b正式考试必须显式固定窗口')
+        exam_spec=json.loads(a.exam_spec.read_text())
+        for field in ('exam_id','lesson','seed','hold_s','checkpoint','checkpoint_sha256','source_sha256','policy_interface','manifest_path','exam_kind','time_pairs'):
+            if field not in exam_spec:raise ValueError('预注册考试缺字段:'+field)
+        expected_values=dict(lesson=a.lesson,seed=a.seed,hold_s=a.hold,checkpoint=str(a.checkpoint),policy_interface=INTERFACE,
+                             exam_kind=exam_kind,time_pairs=a.time_pairs)
+        for field,value in expected_values.items():
+            if exam_spec[field]!=value:raise ValueError('预注册考试与命令不符:'+field)
+        if a.operation_id!=exam_spec['exam_id']:raise ValueError('操作ID与预注册考试ID不符')
+        if Path(exam_spec['manifest_path'])!=a.out.with_suffix('.manifest.json'):raise ValueError('manifest路径必须绑定考试输出')
+        if exam_spec['source_sha256']!=source_hashes():raise ValueError('预注册源码已变化')
+        if hashlib.sha256(a.checkpoint.read_bytes()).hexdigest()!=exam_spec['checkpoint_sha256']:raise ValueError('预注册存档哈希不符')
+    cfg.scene.num_envs=a.num_envs;cfg.seed=a.seed;cfg.pipeline_lesson=a.lesson;cfg.evaluation=not a.replay
+    cfg.pipeline_replay=a.replay
     cfg.fixed_hold_s=a.hold;cfg.noise_override=a.noise
     if a.spawn_clearance:
         if a.lesson!=1:raise ValueError('出生净空必须用lesson1验证完整扰动')
@@ -58,24 +88,29 @@ def main():
         specs=None
         if not a.functional and a.lesson>=2 and not a.hold and not a.video:
             spec=env.pipeline_spec
-            specs=fixture(spec.distance[1] or .1,a.num_envs,spec.heights,spec.azimuth,spec.speeds)
-            if a.paired:
-                for i,item in enumerate(specs):
-                    item.update(start=[-3.35,.45],target=[-3.35,.45],pure_hold=False,serve=False,
-                                height=1.,azimuth_deg=(-spec.azimuth,0.,spec.azimuth)[i%3],speed=(14.,24.)[(i//3)%2] if spec.legal_required else spec.speeds[(i//3)%2])
-                cfg.initial_pose_scale=0.;cfg.initial_yaw_range=0.
-                env._reset_idx(torch.arange(env.num_envs,device=env.device))
             if a.time_pairs:
-                for i,item in enumerate(specs):
-                    d=min(.4,spec.distance[1])
-                    item.update(start=[-3.35,0.],target=[-3.35+d,0.],pure_hold=False,category=i%3,budget_fraction=.5)
+                specs=time_response_fixture(spec.distance[1] or .1,a.num_envs)
                 cfg.initial_pose_scale=0.;cfg.initial_yaw_range=0.
                 env._reset_idx(torch.arange(env.num_envs,device=env.device))
+            else:
+                specs=fixture(spec.distance[1] or .1,a.num_envs,spec.heights,spec.azimuth,spec.speeds)
+                if a.paired:
+                    for i,item in enumerate(specs):
+                        item.update(start=[-3.35,.45],target=[-3.35,.45],pure_hold=False,serve=False,
+                                    height=1.,azimuth_deg=(-spec.azimuth,0.,spec.azimuth)[i%3],speed=(14.,24.)[(i//3)%2] if spec.legal_required else spec.speeds[(i//3)%2])
+                    cfg.initial_pose_scale=0.;cfg.initial_yaw_range=0.
+                    env._reset_idx(torch.arange(env.num_envs,device=env.device))
             if spec.hit_fraction>0:prepare_ball_manifest(env,specs)
             else:
                 for item in specs:item['second_delta_v']=item['delta_v']
             env.install_exam(specs)
             obs=env.observation_manager.compute()
+        manifest_sha256=None
+        if bound_exam:
+            manifest=freeze_initial_manifest(env,specs,exam_spec)
+            manifest_path=Path(exam_spec['manifest_path'])
+            atomic_json(manifest_path,manifest)
+            manifest_sha256=hashlib.sha256(manifest_path.read_bytes()).hexdigest()
         starts=env.trial_id.cpu().tolist()
         rows=[dict(id=i,trial_id=starts[i],start_cell=int(env.start_cell[i]),planned_commands=int(env.planned_commands[i]),success=False,fall=False,unfinished=True) for i in range(a.num_envs)]
         policy=None
@@ -108,6 +143,11 @@ def main():
             assert len(ids)==env.num_envs and trunc.all() and terminal.shape[-1]==238
             assert (terminal-pipeline_terms.critic_observation(env)[ids]).abs().max()>0
             checks['true_terminal_bootstrap']=True
+            if a.replay:
+                checks['s1_mixed_reset_and_command_distribution']=mixed_replay_check(env)
+                replay=env.pipeline_replay_report()
+                assert sum(replay['environment_steps'].values())==env.control_steps_executed*env.num_envs
+                checks['s1_replay_environment_step_accounting']=True
             obs,_=env.reset();env.completed_rows.clear();env.command_rows.clear()
             starts=env.trial_id.cpu().tolist()
             rows=[dict(id=i,trial_id=starts[i],start_cell=int(env.start_cell[i]),planned_commands=int(env.planned_commands[i]),success=False,fall=False,unfinished=True) for i in range(a.num_envs)]
@@ -140,7 +180,9 @@ def main():
                     r={key:value[k].tolist() for key,value in batch.items()}
                     if specs:
                         spec=specs[i];r['band']=spec['band']
-                        r['planned_direction']=spec['direction']
+                        planned=spec['direction']
+                        if int(r['command_index'])==2 and planned>=0:planned=(planned+4)%8
+                        r['planned_direction']=planned
                         r['azimuth_deg']=spec['azimuth_deg'];r['requested_speed']=spec['speed']
                     r['height_band']=int((r['height']-.7)/.4)
                     norm=math_norm(r['target_impulse'])/.00519;r['impulse_band']=int((norm-5)/3)
@@ -152,19 +194,27 @@ def main():
             for i,spec in enumerate(specs):
                 for _ in range(max(0,rows[i]['planned_commands']-counts[i])):
                     direction=spec['direction'] if counts[i]==0 else ((spec['direction']+4)%8 if spec['direction']>=0 else -1)
-                    commands.append(dict(id=i,success=False,category=spec['category'],direction=direction,band=spec['band'],cross=f"{direction}:{spec['band']}:{spec['category']}",height_band=int((spec['height']-.7)/.4),impulse_band=int((spec['speed']-5)/3),azimuth_deg=spec['azimuth_deg'],requested_speed=spec['speed'],unissued=True))
+                    commands.append(dict(id=i,success=False,category=spec['category'],direction=direction,planned_direction=direction,band=spec['band'],cross=f"{direction}:{spec['band']}:{spec['category']}",height_band=int((spec['height']-.7)/.4),impulse_band=int((spec['speed']-5)/3),azimuth_deg=spec['azimuth_deg'],requested_speed=spec['speed'],unissued=True))
                     counts[i]+=1
         guard.check();checks['finite_and_engine_clean']=True
         metrics,groups=summarize(rows,commands)
-        report=dict(passed=all(checks.values()),checks=checks,metrics=metrics,groups=groups,rows=rows,commands=commands,manifest=specs,
-            functional_only=a.functional,zero_action=policy is None,checkpoint=str(a.checkpoint) if a.checkpoint else None,
+        report=dict(runtime_passed=all(checks.values()),checks=checks,metrics=metrics,groups=groups,rows=rows,commands=commands,manifest=specs,
+            functional_only=a.functional or a.spawn_clearance,diagnostic_only=a.diagnostic,video_only=bool(a.video),zero_action=policy is None,
+            exam_id=exam_spec.get('exam_id') if exam_spec else None,operation_id=a.operation_id,manifest_sha256=manifest_sha256,
+            checkpoint=str(a.checkpoint) if a.checkpoint else None,
             checkpoint_sha256=hashlib.sha256(a.checkpoint.read_bytes()).hexdigest() if a.checkpoint else None,
             seed=a.seed,lesson=a.lesson,hold_s=a.hold,noise=a.noise,physics=physics,policy_interface=INTERFACE,
-            elapsed_s=time.monotonic()-started,source_sha256=source_hashes(),paired=a.paired,environment_steps=(env.control_steps_executed+(16 if a.spawn_clearance else 0))*env.num_envs,
+            exam_kind=exam_kind,time_pairs=a.time_pairs,
+            elapsed_s=time.monotonic()-started,source_sha256=source_hashes(),runtime_provenance=runtime,paired=a.paired,environment_steps=(env.control_steps_executed+(16 if a.spawn_clearance else 0))*env.num_envs,
             packet_updates=env.packet_updates,packet_drops=env.packet_drops,
             parameter_count_actor=sum(p.numel() for p in policy.actor.parameters()) if policy else 0)
         if a.paired:report['command_response']=response_slopes(commands,require_magnitude=env.pipeline_spec.magnitude_required)
         if a.time_pairs:report['time_response']=time_response(commands)
+        if not formal:
+            report['curriculum_passed']=False;report['gate_reasons']=['功能预检、录像或外推诊断不参与课程晋级']
+        else:
+            expected=dict(exam_spec,manifest_sha256=manifest_sha256)
+            report['curriculum_passed'],report['gate_reasons']=passes(report,a.lesson,expected)
         if a.video:
             import imageio.v2 as imageio
             a.video.parent.mkdir(parents=True,exist_ok=True)
@@ -173,6 +223,71 @@ def main():
             report['video']=str(a.video);report['video_frames']=len(frames)
         atomic_json(a.out,report);print(metrics,flush=True)
     finally:env.close()
+
+def mixed_replay_check(env):
+    """真实reset中观察S0a/S0b/S1a，并检查各自初始化与指令语义。"""
+    if env.cfg.pipeline_lesson!=2 or not env.cfg.pipeline_replay:
+        raise RuntimeError('S1混合预检必须显式使用lesson2+replay')
+    ids=torch.arange(env.num_envs,device=env.device)
+    observed=set()
+    for _ in range(64):
+        before=sum(env.pipeline_replay_report()['reset_counts'].values())
+        env._reset_idx(ids)
+        after=sum(env.pipeline_replay_report()['reset_counts'].values())
+        assert after-before==env.num_envs
+        sampled=env.sampled_lesson
+        observed.update(sampled.detach().cpu().tolist())
+        for lesson in (0,1):
+            selected=(sampled==lesson).nonzero().flatten()
+            if len(selected):
+                assert (env.planned_commands[selected]==0).all()
+                assert torch.isinf(env.next_command_time[selected]).all()
+        moving=(sampled==2).nonzero().flatten()
+        if len(moving):
+            assert (env.planned_commands[moving]==2).all()
+            assert torch.isfinite(env.next_command_time[moving]).all()
+        default=(sampled==0).nonzero().flatten()
+        if len(default):
+            torch.testing.assert_close(env.robot.data.joint_pos[default],
+                                       env.robot.data.default_joint_pos[default],rtol=0,atol=0)
+            expected=torch.zeros((len(default),4),device=env.device);expected[:,0]=1
+            torch.testing.assert_close(env.robot.data.root_quat_w[default],expected,rtol=0,atol=0)
+        if observed=={0,1,2}:break
+    if observed!={0,1,2}:
+        raise RuntimeError(f'64轮真实reset未覆盖全部S1混合课别: {sorted(observed)}')
+    moving=(env.sampled_lesson==2).nonzero().flatten()
+    if not len(moving):
+        env._reset_idx(ids);moving=(env.sampled_lesson==2).nonzero().flatten()
+    if not len(moving):raise RuntimeError('混合预检缺少S1a移动样本')
+    env.next_command_time[moving]=env.clock[moving]
+    env._reveal_commands()
+    distance=env.initial_distance[moving]
+    assert (distance>=.1-1e-5).all() and (distance<=.5+1e-5).all()
+    holding=(env.sampled_lesson<2).nonzero().flatten()
+    if len(holding):assert (env.issued_commands[holding]==0).all()
+    return True
+
+
+def freeze_initial_manifest(env,specs,exam_spec):
+    """在任何策略动作前冻结实际出生状态；S0a/S0b也不能只记录一个seed。"""
+    positions=(env.robot.data.root_pos_w-env.scene.env_origins).detach().cpu()
+    quaternions=env.robot.data.root_quat_w.detach().cpu()
+    joints=env.robot.data.joint_pos.detach().cpu()
+    durations=(env.window_end-env.clock).detach().cpu()
+    targets=env.stand_target.detach().cpu()
+    cells=env.start_cell.detach().cpu()
+    rows=[]
+    for i in range(env.num_envs):
+        row=dict(id=i,start=positions[i,:2].tolist(),root_quat_wxyz=quaternions[i].tolist(),
+                 joint_pos=joints[i].tolist(),stand_target=targets[i].tolist(),start_cell=int(cells[i]),
+                 initial_pose_scale=float(env.cfg.initial_pose_scale),initial_yaw_range=float(env.cfg.initial_yaw_range))
+        row.update(manifest_window(durations[i]))
+        if specs is not None:row['preregistered_task']=specs[i]
+        rows.append(row)
+    return dict(exam_id=exam_spec['exam_id'],lesson=exam_spec['lesson'],seed=exam_spec['seed'],
+                hold_s=exam_spec['hold_s'],checkpoint=exam_spec['checkpoint'],
+                checkpoint_sha256=exam_spec['checkpoint_sha256'],rows=rows)
+
 
 def spawn_clearance_check(env):
     """实时GPU身体位姿 + URDF原始碰撞几何保守包围盒，逐步计算与网的净空。"""
@@ -317,6 +432,6 @@ def math_norm(v): return sum(x*x for x in v)**.5
 if __name__=='__main__':
     try:main()
     except BaseException as e:
-        atomic_json(a.out,dict(error=repr(e),functional_only=a.functional,checks={'passed':False}))
+        atomic_json(a.out,dict(error=repr(e),functional_only=a.functional,runtime_passed=False,curriculum_passed=False,checks={}))
         raise
     finally:app.close()

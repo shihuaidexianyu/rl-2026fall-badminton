@@ -7,22 +7,34 @@ from .ground_command_env import GroundCommandEnv
 from . import ground_command_terms as base
 from . import ground_command_persistent_terms as hold
 from . import pipeline_terms as terms
-from .pipeline_spec import LESSONS, targets, time_budget, ballistic_valid, BOUNDS
+from .pipeline_spec import (
+    BOUNDS, LESSONS, ballistic_valid, replay_weight_dict, sample_replay_lessons,
+    targets, time_budget,
+)
 
 
 class PipelineEnv(GroundCommandEnv):
     def __init__(self,cfg,**kwargs):
         if not 0<=cfg.pipeline_lesson<len(LESSONS): raise ValueError('未实现课程')
         self.pipeline_spec=LESSONS[cfg.pipeline_lesson]
+        if cfg.pipeline_replay:
+            # 先冻结支持范围；S2+的逐环境球/冲量分布尚未纳入本次修订。
+            replay_weight_dict(cfg.pipeline_lesson)
+            if cfg.evaluation or cfg.fixed_hold_s>0 or cfg.force_active or cfg.force_hit:
+                raise ValueError('混合回放只允许正式S1训练，不得改变考试/录像分布')
         cfg.initial_pose_scale=self.pipeline_spec.pose
         cfg.initial_yaw_range=self.pipeline_spec.yaw
         n,dev=cfg.scene.num_envs,cfg.sim.device
+        self.sampled_lesson=torch.full((n,),cfg.pipeline_lesson,device=dev,dtype=torch.long)
+        self.replay_reset_counts=torch.zeros(len(LESSONS),device=dev,dtype=torch.long)
+        self.replay_environment_steps=torch.zeros(len(LESSONS),device=dev,dtype=torch.long)
+        self._replay_window_weights=torch.tensor([lesson.windows for lesson in LESSONS],device=dev)
         self._pipeline_ready=False
         for name in ('holding','serve','command_scored','contact_prev','contact_open','hit_event','contact_end_event',
                      'rule_resolved','legal_return','double_fault','serve_fault','net_fault','out_fault','grounded_hit',
                      'window_hit','command_hit_ok','pending_valid','recovery_command','hit_ready'):
             setattr(self,name,torch.zeros(n,device=dev,dtype=torch.bool))
-        for name in ('window_end','next_command_time','command_issue','command_budget','max_hold_error',
+        for name in ('window_end','next_command_time','command_issue','command_budget','command_budget_fraction','max_hold_error',
                      'bad_streak','max_bad_streak','angle_error','magnitude_error','time_error',
                      'hit_position_error','max_speed','first_ready_time','pending_delivery','command_max_speed'):
             setattr(self,name,torch.zeros(n,device=dev))
@@ -50,6 +62,25 @@ class PipelineEnv(GroundCommandEnv):
         self._pipeline_ready=True
         self._reset_idx(torch.arange(n,device=self.device))
 
+    def pipeline_replay_report(self):
+        """训练final/progress共用：分别报告reset数与真实控制环境步。"""
+        enabled=bool(self.cfg.pipeline_replay)
+        return {
+            'enabled': enabled,
+            'current_lesson': int(self.cfg.pipeline_lesson),
+            'expected_reset_weights': replay_weight_dict(self.cfg.pipeline_lesson) if enabled else {},
+            'reset_counts': {str(i):int(v) for i,v in enumerate(self.replay_reset_counts.detach().cpu())},
+            'environment_steps': {str(i):int(v) for i,v in enumerate(self.replay_environment_steps.detach().cpu())},
+        }
+
+    def _select_replay(self,ids):
+        if not self.cfg.pipeline_replay:
+            return
+        self.sampled_lesson[ids]=sample_replay_lessons(self.cfg.pipeline_lesson,len(ids),ids.device)
+        if self._pipeline_ready:
+            counts=torch.bincount(self.sampled_lesson[ids],minlength=len(LESSONS))
+            self.replay_reset_counts+=counts
+
     def install_exam(self,manifest):
         """预注册题只在考试开始安装；发新指令仍不重置身体。"""
         if len(manifest)!=self.num_envs: raise ValueError('考试manifest数量错误')
@@ -68,10 +99,16 @@ class PipelineEnv(GroundCommandEnv):
         self.window_end[:]=torch.where(active,torch.inf,self._duration(self.num_envs))
         self._send(ids,holding=True)
 
-    def _duration(self,n):
+    def _duration(self,n,lesson_ids=None):
         s=self.pipeline_spec
-        weights=self.cfg.exam_windows if self.cfg.exam_windows else s.windows
-        group=torch.multinomial(torch.tensor(weights,device=self.device),n,True)
+        if lesson_ids is None:
+            weights=self.cfg.exam_windows if self.cfg.exam_windows else s.windows
+            group=torch.multinomial(torch.tensor(weights,device=self.device),n,True)
+        else:
+            if self.cfg.exam_windows:
+                raise RuntimeError('混合训练不得使用考试窗口覆盖')
+            weights=self._replay_window_weights[lesson_ids]
+            group=torch.multinomial(weights,1).flatten()
         bounds=torch.tensor(((2.,6.),(6.,20.),(20.,60.)),device=self.device)[group]
         if self.cfg.fixed_hold_s>0: return torch.full((n,),self.cfg.fixed_hold_s,device=self.device)
         return torch.ceil((bounds[:,0]+torch.rand(n,device=self.device)*(bounds[:,1]-bounds[:,0]))/.02)*.02
@@ -82,6 +119,8 @@ class PipelineEnv(GroundCommandEnv):
         self.ball.write_root_state_to_sim(state,env_ids=ids)
 
     def _reset_idx(self,ids):
+        # 必须在父类event manager触发reset_standing前确定逐环境课别。
+        self._select_replay(ids)
         super()._reset_idx(ids)
         if not self._pipeline_ready: return
         root=self.robot.data.root_pos_w[ids]-self.scene.env_origins[ids]
@@ -92,12 +131,17 @@ class PipelineEnv(GroundCommandEnv):
             getattr(self,name)[ids]=0
         for name in ('serve','pending_valid','window_hit','rule_resolved','legal_return','double_fault','serve_fault','net_fault','out_fault'):
             getattr(self,name)[ids]=False
-        active=(torch.rand(len(ids),device=self.device)>=.2)&(self.cfg.pipeline_lesson>=2)
+        if self.cfg.pipeline_replay:
+            # 当前S1及已通过的S1小课始终执行两条移动；S0a/S0b为原样纯保持。
+            active=self.sampled_lesson[ids]>=2
+        else:
+            active=(torch.rand(len(ids),device=self.device)>=.2)&(self.cfg.pipeline_lesson>=2)
         if self.cfg.force_active: active[:]=True
         if self.cfg.fixed_hold_s>0: active[:]=False
         self.planned_commands[ids]=active.long()*2
         self.next_command_time[ids]=torch.where(active,.5+torch.rand(len(ids),device=self.device),torch.inf)
-        self.window_end[ids]=torch.where(active,torch.inf,self._duration(len(ids)))
+        lesson_ids=self.sampled_lesson[ids] if self.cfg.pipeline_replay else None
+        self.window_end[ids]=torch.where(active,torch.inf,self._duration(len(ids),lesson_ids))
         self._send(ids,holding=True)
 
     def _send(self,ids,holding=False):
@@ -151,7 +195,20 @@ class PipelineEnv(GroundCommandEnv):
         s=self.pipeline_spec
         root=self.robot.data.root_pos_w[ids]-self.scene.env_origins[ids]
         upper=s.distance[1]
-        if upper>0:
+        if self.cfg.pipeline_replay:
+            # 不同S1小课在同一批次并行时，距离上界必须来自各自课别。
+            for lesson_id in self.sampled_lesson[ids].unique().detach().cpu().tolist():
+                local=(self.sampled_lesson[ids]==lesson_id).nonzero().flatten()
+                selected=ids[local]
+                upper=LESSONS[lesson_id].distance[1]
+                if upper>0:
+                    sampled,recovery=targets(root[local,:2],upper,return_recovery=True)
+                    self.stand_target[selected]=sampled
+                    self.recovery_command[selected]=recovery
+                else:
+                    self.stand_target[selected]=root[local,:2]
+                    self.recovery_command[selected]=False
+        elif upper>0:
             sampled,recovery=targets(root[:,:2],upper,return_recovery=True)
             self.stand_target[ids]=sampled;self.recovery_command[ids]=recovery
         else:
@@ -177,6 +234,7 @@ class PipelineEnv(GroundCommandEnv):
         budget_fraction=(torch.tensor([self.exam_fixture[i]['budget_fraction'] for i in ids.tolist()],device=self.device)
                          if self.exam_fixture is not None else torch.rand(len(ids),device=self.device))
         budget=time_budget(distance,category,budget_fraction)
+        self.command_budget_fraction[ids]=budget_fraction
         budget=torch.where(self.require_hit[ids],budget+.6,budget)
         self.command_budget[ids]=budget
         self.command_issue[ids]=self.clock[ids]
@@ -216,7 +274,8 @@ class PipelineEnv(GroundCommandEnv):
         self._park(ids)
         self._send(ids)
         tail=torch.where(self.require_hit[ids],5.,.3)
-        next_time=self.deadline[ids]+tail+self._duration(len(ids))
+        lesson_ids=self.sampled_lesson[ids] if self.cfg.pipeline_replay else None
+        next_time=self.deadline[ids]+tail+self._duration(len(ids),lesson_ids)
         last=self.issued_commands[ids]==self.planned_commands[ids]
         self.next_command_time[ids]=torch.where(last,torch.inf,next_time)
         self.window_end[ids]=torch.where(last,next_time,torch.inf)
@@ -358,13 +417,15 @@ class PipelineEnv(GroundCommandEnv):
             if len(ids):
                 fields={'id':torch.arange(self.num_envs,device=self.device),'trial_id':self.trial_id,
                     'success':ok,'hit_task':self.require_hit,'serve':self.serve,'distance':self.initial_distance,
+                    'command_index':self.issued_commands,'target':self.stand_target,
                     'direction':self.move_direction,'category':self.budget_category,'height':self.strike_target[:,2],
                     'target_impulse':goal,'measured_impulse':j,'angle_error':self.angle_error,'magnitude_error':self.magnitude_error,
                     'time_error':self.time_error,'hit_position_error':self.hit_position_error,'hit':self.hit_seen,
                     'contact_count':self.contact_count,'legal_return':self.legal_return,'double_fault':self.double_fault,
                     'serve_fault':self.serve_fault,'net_fault':self.net_fault,'out_fault':self.out_fault,
                     'recovery':self.recovery_command,'hit_ready':self.hit_ready,
-                    'budget':self.command_budget,'arrival_time':self.first_ready_time,'max_speed':self.command_max_speed}
+                    'budget':self.command_budget,'budget_fraction':self.command_budget_fraction,
+                    'arrival_time':self.first_ready_time,'max_speed':self.command_max_speed}
                 self.command_rows.append({k:v[ids].detach().cpu().clone() for k,v in fields.items()})
         self.command_scored|=scored; self.holding|=scored
         self.hold_good_steps+=(stable&self.holding).float(); self.hold_total_steps+=self.holding.float()
@@ -392,6 +453,9 @@ class PipelineEnv(GroundCommandEnv):
         self.q_history.copy_(torch.cat(((self.robot.data.joint_pos-self.robot.data.default_joint_pos)[None],self.q_history[:-1]),0))
         self.a_history.copy_(torch.cat((self.action_manager.action[None],self.a_history[:-1]),0))
         self.control_steps_executed+=1; self.episode_length_buf+=1; self.common_step_counter+=1
+        if self.cfg.pipeline_replay:
+            # 在可能发生reset之前记账，确保环境步归入本步实际执行的课别。
+            self.replay_environment_steps+=torch.bincount(self.sampled_lesson,minlength=len(LESSONS))
         success,fell,d,speed,tilt=self._update_task()
         self.reset_buf=self.termination_manager.compute()
         self.reset_terminated=self.termination_manager.terminated; self.reset_time_outs=self.termination_manager.time_outs

@@ -9,6 +9,7 @@ import argparse
 import os
 import sys
 from datetime import datetime
+from pathlib import Path
 
 from isaaclab.app import AppLauncher
 
@@ -20,6 +21,7 @@ parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badm
 parser.add_argument("--num_envs", type=int, default=None, help="Number of two-player courts.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
 parser.add_argument("--cpu_threads", type=int, default=None, help="限制 PyTorch CPU 线程数；不指定时沿用环境默认值。")
+parser.add_argument("--log_root", type=Path, default=None, help="显式训练输出根；续接队列必须指向工作区runs，避免worktree兼容链接歧义。")
 parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
 parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
 parser.add_argument("--video", action="store_true", help="Record training videos.")
@@ -28,6 +30,7 @@ parser.add_argument("--video_interval", type=int, default=2000, help="Control st
 parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
 parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
 parser.add_argument("--ground_completion_file", default=None, help="地面诊断结束hook的JSON路径，供后台队列接续。")
+parser.add_argument("--ground_operation_id", default=None, help="队列预注册的唯一操作ID；写入进度和完成hook以防陈旧证据。")
 parser.add_argument("--ground_revise_hold", action="store_true", help="显式迁移旧S0 Critic字段语义；必须价值预热。")
 parser.add_argument("--ground_reset_action_std", type=float, help="load之后显式重设探索标准差并记录；不改变均值动作。")
 parser.add_argument(
@@ -151,13 +154,13 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     performance_settings['actuators'] = configure_actuators(env_cfg, args_cli.actuator_backend)
     print(f'[INFO] 底层性能设置：{performance_settings}')
     ground_guard = None
-    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4"):
+    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4", "BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
         import carb.settings
         from ground_command_run import EngineLogGuard
 
         ground_guard = EngineLogGuard(carb.settings.get_settings().get("/log/file"))
 
-    log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
+    log_root = os.path.abspath(os.path.join(str(args_cli.log_root or os.path.join("logs", "rsl_rl")), agent_cfg.experiment_name))
     resume_path = None
     if agent_cfg.resume:
         resume_path = (
@@ -213,6 +216,17 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             runner.load(resume_path)
+            if args_cli.task in ("BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
+                rates = {float(group['lr']) for group in runner.alg.optimizer.param_groups}
+                if len(rates) != 1:
+                    raise RuntimeError('S0c父优化器学习率不唯一，拒绝静默选择')
+                restored_rate = rates.pop()
+                configured_rate = runner.alg.learning_rate
+                runner.alg.learning_rate = restored_rate
+                env.unwrapped.learning_rate_restore = dict(configured=configured_rate,
+                    optimizer=restored_rate, algorithm=runner.alg.learning_rate)
+                if ground_guard is None:
+                    raise RuntimeError('S0c缺少真实引擎日志guard')
             if hasattr(env.unwrapped, "control_steps_executed"):
                 runner.current_learning_iteration += 1
         if args_cli.transfer_policy:
@@ -249,7 +263,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if hasattr(env.unwrapped, "control_steps_executed"):
             from ground_command_run import attach_progress
 
-            ground_progress = attach_progress(runner, env.unwrapped, log_dir, resume_path, args_cli.ground_completion_file)
+            ground_progress = attach_progress(runner, env.unwrapped, log_dir, resume_path, args_cli.ground_completion_file,
+                                              args_cli.ground_operation_id)
         warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)
         if warmup > 0:
             learn_with_critic_warmup(runner, warmup, agent_cfg.max_iterations)
@@ -275,10 +290,20 @@ if __name__ == "__main__":
         traceback.print_exc()
         sys.stderr.flush()
         if args_cli.ground_completion_file:
+            import json
             from ground_command_run import atomic_json
 
-            atomic_json(args_cli.ground_completion_file, {"state": "failed", "error": repr(error),
-                                                       "formal_training_ready": False})
+            failure = {"state": "failed", "error": repr(error), "formal_training_ready": False,
+                       "operation_id": args_cli.ground_operation_id}
+            hook = Path(args_cli.ground_completion_file)
+            if hook.is_file():
+                try:
+                    previous = json.loads(hook.read_text())
+                    if previous.get("operation_id") == args_cli.ground_operation_id:
+                        failure = dict(previous, **failure)
+                except (OSError, ValueError):
+                    pass
+            atomic_json(hook, failure)
         raise
     finally:
         simulation_app.close()

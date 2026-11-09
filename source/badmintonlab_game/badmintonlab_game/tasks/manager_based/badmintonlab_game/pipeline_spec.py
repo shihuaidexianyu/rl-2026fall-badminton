@@ -42,6 +42,30 @@ LESSONS = (
     Lesson('S6b_continuous', (.1,DIAMETER), 1., math.pi, (.3,.3,.4), .6, (.7,1.65), 35., (5.,30.), True,True,True,1.),
 )
 
+# 只在显式开启pipeline_replay的S1训练中使用；考试/录像始终保持单课分布。
+# 数值按reset试次定义，实际环境步因窗口长度不同而单独计数。
+S1_REPLAY = {
+    2: ((0, .05), (1, .15), (2, .80)),
+    3: ((0, .05), (1, .15), (2, .10), (3, .70)),
+    4: ((0, .05), (1, .15), (2, .05), (3, .05), (4, .70)),
+}
+
+
+def replay_weight_dict(lesson):
+    """机器可读冻结比例；键用字符串以便和JSON训练证据逐值比较。"""
+    if lesson not in S1_REPLAY:
+        raise ValueError('混合回放目前只批准S1a/S1b/S1c')
+    return {str(key): float(value) for key, value in S1_REPLAY[lesson]}
+
+
+def sample_replay_lessons(lesson, count, device):
+    if lesson not in S1_REPLAY:
+        raise ValueError('当前课没有获批的S1回放分布')
+    weights = torch.zeros(len(LESSONS), device=device)
+    for key, value in S1_REPLAY[lesson]:
+        weights[key] = value
+    return torch.multinomial(weights, count, replacement=True)
+
 def motion_reference(distance):
     d = torch.as_tensor(distance)
     t = torch.where(d <= 1.5, 2 * torch.sqrt(d / 6), d / 3 + .5)

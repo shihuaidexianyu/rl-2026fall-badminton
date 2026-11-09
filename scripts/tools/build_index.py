@@ -20,8 +20,8 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-W = Path("/personal_fast_storage/badminton")
-REPO = W / "rl-2026fall-badminton"
+REPO = Path(__file__).resolve().parents[2]
+W = REPO.parent.parent if REPO.parent.name == "worktrees" else REPO.parent
 OUT = REPO / "doc/索引"
 CACHE = W / "tmp/index_cache.json"
 RUN_DIR = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})-(\d{2})_(.+)$")

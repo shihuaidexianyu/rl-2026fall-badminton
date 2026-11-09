@@ -1,5 +1,5 @@
 """v4有限预算后台协调器：hook接续、独立考试/回归、录像、报告，不依赖聊天轮询。"""
-import argparse,fcntl,hashlib,json,os,shlex,subprocess,sys,time,traceback
+import argparse,fcntl,hashlib,json,os,subprocess,sys,time,traceback
 from datetime import datetime
 from pathlib import Path
 from ground_command_run import atomic_json,source_hashes,engine_errors
@@ -265,4 +265,5 @@ class BudgetEnd(Exception):pass
 
 def best_speed(profiles,n):return next(speed for count,speed in profiles if count==n)
 
-if __name__=='__main__':main()
+if __name__=='__main__':
+    raise RuntimeError('旧v4通用队列没有continuation journal，已冻结；S0b仅允许queue_s0b_continuation.py的显式父子续接入口')
