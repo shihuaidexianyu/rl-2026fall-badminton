@@ -1,4 +1,5 @@
 """S0恢复课的不可变考规、预注册分层；不依赖Isaac。"""
+from collections import deque
 import hashlib
 import json
 import math
@@ -23,6 +24,149 @@ TRAIN_WINDOW_WEIGHTS = (.4, .3, .2, .1)
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'),
                                     allow_nan=False).encode()).hexdigest()
+
+
+
+REFERENCE_VERSION = 's0c_reference_flow_v1'
+REFERENCE_COUNT = 192
+REFERENCE_GROUP_QUOTAS = (4,)*48
+REFERENCE_CELL_QUOTAS = (6,)*12+(5,)*24
+
+
+def _quota_flow(group_cells, group_quotas, cell_quotas):
+    """确定性整数最大流；有反向残量边，不使用贪心或随机重抽。"""
+    group_count, cell_count = len(group_quotas), len(cell_quotas)
+    if (len(group_cells) != group_count
+        or any(type(v) is not int or v < 0 for v in (*group_quotas, *cell_quotas))
+        or sum(group_quotas) != sum(cell_quotas)):
+        raise ValueError('参考子集流配额非法或总量不一致')
+    source, sink = group_count+cell_count, group_count+cell_count+1
+    graph = [[] for _ in range(sink+1)]
+
+    def add_edge(u, v, capacity):
+        edge_index = len(graph[u])
+        graph[u].append([v, capacity, len(graph[v])])
+        graph[v].append([u, 0, edge_index])
+        return edge_index
+
+    for group, quota in enumerate(group_quotas):
+        add_edge(source, group, quota)
+    row_edges = {}
+    for group, cells in enumerate(group_cells):
+        if (any(type(cell) is not int or not 0 <= cell < cell_count for cell in cells)
+            or len(set(cells)) != len(cells)):
+            raise ValueError('参考子集二分图含非法或重复边')
+        for cell in sorted(cells):
+            row_edges[group, cell] = add_edge(group, group_count+cell, 1)
+    for cell, quota in enumerate(cell_quotas):
+        add_edge(group_count+cell, sink, quota)
+    total = sum(group_quotas)
+    flow = 0
+    while flow < total:
+        parent = [None]*len(graph)
+        parent[source] = (source, -1)
+        pending = deque([source])
+        while pending and parent[sink] is None:
+            u = pending.popleft()
+            for edge_index, (v, capacity, _) in enumerate(graph[u]):
+                if capacity > 0 and parent[v] is None:
+                    parent[v] = (u, edge_index)
+                    pending.append(v)
+                    if v == sink:
+                        break
+        if parent[sink] is None:
+            raise ValueError(f'参考子集二分图配额不可满足：flow={flow}/{total}')
+        amount = total-flow
+        v = sink
+        while v != source:
+            u, edge_index = parent[v]
+            amount = min(amount, graph[u][edge_index][1])
+            v = u
+        v = sink
+        while v != source:
+            u, edge_index = parent[v]
+            edge = graph[u][edge_index]
+            edge[1] -= amount
+            graph[v][edge[2]][1] += amount
+            v = u
+        flow += amount
+    return [(group, cell) for (group, cell), edge_index in row_edges.items()
+            if graph[group][edge_index][1] == 0]
+
+
+def _balanced_reference_ids(rows):
+    """每个有效group×cell交点恰好一题；从960题中确定性选择192题。"""
+    validate_fixture(rows, 1)
+    group_cells = [[] for _ in range(48)]
+    row_by_edge = {}
+    for row in rows:
+        edge = (row['events'][0]['group'], row['cell'])
+        group_cells[edge[0]].append(edge[1])
+        row_by_edge[edge] = row['id']
+    selected = _quota_flow(group_cells, REFERENCE_GROUP_QUOTAS, REFERENCE_CELL_QUOTAS)
+    return sorted(row_by_edge[edge] for edge in selected)
+
+
+def _reference_payload(member_ids):
+    return dict(version=REFERENCE_VERSION, count=REFERENCE_COUNT,
+                group_quotas=list(REFERENCE_GROUP_QUOTAS),
+                cell_quotas=list(REFERENCE_CELL_QUOTAS), member_ids=list(member_ids))
+
+
+def validate_reference_subset(manifest):
+    """拒绝缺marker、配额/哈希篡改及非规范成员；不兼容旧的前N题回退。"""
+    if manifest.get('events') != 1:
+        raise ValueError('冻结192参考子集仅适用于S0c单事件')
+    rows = manifest.get('rows')
+    validate_fixture(rows, 1)
+    _fields(manifest, ('reference_subset',), 'S0c manifest')
+    reference = manifest['reference_subset']
+    expected_fields = {'version', 'count', 'group_quotas', 'cell_quotas', 'member_ids', 'sha256'}
+    if not isinstance(reference, dict) or set(reference) != expected_fields:
+        raise ValueError('参考子集元数据字段缺失或不符')
+    if reference['version'] != REFERENCE_VERSION:
+        raise ValueError('参考子集版本不符')
+    _integer(reference['count'], REFERENCE_COUNT, REFERENCE_COUNT, '参考题数')
+    for name, expected in (('group_quotas', REFERENCE_GROUP_QUOTAS),
+                           ('cell_quotas', REFERENCE_CELL_QUOTAS)):
+        values = reference[name]
+        if (not isinstance(values, list) or any(type(v) is not int for v in values)
+            or values != list(expected)):
+            raise ValueError('参考子集冻结配额不符')
+    members = reference['member_ids']
+    if (not isinstance(members, list) or len(members) != REFERENCE_COUNT
+        or any(type(v) is not int or not 0 <= v < 960 for v in members)
+        or members != sorted(set(members))):
+        raise ValueError('参考子集必须192个有序唯一原始row id')
+    if any(type(row.get('reference_member')) is not bool for row in rows):
+        raise ValueError('参考子集缺少逐题bool marker')
+    marked = [row['id'] for row in rows if row['reference_member']]
+    if marked != members:
+        raise ValueError('参考子集marker与冻结成员不符')
+    group_counts, cell_counts = [0]*48, [0]*36
+    for i in members:
+        row = rows[i]
+        group_counts[row['events'][0]['group']] += 1
+        cell_counts[row['cell']] += 1
+    if group_counts != list(REFERENCE_GROUP_QUOTAS) or cell_counts != list(REFERENCE_CELL_QUOTAS):
+        raise ValueError('参考子集group/cell实际配额不符')
+    if reference['sha256'] != digest(_reference_payload(members)):
+        raise ValueError('参考子集成员哈希不符')
+    if members != _balanced_reference_ids(rows):
+        raise ValueError('参考子集不是冻结确定性最大流成员')
+    return members
+
+
+def frozen_reference_indices(manifest, count):
+    """只读已冻结marker；完整960题和192参考都先严格验证manifest。"""
+    validate_manifest(manifest)
+    if manifest['events'] != 1:
+        raise ValueError('参考选择仅开放S0c单事件')
+    if type(count) is not int or count not in (192, 960):
+        raise ValueError('父参考固定192题；正式考试960题')
+    if count == 960:
+        return [row['id'] for row in manifest['rows']]
+    return [row['id'] for row in manifest['rows'] if row['reference_member']]
 
 
 def fixture(seed, window_s, events=1):
@@ -57,8 +201,17 @@ def fixture(seed, window_s, events=1):
                     strength=strength, theta=direction*math.pi/4,
                     requested=STRENGTHS[kind][strength], end_tick=end_tick))
     validate_fixture(rows, events)
-    return dict(version=VERSION, seed=seed, window_s=window_s, events=events,
-                columns=columns.tolist(), rows=rows, rows_sha256=digest(rows))
+    manifest = dict(version=VERSION, seed=seed, window_s=window_s, events=events,
+                    columns=columns.tolist(), rows=rows)
+    if events == 1:
+        member_ids = _balanced_reference_ids(rows)
+        members = set(member_ids)
+        for row in rows:
+            row['reference_member'] = row['id'] in members
+        payload = _reference_payload(member_ids)
+        manifest['reference_subset'] = dict(payload, sha256=digest(payload))
+    manifest['rows_sha256'] = digest(rows)
+    return manifest
 
 
 def _integer(value, low, high, label):
@@ -134,6 +287,11 @@ def validate_manifest(manifest):
         raise ValueError('manifest列置换不符')
     if manifest['rows_sha256'] != digest(manifest['rows']):
         raise ValueError('manifest逐题哈希不符')
+    if manifest['events'] == 1:
+        validate_reference_subset(manifest)
+    elif ('reference_subset' in manifest
+          or any('reference_member' in row for row in manifest['rows'])):
+        raise ValueError('S0d尚未开放192参考子集')
 
 
 def wilson_interval(successes, total):
