@@ -21,19 +21,36 @@ def actor_observation(env,asset_cfg=None,side=0):
         raise RuntimeError('v4策略需要pipeline_provider；禁止无上层指令时静默输出全零观测')
     if not getattr(env,'_pipeline_ready',False): return torch.zeros(env.num_envs,206,device=env.device)
     if side != 0: raise RuntimeError('比赛侧1必须通过pipeline_provider执行180度规范坐标转换')
+    share = getattr(env, '_pipeline_observation_scope', False) and asset_cfg is None
+    if share and env._pipeline_actor_cache is not None:
+        return env._pipeline_actor_cache
     raw=base.actor_raw(env,asset_cfg,0)
     no_ball=~env.require_hit|env.holding
-    raw[no_ball,5:11]=0
-    raw[no_ball,181:183]=0
-    raw[no_ball,194:197]=0
-    raw[no_ball,198:202]=0
+    for start, end in ((5,11),(181,183),(194,197),(198,202)):
+        raw[:,start:end]=torch.where(no_ball[:,None],0.,raw[:,start:end])
     raw[:,197]=torch.where(env.holding,0.,raw[:,197]).clamp(-20,120)
-    scale,bias=observation_affine(env.device)
+    if not hasattr(env,'_pipeline_observation_affine'):
+        env._pipeline_observation_affine=observation_affine(env.device)
+    scale,bias=env._pipeline_observation_affine
     # 包年龄只属于活动指令；保持不透露年龄和截断长度。
     age=torch.where(env.holding,0.,env.clock-env.frontend.packet_time).clamp(0,1)
     extra=torch.stack((env.holding.float(),(env.serve&~env.holding).float(),age,
                        (env.frontend.task_id>=0).float()),-1)
-    return torch.cat((raw*scale+bias,extra),-1)
+    result=torch.cat((raw*scale+bias,extra),-1)
+    if share:
+        env._pipeline_actor_cache=result
+    return result
+
+
+def compute_observations(env, update_history=True):
+    """只在本次manager.compute内复用；末观测bootstrap与reset后计算绝不共用。"""
+    env._pipeline_observation_scope=True
+    env._pipeline_actor_cache=None
+    try:
+        return env.observation_manager.compute(update_history=update_history)
+    finally:
+        env._pipeline_observation_scope=False
+        env._pipeline_actor_cache=None
 
 
 def critic_observation(env):
