@@ -10,27 +10,36 @@ from .ground_command_sampling import StandingKinematics, court_points
 from .strike_terms import heading_vector
 
 
-def reset_standing(env, env_ids):
+def reset_standing(env, env_ids, pose_scale=None, yaw_range=None):
     ids = env_ids
     robot = env.scene["robot_0"]
     if not hasattr(env, "standing_kinematics"):
         env.standing_kinematics = StandingKinematics(robot.joint_names, env.device)
     q = robot.data.default_joint_pos[ids].clone()
-    scale = float(getattr(env.cfg, "initial_pose_scale", 1.))
-    if not 0 <= scale <= 1:
+    scale_value = getattr(env.cfg, "initial_pose_scale", 1.) if pose_scale is None else pose_scale
+    scale = torch.as_tensor(scale_value, device=env.device, dtype=q.dtype)
+    if scale.ndim == 0:
+        scale = scale.expand(len(ids))
+    if scale.shape != (len(ids),) or not torch.all((0 <= scale) & (scale <= 1)):
         raise ValueError("站姿扰动强度必须在0–1；0为默认姿态，1为原完整分布")
     spread = torch.full_like(q, .015)
     for j, name in enumerate(robot.joint_names):
         if "Shoulder" in name or "Elbow" in name:
             spread[:, j] = .03
-    q += (torch.rand_like(q) * 2 - 1) * spread * scale
+    q += (torch.rand_like(q) * 2 - 1) * spread * scale[:, None]
     limits = robot.data.soft_joint_pos_limits[ids]
     q = q.clamp(limits[..., 0], limits[..., 1])
     state = robot.data.default_root_state[ids].clone()
     positions, _ = court_points(len(ids), env.device)
     state[:, :2] = positions + env.scene.env_origins[ids, :2]
     roll, pitch = ((torch.rand(len(ids), device=env.device) * 2 - 1) * .01 * scale for _ in range(2))
-    yaw = (torch.rand(len(ids), device=env.device) * 2 - 1) * float(env.cfg.initial_yaw_range)
+    yaw_value = env.cfg.initial_yaw_range if yaw_range is None else yaw_range
+    yaw_limit = torch.as_tensor(yaw_value, device=env.device, dtype=q.dtype)
+    if yaw_limit.ndim == 0:
+        yaw_limit = yaw_limit.expand(len(ids))
+    if yaw_limit.shape != (len(ids),) or not torch.isfinite(yaw_limit).all() or (yaw_limit < 0).any():
+        raise ValueError("yaw扰动范围必须是非负有限值")
+    yaw = (torch.rand(len(ids), device=env.device) * 2 - 1) * yaw_limit
     state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
     state[:, 2] = env.standing_kinematics.grounded_height(q, matrix_from_quat(state[:, 3:7])) + env.scene.env_origins[ids, 2]
     state[:, 7:] = 0

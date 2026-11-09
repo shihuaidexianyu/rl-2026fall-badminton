@@ -2,11 +2,17 @@
 import torch
 from . import ground_command_terms as base
 from .ground_command_interface import observation_affine
-from .pipeline_spec import INTERFACE, points
+from .pipeline_spec import INTERFACE as INTERFACE, LESSONS, points  # pipeline_cfg通过terms.INTERFACE引用。
 
 
 def reset_standing(env,env_ids):
-    base.reset_standing(env,env_ids)
+    if getattr(env.cfg,'pipeline_replay',False):
+        sampled=env.sampled_lesson[env_ids].detach().cpu().tolist()
+        pose=torch.tensor([LESSONS[index].pose for index in sampled],device=env.device)
+        yaw=torch.tensor([LESSONS[index].yaw for index in sampled],device=env.device)
+        base.reset_standing(env,env_ids,pose_scale=pose,yaw_range=yaw)
+    else:
+        base.reset_standing(env,env_ids)
     robot=env.scene['robot_0']
     state=robot.data.root_state_w[env_ids].clone()
     p,_=points(len(env_ids),env.device,getattr(env.cfg,'evaluation',False))

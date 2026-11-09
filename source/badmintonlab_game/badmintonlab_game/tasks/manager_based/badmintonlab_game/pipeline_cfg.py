@@ -22,6 +22,7 @@ class PipelineCfg(GroundCommandEnvCfg):
     events=Events()
     terminations=Terminations()
     pipeline_lesson=0
+    pipeline_replay=False  # 仅S1训练显式开启；正式考试/录像保持单课预注册分布。
     ground_stage=0  # 旧基类只负责分配本体缓冲，新课程完全在PipelineEnv实现。
     ground_distance_range=(.25,.5)
     action_std_max=1.2

@@ -73,6 +73,32 @@ def legacy_source_hashes():
     return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths)}
 
 
+def runtime_provenance(expected_root=None):
+    """记录并可选强制实际导入路径，防止worktree脚本混入主仓库editable包。"""
+    import sys
+    import badmintonlab_game
+    from badmintonlab_game.tasks.manager_based.badmintonlab_game import (
+        pipeline_cfg, pipeline_env, pipeline_spec, pipeline_terms, ground_command_policy)
+    modules = {'badmintonlab_game': badmintonlab_game, 'pipeline_cfg': pipeline_cfg,
+               'pipeline_env': pipeline_env, 'pipeline_spec': pipeline_spec,
+               'pipeline_terms': pipeline_terms, 'ground_command_policy': ground_command_policy,
+               'train_or_check_entry': sys.modules.get('__main__')}
+    if any('recovery_' in name for name in sys.modules):
+        for short in ('recovery_cfg', 'recovery_env', 'recovery_spec', 'recovery_state', 'recovery_terms'):
+            name = 'badmintonlab_game.tasks.manager_based.badmintonlab_game.' + short
+            if name in sys.modules:
+                modules[short] = sys.modules[name]
+    paths = {name: str(Path(module.__file__).resolve()) for name, module in modules.items()
+             if module is not None and getattr(module, '__file__', None)}
+    if expected_root is not None:
+        root = Path(expected_root).resolve()
+        for name, path in paths.items():
+            if not Path(path).is_relative_to(root):
+                raise RuntimeError(f'运行源码越出获批工作树: {name}={path}')
+    return {'root': str(Path(expected_root).resolve()) if expected_root else None,
+            'python': sys.executable, 'modules': paths}
+
+
 def physics_signature(env):
     """检查真实仿真步长与已实例化执行器，防止单机课程覆盖官方配置。"""
     dt = float(env.sim.get_physics_dt())
@@ -87,7 +113,7 @@ def physics_signature(env):
             "actuator_delay_steps": delays, "actuator_delay_s": [.01, .04], "upstream_commit": "a5e0780"}
 
 
-def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None):
+def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None, operation_id=None):
     start = time.monotonic()
     prior_steps = 0
     prior_updates = 0
@@ -98,6 +124,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
         prior_updates = previous.get("completed_updates", 0)
         # 保存RNG用于审计；恢复为新回合，绝不声称物理状态精确续接。
     completed_updates = 0
+    local_checkpoints = {"0": str(resume_path)} if hasattr(env, "recovery_report") else {}
     def tensor_hashes():
         state = runner.alg.policy.state_dict()
         result = {}
@@ -121,6 +148,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
 
     runner.alg.update = counted_update
     hashes = source_hashes()
+    runtime = runtime_provenance(Path(__file__).resolve().parents[2] if operation_id else None)
     physics = physics_signature(env)
     checkpoint_path = None
 
@@ -130,9 +158,17 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
         current_hashes = tensor_hashes()
         data = {
             "time_cst": datetime.now().astimezone().isoformat(), "state": state,
+            "operation_id": operation_id,
             "scope": env.cfg.implementation_scope, "formal_training_ready": False,
             "stage": env.cfg.ground_stage, "num_envs": env.num_envs,
+            "recovery_report": env.recovery_report() if hasattr(env, "recovery_report") else None,
+            "local_checkpoints": dict(local_checkpoints),
+            "learning_rate_restore": getattr(env, "learning_rate_restore", None),
+            "algorithm_learning_rate": float(runner.alg.learning_rate),
+            "optimizer_learning_rates": [float(g['lr']) for g in runner.alg.optimizer.param_groups],
             "pipeline_lesson": getattr(env.cfg, "pipeline_lesson", None),
+            "pipeline_replay": getattr(env.cfg, "pipeline_replay", False),
+            "pipeline_replay_report": (env.pipeline_replay_report() if hasattr(env, "pipeline_replay_report") else None),
             "critic_interface_version": env.cfg.critic_interface_version,
             "hold_reward_version": env.cfg.hold_reward_version,
             "physics": physics,
@@ -150,7 +186,8 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
             "completed_updates_this_process": completed_updates,
             "elapsed_seconds": elapsed, "environment_steps_per_second": steps / max(elapsed, 1e-6),
             "outcomes_total_success_fall": env.outcome_counts.tolist(),
-            "source_sha256": hashes, "normalization": "fixed_per_channel_identity_after_physical_scale",
+            "source_sha256": hashes, "runtime_provenance": runtime,
+            "normalization": "fixed_per_channel_identity_after_physical_scale",
             "tensor_hashes": current_hashes, "initial_tensor_hashes": initial_hashes,
             "actor_changed_since_start": current_hashes["actor"] != initial_hashes["actor"],
             "checkpoint": checkpoint_path, "resume_source": resume_path,
@@ -180,5 +217,14 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
         save(path, info)
 
     runner.save = save_with_progress
+    if hasattr(env, 'recovery_report'):
+        original_log = runner.log
+        def log_with_local_milestone(locs, *args, **kwargs):
+            original_log(locs, *args, **kwargs)
+            if completed_updates in (24, 48, 72, 95) and str(completed_updates) not in local_checkpoints:
+                path = str(Path(log_dir) / f'model_{runner.current_learning_iteration}.pt')
+                local_checkpoints[str(completed_updates)] = path
+                runner.save(path)
+        runner.log = log_with_local_milestone
     report("started")
     return report
