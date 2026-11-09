@@ -90,21 +90,6 @@ def test_persistent_normalizers_new_dimensions_and_no_legacy_load():
     assert policy.critic_obs_normalizer._mean.shape[-1] == 238
 
 
-def test_gate_rejects_functional_only_or_incomplete_windows_and_preserves_budget():
-    spec = importlib.util.spec_from_file_location("persistent_gate", ROOT / "scripts/rsl_rl/ground_persistent_gate.py")
-    gate = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(gate)
-    assert sum(lesson["cap"] for lesson in gate.LESSONS) == 24
-    assert gate.MAX_STEPS == 4718616576
-    data = {"checks": {"function_checks_passed": True}, "functional_only": False, "zero_action_diagnostic": False,
-            "metrics": {"trials": 1024, "success_rate": .995, "fall_rate": 0., "unfinished_rate": 0.},
-            "groups": {"start_cell": {str(i): {"trials": 20, "success_rate": 1.} for i in range(36)}}}
-    assert gate.passes(data)
-    assert not gate.passes({**data, "functional_only": True})
-    data["metrics"]["unfinished_rate"] = .001
-    assert not gate.passes(data)
-
-
 def test_sampler_cutoff_is_timeout_and_never_hold_success_termination():
     f = functions(TASK / "ground_command_persistent_terms.py", ("sampling_timeout",), {})
     env = SimpleNamespace(clock=torch.tensor([2., 1., 5.]), window_end=torch.tensor([2., 6., 60.]),

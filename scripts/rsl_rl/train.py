@@ -8,6 +8,7 @@
 import argparse
 import os
 import sys
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -21,7 +22,7 @@ parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badm
 parser.add_argument("--num_envs", type=int, default=None, help="Number of two-player courts.")
 parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samples a seed).")
 parser.add_argument("--cpu_threads", type=int, default=None, help="限制 PyTorch CPU 线程数；不指定时沿用环境默认值。")
-parser.add_argument("--log_root", type=Path, default=None, help="显式训练输出根；续接队列必须指向工作区runs，避免worktree兼容链接歧义。")
+parser.add_argument("--log_root", type=Path, default=None, help="训练日志和存档的根目录。")
 parser.add_argument("--max_iterations", type=int, default=None, help="Number of PPO iterations.")
 parser.add_argument("--distributed", action="store_true", help="Train using multiple GPUs.")
 parser.add_argument("--video", action="store_true", help="Record training videos.")
@@ -29,10 +30,6 @@ parser.add_argument("--video_length", type=int, default=200, help="Video length 
 parser.add_argument("--video_interval", type=int, default=2000, help="Control steps between videos.")
 parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
 parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
-parser.add_argument("--ground_completion_file", default=None, help="地面诊断结束hook的JSON路径，供后台队列接续。")
-parser.add_argument("--ground_operation_id", default=None, help="队列预注册的唯一操作ID；写入进度和完成hook以防陈旧证据。")
-parser.add_argument("--ground_revise_hold", action="store_true", help="显式迁移旧S0 Critic字段语义；必须价值预热。")
-parser.add_argument("--ground_reset_action_std", type=float, help="load之后显式重设探索标准差并记录；不改变均值动作。")
 parser.add_argument(
     "--critic_warmup",
     type=int,
@@ -153,13 +150,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
     env_cfg.seed = agent_cfg.seed
     performance_settings['actuators'] = configure_actuators(env_cfg, args_cli.actuator_backend)
     print(f'[INFO] 底层性能设置：{performance_settings}')
-    ground_guard = None
-    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4", "BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
-        import carb.settings
-        from ground_command_run import EngineLogGuard
-
-        ground_guard = EngineLogGuard(carb.settings.get_settings().get("/log/file"))
-
     log_root = os.path.abspath(os.path.join(str(args_cli.log_root or os.path.join("logs", "rsl_rl")), agent_cfg.experiment_name))
     resume_path = None
     if agent_cfg.resume:
@@ -177,9 +167,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 
     env = gym.make(args_cli.task, cfg=env_cfg, render_mode="rgb_array" if args_cli.video else None)
     try:
-        if ground_guard is not None:
-            ground_guard.check()
-            env.unwrapped.ground_engine_guard = ground_guard
         if args_cli.video:
             env = gym.wrappers.RecordVideo(
                 env,
@@ -211,24 +198,16 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             register_runner_classes()
         runner = runner_class(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         set_init_noise_by_joint(runner, env.unwrapped)
-        if os.path.isdir(os.path.join(os.path.dirname(__file__), "..", "..", ".git")):
-            runner.add_git_repo_to_log(__file__)
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             runner.load(resume_path)
-            if args_cli.task in ("BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
-                rates = {float(group['lr']) for group in runner.alg.optimizer.param_groups}
-                if len(rates) != 1:
-                    raise RuntimeError('S0c父优化器学习率不唯一，拒绝静默选择')
-                restored_rate = rates.pop()
-                configured_rate = runner.alg.learning_rate
-                runner.alg.learning_rate = restored_rate
-                env.unwrapped.learning_rate_restore = dict(configured=configured_rate,
-                    optimizer=restored_rate, algorithm=runner.alg.learning_rate)
-                if ground_guard is None:
-                    raise RuntimeError('S0c缺少真实引擎日志guard')
-            if hasattr(env.unwrapped, "control_steps_executed"):
-                runner.current_learning_iteration += 1
+            runner.alg.learning_rate = runner.alg.optimizer.param_groups[0]["lr"]
+            runner.current_learning_iteration += 1
+        if getattr(agent_cfg.algorithm, "class_name", "PPO") == "GroundPPO":
+            from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import clamp_action_std
+
+            runner.alg.policy.ground_std_bounds = (env_cfg.action_std_min, env_cfg.action_std_max)
+            clamp_action_std(runner.alg.policy)
         if args_cli.transfer_policy:
             if resume_path:
                 raise ValueError("--resume 与 --transfer_policy 不能同时使用")
@@ -240,43 +219,15 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             with open(os.path.join(log_dir, "transfer.json"), "w") as output:
                 json.dump(report, output, ensure_ascii=False, indent=2)
             print(f"[INFO] 指令策略迁移：{report}")
-        if hasattr(env.unwrapped, "control_steps_executed"):
-            from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import prepare_hold_revision
-            from ground_command_run import atomic_json
-
-            source_version = None
-            if resume_path:
-                saved = torch.load(resume_path, map_location="cpu", weights_only=False)
-                source_version = (saved.get("infos") or {}).get("ground_progress", {}).get("critic_interface_version", "legacy_zero_history")
-            if args_cli.ground_revise_hold and (not resume_path or args_cli.critic_warmup < 25):
-                raise ValueError("旧S0语义迁移要求明确resume及至少25轮价值预热")
-            report = prepare_hold_revision(runner.alg, env_cfg, source_version,
-                                           args_cli.ground_revise_hold, args_cli.ground_reset_action_std)
-            env.unwrapped.hold_revision_report = report
-            atomic_json(os.path.join(log_dir, "hold_revision.json"), report)
-            print(f"[INFO] S0学习修订：{report}", flush=True)
         if args_cli.freeze_actor_normalizer:
             runner.alg.policy.actor_obs_normalizer.until = 0
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-        ground_progress = None
-        if hasattr(env.unwrapped, "control_steps_executed"):
-            from ground_command_run import attach_progress
-
-            ground_progress = attach_progress(runner, env.unwrapped, log_dir, resume_path, args_cli.ground_completion_file,
-                                              args_cli.ground_operation_id)
         warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)
         if warmup > 0:
             learn_with_critic_warmup(runner, warmup, agent_cfg.max_iterations)
         else:
             runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=not hasattr(env.unwrapped, "strike_target"))
-        if ground_progress is not None:
-            ground_guard.check()
-            ground_progress("completed")
-    except BaseException as error:
-        if "ground_progress" in locals() and ground_progress is not None:
-            ground_progress("failed", repr(error))
-        raise
     finally:
         env.close()
 
@@ -284,26 +235,9 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
 if __name__ == "__main__":
     try:
         main()
-    except BaseException as error:
-        import traceback
-
+    except BaseException:
         traceback.print_exc()
         sys.stderr.flush()
-        if args_cli.ground_completion_file:
-            import json
-            from ground_command_run import atomic_json
-
-            failure = {"state": "failed", "error": repr(error), "formal_training_ready": False,
-                       "operation_id": args_cli.ground_operation_id}
-            hook = Path(args_cli.ground_completion_file)
-            if hook.is_file():
-                try:
-                    previous = json.loads(hook.read_text())
-                    if previous.get("operation_id") == args_cli.ground_operation_id:
-                        failure = dict(previous, **failure)
-                except (OSError, ValueError):
-                    pass
-            atomic_json(hook, failure)
         raise
     finally:
         simulation_app.close()

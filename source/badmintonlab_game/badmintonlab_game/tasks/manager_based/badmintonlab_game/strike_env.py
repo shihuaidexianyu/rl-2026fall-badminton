@@ -52,7 +52,6 @@ class StrikeEnv(ManagerBasedRLEnv):
         self.distance_prev = torch.zeros(n, device=dev)
         self.contact_count = torch.zeros(n, dtype=torch.long, device=dev)
         self._ready = True
-        self.completed_rows = []
         # 使用同一5ms步长先算无碰撞下落距离，保证指令时空一致。
         v, drop = 0.0, 0.0
         for _ in range(round(cfg.drop_flight_s / self.physics_dt)):
@@ -259,22 +258,3 @@ class StrikeEnv(ManagerBasedRLEnv):
                 "Strike/stage": float(self.cfg.stage),
             }
         )
-        if self.cfg.evaluation:
-            self.completed_rows.append(
-                {
-                    "id": ids.cpu(),
-                    "hit_task": self.require_hit[ids].cpu(),
-                    "success": success.cpu(),
-                    "fall": fell.cpu(),
-                    "invalid_initial": self.invalid_initial[ids].cpu(),
-                    "hit": valid_hit.cpu(),
-                    "time_error": timing[ids].cpu(),
-                    "angle_error": angle[ids].cpu(),
-                    "magnitude_error": magnitude[ids].cpu(),
-                    "contact_count": self.contact_count[ids].cpu(),
-                    "position_error": self.hit_position_error[ids].cpu(),
-                    "target_impulse": self.target_impulse[ids].cpu(),
-                    "measured_impulse": self.measured_impulse[ids].cpu(),
-                    "deadline": self.deadline[ids].cpu(),
-                }
-            )

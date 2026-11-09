@@ -31,7 +31,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime
-import hashlib
 import importlib.util
 import io
 import json
@@ -60,10 +59,6 @@ def log(message: str) -> None:
 
 def fail(message: str) -> None:
     raise SystemExit(f"[export] {message}")
-
-
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def short_name(run_dir: Path) -> str:
@@ -198,7 +193,7 @@ def cached_export(checkpoint: Path, output: Path) -> dict | None:
         meta.get("source_checkpoint") == str(checkpoint)
         and meta.get("selfcheck", {}).get("passed")
         and output.stat().st_mtime >= checkpoint.stat().st_mtime
-        and meta.get("sha256") == sha256(output)
+        and meta.get("size_bytes") == output.stat().st_size
     )
     return meta if fresh else None
 
@@ -258,7 +253,6 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
         "obs_normalization": bool(policy.actor_obs_normalization),
         "normalizer_samples": int(normalizer.count) if hasattr(normalizer, "count") else None,
         "size_bytes": output.stat().st_size,
-        "sha256": sha256(output),
         "exported_at": datetime.datetime.now().isoformat(timespec="seconds"),
         "exporter": "isaaclab_rl.rsl_rl.export_policy_as_jit",
         "selfcheck": check,
@@ -271,7 +265,7 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
 def report(meta: dict) -> None:
     check = meta["selfcheck"]
     errors = "、".join(f"{device} {err:.1e}" for device, err in check["max_abs_err"].items())
-    log(f"已导出 {meta['model']}（{meta['size_bytes'] / 1e6:.1f} MB，sha256 {meta['sha256'][:12]}）")
+    log(f"已导出 {meta['model']}（{meta['size_bytes'] / 1e6:.1f} MB）")
     log(
         f"自检通过（新进程，{' 和 '.join(check['devices'])}）：批量 {'/'.join(map(str, check['batches']))} "
         f"都输出 (N, {check['action_dim']}) 的有限 float32；与训练网络的最大误差 {errors}；"

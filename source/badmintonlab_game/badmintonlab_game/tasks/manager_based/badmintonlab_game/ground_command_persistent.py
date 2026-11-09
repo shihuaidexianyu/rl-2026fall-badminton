@@ -23,11 +23,10 @@ class PersistentGroundEnv(GroundCommandEnv):
         n, device = cfg.scene.num_envs, cfg.sim.device
         self.holding = torch.ones(n, device=device, dtype=torch.bool)
         self.command_scored = torch.ones_like(self.holding)
-        for name in ("window_end", "next_command_time", "max_hold_error", "bad_streak", "max_bad_streak"):
+        for name in ("window_end", "next_command_time"):
             setattr(self, name, torch.zeros(n, device=device))
         for name in ("planned_commands", "issued_commands", "successful_commands", "command_uid"):
             setattr(self, name, torch.zeros(n, device=device, dtype=torch.long))
-        self.command_rows = []
         super().__init__(cfg, **kwargs)
 
     def _hold_duration(self, count):
@@ -56,8 +55,6 @@ class PersistentGroundEnv(GroundCommandEnv):
         self.command_scored[ids] = True
         self.issued_commands[ids] = 0
         self.successful_commands[ids] = 0
-        for name in ("max_hold_error", "bad_streak", "max_bad_streak"):
-            getattr(self, name)[ids] = 0
         moving = (torch.rand(n, device=self.device) >= self.cfg.pure_hold_fraction) & bool(self.cfg.ground_stage)
         self.planned_commands[ids] = moving.long() * self.cfg.commands_per_window
         duration = self._hold_duration(n)
@@ -82,7 +79,6 @@ class PersistentGroundEnv(GroundCommandEnv):
         self.stand_target[ids] = targets
         self.initial_distance[ids] = distance
         self.budget_category[ids] = category
-        self.move_direction[ids] = torch.floor((torch.atan2(delta[:, 1], delta[:, 0]) + torch.pi) / (torch.pi / 4)).long() % 8
         self.deadline[ids] = self.clock[ids] + bootstrap_budget(distance, category)
         self.issued_commands[ids] += 1
         self.holding[ids] = False
@@ -132,21 +128,8 @@ class PersistentGroundEnv(GroundCommandEnv):
         self.command_scored |= scored
         # 到期失败保留失败标签，身体继续向原目标恢复；不等待新包才恢复平衡反馈。
         self.holding |= scored
-        if self.cfg.evaluation:
-            ids = (scored | (fell & moving)).nonzero(as_tuple=False).flatten()
-            if len(ids):
-                self.command_rows.append({k: v[ids].detach().cpu() for k, v in {
-                    "id": torch.arange(self.num_envs, device=self.device), "trial_id": self.trial_id,
-                    "command": self.issued_commands, "success": move_ok,
-                    "category": self.budget_category, "direction": self.move_direction,
-                }.items()})
         self.hold_good_steps += (stable & self.holding).float()
         self.hold_total_steps += self.holding.float()
-        self.bad_condition_steps += torch.stack((d > .2, speed > .25, angular > .5,
-                                                 tilt > torch.pi / 12, ~feet, racket), -1) * self.holding[:, None]
-        self.bad_streak.copy_(torch.where(self.holding & ~stable, self.bad_streak + 1, 0.))
-        self.max_bad_streak.copy_(torch.maximum(self.max_bad_streak, self.bad_streak))
-        self.max_hold_error.copy_(torch.maximum(self.max_hold_error, d * self.holding))
         reward -= 40 * fell
         self.task_reward_integral.copy_(reward * self.cfg.task_scale)
         self.task_done[:] = False
@@ -169,7 +152,6 @@ class PersistentGroundEnv(GroundCommandEnv):
         self.frontend.advance(self.step_dt)
         self.q_history.copy_(torch.cat(((self.robot.data.joint_pos - self.robot.data.default_joint_pos)[None], self.q_history[:-1]), 0))
         self.a_history.copy_(torch.cat((self.action_manager.action[None], self.a_history[:-1]), 0))
-        self.control_steps_executed += 1
         self.episode_length_buf += 1
         self.common_step_counter += 1
         success, fell, distance, speed, tilt = self._update_task()
@@ -186,21 +168,7 @@ class PersistentGroundEnv(GroundCommandEnv):
         if len(ids):
             complete = self.clock >= self.window_end - 1e-6
             success &= complete & ~fell
-            self.outcome_counts += torch.stack((torch.as_tensor(len(ids), device=self.device), success[ids].sum(), fell[ids].sum()))
             self.extras.setdefault("log", {}).update({"Ground/success": success[ids].float().mean(), "Ground/fall": fell[ids].float().mean()})
-            if self.cfg.evaluation:
-                self.completed_rows.append({k: v[ids].detach().cpu() for k, v in {
-                    "id": torch.arange(self.num_envs, device=self.device), "trial_id": self.trial_id,
-                    "success": success, "fall": fell, "window_complete": complete,
-                    "elapsed": self.clock,
-                    "planned_window": torch.where(torch.isfinite(self.window_end), self.window_end, -1.),
-                    "hold_good_steps": self.hold_good_steps, "hold_total_steps": self.hold_total_steps,
-                    "bad_condition_steps": self.bad_condition_steps, "start_cell": self.start_cell,
-                    "max_hold_error": self.max_hold_error, "max_bad_streak": self.max_bad_streak,
-                    "planned_commands": self.planned_commands, "issued_commands": self.issued_commands,
-                    "successful_commands": self.successful_commands,
-                    "position_error": distance, "end_speed": speed, "end_tilt": tilt,
-                }.items()})
             self.recorder_manager.record_pre_reset(ids)
             self._reset_idx(ids)
             self.recorder_manager.record_post_reset(ids)

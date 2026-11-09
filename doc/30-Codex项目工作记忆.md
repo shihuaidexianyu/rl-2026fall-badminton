@@ -1,8 +1,6 @@
 # 30 Codex项目工作记忆
 
-**更新时间：2026-11-08 01:57 CST。** 本轮按用户要求阅读Claude Code的清理与交接文档，核对文件、兼容链接、索引、队列状态和真实进程。当前羽毛球训练及协调器均已停止；不要按之前的“自动续训”安排自行恢复。后续状态变化时更新本文，实时状态仍以进程、存档和队列记录为准。
-
-**后续状态（2026-11-08 21:11 CST）：** 经用户明确授权的 Pipeline v4 S0a→S0b 安全续接已经结束，S0b 六场正式考试、两场默认回归及120/300秒有限窗诊断完成；新safe与账本见[32](32-Pipeline-v4-S0b长时站立续接.md)。当前无训练/考试进程，S1未启动。上述01:57快照仍用于解释更早的清理和停训现场，不代表这次后续续接没有发生。
+**更新时间：2026-11-10 01:07 CST。** 当前直接续训仍在后台运行：从 `model_443.pt` 载入，8192 环境、600 次新增更新，日志在工作区 `logs/`，存档在 `runs/`。当前代码已移除队列、审批、指纹、账本、考试和诊断包装器；本次清理后的源码只会在下一次启动时载入。实时状态以进程、日志和存档为准。
 
 ## 清理后的目录规则
 
@@ -36,7 +34,7 @@
 
 追溯顺序是运行名→`logs/train-*.log`完整命令/报错→`runs/.../params/*.yaml`与存档→队列的考试JSON和事件→编号文档。索引中的训练期成功率不等于独立考试；标“有改动”的git版本也不能单独还原当时全部代码。
 
-一批训练或新结果产生后，先激活环境，在仓库用`uv run --no-sync python scripts/tools/build_index.py`刷新索引；只更新目录时可加`--no-metrics`。脚本读原始训练数据，写索引及`tmp/index_cache.json`；自动生成的索引不要手改。迁移脚本与路径重写脚本是已执行的一次性整理工具，本轮没有重跑。
+索引生成、迁移和路径重写脚本已在 2026-11-10 的代码精简中删除。现有索引保留为历史快照；新训练直接查看 `runs/` 下的存档、参数和 TensorBoard，以及 `logs/` 下的控制台日志。
 
 ## tmux与训练现场
 
@@ -61,25 +59,89 @@ Claude Code关闭了115个已结束且无子进程的历史tmux会话；115份�
 这些修订尚未实施。本轮任务是阅读、核对和保存记忆，没有修训练参数或恢复训练；之后按用户新的修订/开训指令推进，不能用更早的持续训练授权覆盖这次明确停止。日常仍先激活环境、只用uv、用中文和CST记录；长任务进tmux，保护其他项目进程，提交与推送按会话已有授权范围执行。
 
 
-### 2026-11-09 S0c接续实施
-
-用户已授权完善第34篇并完成实现、独立审查、真实预检及预算内后台训练。当前S0b safe仍为model_443；S1a失败候选不可用作起点。S0c专用实现和验收链正在补齐，未完成真实预检前不得宣称可正式开训。父总账412,650,992步、1.5B总预算，父绝对截止2026-11-09 22:32:44 CST，任何子队列不得重置。历史已全预留结账的uncertain操作不是未结算操作，但不能作为通过证据。首轮只开放S0c，S0d/S1a不能自动启动。提交/推送仍另行确认；保留所有已有修改和后台进程。实际状态查看results/queues/与第11篇S0c自动区，不能从tmux会话名判断还在训练。
 
 
-S0c首轮真实预检在兼容诊断中遇到Isaac进程生命周期问题：父环境关闭后，同一App重建SimulationContext超过6分钟CPU持续活动、未进入第二环境初始化；仅中断本轮诊断PID221910，队列自动failed_stop并按预留0步结算，未执行训练步。修复方向为父基线独立子进程冻结状态/观测并退出，然后新环境独立App重放比较；失败原件见`results/diagnostics/pipeline_v4_s0c_recovery_20261109/first_compat_failure.md`。源码变更必须走独立review绑定的revision迁移，不得清空账本或新建队列绕过registry。
 
 
-### 2026-11-09 S0c r1真实预检接续
-
-独立修订审查已批准preflight_only（`results/diagnostics/pipeline_v4_s0c_recovery_20261109/preflight_r1_review.json`，SHA256 `86a137f3e33b3653be15eef0e0210befb49b1b1df21bc6cafdb64fe401a5b0a2`）。同一S0c子队列完成r1精确迁移；旧失败账本与快照保留，新预检使用`r1__`前缀。后台tmux为`queue-v4-s0c-preflight-r1-20261109`，控制台日志为`logs/pipeline_v4_s0c_preflight_r1_20261109.log`。
-
-真实compat已经通过：独立父进程冻结状态，新RecoveryEnv重放后Actor206/Critic238逐通道一致，raw/normalized观测与player_cfg相容。真实functional也通过：自然连续严格站稳1秒（50控制步）进入WAIT，同状态成对线力/力矩方向响应、20个1ms物理tick及body/env隔离、撤力/reset清零、实际速度阴性与恢复超时/漂移失败路径均通过。两项报告在同一队列目录；它们只证明接口与功能，不证明S0c能力或整个预检通过。
-
-随后仍须冻结四场manifest，验证192题无扰动基线、四窗奖励、真实成本及PPO smoke/profile；只有全套证据通过并经独立发布审查才允许正式S0c训练。S0d/S1a继续关闭，safe仍model_443，绝对截止仍2026-11-09 22:32:44 CST；提交/推送未获新授权。
 
 
-### 2026-11-09 S0c r1严格基线失败
 
-真实无扰动192题只通过180题（93.75%），零摔倒；7题WAIT稳定丢失、5题HOLD连续11个控制步失稳。按预注册失败尾段分母，保持好步率95.0248%。队列按门禁failed_stop，全部操作已settled，累计412,888,624步，safe仍model_443，未启动PPO或正式S0c训练。具体证据见`results/diagnostics/pipeline_v4_s0c_recovery_20261109/r1_no_push_failure.md`及同队列原报告。
 
-此结果说明旧S0b通过不能替代新严格入口通过；尚无终止时逐判据数据，不得把原因直接归结为网络不够大或唯一物理/奖励问题。下一步先独立核对实现/考题，再补诊断和严格无扰动稳态前置训练方案；保留原门槛及父预算/截止。
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+<!-- PIPELINE_V4_CURRENT_START -->
+新版v4队列：awaiting_independent_stage_review；课程1；本轮采样177,381,840/1,500,000,000；存档/personal_fast_storage/badminton/rl-2026fall-badminton/logs/rsl_rl/badmintonlab_pipeline_v4/2026-11-08_15-41-35_v4_pipeline_v4_s0a_20261108_L0_b2/model_348.pt。独立考试：/personal_fast_storage/badminton/results/queues/pipeline_v4_s0a_20261108/L0_b2_hold6.exam.json；功能预检单独记录。状态：`/personal_fast_storage/badminton/results/queues/pipeline_v4_s0a_20261108`。
+旧停训记录是历史，不适用于本次Goal授权的新队列。
+<!-- PIPELINE_V4_CURRENT_END -->
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+### 2026-11-09 底层训练性能优化已接入
+
+用户授权参考公开Isaac资料深入优化。当前训练现场pipeline-v4-next及主仓库公共底层均已接入快速延迟缓冲、Warp融合PD/限矩、Pipeline观测复用、足部按需读力和线程配置。Pipeline系列默认Warp；train默认按容器配额Kit/TBB至多16、PhysX至多4，显式参数可覆盖。其他任务保持自己的Torch数学后端，1ms/20子步/10–40ms延迟、课程奖励和门槛保留。
+
+同16384环境短PPO对照38121→42692步/秒（+12.0%，等样本计算时间−10.7%）；32768为56800（+49.0%），尚未验证学习效果、未改正式环境数。65536初始化遇PhysX 64K材质上限，只结束本轮该诊断，失败保留。256×600步、双方152次终止/reset，511值逐位一致；同规模6次PPO损失一致；整合回归105测试和146子测试通过。当前训练树StrictHold和主仓库Pipeline的train.py均完成512环境×2次更新短跑、退出0。这些是性能/入口验证，不是课程通过。
+
+方案和证据见[36](36-Isaac底层训练性能优化.md)及`results/diagnostics/training_efficiency_20261109/optimization_final/README.md`。前一轮诊断README的“PPO仍排队”已撤销，旧等待脚本已被替代。所有本轮诊断结束，没有恢复正式课程、没有safe晋级、未commit/push。已有源哈希签名队列不得套用旧发布签名续跑新源码；需要使用新代码时记录新revision和成本，保留旧证据。
+
+
+### 2026-11-09 性能优化GitHub发布
+
+用户随后明确要求优化完成后提交到GitHub。本轮14个性能相关文件已提交并推送独立分支`perf/isaac-training-20261109`，提交`cf791d77b8ed0c0e4e7eb66914ecd2ec04296260`；已用ls-remote核对远端SHA一致。干净发布树83项测试及138子测试通过，注册表版本的benchmark完成512环境×2次PPO更新，退出0且源哈希稳定。远端main未合并，原有未提交课程修改保留；前文“未commit/push”为发布前历史状态。提交链接：https://github.com/shihuaidexianyu/rl-2026fall-badminton/commit/cf791d77b8ed0c0e4e7eb66914ecd2ec04296260 。完整发布清单见`results/diagnostics/training_efficiency_20261109/publication.json`；原integration_manifest记录的是初次接入时点。
+
+
+### 2026-11-09 性能优化已合入main
+
+用户明确要求合入主分支。13个共同性能文件已移植到main并推送GitHub，提交`da45d48070f495317b990e378d61b5aef4f609fb`，远端main SHA已核对一致；30项回归通过。保留main现有课程版本，没有引入课程分支的RecoveryEnv及其前置提交。已有6份未提交文档/索引在合并前后逐文件SHA核对保留；此前本地main已有4条历史提交随此次推送同步。报告见doc/36，发布核验见`results/diagnostics/training_efficiency_20261109/merge_main/completion.json`。未启动训练或修改safe。

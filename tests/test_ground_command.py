@@ -213,24 +213,17 @@ def test_move_recovery_and_timeout_cannot_claim_success():
     assert bool((env.task_reward_integral > 0).all())
 
 
-def test_hold_semantic_migration_preserves_actor_and_resets_exploration_after_load():
+def test_action_std_limits_preserve_actor_mean():
     policy = make_policy()
-    algorithm = policy_module.GroundPPO(policy)
-    cfg = SimpleNamespace(action_std_min=.02, action_std_max=.10, critic_interface_version="hold_history_v1")
     obs = TensorDict({"policy": torch.randn(2, 202)}, [2])
     with torch.no_grad():
         before = policy.act_inference(obs).clone()
         policy.log_std.fill_(math.log(.602))
-    with pytest.raises(ValueError, match="语义不兼容"):
-        policy_module.prepare_hold_revision(algorithm, cfg, "legacy_zero_history")
-    report = policy_module.prepare_hold_revision(algorithm, cfg, "legacy_zero_history", True, .06)
+    policy.ground_std_bounds = (.02, .10)
+    policy_module.clamp_action_std(policy)
     torch.testing.assert_close(policy.act_inference(obs), before, atol=0, rtol=0)
-    assert not policy.critic[0].weight[:, [224, 232]].any()
-    assert report["migrated_columns"] == [224, 232]
-    torch.testing.assert_close(policy.log_std.exp(), torch.full((23,), .06))
+    torch.testing.assert_close(policy.log_std.exp(), torch.full((23,), .10))
     with torch.no_grad():
         policy.log_std[:2] = torch.tensor([-100., 100.])
     policy_module.clamp_action_std(policy)
     torch.testing.assert_close(policy.log_std.exp()[:2], torch.tensor([.02, .10]))
-    with pytest.raises(ValueError, match="重复清零"):
-        policy_module.prepare_hold_revision(algorithm, cfg, "hold_history_v1", True)

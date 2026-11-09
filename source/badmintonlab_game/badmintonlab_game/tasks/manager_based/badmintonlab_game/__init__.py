@@ -18,16 +18,6 @@ gym.register(
 )
 
 gym.register(
-    id="BadmintonLab-Pipeline-v4-S0c-Recovery",
-    entry_point=f"{__name__}.recovery_env:RecoveryEnv",
-    disable_env_checker=True,
-    kwargs={
-        "env_cfg_entry_point": f"{__name__}.recovery_cfg:RecoveryCfg",
-        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_ground_cfg:PipelinePPORunnerCfg",
-    },
-)
-
-gym.register(
     id="BadmintonLab-Pipeline-v4",
     entry_point=f"{__name__}.pipeline_env:PipelineEnv",
     disable_env_checker=True,

@@ -29,9 +29,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.task_kind = torch.zeros(n, device=device, dtype=torch.long)
         self.budget_category = torch.zeros_like(self.task_kind)
         self.contact_count = torch.zeros_like(self.task_kind)
-        self.bad_condition_steps = torch.zeros((n, 6), device=device)
-        self.start_cell = torch.zeros_like(self.task_kind)
-        self.move_direction = torch.zeros_like(self.task_kind)
         self.physics_ticks = torch.zeros_like(self.task_kind)
         self.trial_id = torch.full_like(self.task_kind, -1)
         self.stand_target = torch.zeros((n, 2), device=device)
@@ -40,9 +37,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.q_history = torch.zeros((6, n, 23), device=device)
         self.a_history = torch.zeros_like(self.q_history)
         self.frontend = CommandFrontend(n, device)
-        self.completed_rows = []
-        self.control_steps_executed = 0
-        self.outcome_counts = torch.zeros(3, device=device, dtype=torch.long)
         self._ground_ready = False
         super().__init__(cfg, render_mode=render_mode, **kwargs)
         self.robot, self.ball = self.scene["robot_0"], self.scene["shuttle"]
@@ -60,9 +54,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.trial_id[ids] += 1
         self.task_kind[ids] = (torch.rand(n, device=self.device) >= .2).long() if self.cfg.ground_stage else 0
         self.stand_target[ids] = root[:, :2]
-        cell_x = torch.floor(root[:, 0] + 6.35).long().clamp(0, 5)
-        cell_y = torch.floor((root[:, 1] + 2.24) / (4.48 / 6)).long().clamp(0, 5)
-        self.start_cell[ids] = cell_x * 6 + cell_y
         moves = ids[self.task_kind[ids] == 1]
         if len(moves):
             targets, _ = target_from_start_mixed(self.stand_target[moves], *self.cfg.ground_distance_range,
@@ -74,10 +65,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         for name in ("task_done", "require_hit", "released", "hit_seen", "ready_seen", "deadline_scored", "deadline_ready"):
             getattr(self, name)[ids] = False
         distance = (self.stand_target[ids] - root[:, :2]).norm(dim=-1)
-        delta = self.stand_target[ids] - root[:, :2]
-        self.move_direction[ids] = torch.floor((torch.atan2(delta[:, 1], delta[:, 0]) + torch.pi)
-                                               / (torch.pi / 4)).long().remainder(8)
-        self.bad_condition_steps[ids] = 0
         self.initial_distance[ids] = distance
         category = torch.multinomial(torch.tensor((.10, .35, .55), device=self.device), n, replacement=True)
         self.budget_category[ids] = category
@@ -131,8 +118,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         reward += 2 * ready
         self.hold_good_steps += (stable & before).float()
         self.hold_total_steps += before.float()
-        self.bad_condition_steps += torch.stack((d > .2, speed > .25, angular > .5,
-                                                 tilt > torch.pi / 12, ~feet, racket), -1) * before[:, None]
         due = (self.clock >= self.deadline - 1e-6) & ~self.deadline_scored
         good_fraction = self.hold_good_steps / self.hold_total_steps.clamp_min(1)
         hold_ok = good_fraction >= .99
@@ -166,7 +151,6 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         self.frontend.advance(self.step_dt)
         self.q_history.copy_(torch.cat(((self.robot.data.joint_pos - self.robot.data.default_joint_pos)[None], self.q_history[:-1]), 0))
         self.a_history.copy_(torch.cat((self.action_manager.action[None], self.a_history[:-1]), 0))
-        self.control_steps_executed += 1
         self.episode_length_buf += 1
         self.common_step_counter += 1
         success, fell, distance, speed, tilt = self._update_task()
@@ -183,19 +167,7 @@ class GroundCommandEnv(ManagerBasedRLEnv):
         ids = self.reset_buf.nonzero(as_tuple=False).flatten()
         if len(ids):
             success &= ~fell & ~self.reset_time_outs
-            self.outcome_counts += torch.stack((torch.as_tensor(len(ids), device=self.device), success[ids].sum(), fell[ids].sum()))
             self.extras.setdefault("log", {}).update({"Ground/success": success[ids].float().mean(), "Ground/fall": fell[ids].float().mean()})
-            if self.cfg.evaluation:
-                self.completed_rows.append({key: value[ids].detach().cpu() for key, value in {
-                    "id": torch.arange(self.num_envs, device=self.device), "trial_id": self.trial_id,
-                    "kind": self.task_kind, "success": success, "fall": fell, "distance": self.initial_distance,
-                    "budget": self.deadline, "category": self.budget_category, "position_error": distance,
-                    "end_speed": speed, "end_tilt": tilt, "timeout": self.reset_time_outs,
-                    "stable_time": self.stable_time, "hold_good_steps": self.hold_good_steps,
-                    "hold_total_steps": self.hold_total_steps,
-                    "bad_condition_steps": self.bad_condition_steps,
-                    "start_cell": self.start_cell, "direction": self.move_direction,
-                }.items()})
             self.recorder_manager.record_pre_reset(ids)
             self._reset_idx(ids)
             self.recorder_manager.record_post_reset(ids)
