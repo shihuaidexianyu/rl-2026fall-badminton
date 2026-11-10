@@ -6,6 +6,7 @@
 """Train one PPO policy controlling both players on each badminton court."""
 
 import argparse
+import math
 import os
 import sys
 import traceback
@@ -36,10 +37,30 @@ parser.add_argument(
     default=0,
     help="续训换了奖励时，前这么多轮冻结策略网络（含探索噪声）、只训练价值网络，学习率不自适应；算在 max_iterations 里。",
 )
+parser.add_argument(
+    "--resume-reset-optimizer",
+    action="store_true",
+    help="续训加载策略和价值网络权重，但不恢复Adam状态；适合奖励或课程分布改变时使用。",
+)
+parser.add_argument(
+    "--resume-learning-rate",
+    type=float,
+    default=None,
+    help="续训时显式设置学习率；未指定时，重置优化器采用当前任务配置值。",
+)
 cli_args.add_rsl_rl_args(parser)
 add_performance_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.resume_reset_optimizer and not args_cli.resume:
+    parser.error("--resume-reset-optimizer 需要同时指定 --resume")
+if args_cli.resume_learning_rate is not None:
+    if not math.isfinite(args_cli.resume_learning_rate) or args_cli.resume_learning_rate <= 0:
+        parser.error("--resume-learning-rate 必须是有限的正数")
+    if not 1.0e-5 <= args_cli.resume_learning_rate <= 1.0e-3:
+        parser.error("GroundPPO 的续训学习率必须在 1e-5 到 1e-3 之间")
+    if not args_cli.resume:
+        parser.error("--resume-learning-rate 需要同时指定 --resume")
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
@@ -61,7 +82,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 import badmintonlab_game.tasks  # noqa: F401
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.shared_policy_wrapper import SharedPolicyVecEnvWrapper
 
-from common import prepare_agent_cfg
+from common import load_training_checkpoint, prepare_agent_cfg
 
 torch.backends.cuda.matmul.allow_tf32 = True
 
@@ -100,25 +121,34 @@ torch.backends.cudnn.allow_tf32 = True
 
 
 def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
-    """先冻结策略网络（除价值网络以外的参数，含探索噪声）训练 warmup 轮，只更新价值网络，再全部放开训练剩下的轮数。
-
-    冻结期间策略不变，KL 恒为 0，自适应学习率会一路升到上限，所以这段时间改成固定学习率（沿用存档里的值）。
-    """
+    """冻结actor和其输入归一化统计，先训练价值网络，再放开全部参数。"""
     policy = runner.alg.policy
-    frozen = [(name, p) for name, p in policy.named_parameters() if not name.startswith("critic")]
-    for _, p in frozen:
+    frozen = [(name, p, p.requires_grad) for name, p in policy.named_parameters() if not name.startswith("critic")]
+    for _, p, _ in frozen:
         p.requires_grad_(False)
     schedule = runner.alg.schedule
+    learning_rate = runner.alg.learning_rate
+    actor_normalizer = getattr(policy, "actor_obs_normalizer", None)
+    normalizer_until = getattr(actor_normalizer, "until", None)
+    normalizer_has_until = actor_normalizer is not None and hasattr(actor_normalizer, "until")
+    if normalizer_has_until and hasattr(actor_normalizer, "count"):
+        actor_normalizer.until = int(actor_normalizer.count.item())
     runner.alg.schedule = "fixed"
-    # 预热的真实优化器学习率必须和日志一致，不能偷偷沿用存档的自适应LR。
-    runner.alg.learning_rate = .0003
+    runner.alg.learning_rate = learning_rate
     for group in runner.alg.optimizer.param_groups:
         group["lr"] = runner.alg.learning_rate
-    print(f"[INFO] 价值网络预热 {warmup} 轮：冻结 {len(frozen)} 组参数（{', '.join(n for n, _ in frozen[:4])} …）")
-    runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=not hasattr(runner.env.unwrapped, "strike_target"))
-    for _, p in frozen:
-        p.requires_grad_(True)
-    runner.alg.schedule = schedule
+    print(f"[INFO] 价值网络预热 {warmup} 轮：冻结 {len(frozen)} 组参数（{', '.join(n for n, _, _ in frozen[:4])} …）")
+    try:
+        runner.learn(num_learning_iterations=warmup, init_at_random_ep_len=not hasattr(runner.env.unwrapped, "strike_target"))
+    finally:
+        for _, p, requires_grad in frozen:
+            p.requires_grad_(requires_grad)
+        if normalizer_has_until:
+            actor_normalizer.until = normalizer_until
+        runner.alg.schedule = schedule
+        runner.alg.learning_rate = learning_rate
+        for group in runner.alg.optimizer.param_groups:
+            group["lr"] = runner.alg.learning_rate
     print(f"[INFO] 预热结束，全部参数一起训练 {total - warmup} 轮")
     if total > warmup:
         # learn() 结束时轮号停在最后一轮，接着从下一轮编号，免得日志里同一轮出现两次
@@ -200,9 +230,14 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         set_init_noise_by_joint(runner, env.unwrapped)
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
-            runner.load(resume_path)
-            runner.alg.learning_rate = runner.alg.optimizer.param_groups[0]["lr"]
-            runner.current_learning_iteration += 1
+            effective_learning_rate = load_training_checkpoint(
+                runner,
+                resume_path,
+                reset_optimizer=args_cli.resume_reset_optimizer,
+                learning_rate=args_cli.resume_learning_rate,
+            )
+            optimizer_action = "reset" if args_cli.resume_reset_optimizer else "restored"
+            print(f"[INFO] Optimizer {optimizer_action}; learning_rate={effective_learning_rate:.6g}")
         if getattr(agent_cfg.algorithm, "class_name", "PPO") == "GroundPPO":
             from badmintonlab_game.tasks.manager_based.badmintonlab_game.ground_command_policy import clamp_action_std
 

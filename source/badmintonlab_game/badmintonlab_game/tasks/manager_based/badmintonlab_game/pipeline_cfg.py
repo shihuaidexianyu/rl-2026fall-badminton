@@ -1,7 +1,8 @@
 """v4统一接口，全部分课在同一1ms环境实现。"""
 from isaaclab.utils import configclass
 from isaaclab.managers import ObservationTermCfg as ObsTerm, EventTermCfg as EventTerm, TerminationTermCfg as DoneTerm
-from .ground_command_env_cfg import GroundCommandEnvCfg,GroundPolicyObs,GroundTerminationsCfg
+from .ground_command_env_cfg import GroundCommandEnvCfg,GroundPolicyObs
+from . import ground_command_terms as base
 from . import pipeline_terms as terms
 
 @configclass
@@ -15,7 +16,9 @@ class Observations:
 @configclass
 class Events: reset_standing=EventTerm(func=terms.reset_standing,mode='reset')
 @configclass
-class Terminations(GroundTerminationsCfg): time_out=DoneTerm(func=terms.timeout,time_out=True)
+class Terminations:
+    time_out=DoneTerm(func=terms.timeout,time_out=True)
+    fallen=DoneTerm(func=base.fallen)
 @configclass
 class PipelineCfg(GroundCommandEnvCfg):
     observations=Observations()
@@ -31,6 +34,7 @@ class PipelineCfg(GroundCommandEnvCfg):
     hold_reward_version='unified_continuous_rate_v4'
     implementation_scope='S0_S6_continuous_legal_impulse'
     evaluation=False
+    pipeline_adaptive_curriculum=False
     fixed_hold_s=0.
     exam_windows=()
     force_active=False

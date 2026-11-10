@@ -12,7 +12,7 @@ source /personal_fast_storage/badminton/activate.sh
 
 ## 训练和续训
 
-从存档继续当前站稳任务，在 tmux 后台运行：
+从存档继续同一任务，会恢复 PPO/Adam 状态：
 
 ```bash
 bl-train stand_resume --task BadmintonLab-Pipeline-v4-StrictHold \
@@ -21,20 +21,11 @@ bl-train stand_resume --task BadmintonLab-Pipeline-v4-StrictHold \
   agent.num_steps_per_env=24 agent.algorithm.num_mini_batches=16
 ```
 
-将存档路径换成实际文件。`--max_iterations` 是本次新增更新次数；用 `--task` 选择其他任务，从头训练时去掉 `--resume --checkpoint`。前台运行可直接用 `python scripts/rsl_rl/train.py --headless` 加相同参数。
+换了课程或奖励后，使用 `--resume-reset-optimizer --resume-learning-rate 0.0003`，保留策略权重但重新开始 Adam 状态，避免把前一任务已衰减的学习率和动量直接带过来。训练入口会打印实际采用的学习率。`--max_iterations` 是本次新增更新次数。
+
+需要等当前训练结束后做自适应课程训练，在 tmux 里调用 `scripts/rsl_rl/auto_resume_train.sh <PID> <结束时checkpoint> adaptive <更新数> [学习率]`。课程采样器每累计 32 个该课 episode 后，用快慢表现分数 EMA 的正差估算近期进步，按进步分配 75% 抽样概率，另外 25% 均匀探索；表现分数取可执行命令完成比例，无命令课程取保持质量，摔倒记零。严格的完整通过率仍单独记录，不驱动课程采样。每门课从训练开始就可被抽到。TensorBoard 记录各课表现分数、进步值和当前抽样概率；episode 数据只在环境 reset 时交给 RSL-RL，避免跨 step 重复累计。采样器状态保存在本次进程内，重新启动会从均匀概率重新估计。需要固定单课对照时，第三个参数仍可用课程索引 2–15。前台运行可在训练命令中设置 `env.pipeline_adaptive_curriculum=true`。
 
 存档、TensorBoard 和参数保存在 `runs/<实验>/<时间_运行名>/`，后台控制台日志在 `logs/train-*.log`。训练入口不依赖队列、审批、指纹、账本或考试报告。
-
-要在当前站稳训练结束后自动跑完后续课程，在仓库目录启动：
-
-```bash
-tmux new-session -d -s train-v4-full \
-  'bash scripts/rsl_rl/auto_resume_train.sh 12345 /path/to/current_run/model_1043.pt'
-```
-
-将 PID 和存档路径换成当前训练的实际值。第二个参数是这轮训练**结束时**的存档，可以尚未生成；从 `model_443.pt` 新增600次更新，最终是 `model_1043.pt`。
-
-脚本等当前进程结束，再依次训练 Pipeline v4 的课程2–15：移动到位、击球接触与高度、方向、力度和合法落点、移动击球、噪声与连续任务。每课8192环境、352次更新，从上一课最终存档继续，课程2–4开启已有的旧课回放。成功率只记录，不作为换课门槛；运行报错或没有生成最终存档时停止。后台日志为 `logs/auto-v4_full_*.log`。这会覆盖后续课程一遍，实际学会多少仍需评测。
 
 ## 评测和导出
 

@@ -6,7 +6,7 @@ from .pipeline_spec import INTERFACE as INTERFACE, LESSONS, points  # pipeline_c
 
 
 def reset_standing(env,env_ids):
-    if getattr(env.cfg,'pipeline_replay',False):
+    if getattr(env.cfg,'pipeline_replay',False) or getattr(env.cfg,'pipeline_adaptive_curriculum',False):
         sampled=env.sampled_lesson[env_ids].detach().cpu().tolist()
         pose=torch.tensor([LESSONS[index].pose for index in sampled],device=env.device)
         yaw=torch.tensor([LESSONS[index].yaw for index in sampled],device=env.device)

@@ -1,21 +1,38 @@
 """统一持续任务：保持/移动/真实触球/冲量/规则，身体仅摔倒或采样截断时重置。"""
 import math
+
 import torch
 from isaaclab.utils.math import quat_apply_inverse
+
 from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
-from .ground_command_env import GroundCommandEnv
-from . import ground_command_terms as base
+
 from . import ground_command_persistent_terms as hold
+from . import ground_command_terms as base
 from . import pipeline_terms as terms
+from .curriculum import LearningProgressSampler
+from .ground_command_env import GroundCommandEnv
+from .pipeline_metrics import (
+    curriculum_performance_score,
+    masked_mean_rate,
+    publish_episode_info,
+    strict_episode_success,
+)
 from .pipeline_spec import (
-    LESSONS, ballistic_valid, replay_weight_dict, sample_replay_lessons,
-    targets, time_budget,
+    LESSONS,
+    ballistic_valid,
+    replay_weight_dict,
+    sample_replay_lessons,
+    targets,
+    time_budget,
 )
 
 
 class PipelineEnv(GroundCommandEnv):
     def __init__(self,cfg,**kwargs):
         if not 0<=cfg.pipeline_lesson<len(LESSONS): raise ValueError('未实现课程')
+        self.adaptive_curriculum=bool(getattr(cfg,'pipeline_adaptive_curriculum',False))
+        if self.adaptive_curriculum and (cfg.pipeline_replay or cfg.evaluation or cfg.exam_windows):
+            raise ValueError('自适应课程只用于训练，不能与固定回放或考试分布同时启用')
         self.pipeline_spec=LESSONS[cfg.pipeline_lesson]
         if cfg.pipeline_replay:
             # 先冻结支持范围；S2+的逐环境球/冲量分布尚未纳入本次修订。
@@ -27,6 +44,14 @@ class PipelineEnv(GroundCommandEnv):
         n,dev=cfg.scene.num_envs,cfg.sim.device
         self.sampled_lesson=torch.full((n,),cfg.pipeline_lesson,device=dev,dtype=torch.long)
         self._replay_window_weights=torch.tensor([lesson.windows for lesson in LESSONS],device=dev)
+        self._lesson_hit_fraction=torch.tensor([lesson.hit_fraction for lesson in LESSONS],device=dev)
+        self._lesson_height_low=torch.tensor([lesson.heights[0] for lesson in LESSONS],device=dev)
+        self._lesson_height_high=torch.tensor([lesson.heights[1] for lesson in LESSONS],device=dev)
+        self._lesson_noise=torch.tensor([lesson.noise for lesson in LESSONS],device=dev)
+        self._lesson_direction_required=torch.tensor([lesson.direction_required for lesson in LESSONS],device=dev)
+        self._lesson_magnitude_required=torch.tensor([lesson.magnitude_required for lesson in LESSONS],device=dev)
+        self._lesson_legal_required=torch.tensor([lesson.legal_required for lesson in LESSONS],device=dev)
+        self.lesson_sampler=(LearningProgressSampler(len(LESSONS),dev) if self.adaptive_curriculum else None)
         self._pipeline_ready=False
         for name in ('holding','serve','command_scored','contact_prev','contact_open','hit_event','contact_end_event',
                      'rule_resolved','legal_return','double_fault','serve_fault','net_fault','out_fault','grounded_hit',
@@ -36,6 +61,10 @@ class PipelineEnv(GroundCommandEnv):
                      'angle_error','magnitude_error','time_error','hit_position_error','pending_delivery'):
             setattr(self,name,torch.zeros(n,device=dev))
         for name in ('planned_commands','issued_commands','successful_commands','command_uid','last_hitter','next_hitter'):
+            setattr(self,name,torch.zeros(n,device=dev,dtype=torch.long))
+        for name in ('ready_commands','recovery_commands','hit_commands','single_contact_commands',
+                     'timely_hit_commands','positioned_hit_commands','direction_hit_commands',
+                     'magnitude_hit_commands','legal_return_commands'):
             setattr(self,name,torch.zeros(n,device=dev,dtype=torch.long))
         self.measured_impulse=torch.zeros(n,3,device=dev)
         self.previous_ball=torch.zeros_like(self.measured_impulse)
@@ -51,10 +80,18 @@ class PipelineEnv(GroundCommandEnv):
         self._pipeline_ready=True
         self._reset_idx(torch.arange(n,device=self.device))
 
-    def _select_replay(self,ids):
-        if not self.cfg.pipeline_replay:
-            return
-        self.sampled_lesson[ids]=sample_replay_lessons(self.cfg.pipeline_lesson,len(ids),ids.device)
+    def _select_lesson(self,ids):
+        if self.adaptive_curriculum:
+            self.sampled_lesson[ids]=self.lesson_sampler.sample(len(ids))
+        elif self.cfg.pipeline_replay:
+            self.sampled_lesson[ids]=sample_replay_lessons(self.cfg.pipeline_lesson,len(ids),ids.device)
+
+    def _noise_for(self,ids):
+        if self.cfg.noise_override>=0:
+            return torch.full((len(ids),),self.cfg.noise_override,device=self.device)
+        if self.adaptive_curriculum:
+            return self._lesson_noise[self.sampled_lesson[ids]]
+        return torch.full((len(ids),),self.pipeline_spec.noise,device=self.device)
 
     def _duration(self,n,lesson_ids=None):
         s=self.pipeline_spec
@@ -77,7 +114,7 @@ class PipelineEnv(GroundCommandEnv):
 
     def _reset_idx(self,ids):
         # 必须在父类event manager触发reset_standing前确定逐环境课别。
-        self._select_replay(ids)
+        self._select_lesson(ids)
         super()._reset_idx(ids)
         if not self._pipeline_ready: return
         root=self.robot.data.root_pos_w[ids]-self.scene.env_origins[ids]
@@ -85,10 +122,14 @@ class PipelineEnv(GroundCommandEnv):
         self.holding[ids]=True; self.command_scored[ids]=True
         for name in ('issued_commands','successful_commands'):
             getattr(self,name)[ids]=0
+        for name in ('ready_commands','recovery_commands','hit_commands','single_contact_commands',
+                     'timely_hit_commands','positioned_hit_commands','direction_hit_commands',
+                     'magnitude_hit_commands','legal_return_commands'):
+            getattr(self,name)[ids]=0
         for name in ('serve','pending_valid','window_hit','rule_resolved','legal_return','double_fault','serve_fault','net_fault','out_fault'):
             getattr(self,name)[ids]=False
-        if self.cfg.pipeline_replay:
-            # 当前S1及已通过的S1小课始终执行两条移动；S0a/S0b为原样纯保持。
+        if self.cfg.pipeline_replay or self.adaptive_curriculum:
+            # S0纯保持课程不发行移动命令，其余课程执行两条任务命令。
             active=self.sampled_lesson[ids]>=2
         else:
             active=(torch.rand(len(ids),device=self.device)>=.2)&(self.cfg.pipeline_lesson>=2)
@@ -96,7 +137,7 @@ class PipelineEnv(GroundCommandEnv):
         if self.cfg.fixed_hold_s>0: active[:]=False
         self.planned_commands[ids]=active.long()*2
         self.next_command_time[ids]=torch.where(active,.5+torch.rand(len(ids),device=self.device),torch.inf)
-        lesson_ids=self.sampled_lesson[ids] if self.cfg.pipeline_replay else None
+        lesson_ids=self.sampled_lesson[ids] if (self.cfg.pipeline_replay or self.adaptive_curriculum) else None
         self.window_end[ids]=torch.where(active,torch.inf,self._duration(len(ids),lesson_ids))
         self._send(ids,holding=True)
 
@@ -109,11 +150,11 @@ class PipelineEnv(GroundCommandEnv):
             self.pending_valid[ids]=False
             self.frontend.receive(ids,packet,self.command_uid[ids],self.clock[ids])
             return
-        noise=self.pipeline_spec.noise if self.cfg.noise_override<0 else self.cfg.noise_override
-        self.packet_noise[ids]=torch.tensor((.05,.04,.1),device=self.device)*noise
-        packet[:,:5]+=(2*torch.rand(len(ids),5,device=self.device)-1)*(.05*noise)
+        noise=self._noise_for(ids)
+        self.packet_noise[ids]=torch.tensor((.05,.04,.1),device=self.device)*noise[:,None]
+        packet[:,:5]+=(2*torch.rand(len(ids),5,device=self.device)-1)*(.05*noise[:,None])
         packet[:,5]+=(2*torch.rand(len(ids),device=self.device)-1)*(.04*noise)
-        packet[:,6:9]*=1+(2*torch.rand(len(ids),3,device=self.device)-1)*(.1*noise)
+        packet[:,6:9]*=1+(2*torch.rand(len(ids),3,device=self.device)-1)*(.1*noise[:,None])
         self.pending_packet[ids]=packet
         self.pending_stamp[ids]=self.clock[ids]
         self.pending_delivery[ids]=self.clock[ids]+torch.rand(len(ids),device=self.device)*.04*noise
@@ -129,18 +170,22 @@ class PipelineEnv(GroundCommandEnv):
 
     def _packet_updates(self):
         """50Hz尝试更新，单包延迟队列；丢包不撤销前一已接受指令。"""
-        noise=self.pipeline_spec.noise if self.cfg.noise_override<0 else self.cfg.noise_override
-        if noise<=0:return
         ids=(~self.command_scored&~self.pending_valid&~self.holding).nonzero().flatten()
+        if not len(ids):return
+        noise=self._noise_for(ids)
+        active=noise>0
+        ids=ids[active]
+        noise=noise[active]
         if not len(ids):return
         dropped=torch.rand(len(ids),device=self.device)<.05*noise
         ids=ids[~dropped]
+        noise=noise[~dropped]
         if not len(ids):return
         packet=torch.cat((self.stand_target[ids],self.strike_target[ids],self.deadline[ids,None],
                           self.target_delta_v[ids],self.require_hit[ids,None].float()),-1)
-        packet[:,:5]+=(2*torch.rand(len(ids),5,device=self.device)-1)*.05*noise
+        packet[:,:5]+=(2*torch.rand(len(ids),5,device=self.device)-1)*(.05*noise[:,None])
         packet[:,5]+=(2*torch.rand(len(ids),device=self.device)-1)*.04*noise
-        packet[:,6:9]*=1+(2*torch.rand(len(ids),3,device=self.device)-1)*.1*noise
+        packet[:,6:9]*=1+(2*torch.rand(len(ids),3,device=self.device)-1)*(.1*noise[:,None])
         self.pending_packet[ids]=packet;self.pending_stamp[ids]=self.clock[ids]
         self.pending_delivery[ids]=self.clock[ids]+torch.rand(len(ids),device=self.device)*.04*noise
         self.pending_valid[ids]=True
@@ -151,8 +196,8 @@ class PipelineEnv(GroundCommandEnv):
         s=self.pipeline_spec
         root=self.robot.data.root_pos_w[ids]-self.scene.env_origins[ids]
         upper=s.distance[1]
-        if self.cfg.pipeline_replay:
-            # 不同S1小课在同一批次并行时，距离上界必须来自各自课别。
+        if self.cfg.pipeline_replay or self.adaptive_curriculum:
+            # 混合课程时，每个环境的目标范围来自它当前抽到的课程。
             for lesson_id in self.sampled_lesson[ids].unique().detach().cpu().tolist():
                 local=(self.sampled_lesson[ids]==lesson_id).nonzero().flatten()
                 selected=ids[local]
@@ -174,8 +219,13 @@ class PipelineEnv(GroundCommandEnv):
                   torch.multinomial(torch.tensor((.2,.4,.4),device=self.device),len(ids),True))
         self.budget_category[ids]=category
         self.initial_distance[ids]=distance
-        self.require_hit[ids]=torch.rand(len(ids),device=self.device)<s.hit_fraction
-        if self.cfg.force_hit: self.require_hit[ids]=s.hit_fraction>0
+        if self.adaptive_curriculum:
+            hit_fraction=self._lesson_hit_fraction[self.sampled_lesson[ids]]
+            self.require_hit[ids]=torch.rand(len(ids),device=self.device)<hit_fraction
+            if self.cfg.force_hit: self.require_hit[ids]=hit_fraction>0
+        else:
+            self.require_hit[ids]=torch.rand(len(ids),device=self.device)<s.hit_fraction
+            if self.cfg.force_hit: self.require_hit[ids]=s.hit_fraction>0
         self.serve[ids]=self.require_hit[ids]&(torch.rand(len(ids),device=self.device)<.25)
         budget_fraction=torch.rand(len(ids),device=self.device)
         budget=time_budget(distance,category,budget_fraction)
@@ -187,12 +237,19 @@ class PipelineEnv(GroundCommandEnv):
         # 把球放在场内且靠近持拍臂，不裁剪已发行的目标。
         self.strike_target[ids,0]+=torch.where(self.stand_target[ids,0]<-.6,.4,-.4)
         self.strike_target[ids,1]+=torch.where(self.stand_target[ids,1]>-1.95,-.4,.4)
-        h=s.heights[0]+torch.rand(len(ids),device=self.device)*(s.heights[1]-s.heights[0])
+        if self.adaptive_curriculum:
+            height_low=self._lesson_height_low[self.sampled_lesson[ids]]
+            height_high=self._lesson_height_high[self.sampled_lesson[ids]]
+            h=height_low+torch.rand(len(ids),device=self.device)*(height_high-height_low)
+        else:
+            h=s.heights[0]+torch.rand(len(ids),device=self.device)*(s.heights[1]-s.heights[0])
         self.strike_target[ids,2]=torch.where(self.serve[ids],h.clamp_max(1.12),h)
         self.target_delta_v[ids]=0
         hits=ids[self.require_hit[ids]]
         if len(hits):
             self._sample_impulse(hits)
+        self.hit_commands[ids]+=self.require_hit[ids].long()
+        self.recovery_commands[ids]+=self.recovery_command[ids].long()
         self.issued_commands[ids]+=1
         self.holding[ids]=False; self.command_scored[ids]=False
         self.task_kind[ids]=torch.where(self.require_hit[ids],2,1)
@@ -210,14 +267,22 @@ class PipelineEnv(GroundCommandEnv):
         self._park(ids)
         self._send(ids)
         tail=torch.where(self.require_hit[ids],5.,.3)
-        lesson_ids=self.sampled_lesson[ids] if self.cfg.pipeline_replay else None
+        lesson_ids=self.sampled_lesson[ids] if (self.cfg.pipeline_replay or self.adaptive_curriculum) else None
         next_time=self.deadline[ids]+tail+self._duration(len(ids),lesson_ids)
         last=self.issued_commands[ids]==self.planned_commands[ids]
         self.next_command_time[ids]=torch.where(last,torch.inf,next_time)
         self.window_end[ids]=torch.where(last,next_time,torch.inf)
 
     def _sample_impulse(self,ids):
-        s=self.pipeline_spec
+        if self.adaptive_curriculum:
+            lesson_ids=self.sampled_lesson[ids]
+            for lesson_id in lesson_ids.unique().detach().cpu().tolist():
+                selected=ids[lesson_ids==lesson_id]
+                self._sample_impulse_for_lesson(selected,LESSONS[lesson_id])
+        else:
+            self._sample_impulse_for_lesson(ids,self.pipeline_spec)
+
+    def _sample_impulse_for_lesson(self,ids,s):
         pending=ids.clone()
         for attempt in range(96):
             if not len(pending): break
@@ -322,9 +387,12 @@ class PipelineEnv(GroundCommandEnv):
         self.angle_error.copy_(torch.rad2deg(torch.acos(cosine.clamp(-1,1))))
         self.magnitude_error.copy_((j.norm(dim=-1)-goal.norm(dim=-1)).abs()/goal.norm(dim=-1).clamp_min(1e-8))
         self.time_error.copy_(torch.where(self.hit_seen,(self.hit_time-self.deadline).abs(),2.))
+        direction_required=self._lesson_direction_required[self.sampled_lesson]
+        magnitude_required=self._lesson_magnitude_required[self.sampled_lesson]
+        legal_required=self._lesson_legal_required[self.sampled_lesson]
         score=torch.exp(-(self.time_error/.08).square())
-        if self.pipeline_spec.direction_required: score*=torch.exp(-(self.angle_error/10).square())
-        if self.pipeline_spec.magnitude_required: score*=torch.exp(-(self.magnitude_error/.2).square())
+        score*=torch.where(direction_required,torch.exp(-(self.angle_error/10).square()),1.)
+        score*=torch.where(magnitude_required,torch.exp(-(self.magnitude_error/.2).square()),1.)
         r+=8*score*self.contact_end_event
         fault=self.double_fault|self.serve_fault|self.net_fault|self.out_fault
         # 按子任务一次结算，之后身体持续保持。
@@ -334,9 +402,18 @@ class PipelineEnv(GroundCommandEnv):
         scored=moving&(self.clock>=self.deadline+torch.where(self.require_hit,5.,.3)-1e-6)
         fell=base.fallen(self)
         hit_ok=self.hit_seen&(self.contact_count==1)&self.grounded_hit&self.hit_ready&(self.time_error<=.08)&(self.hit_position_error<=.15)&~self.double_fault&~self.serve_fault
-        if self.pipeline_spec.direction_required: hit_ok&=self.angle_error<=10
-        if self.pipeline_spec.magnitude_required: hit_ok&=self.magnitude_error<=.2
-        if self.pipeline_spec.legal_required: hit_ok&=self.legal_return&~fault
+        hit_ok&=(~direction_required|(self.angle_error<=10))
+        hit_ok&=(~magnitude_required|(self.magnitude_error<=.2))
+        hit_ok&=(~legal_required|(self.legal_return&~fault))
+        hit_commands=scored&self.require_hit
+        single_contact=hit_commands&self.hit_seen&(self.contact_count==1)
+        self.ready_commands+=(scored&self.ready_seen&~self.recovery_command).long()
+        self.single_contact_commands+=single_contact.long()
+        self.timely_hit_commands+=(single_contact&(self.time_error<=.08)).long()
+        self.positioned_hit_commands+=(single_contact&(self.hit_position_error<=.15)).long()
+        self.direction_hit_commands+=(single_contact&direction_required&(self.angle_error<=10)).long()
+        self.magnitude_hit_commands+=(single_contact&magnitude_required&(self.magnitude_error<=.2)).long()
+        self.legal_return_commands+=(single_contact&legal_required&self.legal_return&~fault).long()
         ok=torch.where(self.require_hit,hit_ok&self.ready_seen,self.deadline_ready)&(self.stable_time>=.3-1e-6)&~fell
         ok&=scored&~self.recovery_command
         self.command_hit_ok|=ok&self.require_hit
@@ -347,7 +424,14 @@ class PipelineEnv(GroundCommandEnv):
         self.command_scored|=scored; self.holding|=scored
         self.hold_good_steps+=(stable&self.holding).float(); self.hold_total_steps+=self.holding.float()
         r-=40*fell; self.task_reward_integral.copy_(r); self.task_done[:]=False
-        success=(self.hold_good_steps/self.hold_total_steps.clamp_min(1)>=.99)&(self.successful_commands==self.planned_commands)&~fell
+        hold_quality=self.hold_good_steps/self.hold_total_steps.clamp_min(1)
+        success=strict_episode_success(
+            hold_quality,
+            self.successful_commands,
+            self.planned_commands,
+            self.recovery_commands,
+            fell,
+        )
         return success,fell,d,speed,tilt
 
     def step(self,action):
@@ -355,7 +439,7 @@ class PipelineEnv(GroundCommandEnv):
         self.action_manager.process_action(action.to(self.device)); self.recorder_manager.record_pre_step()
         for _ in range(self.cfg.decimation):
             self._sim_step_counter+=1
-            if self.cfg.pipeline_lesson<5:
+            if self.cfg.pipeline_lesson<5 and not self.adaptive_curriculum:
                 # 无球课不计算未激活的球阻力/碰撞/判罚，保留同一20次1ms物理。
                 self.action_manager.apply_action();self.scene.write_data_to_sim();self.sim.step(render=False)
                 self.recorder_manager.record_post_physics_decimation_step();self.scene.update(dt=self.physics_dt)
@@ -379,10 +463,44 @@ class PipelineEnv(GroundCommandEnv):
         if len(ids):
             complete=self.clock>=self.window_end-1e-6
             success&=complete&~fell
+            lesson_ids=self.sampled_lesson[ids]
+            direction_required=self._lesson_direction_required[lesson_ids]
+            magnitude_required=self._lesson_magnitude_required[lesson_ids]
+            legal_required=self._lesson_legal_required[lesson_ids]
+            eligible_commands=self.issued_commands[ids]-self.recovery_commands[ids]
             log={'Pipeline/success':success[ids].float().mean(),'Pipeline/fall':fell[ids].float().mean(),
-                 'Pipeline/hold_quality':(self.hold_good_steps[ids]/self.hold_total_steps[ids].clamp_min(1)).mean()}
+                 'Pipeline/hold_quality':(self.hold_good_steps[ids]/self.hold_total_steps[ids].clamp_min(1)).mean(),
+                 'Pipeline/command_success_rate':masked_mean_rate(self.successful_commands[ids],eligible_commands),
+                 'Pipeline/arrival_rate':masked_mean_rate(self.ready_commands[ids],eligible_commands),
+                 'Pipeline/recovery_command_rate':masked_mean_rate(self.recovery_commands[ids],self.issued_commands[ids]),
+                 'Pipeline/single_contact_rate':masked_mean_rate(self.single_contact_commands[ids],self.hit_commands[ids]),
+                 'Pipeline/hit_timing_rate':masked_mean_rate(self.timely_hit_commands[ids],self.hit_commands[ids]),
+                 'Pipeline/hit_position_rate':masked_mean_rate(self.positioned_hit_commands[ids],self.hit_commands[ids])}
+            if self.adaptive_curriculum or self.pipeline_spec.direction_required:
+                direction_den=self.hit_commands[ids]*direction_required
+                log['Pipeline/hit_direction_rate']=masked_mean_rate(self.direction_hit_commands[ids],direction_den)
+            if self.adaptive_curriculum or self.pipeline_spec.magnitude_required:
+                magnitude_den=self.hit_commands[ids]*magnitude_required
+                log['Pipeline/hit_magnitude_rate']=masked_mean_rate(self.magnitude_hit_commands[ids],magnitude_den)
+            if self.adaptive_curriculum or self.pipeline_spec.legal_required:
+                legal_den=self.hit_commands[ids]*legal_required
+                log['Pipeline/legal_return_rate']=masked_mean_rate(self.legal_return_commands[ids],legal_den)
+            if self.adaptive_curriculum:
+                hold_quality=self.hold_good_steps[ids]/self.hold_total_steps[ids].clamp_min(1)
+                curriculum_score=curriculum_performance_score(
+                    hold_quality,
+                    self.successful_commands[ids],
+                    eligible_commands,
+                    fell[ids],
+                )
+                self.lesson_sampler.update(lesson_ids,curriculum_score)
+                for lesson_id, lesson in enumerate(LESSONS):
+                    name=lesson.name
+                    log[f'Pipeline/curriculum/{name}/score']=self.lesson_sampler.last_score[lesson_id]
+                    log[f'Pipeline/curriculum/{name}/progress']=self.lesson_sampler.progress[lesson_id]
+                    log[f'Pipeline/curriculum/{name}/probability']=self.lesson_sampler.probabilities[lesson_id]
             self.recorder_manager.record_pre_reset(ids); self._reset_idx(ids); self.recorder_manager.record_post_reset(ids)
-        if log: self.extras.setdefault('log',{}).update(log)
+        publish_episode_info(self.extras,log)
         self._reveal_commands(); self.command_manager.compute(dt=self.step_dt)
         self.obs_buf=terms.compute_observations(self,update_history=True)
         return self.obs_buf,self.reward_buf,self.reset_terminated,self.reset_time_outs,self.extras
