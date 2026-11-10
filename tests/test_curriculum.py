@@ -6,14 +6,11 @@ from pathlib import Path
 
 import torch
 
-PATH = (
-    Path(__file__).resolve().parents[1]
-    / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/curriculum.py"
-)
+PATH = Path(__file__).resolve().parents[1] / "code/curriculum.py"
 SPEC = importlib.util.spec_from_file_location("pipeline_curriculum", PATH)
 CURRICULUM = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CURRICULUM)
-METRICS_SPEC = importlib.util.spec_from_file_location("pipeline_metrics", PATH.parent / "pipeline_metrics.py")
+METRICS_SPEC = importlib.util.spec_from_file_location("pipeline_metrics", PATH.parent / "metrics.py")
 METRICS = importlib.util.module_from_spec(METRICS_SPEC)
 METRICS_SPEC.loader.exec_module(METRICS)
 
@@ -51,6 +48,28 @@ class LearningProgressSamplerTest(unittest.TestCase):
         sampler.update(torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.bool))
 
         torch.testing.assert_close(sampler.probabilities, probabilities)
+
+    def test_focused_curriculum_samples_only_selected_lessons_after_updates(self):
+        sampler = CURRICULUM.LearningProgressSampler(16, torch.device("cpu"), lessons=(2, 5))
+        expected = torch.zeros(16)
+        expected[[2, 5]] = 0.5
+        torch.testing.assert_close(sampler.probabilities, expected)
+        lesson_ids = torch.tensor([2] * 32 + [5] * 32)
+
+        sampler.update(lesson_ids, torch.zeros(64))
+        sampler.update(lesson_ids, torch.tensor([0.0] * 32 + [0.4] * 32))
+
+        self.assertAlmostEqual(float(sampler.probabilities.sum()), 1.0)
+        self.assertGreater(float(sampler.probabilities[5]), float(sampler.probabilities[2]))
+        self.assertGreaterEqual(float(sampler.probabilities[2]), 0.25 / 2)
+        self.assertEqual(int(torch.count_nonzero(sampler.probabilities)), 2)
+        samples = sampler.sample(512)
+        self.assertTrue(torch.all((samples == 2) | (samples == 5)))
+
+    def test_rejects_invalid_lesson_sets(self):
+        for lessons in ((), (2, 2), (-1, 5), (2, 16)):
+            with self.subTest(lessons=lessons), self.assertRaises(ValueError):
+                CURRICULUM.LearningProgressSampler(16, torch.device("cpu"), lessons=lessons)
 
     def test_partial_movement_progress_changes_sampling_without_complete_success(self):
         sampler = CURRICULUM.LearningProgressSampler(2, torch.device("cpu"))

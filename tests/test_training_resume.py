@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-PATH = Path(__file__).resolve().parents[1] / "scripts/rsl_rl/common.py"
+PATH = Path(__file__).resolve().parents[1] / "code/common.py"
 SPEC = importlib.util.spec_from_file_location("training_common", PATH)
 COMMON = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(COMMON)

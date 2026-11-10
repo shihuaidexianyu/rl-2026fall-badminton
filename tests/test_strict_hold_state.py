@@ -6,7 +6,7 @@ from pathlib import Path
 import torch
 
 STATE_FILE = (Path(__file__).resolve().parents[1] /
-              "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/strict_hold_state.py")
+              "code/legacy/strict_hold_state.py")
 SPEC = importlib.util.spec_from_file_location("strict_hold_state", STATE_FILE)
 STATE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(STATE)

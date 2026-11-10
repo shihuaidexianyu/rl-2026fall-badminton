@@ -8,7 +8,7 @@ import torch
 
 PATH = (
     Path(__file__).resolve().parents[1]
-    / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/continuation_terms.py"
+    / "code/legacy/continuation_terms.py"
 )
 SPEC = importlib.util.spec_from_file_location("continuation_terms", PATH)
 TERMS = importlib.util.module_from_spec(SPEC)

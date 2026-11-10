@@ -255,7 +255,7 @@ wheels = [
 [[package]]
 name = "badmintonlab-game"
 version = "0.1.0"
-source = { editable = "source/badmintonlab_game" }
+source = { editable = "code" }
 dependencies = [
     { name = "gymnasium" },
     { name = "packaging" },
@@ -265,17 +265,11 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "build", marker = "extra == 'dev'" },
     { name = "gymnasium" },
-    { name = "imageio", extras = ["ffmpeg"], marker = "extra == 'video'" },
-    { name = "moviepy", marker = "extra == 'video'" },
     { name = "packaging" },
-    { name = "pytest", marker = "extra == 'dev'" },
     { name = "rsl-rl-lib", specifier = ">=3.0.1" },
-    { name = "ruff", marker = "extra == 'dev'" },
     { name = "tensordict" },
 ]
-provides-extras = ["video", "dev"]
 
 [[package]]
 name = "boto3"
@@ -2044,7 +2038,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "badmintonlab-game", editable = "source/badmintonlab_game" },
+    { name = "badmintonlab-game", editable = "code" },
     { name = "imageio", specifier = ">=2.31,<3" },
     { name = "imageio-ffmpeg", specifier = ">=0.4" },
     { name = "isaaclab", extras = ["isaacsim"], specifier = "==2.3.2" },

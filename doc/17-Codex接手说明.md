@@ -115,7 +115,7 @@ logs/rsl_rl/badmintonlab_footwork/2026-11-05_12-40-59_fw_m1b/model_11000.pt
 
 ## 5. 已写代码与验证边界
 
-下表中的任务目录是 source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/。
+本说明记录的是旧工作区现场。当前代码目录已整理为 `code/`；旧任务目录内容现位于 `code/legacy/`，当前 Pipeline 主线位于 `code/` 根目录。
 
 | 文件 | 当前内容 |
 |---|---|

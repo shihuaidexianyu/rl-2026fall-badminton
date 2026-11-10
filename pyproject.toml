@@ -14,7 +14,7 @@ dependencies = [
     "torch==2.7.0",
     "torchvision==0.22.0",
     "torchaudio==2.7.0",       # isaacsim-core 声明依赖
-    # 本仓库的训练任务包（source/badmintonlab_game，editable 安装）
+    # 本仓库的训练代码（code/，editable 安装为 badmintonlab_game）
     "badmintonlab-game",
     # play 分支 render.py 导出 MP4
     "imageio>=2.31,<3",
@@ -39,7 +39,7 @@ constraint-dependencies = ["filelock==3.13.1", "fsspec==2024.6.1", "networkx==3.
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 torchaudio = { index = "pytorch-cu128" }
-badmintonlab-game = { path = "source/badmintonlab_game", editable = true }
+badmintonlab-game = { path = "code", editable = true }
 
 [[tool.uv.index]]
 name = "pytorch-cu128"
@@ -60,9 +60,9 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.per-file-ignores]
 # Simulator-dependent imports must follow AppLauncher initialization.
-"scripts/rsl_rl/train.py" = ["E402", "I001"]
-"scripts/rsl_rl/play.py" = ["E402", "I001"]
-"scripts/rsl_rl/evaluate.py" = ["E402", "I001"]
+"code/train.py" = ["E402", "I001"]
+"code/play.py" = ["E402", "I001"]
+"code/evaluate.py" = ["E402", "I001"]
 # Re-export Isaac Lab's MDP terms together with task-specific terms.
 "**/mdp/__init__.py" = ["F401", "F403"]
 

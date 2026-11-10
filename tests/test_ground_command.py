@@ -14,11 +14,21 @@ from rsl_rl.algorithms import PPO
 from tensordict import TensorDict
 
 ROOT = Path(__file__).resolve().parents[1]
-TASK = ROOT / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game"
+TASK = ROOT / "code/legacy"
 
 
 def load(name):
-    spec = importlib.util.spec_from_file_location(name, TASK / f"{name}.py")
+    shared = {
+        "ground_command_interface": "commands",
+        "ground_command_sampling": "sampling",
+        "ground_command_policy": "policy",
+    }
+    path = (
+        ROOT / "code" / f"{shared[name]}.py"
+        if name in shared
+        else TASK / f"{name}.py"
+    )
+    spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -33,9 +43,16 @@ policy_module = load("ground_command_policy")
 def make_policy(critic_dim=237):
     obs = TensorDict({"policy": torch.zeros(2, 202), "critic": torch.zeros(2, critic_dim)}, [2])
     cls = policy_module.GroundActorCritic if critic_dim == 237 else policy_module.ActorCritic
-    return cls(obs, {"policy": ["policy"], "critic": ["critic"]}, 23,
-               actor_hidden_dims=[32, 16], critic_hidden_dims=[32, 16],
-               actor_obs_normalization=True, critic_obs_normalization=True, noise_std_type="log")
+    return cls(
+        obs,
+        {"policy": ["policy"], "critic": ["critic"]},
+        23,
+        actor_hidden_dims=[32, 16],
+        critic_hidden_dims=[32, 16],
+        actor_obs_normalization=True,
+        critic_obs_normalization=True,
+        noise_std_type="log",
+    )
 
 
 def test_budget_knots_and_empty_intervals():
@@ -43,54 +60,54 @@ def test_budget_knots_and_empty_intervals():
     categories = torch.arange(3).repeat_interleave(9)
     actual = curriculum.bootstrap_budget(distance, categories)
     torch.testing.assert_close(actual, torch.tensor(curriculum.BOOTSTRAP_BUDGETS).flatten())
-    mid = curriculum.bootstrap_budget(torch.tensor([.375]), torch.tensor([0]))
-    torch.testing.assert_close(mid, torch.tensor([.9]))
+    mid = curriculum.bootstrap_budget(torch.tensor([0.375]), torch.tensor([0]))
+    torch.testing.assert_close(mid, torch.tensor([0.9]))
     assert math.isnan(curriculum.calibrated_intervals(19.8)[2][0])
-    assert curriculum.calibrated_intervals(8.)[2] == (16., 20.)
-    torch.testing.assert_close(curriculum.motion_time(torch.tensor([0., 1.5, 3.])), torch.tensor([0., 1., 1.5]))
+    assert curriculum.calibrated_intervals(8.0)[2] == (16.0, 20.0)
+    torch.testing.assert_close(curriculum.motion_time(torch.tensor([0.0, 1.5, 3.0])), torch.tensor([0.0, 1.0, 1.5]))
 
 
 def test_sampling_preserves_distance_and_covers_court():
     generator = torch.Generator().manual_seed(921)
     start, cells = sampling.court_points(12000, "cpu", generator)
     assert cells.unique().numel() == 36
-    assert bool(((start[:, 0] >= -6.35) & (start[:, 0] <= -.35) & (start[:, 1].abs() <= 2.24)).all())
-    start = torch.cat((start, torch.tensor([[-6.35, -2.24], [-.35, 2.24]])))
-    targets, _ = sampling.target_from_start(start, .49, .51, generator)
+    assert bool(((start[:, 0] >= -6.35) & (start[:, 0] <= -0.35) & (start[:, 1].abs() <= 2.24)).all())
+    start = torch.cat((start, torch.tensor([[-6.35, -2.24], [-0.35, 2.24]])))
+    targets, _ = sampling.target_from_start(start, 0.49, 0.51, generator)
     distances = (targets - start).norm(dim=-1)
-    assert float(distances.min()) >= .49 - 1e-6
-    assert float(distances.max()) <= .51 + 1e-6
-    assert bool(((targets[:, 0] >= -6.35) & (targets[:, 0] <= -.35) & (targets[:, 1].abs() <= 2.24)).all())
+    assert float(distances.min()) >= 0.49 - 1e-6
+    assert float(distances.max()) <= 0.51 + 1e-6
+    assert bool(((targets[:, 0] >= -6.35) & (targets[:, 0] <= -0.35) & (targets[:, 1].abs() <= 2.24)).all())
     with pytest.raises(RuntimeError):
-        sampling.target_from_start(torch.tensor([[-3., 0.]]), 10., 11., generator)
+        sampling.target_from_start(torch.tensor([[-3.0, 0.0]]), 10.0, 11.0, generator)
 
 
 def test_mixed_distance_sampler_keeps_both_declared_ranges_and_ratio():
-    start = torch.tensor([[-3., 0.]]).repeat(12000, 1)
+    start = torch.tensor([[-3.0, 0.0]]).repeat(12000, 1)
     generator = torch.Generator().manual_seed(777)
-    target, _ = sampling.target_from_start_mixed(start, .5, 1., .5, generator=generator)
+    target, _ = sampling.target_from_start_mixed(start, 0.5, 1.0, 0.5, generator=generator)
     distance = (target - start).norm(dim=-1)
-    short = (distance >= .25) & (distance <= .5)
-    main = (distance > .5) & (distance <= 1.)
-    assert abs(float(short.float().mean()) - .5) < .02
+    short = (distance >= 0.25) & (distance <= 0.5)
+    main = (distance > 0.5) & (distance <= 1.0)
+    assert abs(float(short.float().mean()) - 0.5) < 0.02
     assert bool((short | main).all())
-    assert float(distance.min()) >= .25 - 1e-6 and float(distance.max()) <= 1. + 1e-6
+    assert float(distance.min()) >= 0.25 - 1e-6 and float(distance.max()) <= 1.0 + 1e-6
     with pytest.raises(ValueError, match="混合概率"):
-        sampling.target_from_start_mixed(start[:1], 0., 1., 1.5)
+        sampling.target_from_start_mixed(start[:1], 0.0, 1.0, 1.5)
 
 
 def test_frontend_rejects_stale_packets_and_resets_new_task():
     frontend = interface.CommandFrontend(1, "cpu")
     ids = torch.tensor([0])
     packet = torch.ones(1, 10)
-    assert frontend.receive(ids, packet, torch.tensor([4]), torch.tensor([1.])).all()
-    assert not frontend.receive(ids, packet * 100, torch.tensor([3]), torch.tensor([2.])).any()
-    assert not frontend.receive(ids, packet * 100, torch.tensor([4]), torch.tensor([.5])).any()
+    assert frontend.receive(ids, packet, torch.tensor([4]), torch.tensor([1.0])).all()
+    assert not frontend.receive(ids, packet * 100, torch.tensor([3]), torch.tensor([2.0])).any()
+    assert not frontend.receive(ids, packet * 100, torch.tensor([4]), torch.tensor([0.5])).any()
     torch.testing.assert_close(frontend.value, packet)
-    frontend.receive(ids, packet * 2, torch.tensor([4]), torch.tensor([2.]))
-    frontend.advance(.02)
+    frontend.receive(ids, packet * 2, torch.tensor([4]), torch.tensor([2.0]))
+    frontend.advance(0.02)
     assert 1 < float(frontend.value[0, 0]) < 2
-    frontend.receive(ids, packet * 3, torch.tensor([5]), torch.tensor([0.]))
+    frontend.receive(ids, packet * 3, torch.tensor([5]), torch.tensor([0.0]))
     torch.testing.assert_close(frontend.value, packet * 3)
     frontend.reset(ids)
     assert frontend.task_id.item() == -1 and not frontend.value.any()
@@ -102,7 +119,7 @@ def test_fixed_scale_and_real_checkpoint_equivalent_transfer():
     with torch.no_grad():
         for normalizer in (old.actor_obs_normalizer, old.critic_obs_normalizer):
             normalizer._mean.uniform_(-3, 3)
-            normalizer._std.uniform_(.02, 3)
+            normalizer._std.uniform_(0.02, 3)
     scale, bias = interface.observation_affine()
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "old.pt"
@@ -125,18 +142,21 @@ def test_fixed_scale_and_real_checkpoint_equivalent_transfer():
 
 def test_timeout_uses_terminal_critic_and_does_not_double_bootstrap():
     policy = make_policy()
-    algorithm = policy_module.GroundPPO(policy, gamma=.9, learning_rate=3e-4)
-    algorithm.learning_rate = 1.
+    algorithm = policy_module.GroundPPO(policy, gamma=0.9, learning_rate=3e-4)
+    algorithm.learning_rate = 1.0
     assert algorithm.learning_rate == 1e-3
-    algorithm.learning_rate = 0.
+    algorithm.learning_rate = 0.0
     assert algorithm.learning_rate == 1e-5
     policy.evaluate = lambda obs: obs["critic"][:, :1]
     obs = TensorDict({"policy": torch.zeros(2, 202), "critic": torch.ones(2, 237) * -500}, [2])
-    extras = {"time_outs": torch.tensor([True, False]), "ground_terminal_ids": torch.tensor([0]),
-              "ground_terminal_critic": torch.ones(1, 237) * 7}
+    extras = {
+        "time_outs": torch.tensor([True, False]),
+        "ground_terminal_ids": torch.tensor([0]),
+        "ground_terminal_critic": torch.ones(1, 237) * 7,
+    }
     with patch.object(PPO, "process_env_step") as parent:
-        algorithm.process_env_step(obs, torch.tensor([1., 2.]), torch.tensor([True, True]), extras)
-    torch.testing.assert_close(parent.call_args.args[1], torch.tensor([7.3, 2.]))
+        algorithm.process_env_step(obs, torch.tensor([1.0, 2.0]), torch.tensor([True, True]), extras)
+    torch.testing.assert_close(parent.call_args.args[1], torch.tensor([7.3, 2.0]))
     assert "time_outs" not in parent.call_args.args[3]
     assert "time_outs" in extras
 
@@ -144,36 +164,60 @@ def test_timeout_uses_terminal_critic_and_does_not_double_bootstrap():
 def test_move_recovery_and_timeout_cannot_claim_success():
     # 直接执行生产计分函数，输入独立构造的三条传感器/时间快照。
     tree = ast.parse((TASK / "ground_command_env.py").read_text())
-    method = next(node for node in next(node for node in tree.body if isinstance(node, ast.ClassDef)).body
-                  if isinstance(node, ast.FunctionDef) and node.name == "_update_task")
+    method = next(
+        node
+        for node in next(node for node in tree.body if isinstance(node, ast.ClassDef)).body
+        if isinstance(node, ast.FunctionDef) and node.name == "_update_task"
+    )
     namespace = {"torch": torch, "gt": SimpleNamespace(fallen=lambda env: torch.zeros(3, dtype=torch.bool))}
     exec(compile(ast.Module(body=[method], type_ignores=[]), "ground_reward", "exec"), namespace)
+
     def sensor(force):
         values = torch.tensor(force).float()
         return SimpleNamespace(data=SimpleNamespace(net_forces_w=values, force_matrix_w=values.unsqueeze(2).clone()))
+
     env = SimpleNamespace(
-        robot=SimpleNamespace(data=SimpleNamespace(root_pos_w=torch.zeros(3, 3), root_lin_vel_w=torch.zeros(3, 3),
-              root_ang_vel_w=torch.zeros(3, 3), projected_gravity_b=torch.tensor([[0., 0., -1.]]).repeat(3, 1))),
-        frontend=SimpleNamespace(value=torch.zeros(3, 10)), scene=None,
-        stable_time=torch.tensor([.58, 0., .58]), step_dt=.02, task_kind=torch.ones(3, dtype=torch.long),
-        clock=torch.full((3,), 1.3), deadline=torch.ones(3), initial_distance=torch.ones(3),
-        previous_potential=torch.ones(3), ready_seen=torch.ones(3, dtype=torch.bool),
-        hold_good_steps=torch.ones(3), hold_total_steps=torch.ones(3), deadline_scored=torch.ones(3, dtype=torch.bool),
+        robot=SimpleNamespace(
+            data=SimpleNamespace(
+                root_pos_w=torch.zeros(3, 3),
+                root_lin_vel_w=torch.zeros(3, 3),
+                root_ang_vel_w=torch.zeros(3, 3),
+                projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0]]).repeat(3, 1),
+            )
+        ),
+        frontend=SimpleNamespace(value=torch.zeros(3, 10)),
+        scene=None,
+        stable_time=torch.tensor([0.58, 0.0, 0.58]),
+        step_dt=0.02,
+        task_kind=torch.ones(3, dtype=torch.long),
+        clock=torch.full((3,), 1.3),
+        deadline=torch.ones(3),
+        initial_distance=torch.ones(3),
+        previous_potential=torch.ones(3),
+        ready_seen=torch.ones(3, dtype=torch.bool),
+        hold_good_steps=torch.ones(3),
+        hold_total_steps=torch.ones(3),
+        deadline_scored=torch.ones(3, dtype=torch.bool),
         bad_condition_steps=torch.zeros(3, 6),
-        deadline_ready=torch.ones(3, dtype=torch.bool), episode_length_buf=torch.tensor([65, 65, 1500]),
-        max_episode_length=1500, task_done=torch.zeros(3, dtype=torch.bool), task_reward_integral=torch.zeros(3),
-        cfg=SimpleNamespace(task_scale=1., s0_start_angular_weight=0.))
+        deadline_ready=torch.ones(3, dtype=torch.bool),
+        episode_length_buf=torch.tensor([65, 65, 1500]),
+        max_episode_length=1500,
+        task_done=torch.zeros(3, dtype=torch.bool),
+        task_reward_integral=torch.zeros(3),
+        cfg=SimpleNamespace(task_scale=1.0, s0_start_angular_weight=0.0),
+    )
+
     class Scene:
         env_origins = torch.zeros(3, 3)
-        sensors = {"feet_contact": sensor([[[0, 0, 10]]] * 3),
-                   "racket_ground_contact_0": sensor([[[0, 0, 0]]] * 3)}
+        sensors = {"feet_contact": sensor([[[0, 0, 10]]] * 3), "racket_ground_contact_0": sensor([[[0, 0, 0]]] * 3)}
+
     env.scene = Scene()
     # 非地面接触即使很大，也不能被标作撑地。
     env.scene.sensors["racket_ground_contact_0"].data.net_forces_w[:] = 100
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
-    torch.testing.assert_close(env.task_reward_integral, torch.tensor([8., -4., -4.]))
-    env.stable_time[:] = .58
+    torch.testing.assert_close(env.task_reward_integral, torch.tensor([8.0, -4.0, -4.0]))
+    env.stable_time[:] = 0.58
     env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w[1, 0, 0, 2] = 5
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
@@ -182,30 +226,30 @@ def test_move_recovery_and_timeout_cannot_claim_success():
     env.task_kind[:] = 0
     env.clock[:] = 2
     env.deadline[:] = 2
-    env.hold_good_steps[:] = torch.tensor([98., 97., 99.])
+    env.hold_good_steps[:] = torch.tensor([98.0, 97.0, 99.0])
     env.hold_total_steps[:] = 99
     env.deadline_scored[:] = False
     success, *_ = namespace["_update_task"](env)
     assert success.tolist() == [True, False, False]
     assert float(env.task_reward_integral[0]) > 5
     # 起步奖励只改变连续反馈，不改变严格成功判据；控制组权重为0。
-    env.clock[:] = .02
-    env.deadline[:] = 2.
+    env.clock[:] = 0.02
+    env.deadline[:] = 2.0
     env.deadline_scored[:] = False
-    env.robot.data.root_ang_vel_w[:, 0] = .6
-    env.cfg.s0_start_angular_weight = .25
+    env.robot.data.root_ang_vel_w[:, 0] = 0.6
+    env.cfg.s0_start_angular_weight = 0.25
     env.hold_good_steps[:] = 0
     env.hold_total_steps[:] = 0
     namespace["_update_task"](env)
     shaped = env.task_reward_integral.clone()
-    env.cfg.s0_start_angular_weight = 0.
+    env.cfg.s0_start_angular_weight = 0.0
     env.hold_good_steps[:] = 0
     env.hold_total_steps[:] = 0
     namespace["_update_task"](env)
     plain = env.task_reward_integral.clone()
-    torch.testing.assert_close(plain - shaped, torch.full((3,), .02 / .1 * .25 * ((.6 - .35) / .15) ** 2))
+    torch.testing.assert_close(plain - shaped, torch.full((3,), 0.02 / 0.1 * 0.25 * ((0.6 - 0.35) / 0.15) ** 2))
     env.robot.data.root_ang_vel_w[:, 0] = 0
-    assert float(env.task_reward_integral[1]) < .08
+    assert float(env.task_reward_integral[1]) < 0.08
     env.clock[:] = 1
     env.hold_good_steps[:] = 0
     env.hold_total_steps[:] = 50
@@ -218,12 +262,12 @@ def test_action_std_limits_preserve_actor_mean():
     obs = TensorDict({"policy": torch.randn(2, 202)}, [2])
     with torch.no_grad():
         before = policy.act_inference(obs).clone()
-        policy.log_std.fill_(math.log(.602))
-    policy.ground_std_bounds = (.02, .10)
+        policy.log_std.fill_(math.log(0.602))
+    policy.ground_std_bounds = (0.02, 0.10)
     policy_module.clamp_action_std(policy)
     torch.testing.assert_close(policy.act_inference(obs), before, atol=0, rtol=0)
-    torch.testing.assert_close(policy.log_std.exp(), torch.full((23,), .10))
+    torch.testing.assert_close(policy.log_std.exp(), torch.full((23,), 0.10))
     with torch.no_grad():
-        policy.log_std[:2] = torch.tensor([-100., 100.])
+        policy.log_std[:2] = torch.tensor([-100.0, 100.0])
     policy_module.clamp_action_std(policy)
-    torch.testing.assert_close(policy.log_std.exp()[:2], torch.tensor([.02, .10]))
+    torch.testing.assert_close(policy.log_std.exp()[:2], torch.tensor([0.02, 0.10]))

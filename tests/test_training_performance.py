@@ -9,7 +9,7 @@ import unittest
 import torch
 
 ROOT = Path(__file__).resolve().parents[1]
-ROBOTS = ROOT/'source/badmintonlab_game/badmintonlab_game/assets/robots'
+ROBOTS = ROOT/'code/assets'
 
 
 def load_file(name, path):
@@ -34,7 +34,7 @@ optimized = namespace['ActuatorCircularBuffer']
 
 class RuntimeSettings(unittest.TestCase):
     def test_explicit_kit_settings_take_precedence(self):
-        runtime = load_file('_training_perf_runtime', ROOT/'scripts/rsl_rl/performance.py')
+        runtime = load_file('_training_perf_runtime', ROOT/'code/performance.py')
         parser = argparse.ArgumentParser()
         runtime.add_performance_args(parser)
         args = parser.parse_args(['--sim_threads','8','--physics_threads','2'])
@@ -45,7 +45,7 @@ class RuntimeSettings(unittest.TestCase):
         self.assertEqual(report['effective_kit_settings']['/persistent/physics/numThreads'], '0')
 
     def test_task_backend_and_explicit_override(self):
-        runtime = load_file('_training_perf_runtime', ROOT/'scripts/rsl_rl/performance.py')
+        runtime = load_file('_training_perf_runtime', ROOT/'code/performance.py')
         actuator = SimpleNamespace(compute_backend='warp', use_fast_delay_buffer=True)
         cfg = SimpleNamespace(scene=SimpleNamespace(robot_0=SimpleNamespace(actuators={'legs':actuator})))
         self.assertEqual(runtime.configure_actuators(cfg,None)['robot_0.legs']['backend'], 'warp')

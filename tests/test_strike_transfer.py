@@ -18,10 +18,10 @@ def load(name, path):
     return module
 
 
-transfer = load("strike_transfer", "scripts/rsl_rl/strike_transfer.py").transfer_policy
+transfer = load("strike_transfer", "code/strike_transfer.py").transfer_policy
 curriculum = load(
     "strike_curriculum",
-    "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/strike_curriculum.py",
+    "code/legacy/strike_curriculum.py",
 )
 
 

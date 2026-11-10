@@ -36,6 +36,8 @@
 
 ## 阅读顺序
 
+当前代码只有一个代码根目录：`code/`；其下 `assets/` 放物理资产，`legacy/` 放旧任务。主线入口和参数见仓库根目录 [README](../README.md)。本文后面的 `source/.../tasks/manager_based/...` 路径均为旧实验发生时的历史路径。
+
 | 文件 | 内容 |
 |---|---|
 | [00-目录与数据地图.md](00-目录与数据地图.md) | 工作区目录结构、五类产物的位置、命名约定、追溯训练的方法、兼容链接、索引怎么更新 |
@@ -75,7 +77,7 @@
 
 ## 记号与路径约定
 
-- 文中 `任务目录/` 指 `source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/`。
+- 历史文档中的 `任务目录/` 指旧路径 `source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/`；对应旧代码现放在 `code/legacy/`。当前 Pipeline 代码在 `code/` 根目录。
 - “main” 指本仓库训练用代码（上游 main 分支），“play” 指评测用代码（上游 play 分支，服务器上在 `/personal_fast_storage/badminton/eval-play`）。
 - 长度单位米（m），时间秒（s），角度弧度（rad），力矩牛·米（N·m），除非另有说明。
 - 环境版本：Isaac Sim 5.1.0、Isaac Lab 2.3.2、RSL-RL 3.1.2、PyTorch 2.7.0+cu128、Python 3.11，由 `pyproject.toml` 和 `uv.lock` 锁定。

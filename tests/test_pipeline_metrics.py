@@ -6,10 +6,7 @@ from pathlib import Path
 
 import torch
 
-PATH = (
-    Path(__file__).resolve().parents[1]
-    / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/pipeline_metrics.py"
-)
+PATH = Path(__file__).resolve().parents[1] / "code/metrics.py"
 SPEC = importlib.util.spec_from_file_location("pipeline_metrics", PATH)
 METRICS = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(METRICS)

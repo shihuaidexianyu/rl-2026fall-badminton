@@ -7,7 +7,7 @@ import torch
 
 PATH = (
     Path(__file__).resolve().parents[1]
-    / "source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game/l4_terms.py"
+    / "code/legacy/l4_terms.py"
 )
 SPEC = importlib.util.spec_from_file_location("l4_terms", PATH)
 TERMS = importlib.util.module_from_spec(SPEC)
