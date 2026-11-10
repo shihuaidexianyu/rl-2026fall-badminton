@@ -5,7 +5,7 @@ import math
 import torch
 from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 from isaaclab.envs import ManagerBasedRLEnv
-from isaaclab.utils.math import quat_apply_inverse
+from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
 from . import observations, rewards
 from .commands import CommandFrontend
@@ -33,6 +33,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         if self.adaptive_curriculum and (cfg.pipeline_replay or cfg.evaluation or cfg.exam_windows):
             raise ValueError("自适应课程只用于训练，不能与固定回放或考试分布同时启用")
         self.pipeline_spec = LESSONS[cfg.pipeline_lesson]
+        if cfg.contact_warmup and (cfg.pipeline_lesson != 5 or self.adaptive_curriculum or cfg.pipeline_replay):
+            raise ValueError("触球入门使用固定 S2a_contact 单课")
         if cfg.pipeline_replay:
             # 先冻结支持范围；S2+的逐环境球/冲量分布尚未纳入本次修订。
             replay_weight_dict(cfg.pipeline_lesson)
@@ -40,6 +42,11 @@ class PipelineEnv(ManagerBasedRLEnv):
                 raise ValueError("混合回放只允许正式S1训练，不得改变考试/录像分布")
         cfg.initial_pose_scale = self.pipeline_spec.pose
         cfg.initial_yaw_range = self.pipeline_spec.yaw
+        if cfg.contact_warmup:
+            cfg.initial_pose_scale = 0.0
+            cfg.initial_yaw_range = 0.0
+            cfg.force_active = True
+            cfg.force_hit = True
         n, dev = cfg.scene.num_envs, cfg.sim.device
         self.sampled_lesson = torch.full((n,), cfg.pipeline_lesson, device=dev, dtype=torch.long)
         self._replay_window_weights = torch.tensor([lesson.windows for lesson in LESSONS], device=dev)
@@ -92,8 +99,10 @@ class PipelineEnv(ManagerBasedRLEnv):
             "command_racket_quality",
             "command_curriculum_quality",
             "curriculum_quality_sum",
+            "previous_racket_distance",
         ):
             setattr(self, name, torch.zeros(n, device=dev))
+        self.best_racket_distance = torch.full((n,), torch.inf, device=dev)
         for name in (
             "planned_commands",
             "issued_commands",
@@ -108,6 +117,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             "recovery_commands",
             "hit_commands",
             "single_contact_commands",
+            "contact_commands",
             "timely_hit_commands",
             "positioned_hit_commands",
             "direction_hit_commands",
@@ -180,6 +190,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         return torch.full((len(ids),), self.pipeline_spec.noise, device=self.device)
 
     def _duration(self, n, lesson_ids=None):
+        if self.cfg.contact_warmup:
+            return torch.full((n,), 0.4, device=self.device)
         s = self.pipeline_spec
         if lesson_ids is None:
             weights = self.cfg.exam_windows if self.cfg.exam_windows else s.windows
@@ -209,6 +221,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         super()._reset_idx(ids)
         if not self._pipeline_ready:
             return
+        self.best_racket_distance[ids] = torch.inf
         root = self.robot.data.root_pos_w[ids] - self.scene.env_origins[ids]
         for name in (
             "clock",
@@ -217,6 +230,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             "stable_time",
             "hit_time",
             "previous_potential",
+            "previous_racket_distance",
             "hold_good_steps",
             "hold_total_steps",
             "task_reward_integral",
@@ -259,6 +273,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             "recovery_commands",
             "hit_commands",
             "single_contact_commands",
+            "contact_commands",
             "timely_hit_commands",
             "positioned_hit_commands",
             "direction_hit_commands",
@@ -415,6 +430,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         budget_fraction = torch.rand(len(ids), device=self.device)
         budget = time_budget(distance, category, budget_fraction)
         budget = torch.where(self.require_hit[ids], budget + 0.6, budget)
+        if self.cfg.contact_warmup:
+            budget[:] = 2.0
         self.command_budget[ids] = budget
         self.command_issue[ids] = self.clock[ids]
         self.deadline[ids] = self.clock[ids] + budget
@@ -429,6 +446,11 @@ class PipelineEnv(ManagerBasedRLEnv):
         else:
             h = s.heights[0] + torch.rand(len(ids), device=self.device) * (s.heights[1] - s.heights[0])
         self.strike_target[ids, 2] = torch.where(self.serve[ids], h.clamp_max(1.12), h)
+        if self.cfg.contact_warmup:
+            offset = torch.tensor(self.cfg.contact_target_offset, device=self.device).expand(len(ids), -1)
+            self.strike_target[ids] = root + quat_apply(self.robot.data.root_quat_w[ids], offset)
+        sweet = self.robot.data.body_pos_w[ids, self.sweet_id] - self.scene.env_origins[ids]
+        self.previous_racket_distance[ids] = (sweet - self.strike_target[ids]).norm(dim=-1)
         self.target_delta_v[ids] = 0
         hits = ids[self.require_hit[ids]]
         if len(hits):
@@ -478,7 +500,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.next_hitter[ids] = 0
         self._park(ids)
         self._send(ids)
-        tail = torch.where(self.require_hit[ids], 5.0, 0.3)
+        tail = torch.where(self.require_hit[ids], 0.6 if self.cfg.contact_warmup else 5.0, 0.3)
         lesson_ids = self.sampled_lesson[ids] if (self.cfg.pipeline_replay or self.adaptive_curriculum) else None
         next_time = self.deadline[ids] + tail + self._duration(len(ids), lesson_ids)
         last = self.issued_commands[ids] == self.planned_commands[ids]
@@ -554,6 +576,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         new = contact & ~self.contact_prev & ~self.rule_resolved
         first = new & ~self.hit_seen
         self.hit_event |= first
+        self.contact_commands += first.long()
         self.hit_seen |= first
         self.contact_open |= first
         self.hit_time[first] = self.clock[first]
@@ -656,6 +679,12 @@ class PipelineEnv(ManagerBasedRLEnv):
                 ),
                 "Pipeline/single_contact_rate": masked_mean_rate(
                     self.single_contact_commands[ids], self.hit_commands[ids]
+                ),
+                "Pipeline/contact_rate": masked_mean_rate(self.contact_commands[ids], self.hit_commands[ids]),
+                "Pipeline/contacts_per_episode": self.contact_commands[ids].float().mean(),
+                "Pipeline/best_racket_distance": masked_mean_rate(
+                    self.best_racket_distance[ids].nan_to_num(posinf=0.0),
+                    torch.isfinite(self.best_racket_distance[ids]).float(),
                 ),
                 "Pipeline/hit_timing_rate": masked_mean_rate(self.timely_hit_commands[ids], self.hit_commands[ids]),
                 "Pipeline/hit_position_rate": masked_mean_rate(

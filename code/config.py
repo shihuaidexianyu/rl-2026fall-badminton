@@ -34,6 +34,7 @@ class TrainingSceneCfg(DualAgentSceneCfg):
     )
 
     def __post_init__(self):
+        self.shuttle.spawn.physics_material_path = "/World/PhysicsMaterials/shuttle"
         self.robot_0.spawn = dataclasses.replace(
             self.robot_0.spawn, merge_fixed_joints=False, func=spawn_urdf_with_racket_material
         )
@@ -131,6 +132,8 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     force_active = False
     force_hit = False
     noise_override = -1.0
+    contact_warmup = False
+    contact_target_offset = (0.746656, -0.401710, -0.139178)
 
     def __post_init__(self):
         self.decimation = 20

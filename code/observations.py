@@ -136,6 +136,8 @@ def reset_standing(env, env_ids):
     robot = env.scene["robot_0"]
     state = robot.data.root_state_w[env_ids].clone()
     p, _ = points(len(env_ids), env.device, getattr(env.cfg, "evaluation", False))
+    if env.cfg.contact_warmup:
+        p[:] = torch.tensor((-3.5, 0.0), device=env.device)
     state[:, :2] = p + env.scene.env_origins[env_ids, :2]
     robot.write_root_state_to_sim(state, env_ids=env_ids)
 

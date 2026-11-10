@@ -13,6 +13,11 @@ from .metrics import (
 from .observations import fallen
 
 
+def contact_approach_reward(distance, previous_distance, step_dt):
+    """Reward approach before the shot and retain a broad proximity signal."""
+    return 4 * (previous_distance - distance) + 2 * step_dt / (1 + (distance / 0.4).square())
+
+
 def update_task(env):
     """每个控制步结算一次任务反馈，同时更新命令与保持统计。"""
     root = env.robot.data.root_pos_w - env.scene.env_origins
@@ -49,8 +54,18 @@ def update_task(env):
     fraction = ((env.clock - env.command_issue) / (env.command_budget - 0.3).clamp_min(0.1)).clamp(0, 1)
     reward -= 0.25 * env.step_dt * (potential - fraction).abs() * moving * before * (env.initial_distance > 0.2)
     sweet = env.robot.data.body_pos_w[:, env.sweet_id] - env.scene.env_origins
-    close = torch.exp(-((sweet - env.strike_target).norm(dim=-1) / 0.2).square())
-    reward += 2 * env.step_dt * close * env.require_hit * ~env.hit_seen * ((env.clock - env.deadline).abs() < 0.45)
+    racket_distance = (sweet - env.strike_target).norm(dim=-1)
+    tracking = moving & env.require_hit & ~env.hit_seen & before
+    env.best_racket_distance.copy_(
+        torch.where(tracking, torch.minimum(env.best_racket_distance, racket_distance), env.best_racket_distance)
+    )
+    close = torch.exp(-(racket_distance / 0.2).square())
+    if env.cfg.contact_warmup:
+        approach = contact_approach_reward(racket_distance, env.previous_racket_distance, env.step_dt)
+        reward += approach * moving * before * env.require_hit * ~env.hit_seen
+    else:
+        reward += 2 * env.step_dt * close * env.require_hit * ~env.hit_seen * ((env.clock - env.deadline).abs() < 0.45)
+    env.previous_racket_distance.copy_(racket_distance)
     reward += 4 * env.hit_event
     impulse = env.measured_impulse
     goal = env.target_delta_v * env.cfg.shuttle_mass
@@ -69,7 +84,8 @@ def update_task(env):
     due = moving & (env.clock >= env.deadline - 1e-6) & ~env.deadline_scored
     env.deadline_ready[due] = env.stable_time[due] >= 0.3 - 1e-6
     env.deadline_scored |= due
-    scored = moving & (env.clock >= env.deadline + torch.where(env.require_hit, 5.0, 0.3) - 1e-6)
+    tail = torch.where(env.require_hit, 0.6 if env.cfg.contact_warmup else 5.0, 0.3)
+    scored = moving & (env.clock >= env.deadline + tail - 1e-6)
     fell = fallen(env)
     hit_ok = (
         env.hit_seen

@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Replay a shared-policy badminton checkpoint."""
+"""Replay a badminton checkpoint in its training environment."""
 
 import argparse
 import os
@@ -21,6 +21,8 @@ parser.add_argument("--seed", type=int, default=None, help="Random seed (-1 samp
 parser.add_argument("--real-time", action="store_true", help="Pace playback to simulation time.")
 parser.add_argument("--video", action="store_true", help="Record one playback video, then exit.")
 parser.add_argument("--video_length", type=int, default=200, help="Video length in control steps.")
+parser.add_argument("--video_folder", default=None, help="Output directory for the playback video.")
+parser.add_argument("--camera_asset", default=None, help="Scene asset for the camera to follow.")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -36,7 +38,7 @@ from rsl_rl.runners import OnPolicyRunner
 
 from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.utils.assets import retrieve_file_path
-from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg
+from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlVecEnvWrapper
 from isaaclab_tasks.utils import get_checkpoint_path
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
@@ -48,10 +50,13 @@ from common import load_weights, prepare_agent_cfg
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
 def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
-    """Control both players with the same deterministic policy."""
+    """Run the checkpoint's deterministic policy."""
     agent_cfg = prepare_agent_cfg(cli_args.update_rsl_rl_cfg(agent_cfg, args_cli))
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.seed = agent_cfg.seed
+    if args_cli.camera_asset:
+        env_cfg.viewer.origin_type = "asset_root"
+        env_cfg.viewer.asset_name = args_cli.camera_asset
     if args_cli.device is not None:
         env_cfg.sim.device = args_cli.device
         agent_cfg.device = args_cli.device
@@ -70,12 +75,19 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if args_cli.video:
             env = gym.wrappers.RecordVideo(
                 env,
-                video_folder=os.path.join(log_dir, "videos", "play"),
+                video_folder=args_cli.video_folder or os.path.join(log_dir, "videos", "play"),
                 step_trigger=lambda step: step == 0,
                 video_length=args_cli.video_length,
                 disable_logger=True,
             )
-        env = SharedPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+        if hasattr(env.unwrapped, "single_agent_action_dim"):
+            env = SharedPolicyVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+        else:
+            env = RslRlVecEnvWrapper(env, clip_actions=agent_cfg.clip_actions)
+        if agent_cfg.algorithm.class_name == "GroundPPO":
+            from badmintonlab_game.policy import register_runner_classes
+
+            register_runner_classes()
         runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
         load_weights(runner, checkpoint)
         policy = runner.get_inference_policy(device=env.device)
