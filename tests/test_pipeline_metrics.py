@@ -34,18 +34,108 @@ class PipelineMetricsTest(unittest.TestCase):
 
         self.assertNotIn("episode", extras)
         self.assertNotIn("log", extras)
-        self.assertIs(captured, first)
         torch.testing.assert_close(captured["Pipeline/success"], torch.tensor(1.0))
 
-    def test_curriculum_score_keeps_partial_progress_and_excludes_falls(self):
+    def test_episode_info_preserves_manager_metrics(self):
+        extras = {
+            "log": {
+                "Episode_Reward/task": torch.tensor(2.0),
+                "Pipeline/success": torch.tensor(0.0),
+            }
+        }
+
+        METRICS.publish_episode_info(extras, {"Pipeline/success": torch.tensor(1.0)})
+
+        self.assertNotIn("log", extras)
+        torch.testing.assert_close(extras["episode"]["Episode_Reward/task"], torch.tensor(2.0))
+        torch.testing.assert_close(extras["episode"]["Pipeline/success"], torch.tensor(1.0))
+
+    def test_movement_progress_starts_at_zero_even_for_short_commands(self):
+        distances = torch.tensor([0.1, 0.5, 2.0])
+
+        score = METRICS.movement_performance_score(distances, distances, torch.zeros(3))
+
+        torch.testing.assert_close(score, torch.zeros(3))
+
+    def test_movement_score_detects_approach_and_stability_before_success(self):
+        score = METRICS.movement_performance_score(
+            torch.tensor([1.0, 0.5, 0.25, 0.25, 1.5]),
+            torch.ones(5),
+            torch.tensor([0.0, 0.0, 0.0, 0.8, 0.0]),
+        )
+
+        self.assertEqual(float(score[0]), 0.0)
+        self.assertGreater(float(score[1]), float(score[0]))
+        self.assertGreater(float(score[2]), float(score[1]))
+        self.assertGreater(float(score[3]), float(score[2]))
+        self.assertEqual(float(score[4]), 0.0)
+
+    def test_contact_quality_requires_contact_and_recognizes_independent_improvements(self):
+        score = METRICS.contact_performance_score(
+            valid_contact=torch.tensor([False, True, True, True]),
+            time_error=torch.tensor([0.0, 0.16, 0.08, 0.08]),
+            position_error=torch.full((4,), 0.1),
+            angle_error=torch.tensor([0.0, 30.0, 30.0, 10.0]),
+            magnitude_error=torch.full((4,), 1.0),
+            legal_return=torch.zeros(4, dtype=torch.bool),
+            direction_required=torch.ones(4, dtype=torch.bool),
+            magnitude_required=torch.ones(4, dtype=torch.bool),
+            legal_required=torch.ones(4, dtype=torch.bool),
+        )
+
+        self.assertEqual(float(score[0]), 0.0)
+        self.assertGreater(float(score[1]), 0.0)
+        self.assertGreater(float(score[2]), float(score[1]))
+        self.assertGreater(float(score[3]), float(score[2]))
+
+    def test_contact_score_ignores_properties_not_required_by_lesson(self):
+        score = METRICS.contact_performance_score(
+            valid_contact=torch.ones(2, dtype=torch.bool),
+            time_error=torch.zeros(2),
+            position_error=torch.zeros(2),
+            angle_error=torch.tensor([0.0, 180.0]),
+            magnitude_error=torch.tensor([0.0, 2.0]),
+            legal_return=torch.tensor([True, False]),
+            direction_required=torch.zeros(2, dtype=torch.bool),
+            magnitude_required=torch.zeros(2, dtype=torch.bool),
+            legal_required=torch.zeros(2, dtype=torch.bool),
+        )
+
+        torch.testing.assert_close(score, torch.ones(2))
+
+    def test_racket_approach_and_actual_contact_improve_incomplete_command_scores(self):
+        score = METRICS.command_performance_score(
+            movement_quality=torch.full((3,), 0.5),
+            racket_quality=torch.tensor([0.0, 0.8, 0.8]),
+            contact_quality=torch.tensor([0.0, 0.0, 0.7]),
+            require_hit=torch.ones(3, dtype=torch.bool),
+            successful=torch.zeros(3, dtype=torch.bool),
+        )
+
+        self.assertGreater(float(score[1]), float(score[0]))
+        self.assertGreater(float(score[2]), float(score[1]))
+        self.assertTrue(torch.all(score <= 0.5))
+
+    def test_partial_quality_is_distinct_from_complete_command_success(self):
+        score = METRICS.command_performance_score(
+            movement_quality=torch.ones(4),
+            racket_quality=torch.ones(4),
+            contact_quality=torch.ones(4),
+            require_hit=torch.tensor([False, True, False, True]),
+            successful=torch.tensor([False, False, True, True]),
+        )
+
+        torch.testing.assert_close(score, torch.tensor([0.5, 0.5, 1.0, 1.0]))
+
+    def test_curriculum_score_averages_partial_commands_and_excludes_falls(self):
         score = METRICS.curriculum_performance_score(
             torch.tensor([0.6, 0.6, 0.4]),
-            torch.tensor([1, 1, 0]),
+            torch.tensor([0.7, 0.8, 0.5]),
             torch.tensor([2, 0, 1]),
             torch.tensor([False, False, True]),
         )
 
-        torch.testing.assert_close(score, torch.tensor([0.5, 0.6, 0.0]))
+        torch.testing.assert_close(score, torch.tensor([0.35, 0.6, 0.0]))
 
     def test_strict_success_excludes_recovery_commands_from_expected_count(self):
         success = METRICS.strict_episode_success(

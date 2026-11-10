@@ -30,7 +30,6 @@ parser.add_argument("--video", action="store_true", help="Record training videos
 parser.add_argument("--video_length", type=int, default=200, help="Video length in control steps.")
 parser.add_argument("--video_interval", type=int, default=2000, help="Control steps between videos.")
 parser.add_argument("--transfer_policy", default=None, help="189维步法策略迁移至202维指令策略，价值网络与优化器重新初始化。")
-parser.add_argument("--freeze_actor_normalizer", action="store_true", help="固定策略输入归一化，避免迁移后旧特征统计漂移。")
 parser.add_argument(
     "--critic_warmup",
     type=int,
@@ -57,8 +56,6 @@ if args_cli.resume_reset_optimizer and not args_cli.resume:
 if args_cli.resume_learning_rate is not None:
     if not math.isfinite(args_cli.resume_learning_rate) or args_cli.resume_learning_rate <= 0:
         parser.error("--resume-learning-rate 必须是有限的正数")
-    if not 1.0e-5 <= args_cli.resume_learning_rate <= 1.0e-3:
-        parser.error("GroundPPO 的续训学习率必须在 1e-5 到 1e-3 之间")
     if not args_cli.resume:
         parser.error("--resume-learning-rate 需要同时指定 --resume")
 if args_cli.video:
@@ -121,18 +118,13 @@ torch.backends.cudnn.allow_tf32 = True
 
 
 def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
-    """冻结actor和其输入归一化统计，先训练价值网络，再放开全部参数。"""
+    """冻结actor参数和探索噪声，先训练价值网络，再放开全部参数。"""
     policy = runner.alg.policy
     frozen = [(name, p, p.requires_grad) for name, p in policy.named_parameters() if not name.startswith("critic")]
     for _, p, _ in frozen:
         p.requires_grad_(False)
     schedule = runner.alg.schedule
     learning_rate = runner.alg.learning_rate
-    actor_normalizer = getattr(policy, "actor_obs_normalizer", None)
-    normalizer_until = getattr(actor_normalizer, "until", None)
-    normalizer_has_until = actor_normalizer is not None and hasattr(actor_normalizer, "until")
-    if normalizer_has_until and hasattr(actor_normalizer, "count"):
-        actor_normalizer.until = int(actor_normalizer.count.item())
     runner.alg.schedule = "fixed"
     runner.alg.learning_rate = learning_rate
     for group in runner.alg.optimizer.param_groups:
@@ -143,8 +135,6 @@ def learn_with_critic_warmup(runner, warmup: int, total: int) -> None:
     finally:
         for _, p, requires_grad in frozen:
             p.requires_grad_(requires_grad)
-        if normalizer_has_until:
-            actor_normalizer.until = normalizer_until
         runner.alg.schedule = schedule
         runner.alg.learning_rate = learning_rate
         for group in runner.alg.optimizer.param_groups:
@@ -254,8 +244,6 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
             with open(os.path.join(log_dir, "transfer.json"), "w") as output:
                 json.dump(report, output, ensure_ascii=False, indent=2)
             print(f"[INFO] 指令策略迁移：{report}")
-        if args_cli.freeze_actor_normalizer:
-            runner.alg.policy.actor_obs_normalizer.until = 0
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
         warmup = min(max(int(args_cli.critic_warmup), 0), agent_cfg.max_iterations)

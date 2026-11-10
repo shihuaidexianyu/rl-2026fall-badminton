@@ -13,6 +13,9 @@ PATH = (
 SPEC = importlib.util.spec_from_file_location("pipeline_curriculum", PATH)
 CURRICULUM = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CURRICULUM)
+METRICS_SPEC = importlib.util.spec_from_file_location("pipeline_metrics", PATH.parent / "pipeline_metrics.py")
+METRICS = importlib.util.module_from_spec(METRICS_SPEC)
+METRICS_SPEC.loader.exec_module(METRICS)
 
 
 class LearningProgressSamplerTest(unittest.TestCase):
@@ -48,6 +51,27 @@ class LearningProgressSamplerTest(unittest.TestCase):
         sampler.update(torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.bool))
 
         torch.testing.assert_close(sampler.probabilities, probabilities)
+
+    def test_partial_movement_progress_changes_sampling_without_complete_success(self):
+        sampler = CURRICULUM.LearningProgressSampler(2, torch.device("cpu"))
+        lesson_ids = torch.tensor([0] * 32 + [1] * 32)
+        unsuccessful = torch.zeros(64, dtype=torch.bool)
+        sampler.update(lesson_ids, torch.zeros(64))
+        movement_quality = METRICS.movement_performance_score(
+            torch.tensor([0.5] * 32 + [1.0] * 32), torch.ones(64), torch.zeros(64)
+        )
+        command_scores = METRICS.command_performance_score(
+            movement_quality, torch.zeros(64), torch.zeros(64), unsuccessful, unsuccessful
+        )
+        episode_scores = METRICS.curriculum_performance_score(
+            torch.zeros(64), command_scores, torch.ones(64), unsuccessful
+        )
+
+        sampler.update(lesson_ids, episode_scores)
+
+        self.assertGreater(float(sampler.progress[0]), 0.0)
+        self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
+        self.assertGreaterEqual(float(sampler.probabilities[1]), 0.25 / 2)
 
 
 if __name__ == "__main__":

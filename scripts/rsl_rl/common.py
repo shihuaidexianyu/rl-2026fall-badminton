@@ -2,7 +2,6 @@
 
 import math
 from importlib.metadata import version
-from inspect import signature
 
 from packaging.version import Version
 
@@ -12,19 +11,17 @@ def prepare_agent_cfg(cfg):
     installed_version = version("rsl-rl-lib")
     if Version(installed_version) < Version("3.0.1"):
         raise RuntimeError(f"RSL-RL >= 3.0.1 is required; found {installed_version}.")
-    try:
-        from isaaclab_rl.rsl_rl import handle_deprecated_rsl_rl_cfg
-    except ImportError:
+    from isaaclab_rl import rsl_rl as rsl_rl_compat
+
+    migrate = getattr(rsl_rl_compat, "handle_deprecated_rsl_rl_cfg", None)
+    if migrate is None:
         return cfg
-    return handle_deprecated_rsl_rl_cfg(cfg, installed_version)
+    return migrate(cfg, installed_version)
 
 
 def load_weights(runner, checkpoint):
     """Load a native checkpoint without restoring training state for playback."""
-    if "load_cfg" in signature(runner.load).parameters:
-        runner.load(checkpoint, load_cfg={"actor": True, "critic": True, "optimizer": False, "iteration": False})
-    else:
-        runner.load(checkpoint, load_optimizer=False)
+    runner.load(checkpoint, load_optimizer=False)
 
 
 def load_training_checkpoint(runner, checkpoint, reset_optimizer=False, learning_rate=None):

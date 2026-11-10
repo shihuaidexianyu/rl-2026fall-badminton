@@ -45,6 +45,13 @@ class FakeGroundRunner(FakeRunner):
 
 
 class ResumeTest(unittest.TestCase):
+    def test_playback_load_skips_optimizer(self):
+        runner = FakeRunner()
+
+        COMMON.load_weights(runner, "model.pt")
+
+        self.assertFalse(runner.loaded_optimizer)
+
     def test_task_transfer_resets_adam_and_uses_explicit_rate(self):
         runner = FakeRunner()
 

@@ -18,7 +18,6 @@ class FixedChannelNormalization(nn.Module):
     def __init__(self, dimension):
         super().__init__()
         self.eps = .01
-        self.until = 0
         self.register_buffer("_mean", torch.zeros(1, dimension))
         self.register_buffer("_std", torch.full((1, dimension), .99))
         self.register_buffer("_var", torch.full((1, dimension), .99**2))

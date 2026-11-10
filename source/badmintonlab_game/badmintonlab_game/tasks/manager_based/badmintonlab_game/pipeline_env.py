@@ -12,8 +12,11 @@ from . import pipeline_terms as terms
 from .curriculum import LearningProgressSampler
 from .ground_command_env import GroundCommandEnv
 from .pipeline_metrics import (
+    command_performance_score,
+    contact_performance_score,
     curriculum_performance_score,
     masked_mean_rate,
+    movement_performance_score,
     publish_episode_info,
     strict_episode_success,
 )
@@ -58,7 +61,8 @@ class PipelineEnv(GroundCommandEnv):
                      'window_hit','command_hit_ok','pending_valid','recovery_command','hit_ready'):
             setattr(self,name,torch.zeros(n,device=dev,dtype=torch.bool))
         for name in ('window_end','next_command_time','command_issue','command_budget',
-                     'angle_error','magnitude_error','time_error','hit_position_error','pending_delivery'):
+                     'angle_error','magnitude_error','time_error','hit_position_error','pending_delivery',
+                     'command_movement_quality','command_racket_quality','command_curriculum_quality','curriculum_quality_sum'):
             setattr(self,name,torch.zeros(n,device=dev))
         for name in ('planned_commands','issued_commands','successful_commands','command_uid','last_hitter','next_hitter'):
             setattr(self,name,torch.zeros(n,device=dev,dtype=torch.long))
@@ -121,6 +125,8 @@ class PipelineEnv(GroundCommandEnv):
         self.stand_target[ids]=root[:,:2]
         self.holding[ids]=True; self.command_scored[ids]=True
         for name in ('issued_commands','successful_commands'):
+            getattr(self,name)[ids]=0
+        for name in ('command_movement_quality','command_racket_quality','command_curriculum_quality','curriculum_quality_sum'):
             getattr(self,name)[ids]=0
         for name in ('ready_commands','recovery_commands','hit_commands','single_contact_commands',
                      'timely_hit_commands','positioned_hit_commands','direction_hit_commands',
@@ -259,7 +265,8 @@ class PipelineEnv(GroundCommandEnv):
         for name in ('ready_seen','deadline_ready','deadline_scored','released','hit_seen','contact_prev','contact_open',
                      'rule_resolved','legal_return','double_fault','serve_fault','net_fault','out_fault','grounded_hit','command_hit_ok','hit_ready'):
             getattr(self,name)[ids]=False
-        for name in ('measured_impulse','contact_count','hit_time','hit_position_error'):
+        for name in ('measured_impulse','contact_count','hit_time','hit_position_error',
+                     'command_movement_quality','command_racket_quality','command_curriculum_quality'):
             getattr(self,name)[ids]=0
         self.angle_error[ids]=180; self.magnitude_error[ids]=2; self.time_error[ids]=2
         self.last_hitter[ids]=torch.where(self.serve[ids],-1,1)
@@ -418,6 +425,20 @@ class PipelineEnv(GroundCommandEnv):
         ok&=scored&~self.recovery_command
         self.command_hit_ok|=ok&self.require_hit
         self.successful_commands+=ok.long()
+        if self.adaptive_curriculum:
+            movement_quality=movement_performance_score(d,self.initial_distance,q)
+            self.command_movement_quality.copy_(torch.where(moving&before,movement_quality,self.command_movement_quality))
+            hit_window=moving&self.require_hit&((self.clock-self.deadline).abs()<.45)
+            self.command_racket_quality.copy_(torch.where(
+                hit_window,torch.maximum(self.command_racket_quality,close),self.command_racket_quality))
+            valid_contact=self.hit_seen&(self.contact_count==1)&self.grounded_hit&~fault
+            contact_quality=contact_performance_score(
+                valid_contact,self.time_error,self.hit_position_error,self.angle_error,self.magnitude_error,
+                self.legal_return,direction_required,magnitude_required,legal_required)
+            command_quality=command_performance_score(
+                self.command_movement_quality,self.command_racket_quality,contact_quality,self.require_hit,ok)
+            self.command_curriculum_quality.copy_(torch.where(moving,command_quality,self.command_curriculum_quality))
+            self.curriculum_quality_sum+=self.command_curriculum_quality*(scored&~self.recovery_command).float()
         r+=8*ok-4*(scored&~ok)
         r-=4*fault*scored
         r+=4*self.legal_return*scored
@@ -487,12 +508,15 @@ class PipelineEnv(GroundCommandEnv):
                 log['Pipeline/legal_return_rate']=masked_mean_rate(self.legal_return_commands[ids],legal_den)
             if self.adaptive_curriculum:
                 hold_quality=self.hold_good_steps[ids]/self.hold_total_steps[ids].clamp_min(1)
+                pending_command=~self.command_scored[ids]&~self.recovery_command[ids]
+                command_scores=self.curriculum_quality_sum[ids]+self.command_curriculum_quality[ids]*pending_command.float()
                 curriculum_score=curriculum_performance_score(
                     hold_quality,
-                    self.successful_commands[ids],
+                    command_scores,
                     eligible_commands,
                     fell[ids],
                 )
+                log['Pipeline/curriculum_score']=curriculum_score.mean()
                 self.lesson_sampler.update(lesson_ids,curriculum_score)
                 for lesson_id, lesson in enumerate(LESSONS):
                     name=lesson.name
