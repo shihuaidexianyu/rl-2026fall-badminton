@@ -60,3 +60,48 @@ def publish_episode_info(extras, episode_info):
     extras.pop("episode", None)
     if episode_info is not None:
         extras["episode"] = {**(manager_info or {}), **episode_info}
+
+
+def aggregate_episode_info(infos):
+    """合并一个 rollout 的 reset 批次；计数求和，命令率由总分子/总分母重算。"""
+    keys = set().union(*(info.keys() for info in infos))
+    combined = {}
+    for key in sorted(keys):
+        values = [info[key] for info in infos if key in info]
+        values = torch.stack([torch.as_tensor(value).float().reshape(()) for value in values])
+        if "/count/" in key:
+            combined[key] = values.sum()
+        elif key.startswith("Pipeline/"):
+            weights = torch.stack([
+                info["Pipeline/count/episodes"].float() for info in infos if key in info
+            ])
+            combined[key] = (values * weights).sum() / weights.sum().clamp_min(1)
+        else:
+            combined[key] = values.mean()
+    rates = {
+        "success": ("successful_episodes", "episodes"), "fall": ("falls", "episodes"),
+        "active_episode_success": ("active_successes", "active_episodes"),
+        "hold_only_success": ("hold_successes", "hold_episodes"),
+        "command_success_rate": ("successful_commands", "commands"),
+        "hit_command_success_rate": ("successful_hits", "hits"),
+        "contact_rate": ("contacts", "hits"), "single_contact_rate": ("single_contacts", "hits"),
+        "arrival_rate": ("ready_commands", "commands"),
+        "hit_timing_rate": ("timely_hits", "hits"), "hit_position_rate": ("positioned_hits", "hits"),
+        "hit_direction_rate": ("direction_hits", "direction_requests"),
+        "hit_magnitude_rate": ("magnitude_hits", "magnitude_requests"),
+        "legal_return_rate": ("legal_hits", "legal_requests"),
+        "continuous_three_hit_success": ("three_hit_successes", "three_hit_episodes"),
+    }
+    for metric, (numerator, denominator) in rates.items():
+        num = combined.get(f"Pipeline/count/{numerator}")
+        den = combined.get(f"Pipeline/count/{denominator}")
+        if num is not None and den is not None and f"Pipeline/{metric}" in combined:
+            combined[f"Pipeline/{metric}"] = num / den.clamp_min(1)
+    for key in list(combined):
+        if key.endswith("/count/episodes") and key != "Pipeline/count/episodes":
+            prefix = key.removesuffix("/count/episodes")
+            combined[f"{prefix}/success"] = combined[f"{prefix}/count/successes"] / combined[key].clamp_min(1)
+            combined[f"{prefix}/command_success_rate"] = (
+                combined[f"{prefix}/count/successful_commands"] / combined[f"{prefix}/count/commands"].clamp_min(1)
+            )
+    return combined

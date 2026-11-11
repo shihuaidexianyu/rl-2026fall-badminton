@@ -5,6 +5,7 @@
 """
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -20,8 +21,13 @@ parser.add_argument("--real-time", action="store_true", help="按仿真时间放
 parser.add_argument("--video", action="store_true", help="录一段视频后退出")
 parser.add_argument("--video_length", type=int, default=200, help="视频长度（控制步）")
 parser.add_argument("--video_folder", default=None, help="默认 <存档目录>/videos/play")
+parser.add_argument("--episodes", type=int, default=0, help="每个环境统计指定数目的完整 episode 后退出")
+parser.add_argument("--max_steps", type=int, default=None, help="诊断控制步上限；未完成会保存结果并报错")
+parser.add_argument("--metrics", default=None, help="独立诊断 JSON 路径，需与 --episodes 一起使用")
 AppLauncher.add_app_launcher_args(parser)
 args, hydra_args = parser.parse_known_args()
+if args.episodes < 0 or (args.metrics and not args.episodes) or (args.max_steps is not None and args.max_steps < 1):
+    parser.error("--episodes 必须非负，--metrics 需要正的 --episodes，--max_steps 必须为正数")
 args.enable_cameras = args.enable_cameras or args.video
 sys.argv = [sys.argv[0]] + hydra_args
 simulation_app = AppLauncher(args).app
@@ -58,18 +64,73 @@ def main(env_cfg, agent_cfg):
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=agent_cfg.device)
     runner.load(args.checkpoint, load_optimizer=False)
     policy = runner.get_inference_policy(device=env.device)
+    base = env.unwrapped
+    counts = [0] * base.num_envs
+    records = []
+    if args.episodes:
+        original_log = base._episode_log
+
+        def record_episodes(ids, success, fell):
+            fields = ("issued_commands", "planned_commands", "recovery_commands", "hit_commands",
+                      "successful_commands", "successful_hit_commands", "contact_commands", "single_contact_commands",
+                      "timely_hit_commands", "positioned_hit_commands", "legal_return_commands")
+            for index in ids.tolist():
+                if counts[index] >= args.episodes:
+                    continue
+                record = {name: int(getattr(base, name)[index]) for name in fields}
+                record.update(
+                    env=index, episode=counts[index], lesson=int(base.lesson[index]),
+                    fell=bool(fell[index]),
+                    success=bool(success[index] & (base.clock[index] >= base.window_end[index] - 1e-6)),
+                    duration_s=float(base.clock[index]),
+                    hold_quality=float(base.hold_good_steps[index] / base.hold_total_steps[index].clamp_min(1)),
+                )
+                records.append(record)
+                counts[index] += 1
+            return original_log(ids, success, fell)
+
+        base._episode_log = record_episodes
+    limit = args.max_steps or (base.max_episode_length * args.episodes if args.episodes else None)
     obs = env.get_observations()
     step = 0
     while simulation_app.is_running() and not (args.video and step >= args.video_length):
+        if (limit is not None and step >= limit) or (args.episodes and min(counts) >= args.episodes):
+            break
         start = time.perf_counter()
         with torch.inference_mode():
             obs, _, _, _ = env.step(policy(obs))
         step += 1
         if args.real_time:
             time.sleep(max(env.unwrapped.step_dt - (time.perf_counter() - start), 0.0))
+    if args.episodes:
+        attempts = sum(item["issued_commands"] - item["recovery_commands"] for item in records)
+        hits = sum(item["hit_commands"] for item in records)
+        result = {
+            "checkpoint": os.path.abspath(args.checkpoint), "seed": args.seed, "control_steps": step,
+            "num_envs": base.num_envs, "episodes_per_env": args.episodes, "complete": min(counts) >= args.episodes,
+            "completed_episodes": len(records), "per_env_completed": counts,
+            "contact_warmup": bool(env_cfg.contact_warmup), "contact_warmup_level": float(env_cfg.contact_warmup_level),
+            "success_rate": sum(item["success"] for item in records) / max(len(records), 1),
+            "fall_rate": sum(item["fell"] for item in records) / max(len(records), 1),
+            "command_success_rate": sum(item["successful_commands"] for item in records) / attempts if attempts else None,
+            "contact_rate": sum(item["contact_commands"] for item in records) / hits if hits else None,
+            "hold_quality_mean": sum(item["hold_quality"] for item in records) / max(len(records), 1),
+            "episodes": records,
+        }
+        print("[诊断] " + json.dumps({key: value for key, value in result.items() if key != "episodes"}))
+        if args.metrics:
+            destination = os.path.abspath(args.metrics)
+            os.makedirs(os.path.dirname(destination), exist_ok=True)
+            with open(destination, "w") as file:
+                json.dump(result, file, ensure_ascii=False, indent=2)
+                file.write("\n")
     env.close()
+    if args.episodes and not result["complete"]:
+        raise RuntimeError("诊断未完成全部指定 episode；请检查已保存的计数，不将部分结果当作通过")
 
 
 if __name__ == "__main__":
-    main()
-    simulation_app.close()
+    try:
+        main()
+    finally:
+        simulation_app.close()

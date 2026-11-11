@@ -82,5 +82,6 @@ class PipelineSceneCfg(InteractiveSceneCfg):
         spawn=sim_utils.DomeLightCfg(color=(0.9, 0.9, 0.9), intensity=500.0),
     )
     feet_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot0/.*_foot_link", history_length=0, track_air_time=False
+        prim_path="{ENV_REGEX_NS}/Robot0/.*_foot_link", history_length=0, track_air_time=False,
+        filter_prim_paths_expr=["/World/ground/terrain/GroundPlane/CollisionPlane"],
     )

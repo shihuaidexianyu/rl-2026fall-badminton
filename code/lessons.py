@@ -25,6 +25,7 @@ class Lesson:
     magnitude_required: bool = False
     legal_required: bool = False
     noise: float = 0.0
+    commands: int = 2
 
 
 LESSONS = (
@@ -126,7 +127,7 @@ LESSONS = (
         1.0,
         math.pi,
         (0.3, 0.3, 0.4),
-        0.6,
+        1.0,
         (0.7, 1.65),
         35.0,
         (5.0, 30.0),
@@ -134,6 +135,7 @@ LESSONS = (
         True,
         True,
         1.0,
+        commands=3,
     ),
 )
 
@@ -144,6 +146,7 @@ def lesson_table(device):
         yaw=[lesson.yaw for lesson in LESSONS],
         windows=[lesson.windows for lesson in LESSONS],
         hit_fraction=[lesson.hit_fraction for lesson in LESSONS],
+        commands=[lesson.commands for lesson in LESSONS],
         height_low=[lesson.heights[0] for lesson in LESSONS],
         height_high=[lesson.heights[1] for lesson in LESSONS],
         noise=[lesson.noise for lesson in LESSONS],
@@ -240,6 +243,20 @@ def targets(start, upper, return_recovery=False):
             pick = torch.multinomial(good.float(), 1).flatten()
             result[ids] = p[torch.arange(len(ids), device=dev), pick]
     return (result, recovery) if return_recovery else result
+
+
+@torch.jit.script
+def incoming_flight(velocity: torch.Tensor, mass: float = 0.00519, drag: float = 0.00110,
+                    dt: float = 0.001, gravity: float = -9.81) -> tuple[torch.Tensor, torch.Tensor]:
+    """释放后 0.23 s 的位移和来速，与训练球的半隐式积分一致。"""
+    position = torch.zeros_like(velocity)
+    velocity = velocity.clone()
+    for _ in range(int(round(0.23 / dt))):
+        acceleration = -drag / mass * torch.linalg.vector_norm(velocity, dim=-1, keepdim=True) * velocity
+        acceleration[:, 2] += gravity
+        velocity = velocity + acceleration * dt
+        position = position + velocity * dt
+    return position, velocity
 
 
 def ballistic_valid(position, delta_v, mass=0.00519, drag=0.00110, dt=0.001, incoming=None):

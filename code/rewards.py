@@ -10,12 +10,17 @@ from .metrics import (
     movement_performance_score,
     strict_episode_success,
 )
-from .observations import fallen
+from .observations import fallen, foot_support
 
 
 def contact_approach_reward(distance, previous_distance, step_dt):
     """Reward approach before the shot and retain a broad proximity signal."""
     return 4 * (previous_distance - distance) + 2 * step_dt / (1 + (distance / 0.4).square())
+
+
+def completed_single_contact(hit_seen, contact_count, contact_open):
+    """持续贴球不算一次已经完成的击球。"""
+    return hit_seen & (contact_count == 1) & ~contact_open
 
 
 def update_task(env):
@@ -25,7 +30,7 @@ def update_task(env):
     speed = env.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
     angular = env.robot.data.root_ang_vel_w.norm(dim=-1)
     tilt = torch.acos((-env.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
-    feet = env.feet_sensor.data.net_forces_w.norm(dim=-1).amax(-1) > 3
+    feet = foot_support(env).any(dim=-1)
     racket = env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 3
     stable = (distance <= 0.2) & (speed <= 0.25) & (angular <= 0.5) & (tilt <= math.pi / 12) & feet & ~racket
     env.stable_time.copy_(torch.where(stable, env.stable_time + env.step_dt, 0.0))
@@ -48,7 +53,7 @@ def update_task(env):
     potential = 1 - (distance / env.initial_distance.clamp_min(0.5)).clamp(0, 1)
     reward = 2 * (potential - env.previous_potential) * moving * before
     env.previous_potential.copy_(potential)
-    reward += env.step_dt * hold_rate(quality, stable, angular, racket) * env.holding * (~moving | ~before)
+    reward += env.step_dt * hold_rate(quality, stable, angular, racket) * env.holding
     reward += env.step_dt / 0.6 * quality * moving * before * (env.clock >= env.deadline - 0.6)
     reward += 2 * ready
     fraction = ((env.clock - env.command_issue) / (env.command_budget - 0.3).clamp_min(0.1)).clamp(0, 1)
@@ -60,13 +65,10 @@ def update_task(env):
         torch.where(tracking, torch.minimum(env.best_racket_distance, racket_distance), env.best_racket_distance)
     )
     close = torch.exp(-(racket_distance / 0.2).square())
-    if env.cfg.contact_warmup:
-        approach = contact_approach_reward(racket_distance, env.previous_racket_distance, env.step_dt)
-        reward += approach * moving * before * env.require_hit * ~env.hit_seen
-    else:
-        reward += 2 * env.step_dt * close * env.require_hit * ~env.hit_seen * ((env.clock - env.deadline).abs() < 0.45)
+    # 所有击球课都在准备期得到宽范围的距离反馈，避免离目标稍远就没有学习信号。
+    approach = contact_approach_reward(racket_distance, env.previous_racket_distance, env.step_dt)
+    reward += approach * moving * before * env.require_hit * ~env.hit_seen
     env.previous_racket_distance.copy_(racket_distance)
-    reward += 4 * env.hit_event
     impulse = env.measured_impulse
     goal = env.target_delta_v * env.cfg.shuttle_mass
     cosine = (impulse * goal).sum(-1) / (impulse.norm(dim=-1) * goal.norm(dim=-1)).clamp_min(1e-9)
@@ -79,23 +81,32 @@ def update_task(env):
     score = torch.exp(-(env.time_error / 0.08).square())
     score *= torch.where(direction_required, torch.exp(-(env.angle_error / 10).square()), 1.0)
     score *= torch.where(magnitude_required, torch.exp(-(env.magnitude_error / 0.2).square()), 1.0)
-    reward += 8 * score * env.contact_end_event
     fault = env.double_fault | env.serve_fault | env.net_fault | env.out_fault
+    fell = fallen(env)
+    prepared_hit = (
+        env.hit_seen & (env.contact_count == 1) & env.grounded_hit & env.hit_ready & env.ready_seen
+        & (env.time_error <= 0.08) & (env.hit_position_error <= 0.15) & ~fault & ~fell
+    )
+    contact_bonus = 4 * (env.hit_event & prepared_hit).float()
+    quality_bonus = 8 * score * env.contact_end_event * prepared_hit * ~env.contact_open
+    env.contact_reward_paid += contact_bonus
+    env.quality_reward_paid += quality_bonus
+    # 后续连击/下网等违例一旦确定就处罚，并收回当前命令的触球反馈，只执行一次。
+    new_fault = fault & ~env.fault_rewarded
+    contact_bonus -= env.contact_reward_paid * new_fault
+    quality_bonus -= env.quality_reward_paid * new_fault
+    env.fault_rewarded |= new_fault
+    new_legal = env.legal_return & ~fault & ~env.legal_rewarded
+    rule_bonus = 4 * new_legal.float() - 4 * new_fault.float()
+    env.legal_rewarded |= new_legal
     due = moving & (env.clock >= env.deadline - 1e-6) & ~env.deadline_scored
     env.deadline_ready[due] = env.stable_time[due] >= 0.3 - 1e-6
     env.deadline_scored |= due
     tail = torch.where(env.require_hit, env.hit_tail, 0.3)
     scored = moving & (env.clock >= env.deadline + tail - 1e-6)
-    fell = fallen(env)
     hit_ok = (
-        env.hit_seen
-        & (env.contact_count == 1)
-        & env.grounded_hit
-        & env.hit_ready
-        & (env.time_error <= 0.08)
-        & (env.hit_position_error <= 0.15)
-        & ~env.double_fault
-        & ~env.serve_fault
+        completed_single_contact(env.hit_seen, env.contact_count, env.contact_open)
+        & prepared_hit
     )
     hit_ok &= ~direction_required | (env.angle_error <= 10)
     hit_ok &= ~magnitude_required | (env.magnitude_error <= 0.2)
@@ -116,6 +127,12 @@ def update_task(env):
     )
     command_ok &= scored & ~env.recovery_command
     env.successful_commands += command_ok.long()
+    env.successful_hit_commands += (command_ok & env.require_hit).long()
+    settled_hit = scored & env.require_hit
+    env.failed_preparation_commands += (settled_hit & env.hit_seen & ~env.hit_ready).long()
+    env.failed_support_commands += (settled_hit & env.hit_seen & ~env.grounded_hit).long()
+    env.failed_recovery_commands += (settled_hit & (env.stable_time < 0.3 - 1e-6)).long()
+    env.fault_commands += (settled_hit & fault).long()
     if env.sampler is not None:
         movement_quality = movement_performance_score(distance, env.initial_distance, quality)
         env.command_movement_quality.copy_(torch.where(moving & before, movement_quality, env.command_movement_quality))
@@ -123,7 +140,7 @@ def update_task(env):
         env.command_racket_quality.copy_(
             torch.where(hit_window, torch.maximum(env.command_racket_quality, close), env.command_racket_quality)
         )
-        valid_contact = env.hit_seen & (env.contact_count == 1) & env.grounded_hit & ~fault
+        valid_contact = completed_single_contact(env.hit_seen, env.contact_count, env.contact_open) & prepared_hit
         contact_quality = contact_performance_score(
             valid_contact,
             env.time_error,
@@ -140,14 +157,14 @@ def update_task(env):
         )
         env.command_curriculum_quality.copy_(torch.where(moving, command_quality, env.command_curriculum_quality))
         env.curriculum_quality_sum += env.command_curriculum_quality * (scored & ~env.recovery_command).float()
-    reward += 8 * command_ok - 4 * (scored & ~command_ok)
-    reward -= 4 * fault * scored
-    reward += 4 * env.legal_return * scored
+    settlement = 8 * command_ok - 4 * (scored & ~command_ok & ~env.recovery_command)
+    reward -= 40 * fell
+    env.reward_components += torch.stack((contact_bonus, quality_bonus, rule_bonus, settlement, reward), dim=-1)
+    reward += contact_bonus + quality_bonus + rule_bonus + settlement
     env.command_scored |= scored
     env.holding |= scored
     env.hold_good_steps += (stable & env.holding).float()
     env.hold_total_steps += env.holding.float()
-    reward -= 40 * fell
     env.step_task_reward.copy_(reward)
     hold_quality = env.hold_good_steps / env.hold_total_steps.clamp_min(1)
     success = strict_episode_success(

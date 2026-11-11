@@ -13,6 +13,23 @@ SPEC.loader.exec_module(METRICS)
 
 
 class PipelineMetricsTest(unittest.TestCase):
+    def test_rollout_aggregation_sums_attempts_and_uses_all_lesson_keys(self):
+        first = {"Pipeline/count/episodes": torch.tensor(1), "Pipeline/count/commands": torch.tensor(1),
+                 "Pipeline/count/successful_commands": torch.tensor(0), "Pipeline/command_success_rate": torch.tensor(0.),
+                 "Pipeline/success": torch.tensor(0.), "Pipeline/count/successful_episodes": torch.tensor(0)}
+        second = {"Pipeline/count/episodes": torch.tensor(9), "Pipeline/count/commands": torch.tensor(18),
+                  "Pipeline/count/successful_commands": torch.tensor(18), "Pipeline/command_success_rate": torch.tensor(1.),
+                  "Pipeline/success": torch.tensor(1.), "Pipeline/count/successful_episodes": torch.tensor(9),
+                  "Pipeline/lesson/S0a/count/episodes": torch.tensor(9),
+                  "Pipeline/lesson/S0a/count/successes": torch.tensor(9),
+                  "Pipeline/lesson/S0a/count/commands": torch.tensor(18),
+                  "Pipeline/lesson/S0a/count/successful_commands": torch.tensor(18)}
+        combined = METRICS.aggregate_episode_info([first, second])
+        self.assertEqual(float(combined["Pipeline/count/episodes"]), 10)
+        torch.testing.assert_close(combined["Pipeline/command_success_rate"], torch.tensor(18 / 19))
+        torch.testing.assert_close(combined["Pipeline/success"], torch.tensor(.9))
+        self.assertEqual(float(combined["Pipeline/lesson/S0a/success"]), 1.)
+
     def test_mean_is_per_episode_and_excludes_empty_denominators(self):
         rate = METRICS.masked_mean_rate(torch.tensor([1, 0, 3]), torch.tensor([2, 0, 4]))
         torch.testing.assert_close(rate, torch.tensor(0.625))

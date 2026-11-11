@@ -23,6 +23,7 @@ code/
   policy.py       PipelinePPO：截断 bootstrap、学习率上限、动作标准差限幅
   export.py       导出评测用 TorchScript 并自检（bl-export）
   evaluate.py     在 play 分支官方环境里对战评测（bl-eval）
+  player_cfg.py   提交侧原始 206 维观测、因果命令和自身初始化
   assets/         机器人与执行器、场地、训练场景
 ```
 
@@ -55,6 +56,9 @@ argparse 不认识的参数都是 Hydra 覆盖项，`env.*` 改 `PipelineCfg`，
 | `env.curriculum_lessons=[2,5]` | 自适应选课只在这些课里选 |
 | `env.force_hit=true` | 有击球的课里每条命令都要求击球 |
 | `env.contact_warmup=true` | 原地触球入门，配 `env.lesson=5` |
+| `env.contact_warmup_level=0.5` | 从固定入门逐步过渡到普通课分布，范围 0–1 |
+| `env.incoming_velocity_min/max=[x,y,z]` | 释放时来球速度范围，默认零 |
+| `env.curriculum_base_weights=[...]` | 给选中课程设置基础回放权重 |
 
 续训：
 
@@ -73,7 +77,7 @@ bl-train next --resume --checkpoint /abs/model_N.pt --reset_optimizer --learning
 - 击球还看球拍接近击球点的程度，以及触球的时机、位置、方向、力度和是否合法回球。
 - 完整完成一条命令记 1 分，没完成最多记 0.5 分。
 
-这个分数只影响选课，不影响 PPO 奖励和成功判定。
+这个分数只影响选课，不影响 PPO 奖励和成功判定。估计在每次 PPO 更新时推进，选课状态随 checkpoint 保存；换课程集合/基础权重时用 `--reset_curriculum`。S6b 每个活动 episode 发行三条击球命令。
 
 `contact_rate` 是击球命令里真正碰到球的比例（首次接触即算）。`best_racket_distance` 是击球准备期球拍离目标的最小距离（米）。这两个指标用来看接近和接触有没有开始出现，不等于课程通过。
 
@@ -81,7 +85,10 @@ bl-train next --resume --checkpoint /abs/model_N.pt --reset_optimizer --learning
 
 ```bash
 bl-export <训练名>@<轮数>        # 导出 TorchScript 并自检
-bl-eval <A> <B>   # 在 play 分支官方环境里对战；A/B 可写 zero、.pt、训练名@轮数
+bl-eval <A> zero --a-config code/player_cfg.py  # 当前 206 维模型配套配置
+bl-eval <A> <B>   # 默认 120 维接口；A/B 可写 zero、.pt、训练名@轮数
 ```
 
 `doc/` 保留课程设计和历史实验记录。
+
+当前 206 维导出模型接收原始物理观测，固定尺度已打包进 TorchScript。不同观测配置对战用 `--no_swap`，再加 `--a-side 1` 复测反侧。训练命令率按每次 PPO 更新的总分子/分母聚合，纯保持和有命令 episode 分别记录；接口与短冒烟通过不等于能力训练通过。

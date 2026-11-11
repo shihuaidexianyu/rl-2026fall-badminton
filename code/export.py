@@ -53,6 +53,26 @@ _TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_?")
 _CHECKPOINT = re.compile(r"model_(\d+)\.pt")
 
 
+class PipelineInputPolicy(torch.nn.Module):
+    """官方输入为原始 206 维，固定尺度与网络一起编译进提交模型。"""
+
+    def __init__(self, policy, scale, bias):
+        super().__init__()
+        self.policy = policy
+        self.register_buffer("scale", torch.cat((scale, torch.ones(4))))
+        self.register_buffer("bias", torch.cat((bias, torch.zeros(4))))
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        return self.policy(observations * self.scale + self.bias)
+
+
+def pipeline_affine():
+    spec = importlib.util.spec_from_file_location("_pipeline_commands", Path(__file__).with_name("commands.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.observation_affine()
+
+
 def log(message: str) -> None:
     print(f"[export] {message}", file=sys.stderr, flush=True)
 
@@ -194,6 +214,7 @@ def cached_export(checkpoint: Path, output: Path) -> dict | None:
         and meta.get("selfcheck", {}).get("passed")
         and output.stat().st_mtime >= checkpoint.stat().st_mtime
         and meta.get("size_bytes") == output.stat().st_size
+        and meta.get("input_preprocessing") == ("pipeline206_affine" if meta.get("obs_dim") == 206 else "normalizer")
     )
     return meta if fresh else None
 
@@ -209,6 +230,7 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
 
     policy, iteration, num_obs, num_actions = load_policy(checkpoint)
     normalizer = policy.actor_obs_normalizer
+    pipeline_input = num_obs == 206
     log(
         f"存档 {checkpoint}（第 {iteration} 轮）：观测 {num_obs} 维 → 动作 {num_actions} 维，"
         f"观测归一化{'已打包' if policy.actor_obs_normalization else '未启用'}"
@@ -223,6 +245,10 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".export-") as tmp:
         tmp = Path(tmp)
         isaaclab_export_policy_as_jit()(policy, normalizer=normalizer, path=str(tmp), filename="policy.pt")
+        if pipeline_input:
+            scale, bias = pipeline_affine()
+            wrapped = PipelineInputPolicy(torch.jit.load(str(tmp / "policy.pt")), scale, bias).eval()
+            torch.jit.save(torch.jit.script(wrapped), str(tmp / "policy.pt"))
 
         # 参考答案：训练网络的确定性推理。输入按归一化统计量采样，量级接近真实观测。
         mean = normalizer._mean[0] if hasattr(normalizer, "_mean") else torch.zeros(num_obs)
@@ -234,7 +260,10 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
         from tensordict import TensorDict
 
         with torch.inference_mode():
-            reference = policy.act_inference(TensorDict({"policy": obs}, batch_size=[obs.shape[0]]))
+            network_input = obs
+            if pipeline_input:
+                network_input = obs * wrapped.scale + wrapped.bias
+            reference = policy.act_inference(TensorDict({"policy": network_input}, batch_size=[obs.shape[0]]))
         torch.save({"obs": obs.clone(), "ref": reference.clone()}, tmp / "ref.pt")
 
         check = run_selfcheck(tmp / "policy.pt", tmp / "ref.pt")
@@ -251,6 +280,7 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
         "obs_dim": num_obs,
         "action_dim": num_actions,
         "obs_normalization": bool(policy.actor_obs_normalization),
+        "input_preprocessing": "pipeline206_affine" if pipeline_input else "normalizer",
         "normalizer_samples": int(normalizer.count) if hasattr(normalizer, "count") else None,
         "size_bytes": output.stat().st_size,
         "exported_at": datetime.datetime.now().isoformat(timespec="seconds"),

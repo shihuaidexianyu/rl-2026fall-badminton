@@ -6,12 +6,25 @@ import torch
 class LearningProgressSampler:
     update_batch_size = 32
 
-    def __init__(self, lesson_count: int, device: torch.device, exploration: float = 0.25, lessons=None):
+    def __init__(self, lesson_count: int, device: torch.device, exploration: float = 0.25,
+                 lessons=None, base_weights=None):
         self.lesson_count = lesson_count
+        if not 0 < exploration <= 1:
+            raise ValueError("curriculum_exploration 必须在 (0, 1] 内")
         self.exploration = exploration
         lessons = list(lessons or range(lesson_count))
+        if len(set(lessons)) != len(lessons) or any(i < 0 or i >= lesson_count for i in lessons):
+            raise ValueError("curriculum_lessons 必须是有效且不重复的课号")
         self.uniform = torch.zeros(lesson_count, device=device)
         self.uniform[lessons] = 1 / len(lessons)
+        if base_weights:
+            weights = torch.as_tensor(base_weights, dtype=torch.float32, device=device)
+            if weights.shape != self.uniform.shape or not torch.isfinite(weights).all() or (weights < 0).any():
+                raise ValueError("curriculum_base_weights 必须为每课提供一个有限非负权重")
+            weights = weights * (self.uniform > 0)
+            if (weights[lessons] <= 0).any():
+                raise ValueError("每门选中课程必须保留正权重")
+            self.uniform.copy_(weights / weights.sum())
         self.fast_score = torch.zeros(lesson_count, device=device)
         self.slow_score = torch.zeros(lesson_count, device=device)
         self.seen = torch.zeros(lesson_count, device=device, dtype=torch.bool)
@@ -22,13 +35,16 @@ class LearningProgressSampler:
         self.probabilities = self.uniform.clone()
 
     def update(self, lesson_ids: torch.Tensor, scores: torch.Tensor) -> None:
+        """累积一个 rollout 内的完成样本；并行 reset 数量不推进学习时间。"""
         self.pending_count += torch.bincount(lesson_ids, minlength=self.lesson_count)
         self.pending_score += torch.bincount(
             lesson_ids,
             weights=scores.float().clamp(0, 1),
             minlength=self.lesson_count,
         )
-        observed = self.pending_count >= self.update_batch_size
+    def advance(self) -> None:
+        """每次 PPO 更新一次快/慢估计；不足 32 样本的课继续积累。"""
+        observed = (self.pending_count >= self.update_batch_size) & (self.uniform > 0)
         if not observed.any():
             return
         counts = self.pending_count.clone()
@@ -39,10 +55,8 @@ class LearningProgressSampler:
         self.last_score[observed] = rates[observed]
         self.fast_score[new] = rates[new]
         self.slow_score[new] = rates[new]
-        fast_alpha = 1 - torch.pow(0.8, counts.float())
-        slow_alpha = 1 - torch.pow(0.98, counts.float())
-        self.fast_score[continuing] += fast_alpha[continuing] * (rates[continuing] - self.fast_score[continuing])
-        self.slow_score[continuing] += slow_alpha[continuing] * (rates[continuing] - self.slow_score[continuing])
+        self.fast_score[continuing] += 0.2 * (rates[continuing] - self.fast_score[continuing])
+        self.slow_score[continuing] += 0.02 * (rates[continuing] - self.slow_score[continuing])
         self.seen |= observed
         self.pending_count[observed] = 0
         self.pending_score[observed] = 0
@@ -55,6 +69,20 @@ class LearningProgressSampler:
             self.uniform,
         )
         self.probabilities.copy_(self.exploration * self.uniform + (1 - self.exploration) * progress_distribution)
+
+    def state_dict(self):
+        names = ("uniform", "fast_score", "slow_score", "seen", "pending_count", "pending_score",
+                 "last_score", "progress", "probabilities")
+        return {"exploration": self.exploration, **{name: getattr(self, name).clone() for name in names}}
+
+    def load_state_dict(self, state):
+        if state["exploration"] != self.exploration or not torch.equal(
+            state["uniform"].to(self.uniform), self.uniform
+        ):
+            raise ValueError("续训课程集合或基础权重已改变；请显式传入 --reset_curriculum")
+        for name in ("fast_score", "slow_score", "seen", "pending_count", "pending_score",
+                     "last_score", "progress", "probabilities"):
+            getattr(self, name).copy_(state[name].to(getattr(self, name)))
 
     def sample(self, count: int) -> torch.Tensor:
         return torch.multinomial(self.probabilities, count, replacement=True)

@@ -7,6 +7,11 @@ from isaaclab.utils.math import quat_apply, quat_apply_inverse
 BALL_COLUMNS = ((5, 11), (181, 183), (194, 197), (198, 202))
 
 
+def foot_support(env):
+    """只把脚与地面的过滤接触力视作支撑，不计脚和身体/网的碰撞。"""
+    return env.feet_sensor.data.force_matrix_w.norm(dim=-1).amax(dim=-1) > 3
+
+
 def heading_vector(robot, vector):
     """把世界系向量转到机器人朝向系（只绕 z 轴旋转，z 分量不变）。"""
     axis = torch.zeros_like(vector)
@@ -90,7 +95,7 @@ def actor_observation(env):
 def critic_observation(env):
     """238 维：actor 观测加 32 维特权信息（真实目标、脚接触、任务内部状态）。"""
     root = env.robot.data.root_pos_w - env.scene.env_origins
-    feet = (env.scene.sensors["feet_contact"].data.net_forces_w.norm(dim=-1) > 3).float()
+    feet = foot_support(env).float()
     target = torch.cat(
         (
             (env.stand_target - root[:, :2]) / 8.5,

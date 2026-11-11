@@ -16,15 +16,61 @@ METRICS_SPEC.loader.exec_module(METRICS)
 
 
 class LearningProgressSamplerTest(unittest.TestCase):
+    def test_progress_is_independent_of_parallel_batch_size_and_reset_chunks(self):
+        probabilities = []
+        for count, chunks in ((32, 1), (4096, 1), (4096, 128)):
+            sampler = CURRICULUM.LearningProgressSampler(2, "cpu")
+            for rate in (0.0, 0.75):
+                ids = torch.tensor([0] * (count // chunks) + [1] * (count // chunks))
+                scores = torch.tensor([rate] * (count // chunks) + [0.0] * (count // chunks))
+                for _ in range(chunks):
+                    sampler.update(ids, scores)
+                sampler.advance()
+            self.assertGreater(float(sampler.progress[0]), 0)
+            probabilities.append(sampler.probabilities.clone())
+        for probability in probabilities:
+            torch.testing.assert_close(probability, torch.tensor([0.875, 0.125]))
+
+    def test_checkpoint_preserves_pending_samples_and_next_update(self):
+        sampler = CURRICULUM.LearningProgressSampler(2, "cpu")
+        sampler.update(torch.zeros(32, dtype=torch.long), torch.zeros(32))
+        sampler.advance()
+        sampler.update(torch.zeros(16, dtype=torch.long), torch.ones(16))
+        restored = CURRICULUM.LearningProgressSampler(2, "cpu")
+        restored.load_state_dict(sampler.state_dict())
+        for instance in (sampler, restored):
+            instance.update(torch.zeros(16, dtype=torch.long), torch.ones(16))
+            instance.advance()
+        for key, value in sampler.state_dict().items():
+            if isinstance(value, torch.Tensor):
+                torch.testing.assert_close(value, restored.state_dict()[key])
+
+    def test_changed_course_requires_explicit_sampler_reset(self):
+        sampler = CURRICULUM.LearningProgressSampler(2, "cpu", lessons=(0,))
+        restored = CURRICULUM.LearningProgressSampler(2, "cpu", lessons=(1,))
+        with self.assertRaisesRegex(ValueError, "reset_curriculum"):
+            restored.load_state_dict(sampler.state_dict())
+
+    def test_base_weights_keep_old_lessons_available(self):
+        sampler = CURRICULUM.LearningProgressSampler(3, "cpu", base_weights=(2, 2, 1))
+        sampler.update(torch.full((32,), 2, dtype=torch.long), torch.zeros(32))
+        sampler.advance()
+        sampler.update(torch.full((32,), 2, dtype=torch.long), torch.ones(32))
+        sampler.advance()
+        self.assertGreaterEqual(float(sampler.probabilities[0]), 0.1 - 1e-6)
+        self.assertGreaterEqual(float(sampler.probabilities[1]), 0.1 - 1e-6)
+
     def test_starts_uniform_and_keeps_probability_for_every_lesson(self):
         sampler = CURRICULUM.LearningProgressSampler(4, torch.device("cpu"))
 
         torch.testing.assert_close(sampler.probabilities, torch.full((4,), 0.25))
         sampler.update(torch.tensor([0, 0]), torch.tensor([0.0, 0.5]))
+        sampler.advance()
 
         torch.testing.assert_close(sampler.probabilities, torch.full((4,), 0.25))
         lesson_ids = torch.zeros(30, dtype=torch.long)
         sampler.update(lesson_ids, torch.ones(30))
+        sampler.advance()
 
         self.assertAlmostEqual(float(sampler.probabilities.sum()), 1.0)
         self.assertTrue(torch.all(sampler.probabilities >= 0.25 / 4))
@@ -34,7 +80,9 @@ class LearningProgressSamplerTest(unittest.TestCase):
         lesson_ids = torch.tensor([0] * 32 + [1] * 32)
 
         sampler.update(lesson_ids, torch.zeros(64))
+        sampler.advance()
         sampler.update(lesson_ids, torch.tensor([0.75] * 32 + [0.0] * 32))
+        sampler.advance()
 
         self.assertGreater(float(sampler.progress[0]), float(sampler.progress[1]))
         self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
@@ -43,9 +91,11 @@ class LearningProgressSamplerTest(unittest.TestCase):
     def test_no_new_observations_leave_distribution_unchanged(self):
         sampler = CURRICULUM.LearningProgressSampler(3, torch.device("cpu"))
         sampler.update(torch.tensor([0] * 32), torch.zeros(32))
+        sampler.advance()
         probabilities = sampler.probabilities.clone()
 
         sampler.update(torch.empty(0, dtype=torch.long), torch.empty(0, dtype=torch.bool))
+        sampler.advance()
 
         torch.testing.assert_close(sampler.probabilities, probabilities)
 
@@ -57,7 +107,9 @@ class LearningProgressSamplerTest(unittest.TestCase):
         lesson_ids = torch.tensor([2] * 32 + [5] * 32)
 
         sampler.update(lesson_ids, torch.zeros(64))
+        sampler.advance()
         sampler.update(lesson_ids, torch.tensor([0.0] * 32 + [0.4] * 32))
+        sampler.advance()
 
         self.assertAlmostEqual(float(sampler.probabilities.sum()), 1.0)
         self.assertGreater(float(sampler.probabilities[5]), float(sampler.probabilities[2]))
@@ -71,6 +123,7 @@ class LearningProgressSamplerTest(unittest.TestCase):
         lesson_ids = torch.tensor([0] * 32 + [1] * 32)
         unsuccessful = torch.zeros(64, dtype=torch.bool)
         sampler.update(lesson_ids, torch.zeros(64))
+        sampler.advance()
         movement_quality = METRICS.movement_performance_score(
             torch.tensor([0.5] * 32 + [1.0] * 32), torch.ones(64), torch.zeros(64)
         )
@@ -82,6 +135,7 @@ class LearningProgressSamplerTest(unittest.TestCase):
         )
 
         sampler.update(lesson_ids, episode_scores)
+        sampler.advance()
 
         self.assertGreater(float(sampler.progress[0]), 0.0)
         self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))

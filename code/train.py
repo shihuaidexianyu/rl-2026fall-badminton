@@ -23,6 +23,7 @@ parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--resume", action="store_true", help="从 --checkpoint 加载策略、价值网络和 Adam 状态")
 parser.add_argument("--checkpoint", default=None, help="续训用的 model_N.pt")
 parser.add_argument("--reset_optimizer", action="store_true", help="续训时只加载网络权重，Adam 从头开始（换课程或奖励时用）")
+parser.add_argument("--reset_curriculum", action="store_true", help="更换课程集合或权重时，重新初始化选课状态")
 parser.add_argument("--learning_rate", type=float, default=None, help="续训时改用这个学习率")
 parser.add_argument("--cpu_threads", type=int, default=None, help="PyTorch CPU 线程数")
 parser.add_argument("--sim_threads", type=int, default=16, help="Kit/TBB 工作线程数")
@@ -46,10 +47,9 @@ import rsl_rl.runners.on_policy_runner
 from isaaclab.utils.io import dump_yaml
 from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils.hydra import hydra_task_config
-from rsl_rl.runners import OnPolicyRunner
 
 import badmintonlab_game.tasks  # noqa: F401
-from badmintonlab_game.policy import PipelinePPO
+from badmintonlab_game.policy import PipelinePPO, PipelineRunner
 
 # rsl-rl 用 eval(class_name) 在 on_policy_runner 模块里找算法类
 rsl_rl.runners.on_policy_runner.PipelinePPO = PipelinePPO
@@ -77,11 +77,13 @@ def main(env_cfg, agent_cfg):
     print(f"[INFO] 训练目录：{log_dir}")
 
     env = RslRlVecEnvWrapper(gym.make(args.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
-    runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+    runner = PipelineRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     if args.resume:
         print(f"[INFO] 续训：{args.checkpoint}")
         configured_rate = runner.alg.learning_rate
-        runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer)
+        runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer, reset_curriculum=args.reset_curriculum)
+        # runner 构造时环境已 reset；恢复选课概率后重新为初始 episode 抽课。
+        env.reset()
         if args.learning_rate is not None:
             runner.alg.learning_rate = args.learning_rate
         elif args.reset_optimizer:
