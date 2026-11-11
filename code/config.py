@@ -93,6 +93,8 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     lesson = 0
     adaptive_curriculum = False
     curriculum_lessons = ()
+    curriculum_exploration = 0.25  # 基础分布所占比例；1.0 表示完全按 curriculum_base_weights 采样
+    curriculum_base_weights = ()  # 可选的逐课权重，用于显式保留 S0a/S0b 等回放课
     force_hit = False  # 有击球的课里每条命令都要求击球
     # 原地触球入门（只配 lesson=5）：固定站位和朝向，目标在持拍臂前方，2 s 准备，错过后 0.6 s 结算、0.4 s 后再发
     contact_warmup = False

@@ -6,12 +6,27 @@ import torch
 class LearningProgressSampler:
     update_batch_size = 32
 
-    def __init__(self, lesson_count: int, device: torch.device, exploration: float = 0.25, lessons=None):
+    def __init__(
+        self,
+        lesson_count: int,
+        device: torch.device,
+        exploration: float = 0.25,
+        lessons=None,
+        base_weights=None,
+    ):
         self.lesson_count = lesson_count
         self.exploration = exploration
         lessons = list(lessons or range(lesson_count))
         self.uniform = torch.zeros(lesson_count, device=device)
         self.uniform[lessons] = 1 / len(lessons)
+        if base_weights is not None and len(base_weights):
+            weights = torch.as_tensor(base_weights, dtype=torch.float, device=device)
+            if weights.shape != self.uniform.shape:
+                raise ValueError("base_weights 必须包含每门课一个权重")
+            weights = weights * (self.uniform > 0)
+            if weights.sum() <= 0:
+                raise ValueError("base_weights 在当前课程集合内必须有正权重")
+            self.uniform = weights / weights.sum()
         self.fast_score = torch.zeros(lesson_count, device=device)
         self.slow_score = torch.zeros(lesson_count, device=device)
         self.seen = torch.zeros(lesson_count, device=device, dtype=torch.bool)

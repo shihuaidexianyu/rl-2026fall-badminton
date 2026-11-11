@@ -7,6 +7,7 @@ argparse 不认识的参数作为 Hydra 覆盖项交给配置，例如 env.lesso
 """
 
 import argparse
+import math
 import os
 import sys
 from datetime import datetime
@@ -23,12 +24,20 @@ parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--resume", action="store_true", help="从 --checkpoint 加载策略、价值网络和 Adam 状态")
 parser.add_argument("--checkpoint", default=None, help="续训用的 model_N.pt")
 parser.add_argument("--reset_optimizer", action="store_true", help="续训时只加载网络权重，Adam 从头开始（换课程或奖励时用）")
+parser.add_argument(
+    "--reset_action_std",
+    type=float,
+    default=None,
+    help="续训加载后把所有关节的探索标准差重置为该值；用于从保持课切换到新技能",
+)
 parser.add_argument("--learning_rate", type=float, default=None, help="续训时改用这个学习率")
 parser.add_argument("--cpu_threads", type=int, default=None, help="PyTorch CPU 线程数")
 parser.add_argument("--sim_threads", type=int, default=16, help="Kit/TBB 工作线程数")
 parser.add_argument("--physics_threads", type=int, default=4, help="PhysX CPU 工作线程数")
 AppLauncher.add_app_launcher_args(parser)
 args, hydra_args = parser.parse_known_args()
+if args.reset_action_std is not None and (not args.resume or args.reset_action_std <= 0):
+    parser.error("--reset_action_std 必须与 --resume 一起使用，且数值大于 0")
 sys.argv = [sys.argv[0]] + hydra_args
 args.kit_args = " ".join(
     (
@@ -82,6 +91,11 @@ def main(env_cfg, agent_cfg):
         print(f"[INFO] 续训：{args.checkpoint}")
         configured_rate = runner.alg.learning_rate
         runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer)
+        if args.reset_action_std is not None:
+            with torch.no_grad():
+                runner.alg.policy.log_std.fill_(math.log(args.reset_action_std))
+            agent_cfg.init_noise_std = args.reset_action_std
+            print(f"[INFO] 探索标准差已统一重置为 {args.reset_action_std:.6g}")
         if args.learning_rate is not None:
             runner.alg.learning_rate = args.learning_rate
         elif args.reset_optimizer:

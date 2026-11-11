@@ -116,6 +116,11 @@ def update_task(env):
     )
     command_ok &= scored & ~env.recovery_command
     env.successful_commands += command_ok.long()
+    env.successful_hit_commands += (command_ok & env.require_hit).long()
+    settled = scored.nonzero().flatten()
+    ordinal = env.issued_commands[settled] - 1
+    env.successful_command_slots[settled, ordinal] += command_ok[settled].long()
+    env.successful_hit_command_slots[settled, ordinal] += (command_ok & env.require_hit)[settled].long()
     if env.sampler is not None:
         movement_quality = movement_performance_score(distance, env.initial_distance, quality)
         env.command_movement_quality.copy_(torch.where(moving & before, movement_quality, env.command_movement_quality))

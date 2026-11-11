@@ -31,6 +31,7 @@ import contextlib
 import copy
 import csv
 import datetime
+import importlib.util
 import io
 import json
 import math
@@ -43,7 +44,12 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 PLAY_DIR = Path(os.environ.get("BADMINTON_PLAY_DIR", REPO.parent / "eval-play")).resolve()
-EVAL_DIR = REPO / "logs" / "eval"
+if not PLAY_DIR.is_dir():
+    PLAY_DIR = next(
+        (parent / "eval-play" for parent in REPO.parents if (parent / "eval-play").is_dir()),
+        PLAY_DIR,
+    )
+EVAL_DIR = Path(os.environ.get("BADMINTON_EVAL_DIR", REPO / "logs" / "eval"))
 EXPORT_SCRIPT = Path(__file__).resolve().with_name("export.py")
 
 # play 分支和 main 分支的 Python 包都叫 badmintonlab_game：把 play 分支的源码（以及它的 match_score.py）
@@ -60,6 +66,8 @@ parser.add_argument(
     "--num_rallies", type=int, default=10, help="每个球场的回合数（默认 10；总回合数 = 球场数 × 回合数）"
 )
 parser.add_argument("--seed", type=int, default=42, help="随机种子（默认 42，与 play.py 相同）")
+parser.add_argument("--a-config", default=None, help="A 的自定义 player_cfg.py；在 gym.make 前安装")
+parser.add_argument("--b-config", default=None, help="B 的自定义 player_cfg.py；在 gym.make 前安装")
 parser.add_argument("--no_swap", action="store_true", help="所有球场都让 A 在 player_0 侧（默认一半球场交换）")
 parser.add_argument(
     "--max_rally_seconds", type=float, default=60.0, help="单个回合超过这么多仿真秒判为卡住，该球场不再等待"
@@ -74,6 +82,17 @@ if args_cli.num_envs < 1 or args_cli.num_rallies < 1:
     parser.error("--num_envs 和 --num_rallies 都必须是正数")
 if not args_cli.no_swap and args_cli.num_envs < 2:
     parser.error("交换场地至少需要 2 个球场；只用 1 个球场时请加 --no_swap")
+config_paths = [
+    str(Path(path).expanduser().resolve()) if path else None
+    for path in (args_cli.a_config, args_cli.b_config)
+]
+if not args_cli.no_swap and any(config_paths):
+    if all(config_paths) and config_paths[0] != config_paths[1]:
+        parser.error("不同自定义配置不能直接换侧；请用 --no_swap，并另跑反向比赛")
+    if config_paths[0] is None and args_cli.a != "zero":
+        parser.error("A 没有自定义配置时不能换到 B 的观测布局；请用 --no_swap 或 --a-config")
+    if config_paths[1] is None and args_cli.b != "zero":
+        parser.error("B 没有自定义配置时不能换到 A 的观测布局；请用 --no_swap 或 --b-config")
 
 
 def resolve_policy(spec: str) -> dict:
@@ -85,8 +104,25 @@ def resolve_policy(spec: str) -> dict:
     return json.loads(lines[-1])
 
 
+def load_player_config(path: str | None, label: str):
+    """按文件路径加载，避免与 main/play 的同名 badmintonlab_game 包互相污染。"""
+    if path is None:
+        return None
+    spec = importlib.util.spec_from_file_location(f"_badminton_{label}_player_cfg", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"[eval] 无法加载 {label} 配置：{path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    if not hasattr(module, "install"):
+        raise SystemExit(f"[eval] {path} 必须提供 install(env_cfg, side)")
+    return module
+
+
 POLICY_A = resolve_policy(args_cli.a)
 POLICY_B = resolve_policy(args_cli.b)
+POLICY_A["config"] = config_paths[0]
+POLICY_B["config"] = config_paths[1]
 
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
@@ -439,6 +475,9 @@ def render(meta: dict, summary: dict) -> str:
     lines.append("=" * 80)
     lines.append(f"A  {meta['a']['name']}    {meta['a']['path']}")
     lines.append(f"B  {meta['b']['name']}    {meta['b']['path']}")
+    for model in ("a", "b"):
+        if meta[model].get("config"):
+            lines.append(f"{model.upper()} 配置  {meta[model]['config']}")
     sides = (
         "A 始终在 player_0 侧"
         if meta["no_swap"]
@@ -564,6 +603,18 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
     started = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     print(f"[eval] A = {POLICY_A['name']}（{POLICY_A['path']}）", flush=True)
     print(f"[eval] B = {POLICY_B['name']}（{POLICY_B['path']}）", flush=True)
+    config_a = load_player_config(config_paths[0], "a")
+    config_b = load_player_config(config_paths[1], "b")
+    if not args_cli.no_swap and (config_a is not None or config_b is not None):
+        # 换侧时两侧必须是同一布局；zero 不依赖输入宽度，可复用对手的自定义配置。
+        shared = config_a or config_b
+        shared.install(env_cfg, 0)
+        shared.install(env_cfg, 1)
+    else:
+        if config_a is not None:
+            config_a.install(env_cfg, 0)
+        if config_b is not None:
+            config_b.install(env_cfg, 1)
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     try:

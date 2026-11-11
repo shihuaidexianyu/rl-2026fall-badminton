@@ -16,7 +16,7 @@ from .assets.court import is_net_fault, is_out_of_bounds
 from .commands import CommandFrontend, observation_affine
 from .curriculum import LearningProgressSampler
 from .lessons import LESSONS, ballistic_valid, lesson_table, points, targets, time_budget
-from .metrics import curriculum_performance_score, masked_mean_rate, publish_episode_info
+from .metrics import continuous_multi_hit_success, curriculum_performance_score, masked_mean_rate, publish_episode_info
 from .sampling import StandingKinematics
 
 
@@ -26,7 +26,13 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.lesson_table = lesson_table(device)
         self.lesson = torch.full((n,), cfg.lesson, device=device, dtype=torch.long)
         if cfg.adaptive_curriculum:
-            self.sampler = LearningProgressSampler(len(LESSONS), device, lessons=cfg.curriculum_lessons)
+            self.sampler = LearningProgressSampler(
+                len(LESSONS),
+                device,
+                exploration=cfg.curriculum_exploration,
+                lessons=cfg.curriculum_lessons,
+                base_weights=cfg.curriculum_base_weights,
+            )
             lessons_in_use = cfg.curriculum_lessons or range(len(LESSONS))
         else:
             self.sampler = None
@@ -63,7 +69,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.physics_ticks = zeros(dtype=torch.long)
         self.window_end = zeros()  # 到这个时刻截断；还有命令要发时为 inf
         self.next_command_time = zeros()
-        self.planned_commands = zeros(dtype=torch.long)  # 本 episode 计划发行的命令数：0 或 2
+        self.planned_commands = zeros(dtype=torch.long)  # 本 episode 计划命令数；S1a=1，多数课=2，S6b=3
         self.issued_commands = zeros(dtype=torch.long)
         # 当前命令
         self.holding = zeros(dtype=torch.bool)  # 保持阶段：没有正在执行的移动或击球
@@ -122,6 +128,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.frontend = CommandFrontend(n, device)
         # episode 统计
         self.successful_commands = zeros(dtype=torch.long)
+        self.successful_hit_commands = zeros(dtype=torch.long)
         self.ready_commands = zeros(dtype=torch.long)
         self.recovery_commands = zeros(dtype=torch.long)
         self.hit_commands = zeros(dtype=torch.long)
@@ -132,6 +139,12 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.direction_hit_commands = zeros(dtype=torch.long)
         self.magnitude_hit_commands = zeros(dtype=torch.long)
         self.legal_return_commands = zeros(dtype=torch.long)
+        slots = max(lesson.commands for lesson in LESSONS)
+        self.issued_command_slots = zeros(slots, dtype=torch.long)
+        self.recovery_command_slots = zeros(slots, dtype=torch.long)
+        self.hit_command_slots = zeros(slots, dtype=torch.long)
+        self.successful_command_slots = zeros(slots, dtype=torch.long)
+        self.successful_hit_command_slots = zeros(slots, dtype=torch.long)
         self.hold_good_steps = zeros()
         self.hold_total_steps = zeros()
         self.best_racket_distance = torch.full((n,), torch.inf, device=device)
@@ -184,6 +197,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.budget_category,
             self.issued_commands,
             self.successful_commands,
+            self.successful_hit_commands,
             self.ready_commands,
             self.recovery_commands,
             self.hit_commands,
@@ -194,17 +208,34 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.direction_hit_commands,
             self.magnitude_hit_commands,
             self.legal_return_commands,
+            self.issued_command_slots,
+            self.recovery_command_slots,
+            self.hit_command_slots,
+            self.successful_command_slots,
+            self.successful_hit_command_slots,
             self.command_movement_quality,
             self.command_racket_quality,
             self.command_curriculum_quality,
             self.curriculum_quality_sum,
             self.target_delta_v,
+            self.measured_impulse,
+            self.hit_position_error,
+            self.angle_error,
+            self.magnitude_error,
+            self.time_error,
+            self.packet_noise,
         ):
             buffer[ids] = 0
         for flag in (
             self.require_hit,
             self.released,
             self.hit_seen,
+            self.hit_event,
+            self.contact_end_event,
+            self.contact_prev,
+            self.contact_open,
+            self.grounded_hit,
+            self.hit_ready,
             self.ready_seen,
             self.deadline_scored,
             self.deadline_ready,
@@ -234,7 +265,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             active = self.lesson[ids] >= 2
         if self.cfg.contact_warmup:
             active[:] = True
-        self.planned_commands[ids] = active.long() * 2
+        self.planned_commands[ids] = active.long() * self.lesson_table.commands[self.lesson[ids]]
         self.next_command_time[ids] = torch.where(active, 0.5 + torch.rand(len(ids), device=self.device), torch.inf)
         self.window_end[ids] = torch.where(active, torch.inf, self._hold_duration(ids))
         self._send(ids, holding=True)
@@ -367,7 +398,10 @@ class PipelineEnv(ManagerBasedRLEnv):
             upper = LESSONS[lesson_id].distance[1]
             if upper > 0:
                 self.stand_target[selected], self.recovery_command[selected] = targets(
-                    root[local, :2], upper, return_recovery=True
+                    root[local, :2],
+                    upper,
+                    return_recovery=True,
+                    lower=LESSONS[lesson_id].distance[0],
                 )
             else:
                 self.stand_target[selected] = root[local, :2]
@@ -408,6 +442,10 @@ class PipelineEnv(ManagerBasedRLEnv):
             self._sample_impulse(hits)
         self.hit_commands[ids] += self.require_hit[ids].long()
         self.recovery_commands[ids] += self.recovery_command[ids].long()
+        ordinal = self.issued_commands[ids]
+        self.issued_command_slots[ids, ordinal] += 1
+        self.recovery_command_slots[ids, ordinal] += self.recovery_command[ids].long()
+        self.hit_command_slots[ids, ordinal] += self.require_hit[ids].long()
         self.issued_commands[ids] += 1
         self.holding[ids] = False
         self.command_scored[ids] = False
@@ -620,12 +658,16 @@ class PipelineEnv(ManagerBasedRLEnv):
         eligible = self.issued_commands[ids] - self.recovery_commands[ids]
         hold_quality = self.hold_good_steps[ids] / self.hold_total_steps[ids].clamp_min(1)
         best = self.best_racket_distance[ids]
+        continuous = continuous_multi_hit_success(success, self.successful_hit_commands[ids])
+        multi_hit = self.planned_commands[ids] >= 3
         table = self.lesson_table
         log = {
             "Pipeline/success": success.float().mean(),
             "Pipeline/fall": fell.float().mean(),
             "Pipeline/hold_quality": hold_quality.mean(),
             "Pipeline/command_success_rate": masked_mean_rate(self.successful_commands[ids], eligible),
+            "Pipeline/hit_command_success_rate": masked_mean_rate(self.successful_hit_commands[ids], hits),
+            "Pipeline/continuous_multi_hit_success": masked_mean_rate(continuous.long(), multi_hit.long()),
             "Pipeline/arrival_rate": masked_mean_rate(self.ready_commands[ids], eligible),
             "Pipeline/recovery_command_rate": masked_mean_rate(self.recovery_commands[ids], self.issued_commands[ids]),
             "Pipeline/single_contact_rate": masked_mean_rate(self.single_contact_commands[ids], hits),
@@ -635,6 +677,29 @@ class PipelineEnv(ManagerBasedRLEnv):
             "Pipeline/hit_timing_rate": masked_mean_rate(self.timely_hit_commands[ids], hits),
             "Pipeline/hit_position_rate": masked_mean_rate(self.positioned_hit_commands[ids], hits),
         }
+        for index, item in enumerate(LESSONS):
+            selected = lesson == index
+            if selected.any():
+                prefix = f"Pipeline/lesson/{item.name}"
+                log[f"{prefix}/resets"] = selected.sum()
+                log[f"{prefix}/success"] = success[selected].float().mean()
+                log[f"{prefix}/command_success_rate"] = masked_mean_rate(
+                    self.successful_commands[ids][selected], eligible[selected]
+                )
+                if item.commands >= 3:
+                    log[f"{prefix}/continuous_multi_hit_success"] = masked_mean_rate(
+                        continuous[selected].long(), multi_hit[selected].long()
+                    )
+        for index in range(self.issued_command_slots.shape[1]):
+            issued = self.issued_command_slots[ids, index]
+            if issued.any():
+                prefix = f"Pipeline/command/{index + 1}"
+                log[f"{prefix}/success_rate"] = masked_mean_rate(
+                    self.successful_command_slots[ids, index], issued - self.recovery_command_slots[ids, index]
+                )
+                log[f"{prefix}/hit_success_rate"] = masked_mean_rate(
+                    self.successful_hit_command_slots[ids, index], self.hit_command_slots[ids, index]
+                )
         requirement_metrics = {
             "direction_required": ("Pipeline/hit_direction_rate", self.direction_hit_commands),
             "magnitude_required": ("Pipeline/hit_magnitude_rate", self.magnitude_hit_commands),
