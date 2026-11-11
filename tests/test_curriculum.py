@@ -66,11 +66,6 @@ class LearningProgressSamplerTest(unittest.TestCase):
         samples = sampler.sample(512)
         self.assertTrue(torch.all((samples == 2) | (samples == 5)))
 
-    def test_rejects_invalid_lesson_sets(self):
-        for lessons in ((), (2, 2), (-1, 5), (2, 16)):
-            with self.subTest(lessons=lessons), self.assertRaises(ValueError):
-                CURRICULUM.LearningProgressSampler(16, torch.device("cpu"), lessons=lessons)
-
     def test_partial_movement_progress_changes_sampling_without_complete_success(self):
         sampler = CURRICULUM.LearningProgressSampler(2, torch.device("cpu"))
         lesson_ids = torch.tensor([0] * 32 + [1] * 32)

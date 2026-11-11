@@ -1,45 +1,20 @@
 """当前训练的全部环境参数、奖励权重、网络和 PPO 参数。"""
 
-import dataclasses
-import math
-
-from badmintonlab_game.assets.booster import T1_ACTION_SCALE
-from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_court
-from badmintonlab_game.assets.robot_spawning import spawn_urdf_with_racket_material
-from badmintonlab_game.assets.scene import DualAgentSceneCfg
 from isaaclab.envs import ManagerBasedRLEnvCfg, mdp
 from isaaclab.managers import (
-    EventTermCfg,
     ObservationGroupCfg,
     ObservationTermCfg,
     RewardTermCfg,
     SceneEntityCfg,
     TerminationTermCfg,
 )
-from isaaclab.sensors import ContactSensorCfg
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
 from . import observations, rewards
-from .lessons import INTERFACE
-
-
-@configclass
-class TrainingSceneCfg(DualAgentSceneCfg):
-    robot_1 = None
-    racket_contact_1 = None
-    racket_ground_contact_1 = None
-    feet_contact = ContactSensorCfg(
-        prim_path="{ENV_REGEX_NS}/Robot0/.*_foot_link", history_length=0, track_air_time=False
-    )
-
-    def __post_init__(self):
-        self.shuttle.spawn.physics_material_path = "/World/PhysicsMaterials/shuttle"
-        self.robot_0.spawn = dataclasses.replace(
-            self.robot_0.spawn, merge_fixed_joints=False, func=spawn_urdf_with_racket_material
-        )
-        for actuator in self.robot_0.actuators.values():
-            actuator.compute_backend = "warp"
+from .assets.booster import T1_ACTION_SCALE
+from .assets.court import BadmintonCourtCfg, create_badminton_court
+from .assets.scene import PipelineSceneCfg
 
 
 @configclass
@@ -68,8 +43,8 @@ class Observations:
 
 
 @configclass
-class Events:
-    reset_standing = EventTermCfg(func=observations.reset_standing, mode="reset")
+class NoEvents:
+    pass
 
 
 @configclass
@@ -103,10 +78,10 @@ class Terminations:
 
 @configclass
 class PipelineCfg(ManagerBasedRLEnvCfg):
-    scene = TrainingSceneCfg(num_envs=4096, env_spacing=15.0)
+    scene = PipelineSceneCfg(num_envs=4096, env_spacing=15.0)
     actions = Actions()
     observations = Observations()
-    events = Events()
+    events = NoEvents()  # 机器人重置在 PipelineEnv._reset_robot 里做
     rewards = Rewards()
     terminations = Terminations()
     curriculum = None
@@ -114,24 +89,12 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     shuttle_mass = 0.00519
     shuttle_drag_k = 0.00110
     gravity_z = -9.81
-    initial_pose_scale = 1.0
-    initial_yaw_range = math.pi / 12
-    pipeline_lesson = 0
-    pipeline_replay = False
-    pipeline_adaptive_curriculum = False
-    pipeline_curriculum_lessons = ()
-    action_std_min = 0.02
-    action_std_max = 1.2
-    init_noise_std_by_joint = None
-    critic_interface_version = INTERFACE
-    hold_reward_version = "unified_continuous_rate_v4"
-    implementation_scope = "S0_S6_continuous_legal_impulse"
-    evaluation = False
-    fixed_hold_s = 0.0
-    exam_windows = ()
-    force_active = False
-    force_hit = False
-    noise_override = -1.0
+    # 课程：固定单课时用 lesson；adaptive_curriculum=true 时按进步自动选课，可用 curriculum_lessons 限定课程集合
+    lesson = 0
+    adaptive_curriculum = False
+    curriculum_lessons = ()
+    force_hit = False  # 有击球的课里每条命令都要求击球
+    # 原地触球入门（只配 lesson=5）：固定站位和朝向，目标在持拍臂前方，2 s 准备，错过后 0.6 s 结算、0.4 s 后再发
     contact_warmup = False
     contact_target_offset = (0.746656, -0.401710, -0.139178)
 
@@ -149,6 +112,14 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
 
 
 @configclass
+class PipelinePPOCfg(RslRlPpoAlgorithmCfg):
+    class_name = "PipelinePPO"
+    action_std_min = 0.02
+    action_std_max = 1.2
+    max_learning_rate = 1e-3  # rsl-rl 自适应调度默认上限是 1e-2
+
+
+@configclass
 class PipelinePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 6000
@@ -156,17 +127,16 @@ class PipelinePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = "badmintonlab_pipeline_v4"
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     policy = RslRlPpoActorCriticCfg(
-        class_name="PipelineActorCritic",
+        class_name="ActorCritic",
         init_noise_std=1.0,
         noise_std_type="log",
-        actor_obs_normalization=True,
-        critic_obs_normalization=True,
+        actor_obs_normalization=False,  # 观测已按固定尺度缩放（commands.observation_affine）
+        critic_obs_normalization=False,
         actor_hidden_dims=[512, 512, 256, 128],
         critic_hidden_dims=[1024, 512, 256],
         activation="elu",
     )
-    algorithm = RslRlPpoAlgorithmCfg(
-        class_name="GroundPPO",
+    algorithm = PipelinePPOCfg(
         value_loss_coef=1.0,
         use_clipped_value_loss=True,
         clip_param=0.2,

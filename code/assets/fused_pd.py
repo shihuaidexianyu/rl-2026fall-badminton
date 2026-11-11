@@ -52,8 +52,3 @@ class FusedPD:
         dynamic = [wp.from_torch(tensor) for tensor in (target_q, target_dq, feedforward, q, dq)]
         wp.launch(_pd_effort, dim=q.shape, inputs=dynamic+self._static,
                   stream=wp.stream_from_torch(torch.cuda.current_stream(q.device)))
-
-
-def compute_pd(target_q, target_dq, feedforward, q, dq, kp, kd, vmax, taumax, denom, computed, applied):
-    """独立函数供数值测试使用，执行器复用FusedPD实例以减少Python包装。"""
-    FusedPD(kp, kd, vmax, taumax, denom, computed, applied)(target_q, target_dq, feedforward, q, dq)

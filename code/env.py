@@ -1,316 +1,296 @@
-"""统一持续任务：保持/移动/真实触球/冲量/规则，身体仅摔倒或采样截断时重置。"""
+"""Pipeline v4 训练环境：一台 T1 在半场里按课程执行站稳、移动和击球命令。
+
+一个 episode 先保持站立。有命令的 episode 在 0.5–1.5 s 后发行第一条命令，命令在截止时刻
+（击球命令再加一段尾巴）结算，随后保持一段时间再发下一条；最后一条结算后再保持一段时间，
+到 window_end 截断。摔倒提前终止。一个控制步 = decimation(20) 个 1 ms 物理步。
+"""
 
 import math
 
 import torch
-from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 from isaaclab.envs import ManagerBasedRLEnv
-from isaaclab.utils.math import quat_apply, quat_apply_inverse
+from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
 
 from . import observations, rewards
-from .commands import CommandFrontend
+from .assets.court import is_net_fault, is_out_of_bounds
+from .commands import CommandFrontend, observation_affine
 from .curriculum import LearningProgressSampler
-from .lessons import (
-    LESSONS,
-    ballistic_valid,
-    replay_weight_dict,
-    sample_replay_lessons,
-    targets,
-    time_budget,
-)
-from .metrics import (
-    curriculum_performance_score,
-    masked_mean_rate,
-    publish_episode_info,
-)
+from .lessons import LESSONS, ballistic_valid, lesson_table, points, targets, time_budget
+from .metrics import curriculum_performance_score, masked_mean_rate, publish_episode_info
+from .sampling import StandingKinematics
 
 
 class PipelineEnv(ManagerBasedRLEnv):
     def __init__(self, cfg, **kwargs):
-        if not 0 <= cfg.pipeline_lesson < len(LESSONS):
-            raise ValueError("未实现课程")
-        self.adaptive_curriculum = bool(getattr(cfg, "pipeline_adaptive_curriculum", False))
-        if self.adaptive_curriculum and (cfg.pipeline_replay or cfg.evaluation or cfg.exam_windows):
-            raise ValueError("自适应课程只用于训练，不能与固定回放或考试分布同时启用")
-        self.pipeline_spec = LESSONS[cfg.pipeline_lesson]
-        if cfg.contact_warmup and (cfg.pipeline_lesson != 5 or self.adaptive_curriculum or cfg.pipeline_replay):
-            raise ValueError("触球入门使用固定 S2a_contact 单课")
-        if cfg.pipeline_replay:
-            # 先冻结支持范围；S2+的逐环境球/冲量分布尚未纳入本次修订。
-            replay_weight_dict(cfg.pipeline_lesson)
-            if cfg.evaluation or cfg.fixed_hold_s > 0 or cfg.force_active or cfg.force_hit:
-                raise ValueError("混合回放只允许正式S1训练，不得改变考试/录像分布")
-        cfg.initial_pose_scale = self.pipeline_spec.pose
-        cfg.initial_yaw_range = self.pipeline_spec.yaw
-        if cfg.contact_warmup:
-            cfg.initial_pose_scale = 0.0
-            cfg.initial_yaw_range = 0.0
-            cfg.force_active = True
-            cfg.force_hit = True
-        n, dev = cfg.scene.num_envs, cfg.sim.device
-        self.sampled_lesson = torch.full((n,), cfg.pipeline_lesson, device=dev, dtype=torch.long)
-        self._replay_window_weights = torch.tensor([lesson.windows for lesson in LESSONS], device=dev)
-        self._lesson_hit_fraction = torch.tensor([lesson.hit_fraction for lesson in LESSONS], device=dev)
-        self._lesson_height_low = torch.tensor([lesson.heights[0] for lesson in LESSONS], device=dev)
-        self._lesson_height_high = torch.tensor([lesson.heights[1] for lesson in LESSONS], device=dev)
-        self._lesson_noise = torch.tensor([lesson.noise for lesson in LESSONS], device=dev)
-        self._lesson_direction_required = torch.tensor([lesson.direction_required for lesson in LESSONS], device=dev)
-        self._lesson_magnitude_required = torch.tensor([lesson.magnitude_required for lesson in LESSONS], device=dev)
-        self._lesson_legal_required = torch.tensor([lesson.legal_required for lesson in LESSONS], device=dev)
-        self.lesson_sampler = (
-            LearningProgressSampler(len(LESSONS), dev, lessons=cfg.pipeline_curriculum_lessons or None)
-            if self.adaptive_curriculum
-            else None
-        )
-        self._pipeline_ready = False
-        for name in (
-            "holding",
-            "serve",
-            "command_scored",
-            "contact_prev",
-            "contact_open",
-            "hit_event",
-            "contact_end_event",
-            "rule_resolved",
-            "legal_return",
-            "double_fault",
-            "serve_fault",
-            "net_fault",
-            "out_fault",
-            "grounded_hit",
-            "window_hit",
-            "command_hit_ok",
-            "pending_valid",
-            "recovery_command",
-            "hit_ready",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev, dtype=torch.bool))
-        for name in (
-            "window_end",
-            "next_command_time",
-            "command_issue",
-            "command_budget",
-            "angle_error",
-            "magnitude_error",
-            "time_error",
-            "hit_position_error",
-            "pending_delivery",
-            "command_movement_quality",
-            "command_racket_quality",
-            "command_curriculum_quality",
-            "curriculum_quality_sum",
-            "previous_racket_distance",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev))
-        self.best_racket_distance = torch.full((n,), torch.inf, device=dev)
-        for name in (
-            "planned_commands",
-            "issued_commands",
-            "successful_commands",
-            "command_uid",
-            "last_hitter",
-            "next_hitter",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev, dtype=torch.long))
-        for name in (
-            "ready_commands",
-            "recovery_commands",
-            "hit_commands",
-            "single_contact_commands",
-            "contact_commands",
-            "timely_hit_commands",
-            "positioned_hit_commands",
-            "direction_hit_commands",
-            "magnitude_hit_commands",
-            "legal_return_commands",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev, dtype=torch.long))
-        self.measured_impulse = torch.zeros(n, 3, device=dev)
-        self.previous_ball = torch.zeros_like(self.measured_impulse)
-        self.packet_noise = torch.zeros_like(self.measured_impulse)
-        self.pending_packet = torch.zeros(n, 10, device=dev)
-        self.pending_stamp = torch.zeros(n, device=dev)
-        for name in (
-            "clock",
-            "deadline",
-            "initial_distance",
-            "stable_time",
-            "hit_time",
-            "task_reward_integral",
-            "previous_potential",
-            "hold_good_steps",
-            "hold_total_steps",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev))
-        for name in (
-            "task_done",
-            "require_hit",
-            "released",
-            "hit_seen",
-            "ready_seen",
-            "deadline_scored",
-            "deadline_ready",
-        ):
-            setattr(self, name, torch.zeros(n, device=dev, dtype=torch.bool))
-        for name in ("task_kind", "budget_category", "contact_count", "physics_ticks"):
-            setattr(self, name, torch.zeros(n, device=dev, dtype=torch.long))
-        self.stand_target = torch.zeros(n, 2, device=dev)
-        self.strike_target = torch.zeros(n, 3, device=dev)
-        self.target_delta_v = torch.zeros(n, 3, device=dev)
-        self.q_history = torch.zeros(6, n, 23, device=dev)
-        self.a_history = torch.zeros_like(self.q_history)
-        self.frontend = CommandFrontend(n, dev)
-        self._ground_ready = False
+        n, device = cfg.scene.num_envs, cfg.sim.device
+        self.lesson_table = lesson_table(device)
+        self.lesson = torch.full((n,), cfg.lesson, device=device, dtype=torch.long)
+        if cfg.adaptive_curriculum:
+            self.sampler = LearningProgressSampler(len(LESSONS), device, lessons=cfg.curriculum_lessons)
+            lessons_in_use = cfg.curriculum_lessons or range(len(LESSONS))
+        else:
+            self.sampler = None
+            lessons_in_use = [cfg.lesson]
+        # 没有击球课时不需要逐物理步计算球的阻力、接触和判罚
+        self.ball_physics = any(LESSONS[index].hit_fraction > 0 for index in lessons_in_use)
+        # 只有用到的课里有这项要求时才记录对应的击球指标，避免记一条恒为 0 的曲线
+        self.logged_requirements = [
+            name
+            for name in ("direction_required", "magnitude_required", "legal_required")
+            if any(getattr(LESSONS[index], name) for index in lessons_in_use)
+        ]
+        self.force_hit = cfg.force_hit or cfg.contact_warmup
+        self.hit_tail = 0.6 if cfg.contact_warmup else 5.0  # 击球命令在截止后再过这么久结算
+        self.hold_bounds = torch.tensor(((2.0, 6.0), (6.0, 20.0), (20.0, 60.0)), device=device)
+        self.packet_noise_scale = torch.tensor((0.05, 0.04, 0.1), device=device)
+        self.contact_target_offset = torch.tensor(cfg.contact_target_offset, device=device)
+        self._allocate_state(n, device)
         super().__init__(cfg, **kwargs)
-        self.robot, self.ball = self.scene["robot_0"], self.scene["shuttle"]
-        self.sweet_id = self.robot.find_bodies("racket_sweet_spot")[0][0]
-        self._ground_ready = True
-        self.sensor = self.scene.sensors["racket_contact_0"]
+        # 球在击球截止前 0.23 s 从目标点正上方释放；按同样的阻力模型预先积分出下落高度
         self.drop_height = 0.0
-        self.drop_velocity = 0.0
+        velocity = 0.0
         for _ in range(round(0.23 / self.physics_dt)):
-            self.drop_velocity += (
-                -9.81 - cfg.shuttle_drag_k / cfg.shuttle_mass * abs(self.drop_velocity) * self.drop_velocity
-            ) * self.physics_dt
-            self.drop_height -= self.drop_velocity * self.physics_dt
-        self._pipeline_ready = True
+            velocity += (-9.81 - cfg.shuttle_drag_k / cfg.shuttle_mass * abs(velocity) * velocity) * self.physics_dt
+            self.drop_height -= velocity * self.physics_dt
         self._reset_idx(torch.arange(n, device=self.device))
 
-    def _select_lesson(self, ids):
-        if self.adaptive_curriculum:
-            self.sampled_lesson[ids] = self.lesson_sampler.sample(len(ids))
-        elif self.cfg.pipeline_replay:
-            self.sampled_lesson[ids] = sample_replay_lessons(self.cfg.pipeline_lesson, len(ids), ids.device)
+    def _allocate_state(self, n, device):
+        def zeros(*shape, dtype=torch.float32):
+            return torch.zeros(n, *shape, device=device, dtype=dtype)
 
-    def _noise_for(self, ids):
-        if self.cfg.noise_override >= 0:
-            return torch.full((len(ids),), self.cfg.noise_override, device=self.device)
-        if self.adaptive_curriculum:
-            return self._lesson_noise[self.sampled_lesson[ids]]
-        return torch.full((len(ids),), self.pipeline_spec.noise, device=self.device)
+        # episode 时间线
+        self.clock = zeros()  # episode 内仿真时间 (s)
+        self.physics_ticks = zeros(dtype=torch.long)
+        self.window_end = zeros()  # 到这个时刻截断；还有命令要发时为 inf
+        self.next_command_time = zeros()
+        self.planned_commands = zeros(dtype=torch.long)  # 本 episode 计划发行的命令数：0 或 2
+        self.issued_commands = zeros(dtype=torch.long)
+        # 当前命令
+        self.holding = zeros(dtype=torch.bool)  # 保持阶段：没有正在执行的移动或击球
+        self.command_scored = zeros(dtype=torch.bool)  # 当前命令已结算
+        self.require_hit = zeros(dtype=torch.bool)
+        self.serve = zeros(dtype=torch.bool)
+        self.recovery_command = zeros(dtype=torch.bool)  # 起点到不了课程距离，只要求回到场内，不计成功率
+        self.stand_target = zeros(2)
+        self.strike_target = zeros(3)
+        self.target_delta_v = zeros(3)
+        self.deadline = zeros()
+        self.command_issue = zeros()
+        self.command_budget = zeros()
+        self.budget_category = zeros(dtype=torch.long)
+        self.initial_distance = zeros()
+        self.stable_time = zeros()
+        self.previous_potential = zeros()
+        self.previous_racket_distance = zeros()
+        self.ready_seen = zeros(dtype=torch.bool)
+        self.deadline_scored = zeros(dtype=torch.bool)
+        self.deadline_ready = zeros(dtype=torch.bool)
+        # 球与触球
+        self.released = zeros(dtype=torch.bool)
+        self.hit_seen = zeros(dtype=torch.bool)
+        self.hit_event = zeros(dtype=torch.bool)  # 本控制步首次触球
+        self.contact_end_event = zeros(dtype=torch.bool)  # 本控制步一次接触结束
+        self.contact_prev = zeros(dtype=torch.bool)
+        self.contact_open = zeros(dtype=torch.bool)
+        self.contact_count = zeros(dtype=torch.long)
+        self.hit_time = zeros()
+        self.hit_position_error = zeros()
+        self.grounded_hit = zeros(dtype=torch.bool)
+        self.hit_ready = zeros(dtype=torch.bool)
+        self.measured_impulse = zeros(3)
+        self.previous_ball = zeros(3)
+        # 规则判定
+        self.rule_resolved = zeros(dtype=torch.bool)
+        self.legal_return = zeros(dtype=torch.bool)
+        self.double_fault = zeros(dtype=torch.bool)
+        self.serve_fault = zeros(dtype=torch.bool)
+        self.net_fault = zeros(dtype=torch.bool)
+        self.out_fault = zeros(dtype=torch.bool)
+        self.last_hitter = zeros(dtype=torch.long)
+        self.next_hitter = zeros(dtype=torch.long)
+        # 击球误差，rewards.update_task 每步重算
+        self.angle_error = zeros()
+        self.magnitude_error = zeros()
+        self.time_error = zeros()
+        # 指令传输：带噪声、延迟和丢包的 10 维包
+        self.command_uid = zeros(dtype=torch.long)
+        self.pending_valid = zeros(dtype=torch.bool)
+        self.pending_packet = zeros(10)
+        self.pending_stamp = zeros()
+        self.pending_delivery = zeros()
+        self.packet_noise = zeros(3)
+        self.frontend = CommandFrontend(n, device)
+        # episode 统计
+        self.successful_commands = zeros(dtype=torch.long)
+        self.ready_commands = zeros(dtype=torch.long)
+        self.recovery_commands = zeros(dtype=torch.long)
+        self.hit_commands = zeros(dtype=torch.long)
+        self.single_contact_commands = zeros(dtype=torch.long)
+        self.contact_commands = zeros(dtype=torch.long)
+        self.timely_hit_commands = zeros(dtype=torch.long)
+        self.positioned_hit_commands = zeros(dtype=torch.long)
+        self.direction_hit_commands = zeros(dtype=torch.long)
+        self.magnitude_hit_commands = zeros(dtype=torch.long)
+        self.legal_return_commands = zeros(dtype=torch.long)
+        self.hold_good_steps = zeros()
+        self.hold_total_steps = zeros()
+        self.best_racket_distance = torch.full((n,), torch.inf, device=device)
+        # 自适应选课用的局部表现分数
+        self.command_movement_quality = zeros()
+        self.command_racket_quality = zeros()
+        self.command_curriculum_quality = zeros()
+        self.curriculum_quality_sum = zeros()
+        self.step_task_reward = zeros()  # 本控制步的任务奖励，reward manager 的 task 项读取
+        self.q_history = torch.zeros(6, n, 23, device=device)
+        self.a_history = torch.zeros_like(self.q_history)
 
-    def _duration(self, n, lesson_ids=None):
-        if self.cfg.contact_warmup:
-            return torch.full((n,), 0.4, device=self.device)
-        s = self.pipeline_spec
-        if lesson_ids is None:
-            weights = self.cfg.exam_windows if self.cfg.exam_windows else s.windows
-            group = torch.multinomial(torch.tensor(weights, device=self.device), n, True)
-        else:
-            if self.cfg.exam_windows:
-                raise RuntimeError("混合训练不得使用考试窗口覆盖")
-            weights = self._replay_window_weights[lesson_ids]
-            group = torch.multinomial(weights, 1).flatten()
-        bounds = torch.tensor(((2.0, 6.0), (6.0, 20.0), (20.0, 60.0)), device=self.device)[group]
-        if self.cfg.fixed_hold_s > 0:
-            return torch.full((n,), self.cfg.fixed_hold_s, device=self.device)
-        return (
-            torch.ceil((bounds[:, 0] + torch.rand(n, device=self.device) * (bounds[:, 1] - bounds[:, 0])) / 0.02) * 0.02
+    def load_managers(self):
+        # 观测项在管理器初始化时就会被调用一次，所以先准备好它们用到的场景句柄
+        self.robot = self.scene["robot_0"]
+        self.ball = self.scene["shuttle"]
+        self.racket_sensor = self.scene.sensors["racket_contact_0"]
+        self.feet_sensor = self.scene.sensors["feet_contact"]
+        self.sweet_id = self.robot.find_bodies("racket_sweet_spot")[0][0]
+        self.observation_affine = observation_affine(self.device)
+        self.standing_kinematics = StandingKinematics(self.robot.joint_names, self.device)
+        # 重置时的关节扰动幅度：肩、肘 0.03 rad，其余 0.015 rad
+        self.reset_joint_spread = torch.tensor(
+            [0.03 if "Shoulder" in name or "Elbow" in name else 0.015 for name in self.robot.joint_names],
+            device=self.device,
         )
+        super().load_managers()
 
-    def _park(self, ids):
+    # ------------------------------------------------------------------ reset
+
+    def _reset_idx(self, ids):
+        if self.sampler is not None:
+            self.lesson[ids] = self.sampler.sample(len(ids))
+        super()._reset_idx(ids)
+        self._reset_robot(ids)
+        root = self.robot.data.root_pos_w[ids] - self.scene.env_origins[ids]
+        for buffer in (
+            self.clock,
+            self.physics_ticks,
+            self.deadline,
+            self.initial_distance,
+            self.stable_time,
+            self.hit_time,
+            self.previous_potential,
+            self.previous_racket_distance,
+            self.hold_good_steps,
+            self.hold_total_steps,
+            self.step_task_reward,
+            self.contact_count,
+            self.budget_category,
+            self.issued_commands,
+            self.successful_commands,
+            self.ready_commands,
+            self.recovery_commands,
+            self.hit_commands,
+            self.single_contact_commands,
+            self.contact_commands,
+            self.timely_hit_commands,
+            self.positioned_hit_commands,
+            self.direction_hit_commands,
+            self.magnitude_hit_commands,
+            self.legal_return_commands,
+            self.command_movement_quality,
+            self.command_racket_quality,
+            self.command_curriculum_quality,
+            self.curriculum_quality_sum,
+            self.target_delta_v,
+        ):
+            buffer[ids] = 0
+        for flag in (
+            self.require_hit,
+            self.released,
+            self.hit_seen,
+            self.ready_seen,
+            self.deadline_scored,
+            self.deadline_ready,
+            self.serve,
+            self.pending_valid,
+            self.rule_resolved,
+            self.legal_return,
+            self.double_fault,
+            self.serve_fault,
+            self.net_fault,
+            self.out_fault,
+        ):
+            flag[ids] = False
+        self.best_racket_distance[ids] = torch.inf
+        self.strike_target[ids] = root
+        self.stand_target[ids] = root[:, :2]
+        self.frontend.reset(ids)
+        self.q_history[:, ids] = (self.robot.data.joint_pos[ids] - self.robot.data.default_joint_pos[ids])[None]
+        self.a_history[:, ids] = 0
+        self._park_ball(ids)
+        self.holding[ids] = True
+        self.command_scored[ids] = True
+        # 固定单课时 20% 的 episode 只练保持；自适应选课按课别决定（S0 两课只保持）
+        if self.sampler is None:
+            active = (torch.rand(len(ids), device=self.device) >= 0.2) & (self.cfg.lesson >= 2)
+        else:
+            active = self.lesson[ids] >= 2
+        if self.cfg.contact_warmup:
+            active[:] = True
+        self.planned_commands[ids] = active.long() * 2
+        self.next_command_time[ids] = torch.where(active, 0.5 + torch.rand(len(ids), device=self.device), torch.inf)
+        self.window_end[ids] = torch.where(active, torch.inf, self._hold_duration(ids))
+        self._send(ids, holding=True)
+
+    def _reset_robot(self, ids):
+        """按当前课的扰动强度随机关节和朝向，脚底贴地，站位在场内分层采样。"""
+        n = len(ids)
+        pose_scale = self.lesson_table.pose[self.lesson[ids]]
+        yaw_range = self.lesson_table.yaw[self.lesson[ids]]
+        if self.cfg.contact_warmup:
+            pose_scale = torch.zeros_like(pose_scale)
+            yaw_range = torch.zeros_like(yaw_range)
+        joints = self.robot.data.default_joint_pos[ids].clone()
+        joints += (torch.rand_like(joints) * 2 - 1) * self.reset_joint_spread * pose_scale[:, None]
+        limits = self.robot.data.soft_joint_pos_limits[ids]
+        joints = joints.clamp(limits[..., 0], limits[..., 1])
+        roll, pitch = ((torch.rand(n, device=self.device) * 2 - 1) * 0.01 * pose_scale for _ in range(2))
+        yaw = (torch.rand(n, device=self.device) * 2 - 1) * yaw_range
+        state = self.robot.data.default_root_state[ids].clone()
+        state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
+        height = self.standing_kinematics.grounded_height(joints, matrix_from_quat(state[:, 3:7]))
+        state[:, 2] = height + self.scene.env_origins[ids, 2]
+        state[:, 7:] = 0
+        position, _ = points(n, self.device)
+        if self.cfg.contact_warmup:
+            position[:] = torch.tensor((-3.5, 0.0), device=self.device)
+        state[:, :2] = position + self.scene.env_origins[ids, :2]
+        self.robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=ids)
+        self.robot.write_root_state_to_sim(state, env_ids=ids)
+
+    def _park_ball(self, ids):
+        """球不用时停在球场上方 8 m，不受重力。"""
         state = torch.zeros(len(ids), 13, device=self.device)
         state[:, :3] = self.scene.env_origins[ids]
         state[:, 2] += 8
         state[:, 3] = 1
         self.ball.write_root_state_to_sim(state, env_ids=ids)
 
-    def _reset_idx(self, ids):
-        # 必须在父类event manager触发reset_standing前确定逐环境课别。
-        self._select_lesson(ids)
-        super()._reset_idx(ids)
-        if not self._pipeline_ready:
-            return
-        self.best_racket_distance[ids] = torch.inf
-        root = self.robot.data.root_pos_w[ids] - self.scene.env_origins[ids]
-        for name in (
-            "clock",
-            "deadline",
-            "initial_distance",
-            "stable_time",
-            "hit_time",
-            "previous_potential",
-            "previous_racket_distance",
-            "hold_good_steps",
-            "hold_total_steps",
-            "task_reward_integral",
-            "physics_ticks",
-            "contact_count",
-            "task_kind",
-            "budget_category",
-        ):
-            getattr(self, name)[ids] = 0
-        for name in (
-            "task_done",
-            "require_hit",
-            "released",
-            "hit_seen",
-            "ready_seen",
-            "deadline_scored",
-            "deadline_ready",
-        ):
-            getattr(self, name)[ids] = False
-        self.strike_target[ids] = root
-        self.target_delta_v[ids] = 0
-        self.frontend.reset(ids)
-        self.q_history[:, ids] = (self.robot.data.joint_pos[ids] - self.robot.data.default_joint_pos[ids])[None]
-        self.a_history[:, ids] = 0
-        self._park(ids)
-        self.stand_target[ids] = root[:, :2]
-        self.holding[ids] = True
-        self.command_scored[ids] = True
-        for name in ("issued_commands", "successful_commands"):
-            getattr(self, name)[ids] = 0
-        for name in (
-            "command_movement_quality",
-            "command_racket_quality",
-            "command_curriculum_quality",
-            "curriculum_quality_sum",
-        ):
-            getattr(self, name)[ids] = 0
-        for name in (
-            "ready_commands",
-            "recovery_commands",
-            "hit_commands",
-            "single_contact_commands",
-            "contact_commands",
-            "timely_hit_commands",
-            "positioned_hit_commands",
-            "direction_hit_commands",
-            "magnitude_hit_commands",
-            "legal_return_commands",
-        ):
-            getattr(self, name)[ids] = 0
-        for name in (
-            "serve",
-            "pending_valid",
-            "window_hit",
-            "rule_resolved",
-            "legal_return",
-            "double_fault",
-            "serve_fault",
-            "net_fault",
-            "out_fault",
-        ):
-            getattr(self, name)[ids] = False
-        if self.cfg.pipeline_replay or self.adaptive_curriculum:
-            # S0纯保持课程不发行移动命令，其余课程执行两条任务命令。
-            active = self.sampled_lesson[ids] >= 2
+    def _hold_duration(self, ids):
+        """命令之间或 episode 末尾的保持时长：按课程窗口权重选短/中/长档，再均匀取值，对齐到 20 ms。"""
+        n = len(ids)
+        if self.cfg.contact_warmup:
+            return torch.full((n,), 0.4, device=self.device)
+        if self.sampler is None:
+            group = torch.multinomial(self.lesson_table.windows[self.cfg.lesson], n, True)
         else:
-            active = (torch.rand(len(ids), device=self.device) >= 0.2) & (self.cfg.pipeline_lesson >= 2)
-        if self.cfg.force_active:
-            active[:] = True
-        if self.cfg.fixed_hold_s > 0:
-            active[:] = False
-        self.planned_commands[ids] = active.long() * 2
-        self.next_command_time[ids] = torch.where(active, 0.5 + torch.rand(len(ids), device=self.device), torch.inf)
-        lesson_ids = self.sampled_lesson[ids] if (self.cfg.pipeline_replay or self.adaptive_curriculum) else None
-        self.window_end[ids] = torch.where(active, torch.inf, self._duration(len(ids), lesson_ids))
-        self._send(ids, holding=True)
+            group = torch.multinomial(self.lesson_table.windows[self.lesson[ids]], 1).flatten()
+        bounds = self.hold_bounds[group]
+        duration = bounds[:, 0] + torch.rand(n, device=self.device) * (bounds[:, 1] - bounds[:, 0])
+        return torch.ceil(duration / 0.02) * 0.02
 
-    def _send(self, ids, holding=False):
-        self.command_uid[ids] += 1
-        packet = torch.cat(
+    # ------------------------------------------------------------------ 指令传输
+
+    def _command_packet(self, ids):
+        """[站位 2、击球点 3、截止时刻 1、目标 Δv 3、是否击球 1]，世界坐标。"""
+        return torch.cat(
             (
                 self.stand_target[ids],
                 self.strike_target[ids],
@@ -320,13 +300,17 @@ class PipelineEnv(ManagerBasedRLEnv):
             ),
             -1,
         )
+
+    def _send(self, ids, holding=False):
+        self.command_uid[ids] += 1
+        packet = self._command_packet(ids)
         if holding:
             packet[:, 2:] = 0
             self.pending_valid[ids] = False
             self.frontend.receive(ids, packet, self.command_uid[ids], self.clock[ids])
             return
-        noise = self._noise_for(ids)
-        self.packet_noise[ids] = torch.tensor((0.05, 0.04, 0.1), device=self.device) * noise[:, None]
+        noise = self.lesson_table.noise[self.lesson[ids]]
+        self.packet_noise[ids] = self.packet_noise_scale * noise[:, None]
         packet[:, :5] += (2 * torch.rand(len(ids), 5, device=self.device) - 1) * (0.05 * noise[:, None])
         packet[:, 5] += (2 * torch.rand(len(ids), device=self.device) - 1) * (0.04 * noise)
         packet[:, 6:9] *= 1 + (2 * torch.rand(len(ids), 3, device=self.device) - 1) * (0.1 * noise[:, None])
@@ -334,7 +318,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.pending_stamp[ids] = self.clock[ids]
         self.pending_delivery[ids] = self.clock[ids] + torch.rand(len(ids), device=self.device) * 0.04 * noise
         self.pending_valid[ids] = True
-        # 新任务首包采用重传保证最终收到；丢包测试作用于更新包。
+        # 新命令的首包保证送达（重传），丢包只作用于之后的更新包
         self._deliver()
 
     def _deliver(self):
@@ -344,31 +328,19 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.pending_valid[ids] = False
 
     def _packet_updates(self):
-        """50Hz尝试更新，单包延迟队列；丢包不撤销前一已接受指令。"""
+        """执行中的命令每个控制步重发一次带噪声的更新包，5%×噪声 的概率丢包。"""
         ids = (~self.command_scored & ~self.pending_valid & ~self.holding).nonzero().flatten()
         if not len(ids):
             return
-        noise = self._noise_for(ids)
-        active = noise > 0
-        ids = ids[active]
-        noise = noise[active]
+        noise = self.lesson_table.noise[self.lesson[ids]]
+        ids, noise = ids[noise > 0], noise[noise > 0]
         if not len(ids):
             return
-        dropped = torch.rand(len(ids), device=self.device) < 0.05 * noise
-        ids = ids[~dropped]
-        noise = noise[~dropped]
+        kept = torch.rand(len(ids), device=self.device) >= 0.05 * noise
+        ids, noise = ids[kept], noise[kept]
         if not len(ids):
             return
-        packet = torch.cat(
-            (
-                self.stand_target[ids],
-                self.strike_target[ids],
-                self.deadline[ids, None],
-                self.target_delta_v[ids],
-                self.require_hit[ids, None].float(),
-            ),
-            -1,
-        )
+        packet = self._command_packet(ids)
         packet[:, :5] += (2 * torch.rand(len(ids), 5, device=self.device) - 1) * (0.05 * noise[:, None])
         packet[:, 5] += (2 * torch.rand(len(ids), device=self.device) - 1) * 0.04 * noise
         packet[:, 6:9] *= 1 + (2 * torch.rand(len(ids), 3, device=self.device) - 1) * (0.1 * noise[:, None])
@@ -376,6 +348,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.pending_stamp[ids] = self.clock[ids]
         self.pending_delivery[ids] = self.clock[ids] + torch.rand(len(ids), device=self.device) * 0.04 * noise
         self.pending_valid[ids] = True
+
+    # ------------------------------------------------------------------ 发行命令
 
     def _reveal_commands(self):
         ids = (
@@ -385,70 +359,47 @@ class PipelineEnv(ManagerBasedRLEnv):
         )
         if not len(ids):
             return
-        s = self.pipeline_spec
+        lesson = self.lesson[ids]
         root = self.robot.data.root_pos_w[ids] - self.scene.env_origins[ids]
-        upper = s.distance[1]
-        if self.cfg.pipeline_replay or self.adaptive_curriculum:
-            # 混合课程时，每个环境的目标范围来自它当前抽到的课程。
-            for lesson_id in self.sampled_lesson[ids].unique().detach().cpu().tolist():
-                local = (self.sampled_lesson[ids] == lesson_id).nonzero().flatten()
-                selected = ids[local]
-                upper = LESSONS[lesson_id].distance[1]
-                if upper > 0:
-                    sampled, recovery = targets(root[local, :2], upper, return_recovery=True)
-                    self.stand_target[selected] = sampled
-                    self.recovery_command[selected] = recovery
-                else:
-                    self.stand_target[selected] = root[local, :2]
-                    self.recovery_command[selected] = False
-        elif upper > 0:
-            sampled, recovery = targets(root[:, :2], upper, return_recovery=True)
-            self.stand_target[ids] = sampled
-            self.recovery_command[ids] = recovery
-        else:
-            self.stand_target[ids] = root[:, :2]
-            self.recovery_command[ids] = False
-        delta = self.stand_target[ids] - root[:, :2]
-        distance = delta.norm(dim=-1)
-        category = (
-            torch.arange(len(ids), device=self.device) % 3
-            if self.cfg.evaluation
-            else torch.multinomial(torch.tensor((0.2, 0.4, 0.4), device=self.device), len(ids), True)
-        )
+        for lesson_id in lesson.unique().tolist():
+            local = (lesson == lesson_id).nonzero().flatten()
+            selected = ids[local]
+            upper = LESSONS[lesson_id].distance[1]
+            if upper > 0:
+                self.stand_target[selected], self.recovery_command[selected] = targets(
+                    root[local, :2], upper, return_recovery=True
+                )
+            else:
+                self.stand_target[selected] = root[local, :2]
+                self.recovery_command[selected] = False
+        distance = (self.stand_target[ids] - root[:, :2]).norm(dim=-1)
+        category = torch.multinomial(torch.tensor((0.2, 0.4, 0.4), device=self.device), len(ids), True)
         self.budget_category[ids] = category
         self.initial_distance[ids] = distance
-        if self.adaptive_curriculum:
-            hit_fraction = self._lesson_hit_fraction[self.sampled_lesson[ids]]
-            self.require_hit[ids] = torch.rand(len(ids), device=self.device) < hit_fraction
-            if self.cfg.force_hit:
-                self.require_hit[ids] = hit_fraction > 0
-        else:
-            self.require_hit[ids] = torch.rand(len(ids), device=self.device) < s.hit_fraction
-            if self.cfg.force_hit:
-                self.require_hit[ids] = s.hit_fraction > 0
+        hit_fraction = self.lesson_table.hit_fraction[lesson]
+        self.require_hit[ids] = torch.rand(len(ids), device=self.device) < hit_fraction
+        if self.force_hit:
+            self.require_hit[ids] = hit_fraction > 0
         self.serve[ids] = self.require_hit[ids] & (torch.rand(len(ids), device=self.device) < 0.25)
-        budget_fraction = torch.rand(len(ids), device=self.device)
-        budget = time_budget(distance, category, budget_fraction)
+        budget = time_budget(distance, category, torch.rand(len(ids), device=self.device))
         budget = torch.where(self.require_hit[ids], budget + 0.6, budget)
         if self.cfg.contact_warmup:
             budget[:] = 2.0
         self.command_budget[ids] = budget
         self.command_issue[ids] = self.clock[ids]
         self.deadline[ids] = self.clock[ids] + budget
+        # 击球点放在站位旁、靠持拍臂一侧，并保持在场内
         self.strike_target[ids, :2] = self.stand_target[ids]
-        # 把球放在场内且靠近持拍臂，不裁剪已发行的目标。
         self.strike_target[ids, 0] += torch.where(self.stand_target[ids, 0] < -0.6, 0.4, -0.4)
         self.strike_target[ids, 1] += torch.where(self.stand_target[ids, 1] > -1.95, -0.4, 0.4)
-        if self.adaptive_curriculum:
-            height_low = self._lesson_height_low[self.sampled_lesson[ids]]
-            height_high = self._lesson_height_high[self.sampled_lesson[ids]]
-            h = height_low + torch.rand(len(ids), device=self.device) * (height_high - height_low)
-        else:
-            h = s.heights[0] + torch.rand(len(ids), device=self.device) * (s.heights[1] - s.heights[0])
-        self.strike_target[ids, 2] = torch.where(self.serve[ids], h.clamp_max(1.12), h)
+        low = self.lesson_table.height_low[lesson]
+        high = self.lesson_table.height_high[lesson]
+        height = low + torch.rand(len(ids), device=self.device) * (high - low)
+        self.strike_target[ids, 2] = torch.where(self.serve[ids], height.clamp_max(1.12), height)
         if self.cfg.contact_warmup:
-            offset = torch.tensor(self.cfg.contact_target_offset, device=self.device).expand(len(ids), -1)
-            self.strike_target[ids] = root + quat_apply(self.robot.data.root_quat_w[ids], offset)
+            self.strike_target[ids] = root + quat_apply(
+                self.robot.data.root_quat_w[ids], self.contact_target_offset.expand(len(ids), -1)
+            )
         sweet = self.robot.data.body_pos_w[ids, self.sweet_id] - self.scene.env_origins[ids]
         self.previous_racket_distance[ids] = (sweet - self.strike_target[ids]).norm(dim=-1)
         self.target_delta_v[ids] = 0
@@ -460,89 +411,135 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.issued_commands[ids] += 1
         self.holding[ids] = False
         self.command_scored[ids] = False
-        self.task_kind[ids] = torch.where(self.require_hit[ids], 2, 1)
         self.stable_time[ids] = 0
-        # 使用真实初始势能，防止短距首步无动作白得奖励。
+        # 用真实初始势能，避免短距命令第一步什么都不做就拿到势能奖励
         self.previous_potential[ids] = 1 - distance / distance.clamp_min(0.5)
-        for name in (
-            "ready_seen",
-            "deadline_ready",
-            "deadline_scored",
-            "released",
-            "hit_seen",
-            "contact_prev",
-            "contact_open",
-            "rule_resolved",
-            "legal_return",
-            "double_fault",
-            "serve_fault",
-            "net_fault",
-            "out_fault",
-            "grounded_hit",
-            "command_hit_ok",
-            "hit_ready",
+        for flag in (
+            self.ready_seen,
+            self.deadline_ready,
+            self.deadline_scored,
+            self.released,
+            self.hit_seen,
+            self.contact_prev,
+            self.contact_open,
+            self.rule_resolved,
+            self.legal_return,
+            self.double_fault,
+            self.serve_fault,
+            self.net_fault,
+            self.out_fault,
+            self.grounded_hit,
+            self.hit_ready,
         ):
-            getattr(self, name)[ids] = False
-        for name in (
-            "measured_impulse",
-            "contact_count",
-            "hit_time",
-            "hit_position_error",
-            "command_movement_quality",
-            "command_racket_quality",
-            "command_curriculum_quality",
+            flag[ids] = False
+        for buffer in (
+            self.measured_impulse,
+            self.contact_count,
+            self.hit_time,
+            self.hit_position_error,
+            self.command_movement_quality,
+            self.command_racket_quality,
+            self.command_curriculum_quality,
+            self.next_hitter,
         ):
-            getattr(self, name)[ids] = 0
+            buffer[ids] = 0
         self.angle_error[ids] = 180
         self.magnitude_error[ids] = 2
         self.time_error[ids] = 2
-        self.last_hitter[ids] = torch.where(self.serve[ids], -1, 1)
-        self.next_hitter[ids] = 0
-        self._park(ids)
+        self.last_hitter[ids] = torch.where(self.serve[ids], -1, 1)  # -1：本球是发球
+        self._park_ball(ids)
         self._send(ids)
-        tail = torch.where(self.require_hit[ids], 0.6 if self.cfg.contact_warmup else 5.0, 0.3)
-        lesson_ids = self.sampled_lesson[ids] if (self.cfg.pipeline_replay or self.adaptive_curriculum) else None
-        next_time = self.deadline[ids] + tail + self._duration(len(ids), lesson_ids)
+        tail = torch.where(self.require_hit[ids], self.hit_tail, 0.3)
+        next_time = self.deadline[ids] + tail + self._hold_duration(ids)
         last = self.issued_commands[ids] == self.planned_commands[ids]
         self.next_command_time[ids] = torch.where(last, torch.inf, next_time)
         self.window_end[ids] = torch.where(last, next_time, torch.inf)
 
     def _sample_impulse(self, ids):
-        if self.adaptive_curriculum:
-            lesson_ids = self.sampled_lesson[ids]
-            for lesson_id in lesson_ids.unique().detach().cpu().tolist():
-                selected = ids[lesson_ids == lesson_id]
-                self._sample_impulse_for_lesson(selected, LESSONS[lesson_id])
-        else:
-            self._sample_impulse_for_lesson(ids, self.pipeline_spec)
-
-    def _sample_impulse_for_lesson(self, ids, s):
-        pending = ids.clone()
-        for attempt in range(96):
-            if not len(pending):
-                break
-            az = (torch.rand(len(pending), device=self.device) * 2 - 1) * math.radians(s.azimuth)
-            # 初课可达的高抛；后课包含高位向下击球请求，由弹道筛选可行性。
-            el = (
-                (torch.rand(len(pending), device=self.device) * 1.35 - 0.2)
-                if s.legal_required
-                else torch.full_like(az, 0.7)
-            )
-            speed = s.speeds[0] + torch.rand(len(pending), device=self.device) * (s.speeds[1] - s.speeds[0])
-            dv = speed[:, None] * torch.stack((el.cos() * az.cos(), el.cos() * az.sin(), el.sin()), -1)
-            good = (
-                ballistic_valid(self.strike_target[pending], dv)
-                if s.legal_required
-                else torch.ones(len(pending), device=self.device, dtype=torch.bool)
-            )
-            self.target_delta_v[pending[good]] = dv[good]
-            pending = pending[~good]
-        if len(pending):
+        """按课程采样目标击球冲量；要求合法回球的课用弹道筛掉过不了网或出界的请求。"""
+        lesson = self.lesson[ids]
+        for lesson_id in lesson.unique().tolist():
+            spec = LESSONS[lesson_id]
+            pending = ids[lesson == lesson_id]
+            for _ in range(96):
+                if not len(pending):
+                    break
+                az = (torch.rand(len(pending), device=self.device) * 2 - 1) * math.radians(spec.azimuth)
+                # 初级课用可达的高抛；高级课包含向下压的请求，由弹道筛选可行性
+                if spec.legal_required:
+                    el = torch.rand(len(pending), device=self.device) * 1.35 - 0.2
+                else:
+                    el = torch.full_like(az, 0.7)
+                speed = spec.speeds[0] + torch.rand(len(pending), device=self.device) * (spec.speeds[1] - spec.speeds[0])
+                dv = speed[:, None] * torch.stack((el.cos() * az.cos(), el.cos() * az.sin(), el.sin()), -1)
+                if spec.legal_required:
+                    good = ballistic_valid(self.strike_target[pending], dv)
+                else:
+                    good = torch.ones(len(pending), device=self.device, dtype=torch.bool)
+                self.target_delta_v[pending[good]] = dv[good]
+                pending = pending[~good]
+            # 96 次都没采到可行冲量：降级为只移动的恢复命令
             self.recovery_command[pending] = True
             self.require_hit[pending] = False
             self.target_delta_v[pending] = 0
 
-    def _physics(self):
+    # ------------------------------------------------------------------ step
+
+    def step(self, action):
+        self.hit_event.zero_()
+        self.contact_end_event.zero_()
+        self.action_manager.process_action(action.to(self.device))
+        self.recorder_manager.record_pre_step()
+        for _ in range(self.cfg.decimation):
+            self._sim_step_counter += 1
+            self._physics_step()
+        self._deliver()
+        self._packet_updates()
+        self._deliver()
+        self.frontend.advance(self.step_dt)
+        joint_offset = self.robot.data.joint_pos - self.robot.data.default_joint_pos
+        self.q_history.copy_(torch.cat((joint_offset[None], self.q_history[:-1]), 0))
+        self.a_history.copy_(torch.cat((self.action_manager.action[None], self.a_history[:-1]), 0))
+        self.episode_length_buf += 1
+        self.common_step_counter += 1
+        success, fell = rewards.update_task(self)
+        self.reset_buf = self.termination_manager.compute()
+        self.reset_terminated = self.termination_manager.terminated
+        self.reset_time_outs = self.termination_manager.time_outs
+        self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+        # 时间截断的 episode 由 PipelinePPO 用 reset 前的末观测估值 bootstrap
+        terminal = (self.reset_time_outs & ~self.reset_terminated).nonzero().flatten()
+        self.extras["terminal_ids"] = terminal
+        if len(terminal):
+            self.extras["terminal_obs"] = {"critic": observations.critic_observation(self)[terminal]}
+        ids = self.reset_buf.nonzero().flatten()
+        log = None
+        if len(ids):
+            log = self._episode_log(ids, success, fell)
+            self.recorder_manager.record_pre_reset(ids)
+            self._reset_idx(ids)
+            self.recorder_manager.record_post_reset(ids)
+        publish_episode_info(self.extras, log)
+        self._reveal_commands()
+        self.command_manager.compute(dt=self.step_dt)
+        self.obs_buf = self.observation_manager.compute(update_history=True)
+        return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
+
+    def _physics_step(self):
+        if self.ball_physics:
+            velocity_before, acceleration = self._apply_ball_forces()
+        self.action_manager.apply_action()
+        self.scene.write_data_to_sim()
+        self.sim.step(render=False)
+        self.recorder_manager.record_post_physics_decimation_step()
+        self.scene.update(dt=self.physics_dt)
+        self.physics_ticks += 1
+        self.clock.copy_(self.physics_ticks * self.physics_dt)
+        if self.ball_physics:
+            self._judge_ball(velocity_before, acceleration)
+
+    def _apply_ball_forces(self):
+        """到点释放球，并按二次阻力 + 重力给球施加外力（球体本身关闭了 PhysX 重力）。"""
         ids = (
             (self.require_hit & ~self.released & ~self.command_scored & (self.clock >= self.deadline - 0.23))
             .nonzero()
@@ -556,22 +553,19 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.ball.write_root_state_to_sim(state, env_ids=ids)
             self.released[ids] = True
             self.previous_ball[ids] = state[:, :3] - self.scene.env_origins[ids]
-        pre = self.ball.data.root_lin_vel_w.clone()
-        acc = -self.cfg.shuttle_drag_k / self.cfg.shuttle_mass * pre.norm(dim=-1, keepdim=True) * pre
-        acc[:, 2] += self.cfg.gravity_z
-        acc *= self.released[:, None]
-        f = quat_apply_inverse(self.ball.data.root_quat_w, acc * self.cfg.shuttle_mass)
+        velocity = self.ball.data.root_lin_vel_w.clone()
+        acceleration = -self.cfg.shuttle_drag_k / self.cfg.shuttle_mass * velocity.norm(dim=-1, keepdim=True) * velocity
+        acceleration[:, 2] += self.cfg.gravity_z
+        acceleration *= self.released[:, None]
+        force = quat_apply_inverse(self.ball.data.root_quat_w, acceleration * self.cfg.shuttle_mass)
         self.ball.permanent_wrench_composer.set_forces_and_torques(
-            forces=f[:, None], torques=torch.zeros_like(f[:, None]), is_global=False
+            forces=force[:, None], torques=torch.zeros_like(force[:, None]), is_global=False
         )
-        self.action_manager.apply_action()
-        self.scene.write_data_to_sim()
-        self.sim.step(render=False)
-        self.recorder_manager.record_post_physics_decimation_step()
-        self.scene.update(dt=self.physics_dt)
-        self.physics_ticks += 1
-        self.clock.copy_(self.physics_ticks * self.physics_dt)
-        contact = self.sensor.data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 1.0
+        return velocity, acceleration
+
+    def _judge_ball(self, velocity_before, acceleration):
+        """一个物理步之后：检测球拍触球、累计冲量，按规则判发球超高、连击、下网、出界和落地。"""
+        contact = self.racket_sensor.data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 1.0
         contact &= self.released
         new = contact & ~self.contact_prev & ~self.rule_resolved
         first = new & ~self.hit_seen
@@ -580,150 +574,84 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.hit_seen |= first
         self.contact_open |= first
         self.hit_time[first] = self.clock[first]
-        pos = self.ball.data.root_pos_w - self.scene.env_origins
-        self.hit_position_error[first] = (pos[first] - self.strike_target[first]).norm(dim=-1)
-        feet = self.scene.sensors["feet_contact"].data.net_forces_w.norm(dim=-1).amax(-1) > 3
+        ball = self.ball.data.root_pos_w - self.scene.env_origins
+        self.hit_position_error[first] = (ball[first] - self.strike_target[first]).norm(dim=-1)
+        feet = self.feet_sensor.data.net_forces_w.norm(dim=-1).amax(-1) > 3
         self.grounded_hit[first] = feet[first]
         root = self.robot.data.root_pos_w - self.scene.env_origins
-        instant_ready = (
+        ready = (
             ((root[:, :2] - self.stand_target).norm(dim=-1) <= 0.2)
             & (self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1) <= 0.4)
-            & (self.robot.data.projected_gravity_b[:, 2] <= -math.cos(math.pi / 12))
+            & (self.robot.data.projected_gravity_b[:, 2] <= -math.cos(math.pi / 12))  # 倾角 ≤ 15°
             & (self.stable_time >= 0.3 - 1e-6)
         )
-        self.hit_ready[first] = instant_ready[first]
+        self.hit_ready[first] = ready[first]
         self.contact_count += new.long()
-        impulse = self.cfg.shuttle_mass * (self.ball.data.root_lin_vel_w - pre - acc * self.physics_dt)
+        impulse = self.cfg.shuttle_mass * (self.ball.data.root_lin_vel_w - velocity_before - acceleration * self.physics_dt)
         self.measured_impulse += impulse * self.contact_open[:, None]
         ended = self.contact_open & ~contact & self.contact_prev
         self.contact_end_event |= ended
         self.contact_open &= ~ended
         self.contact_prev.copy_(contact)
         active = self.released & ~self.rule_resolved
-        wrong = new & active & (self.next_hitter != 0)
-        high = new & active & (self.last_hitter < 0) & (pos[:, 2] > 1.15)
+        wrong = new & active & (self.next_hitter != 0)  # 连击
+        high = new & active & (self.last_hitter < 0) & (ball[:, 2] > 1.15)  # 发球超高
         self.double_fault |= wrong
         self.serve_fault |= high
         valid = new & active & ~wrong & ~high
         self.last_hitter[valid] = 0
         self.next_hitter[valid] = 1
         shot_active = active & ~wrong & ~high
-        net = is_net_fault(self.previous_ball, pos, self.cfg.court) & shot_active
-        out = is_out_of_bounds(pos, self.cfg.court) & shot_active & (self.last_hitter >= 0)
-        landed = (pos[:, 2] <= 0.03) & shot_active & ~net & ~out
+        net = is_net_fault(self.previous_ball, ball, self.cfg.court) & shot_active
+        out = is_out_of_bounds(ball, self.cfg.court) & shot_active & (self.last_hitter >= 0)
+        landed = (ball[:, 2] <= 0.03) & shot_active & ~net & ~out
         self.net_fault |= net
         self.out_fault |= out
-        self.legal_return |= landed & (pos[:, 0] >= 0) & (self.last_hitter == 0)
+        self.legal_return |= landed & (ball[:, 0] >= 0) & (self.last_hitter == 0)
         self.rule_resolved |= wrong | high | net | out | landed
-        self.previous_ball.copy_(pos)
+        self.previous_ball.copy_(ball)
 
-    def _update_task(self):
-        return rewards.update_task(self)
-
-    def step(self, action):
-        self.hit_event.zero_()
-        self.contact_end_event.zero_()
-        self.action_manager.process_action(action.to(self.device))
-        self.recorder_manager.record_pre_step()
-        for _ in range(self.cfg.decimation):
-            self._sim_step_counter += 1
-            if self.cfg.pipeline_lesson < 5 and not self.adaptive_curriculum:
-                # 无球课不计算未激活的球阻力/碰撞/判罚，保留同一20次1ms物理。
-                self.action_manager.apply_action()
-                self.scene.write_data_to_sim()
-                self.sim.step(render=False)
-                self.recorder_manager.record_post_physics_decimation_step()
-                self.scene.update(dt=self.physics_dt)
-                self.physics_ticks += 1
-            else:
-                self._physics()
-        self.clock.copy_(self.physics_ticks * self.physics_dt)
-        self._deliver()
-        self._packet_updates()
-        self._deliver()
-        self.frontend.advance(self.step_dt)
-        self.q_history.copy_(
-            torch.cat(((self.robot.data.joint_pos - self.robot.data.default_joint_pos)[None], self.q_history[:-1]), 0)
-        )
-        self.a_history.copy_(torch.cat((self.action_manager.action[None], self.a_history[:-1]), 0))
-        self.episode_length_buf += 1
-        self.common_step_counter += 1
-        success, fell, d, speed, tilt = self._update_task()
-        self.reset_buf = self.termination_manager.compute()
-        self.reset_terminated = self.termination_manager.terminated
-        self.reset_time_outs = self.termination_manager.time_outs
-        self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
-        terminal = (self.reset_time_outs & ~self.reset_terminated).nonzero().flatten()
-        self.extras["ground_terminal_ids"] = terminal
-        self.extras.pop("ground_terminal_critic", None)
-        if len(terminal):
-            self.extras["ground_terminal_critic"] = observations.critic_observation(self)[terminal].clone()
-        ids = self.reset_buf.nonzero().flatten()
-        log = None
-        if len(ids):
-            complete = self.clock >= self.window_end - 1e-6
-            success &= complete & ~fell
-            lesson_ids = self.sampled_lesson[ids]
-            direction_required = self._lesson_direction_required[lesson_ids]
-            magnitude_required = self._lesson_magnitude_required[lesson_ids]
-            legal_required = self._lesson_legal_required[lesson_ids]
-            eligible_commands = self.issued_commands[ids] - self.recovery_commands[ids]
-            log = {
-                "Pipeline/success": success[ids].float().mean(),
-                "Pipeline/fall": fell[ids].float().mean(),
-                "Pipeline/hold_quality": (self.hold_good_steps[ids] / self.hold_total_steps[ids].clamp_min(1)).mean(),
-                "Pipeline/command_success_rate": masked_mean_rate(self.successful_commands[ids], eligible_commands),
-                "Pipeline/arrival_rate": masked_mean_rate(self.ready_commands[ids], eligible_commands),
-                "Pipeline/recovery_command_rate": masked_mean_rate(
-                    self.recovery_commands[ids], self.issued_commands[ids]
-                ),
-                "Pipeline/single_contact_rate": masked_mean_rate(
-                    self.single_contact_commands[ids], self.hit_commands[ids]
-                ),
-                "Pipeline/contact_rate": masked_mean_rate(self.contact_commands[ids], self.hit_commands[ids]),
-                "Pipeline/contacts_per_episode": self.contact_commands[ids].float().mean(),
-                "Pipeline/best_racket_distance": masked_mean_rate(
-                    self.best_racket_distance[ids].nan_to_num(posinf=0.0),
-                    torch.isfinite(self.best_racket_distance[ids]).float(),
-                ),
-                "Pipeline/hit_timing_rate": masked_mean_rate(self.timely_hit_commands[ids], self.hit_commands[ids]),
-                "Pipeline/hit_position_rate": masked_mean_rate(
-                    self.positioned_hit_commands[ids], self.hit_commands[ids]
-                ),
-            }
-            if self.adaptive_curriculum or self.pipeline_spec.direction_required:
-                direction_den = self.hit_commands[ids] * direction_required
-                log["Pipeline/hit_direction_rate"] = masked_mean_rate(self.direction_hit_commands[ids], direction_den)
-            if self.adaptive_curriculum or self.pipeline_spec.magnitude_required:
-                magnitude_den = self.hit_commands[ids] * magnitude_required
-                log["Pipeline/hit_magnitude_rate"] = masked_mean_rate(self.magnitude_hit_commands[ids], magnitude_den)
-            if self.adaptive_curriculum or self.pipeline_spec.legal_required:
-                legal_den = self.hit_commands[ids] * legal_required
-                log["Pipeline/legal_return_rate"] = masked_mean_rate(self.legal_return_commands[ids], legal_den)
-            if self.adaptive_curriculum:
-                hold_quality = self.hold_good_steps[ids] / self.hold_total_steps[ids].clamp_min(1)
-                pending_command = ~self.command_scored[ids] & ~self.recovery_command[ids]
-                command_scores = (
-                    self.curriculum_quality_sum[ids] + self.command_curriculum_quality[ids] * pending_command.float()
-                )
-                curriculum_score = curriculum_performance_score(
-                    hold_quality,
-                    command_scores,
-                    eligible_commands,
-                    fell[ids],
-                )
-                log["Pipeline/curriculum_score"] = curriculum_score.mean()
-                self.lesson_sampler.update(lesson_ids, curriculum_score)
-                for lesson_id, lesson in enumerate(LESSONS):
-                    name = lesson.name
-                    log[f"Pipeline/curriculum/{name}/score"] = self.lesson_sampler.last_score[lesson_id]
-                    log[f"Pipeline/curriculum/{name}/progress"] = self.lesson_sampler.progress[lesson_id]
-                    log[f"Pipeline/curriculum/{name}/probability"] = self.lesson_sampler.probabilities[lesson_id]
-            self.recorder_manager.record_pre_reset(ids)
-            self._reset_idx(ids)
-            self.recorder_manager.record_post_reset(ids)
-        publish_episode_info(self.extras, log)
-        self._reveal_commands()
-        self.command_manager.compute(dt=self.step_dt)
-        self.obs_buf = observations.compute_observations(self, update_history=True)
-        return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
+    def _episode_log(self, ids, success, fell):
+        """reset 前汇总这些环境本 episode 的指标；自适应选课在这里更新进步估计。"""
+        success = success[ids] & (self.clock[ids] >= self.window_end[ids] - 1e-6) & ~fell[ids]
+        fell = fell[ids]
+        lesson = self.lesson[ids]
+        hits = self.hit_commands[ids]
+        eligible = self.issued_commands[ids] - self.recovery_commands[ids]
+        hold_quality = self.hold_good_steps[ids] / self.hold_total_steps[ids].clamp_min(1)
+        best = self.best_racket_distance[ids]
+        table = self.lesson_table
+        log = {
+            "Pipeline/success": success.float().mean(),
+            "Pipeline/fall": fell.float().mean(),
+            "Pipeline/hold_quality": hold_quality.mean(),
+            "Pipeline/command_success_rate": masked_mean_rate(self.successful_commands[ids], eligible),
+            "Pipeline/arrival_rate": masked_mean_rate(self.ready_commands[ids], eligible),
+            "Pipeline/recovery_command_rate": masked_mean_rate(self.recovery_commands[ids], self.issued_commands[ids]),
+            "Pipeline/single_contact_rate": masked_mean_rate(self.single_contact_commands[ids], hits),
+            "Pipeline/contact_rate": masked_mean_rate(self.contact_commands[ids], hits),
+            "Pipeline/contacts_per_episode": self.contact_commands[ids].float().mean(),
+            "Pipeline/best_racket_distance": masked_mean_rate(best.nan_to_num(posinf=0.0), torch.isfinite(best).float()),
+            "Pipeline/hit_timing_rate": masked_mean_rate(self.timely_hit_commands[ids], hits),
+            "Pipeline/hit_position_rate": masked_mean_rate(self.positioned_hit_commands[ids], hits),
+        }
+        requirement_metrics = {
+            "direction_required": ("Pipeline/hit_direction_rate", self.direction_hit_commands),
+            "magnitude_required": ("Pipeline/hit_magnitude_rate", self.magnitude_hit_commands),
+            "legal_required": ("Pipeline/legal_return_rate", self.legal_return_commands),
+        }
+        for requirement in self.logged_requirements:
+            name, passed = requirement_metrics[requirement]
+            log[name] = masked_mean_rate(passed[ids], hits * getattr(table, requirement)[lesson])
+        if self.sampler is not None:
+            # 未结算的当前命令也计入它的局部分数
+            pending = ~self.command_scored[ids] & ~self.recovery_command[ids]
+            command_scores = self.curriculum_quality_sum[ids] + self.command_curriculum_quality[ids] * pending.float()
+            score = curriculum_performance_score(hold_quality, command_scores, eligible, fell)
+            log["Pipeline/curriculum_score"] = score.mean()
+            self.sampler.update(lesson, score)
+            for index, item in enumerate(LESSONS):
+                log[f"Pipeline/curriculum/{item.name}/score"] = self.sampler.last_score[index]
+                log[f"Pipeline/curriculum/{item.name}/progress"] = self.sampler.progress[index]
+                log[f"Pipeline/curriculum/{item.name}/probability"] = self.sampler.probabilities[index]
+        return log

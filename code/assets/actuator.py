@@ -10,67 +10,37 @@ from isaaclab.utils import configclass
 from isaaclab.utils.types import ArticulationActions
 
 from .delay_buffer import ActuatorCircularBuffer
+from .fused_pd import FusedPD
 
 
 class BoosterDelayedPDActuator(DelayedPDActuator):
-    """Delayed PD actuator with speed-dependent torque clipping.
+    """延迟 PD 执行器 + 分段线性速度限矩；PD 和限矩在一个 warp kernel 里算（见 fused_pd.py）。"""
 
-    Commands are delayed before applying a piecewise-linear torque-speed limit.
-    """
-
-    cfg: BoosterDelayedPDActuatorCfg
+    cfg: "BoosterDelayedPDActuatorCfg"
 
     def __init__(self, cfg: "BoosterDelayedPDActuatorCfg", *args, **kwargs):
         super().__init__(cfg, *args, **kwargs)
-        if cfg.use_fast_delay_buffer:
-            for buffer in (self.positions_delay_buffer, self.velocities_delay_buffer, self.efforts_delay_buffer):
-                buffer._circular_buffer = ActuatorCircularBuffer(cfg.max_delay + 1, self._num_envs, self._device)
-        if cfg.compute_backend not in ('torch', 'warp'):
-            raise ValueError(f'Unknown actuator compute backend: {cfg.compute_backend}')
-        self.knee_point_velocity = self._parse_joint_parameter(cfg.knee_point_velocity, self.velocity_limit)
-        self.knee_point_velocity = torch.clamp(self.knee_point_velocity, min=0.0)
-        self.knee_point_velocity = torch.minimum(self.knee_point_velocity, self.velocity_limit)
-        self._joint_vel = torch.zeros_like(self.computed_effort)
-        v_knee = self.knee_point_velocity
-        v_max = self.velocity_limit
-        self._denom = (v_max - v_knee).clamp(min=1e-6)
+        for buffer in (self.positions_delay_buffer, self.velocities_delay_buffer, self.efforts_delay_buffer):
+            buffer._circular_buffer = ActuatorCircularBuffer(cfg.max_delay + 1, self._num_envs, self._device)
+        knee = self._parse_joint_parameter(cfg.knee_point_velocity, self.velocity_limit)
+        knee = torch.minimum(knee.clamp(min=0.0), self.velocity_limit)
+        denominator = (self.velocity_limit - knee).clamp(min=1e-6)
+        self.fused_pd = FusedPD(
+            self.stiffness, self.damping, self.velocity_limit, self.effort_limit, denominator,
+            self.computed_effort, self.applied_effort,
+        )
 
     def compute(
         self, control_action: ArticulationActions, joint_pos: torch.Tensor, joint_vel: torch.Tensor
     ) -> ArticulationActions:
-        if self.cfg.compute_backend == 'warp' and joint_pos.is_cuda:
-            from .fused_pd import FusedPD
-
-            target_q = self.positions_delay_buffer.compute(control_action.joint_positions)
-            target_dq = self.velocities_delay_buffer.compute(control_action.joint_velocities)
-            feedforward = self.efforts_delay_buffer.compute(control_action.joint_efforts)
-            if (not hasattr(self, '_fused_pd') or self._fused_pd.computed is not self.computed_effort
-                    or self._fused_pd.applied is not self.applied_effort):
-                self._fused_pd = FusedPD(self.stiffness, self.damping, self.velocity_limit,
-                    self.effort_limit, self._denom, self.computed_effort, self.applied_effort)
-            self._fused_pd(target_q, target_dq, feedforward, joint_pos, joint_vel)
-            control_action.joint_efforts = self.applied_effort
-            control_action.joint_positions = None
-            control_action.joint_velocities = None
-            return control_action
-        self._joint_vel[:] = joint_vel
-        return super().compute(control_action, joint_pos, joint_vel)
-
-    def _clip_effort(self, effort: torch.Tensor) -> torch.Tensor:
-        joint_vel_abs = self._joint_vel.abs()
-        v_max = self.velocity_limit
-        tau_max = self.effort_limit
-
-        non_positive_vmax = v_max <= 0.0
-        non_finite_vmax = ~torch.isfinite(v_max)
-
-        tau_linear = tau_max * (v_max - joint_vel_abs) / self._denom
-        max_effort = tau_linear.clamp(min=0.0).clamp(max=tau_max)
-
-        max_effort = torch.where(non_finite_vmax, tau_max, max_effort)
-        max_effort = torch.where(non_positive_vmax, torch.zeros_like(max_effort), max_effort)
-
-        return torch.clip(effort, min=-max_effort, max=max_effort)
+        target_q = self.positions_delay_buffer.compute(control_action.joint_positions)
+        target_dq = self.velocities_delay_buffer.compute(control_action.joint_velocities)
+        feedforward = self.efforts_delay_buffer.compute(control_action.joint_efforts)
+        self.fused_pd(target_q, target_dq, feedforward, joint_pos, joint_vel)
+        control_action.joint_efforts = self.applied_effort
+        control_action.joint_positions = None
+        control_action.joint_velocities = None
+        return control_action
 
 
 @configclass
@@ -108,12 +78,6 @@ class BoosterDelayedActuatorCfg(DelayedPDActuatorCfg):
     """Configuration for :class:`BoosterDelayedPDActuator`."""
 
     class_type: type = MISSING
-
-    use_fast_delay_buffer: bool = True
-    """CPU状态登记取代延迟缓冲的逐物理步标量同步。"""
-
-    compute_backend: str = 'torch'
-    """torch为参考实现；warp融合PD和限矩，仅用于经过对照的GPU运行。"""
 
     knee_point_velocity: dict[str, float] | float | None = None
     """Knee speed for the torque-speed curve.

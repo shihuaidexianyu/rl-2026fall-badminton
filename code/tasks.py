@@ -1,4 +1,4 @@
-"""注册当前训练任务；物理目录为 code，导入名为 badmintonlab_game。"""
+"""注册训练任务；train.py / play.py 导入本模块后即可 gym.make。"""
 
 import gymnasium as gym
 
@@ -11,5 +11,3 @@ gym.register(
         "rsl_rl_cfg_entry_point": "badmintonlab_game.config:PipelinePPORunnerCfg",
     },
 )
-
-from . import legacy  # noqa: E402, F401

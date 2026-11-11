@@ -1,4 +1,4 @@
-"""训练和部署共用的指令接收、坐标转换与固定观测尺度。"""
+"""指令接收前端和 202 维原始观测的固定尺度。"""
 
 from __future__ import annotations
 
@@ -24,16 +24,6 @@ def observation_affine(device="cpu", dtype=torch.float32):
     return scale, bias
 
 
-def canonical_vector(vector, side):
-    """side1绕z旋转180度，不交换左右肢体。"""
-    result = vector.clone()
-    if side == 1:
-        result[..., :2] *= -1
-    elif side != 0:
-        raise ValueError("side只允许0或1")
-    return result
-
-
 class CommandFrontend:
     """收到的10维世界坐标包：[站位2、点3、绝对时刻1、Δv3、击球1]。
 
@@ -51,7 +41,6 @@ class CommandFrontend:
     def receive(self, ids, packet, task_id, timestamp):
         current_task = self.task_id[ids]
         accepted = (task_id > current_task) | ((task_id == current_task) & (timestamp >= self.packet_time[ids]))
-        accepted &= torch.isfinite(packet).all(-1) & torch.isfinite(timestamp)
         selected = ids[accepted]
         fresh = task_id[accepted] != self.task_id[selected]
         self.packet[selected] = packet[accepted]

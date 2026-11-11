@@ -42,7 +42,7 @@ def test_distance_progress_does_not_pay_extra_for_back_and_forth_motion():
 
 
 def test_contact_warmup_retries_after_a_short_fixed_pause():
-    duration = load_function("env.py", "_duration")
+    duration = load_function("env.py", "_hold_duration")
     env = SimpleNamespace(cfg=SimpleNamespace(contact_warmup=True), device="cpu")
 
-    torch.testing.assert_close(duration(env, 3), torch.full((3,), 0.4))
+    torch.testing.assert_close(duration(env, torch.arange(3)), torch.full((3,), 0.4))

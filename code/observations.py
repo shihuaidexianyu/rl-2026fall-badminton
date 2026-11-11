@@ -1,54 +1,14 @@
-"""站姿初始化、206/238 维观测和终止判定。"""
+"""站立重置、206 维 actor 观测、238 维 critic 观测和终止判定。"""
 
 import torch
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
+from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
-from .commands import observation_affine
-from .lessons import INTERFACE as INTERFACE
-from .lessons import LESSONS, points
-from .sampling import StandingKinematics, court_points
-
-
-def reset_body(env, env_ids, pose_scale=None, yaw_range=None):
-    ids = env_ids
-    robot = env.scene["robot_0"]
-    if not hasattr(env, "standing_kinematics"):
-        env.standing_kinematics = StandingKinematics(robot.joint_names, env.device)
-    joints = robot.data.default_joint_pos[ids].clone()
-    scale_value = getattr(env.cfg, "initial_pose_scale", 1.0) if pose_scale is None else pose_scale
-    scale = torch.as_tensor(scale_value, device=env.device, dtype=joints.dtype)
-    if scale.ndim == 0:
-        scale = scale.expand(len(ids))
-    if scale.shape != (len(ids),) or not torch.all((0 <= scale) & (scale <= 1)):
-        raise ValueError("站姿扰动强度必须在0–1；0为默认姿态，1为原完整分布")
-    spread = torch.full_like(joints, 0.015)
-    for index, name in enumerate(robot.joint_names):
-        if "Shoulder" in name or "Elbow" in name:
-            spread[:, index] = 0.03
-    joints += (torch.rand_like(joints) * 2 - 1) * spread * scale[:, None]
-    limits = robot.data.soft_joint_pos_limits[ids]
-    joints = joints.clamp(limits[..., 0], limits[..., 1])
-    state = robot.data.default_root_state[ids].clone()
-    positions, _ = court_points(len(ids), env.device)
-    state[:, :2] = positions + env.scene.env_origins[ids, :2]
-    roll, pitch = ((torch.rand(len(ids), device=env.device) * 2 - 1) * 0.01 * scale for _ in range(2))
-    yaw_value = env.cfg.initial_yaw_range if yaw_range is None else yaw_range
-    yaw_limit = torch.as_tensor(yaw_value, device=env.device, dtype=joints.dtype)
-    if yaw_limit.ndim == 0:
-        yaw_limit = yaw_limit.expand(len(ids))
-    if yaw_limit.shape != (len(ids),) or not torch.isfinite(yaw_limit).all() or (yaw_limit < 0).any():
-        raise ValueError("yaw扰动范围必须是非负有限值")
-    yaw = (torch.rand(len(ids), device=env.device) * 2 - 1) * yaw_limit
-    state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
-    state[:, 2] = (
-        env.standing_kinematics.grounded_height(joints, matrix_from_quat(state[:, 3:7])) + env.scene.env_origins[ids, 2]
-    )
-    state[:, 7:] = 0
-    robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=ids)
-    robot.write_root_state_to_sim(state, env_ids=ids)
+# 原始 202 维观测里与球相关、没有击球任务时清零的列区间
+BALL_COLUMNS = ((5, 11), (181, 183), (194, 197), (198, 202))
 
 
 def heading_vector(robot, vector):
+    """把世界系向量转到机器人朝向系（只绕 z 轴旋转，z 分量不变）。"""
     axis = torch.zeros_like(vector)
     axis[:, 0] = 1.0
     forward = quat_apply(robot.data.root_quat_w, axis)[:, :2]
@@ -64,12 +24,8 @@ def heading_vector(robot, vector):
     )
 
 
-def actor_raw(env, asset_cfg=None, side=0):
-    provider = getattr(env, "ground_command_provider", None)
-    if provider is not None:
-        return provider.actor_raw(env, asset_cfg, side)
-    if not getattr(env, "_ground_ready", False):
-        return torch.zeros((env.num_envs, 202), device=env.device)
+def raw_actor_observation(env):
+    """202 维原始物理量；列布局见 commands.observation_affine。"""
     robot = env.robot
     root = robot.data.root_pos_w - env.scene.env_origins
     packet = env.frontend.value
@@ -80,8 +36,6 @@ def actor_raw(env, asset_cfg=None, side=0):
     axis[:, 0] = 1.0
     forward = quat_apply(robot.data.root_quat_w, axis)[:, :2]
     forward = forward / forward.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-    sign = 1 if side == 0 else -1
-    position = torch.cat((root[:, :2] * sign, root[:, 2:]), -1)
     stand = torch.cat((packet[:, :2], root[:, 2:]), -1)
     sweet_position = robot.data.body_pos_w[:, env.sweet_id] - robot.data.root_pos_w
     sweet_velocity = robot.data.body_lin_vel_w[:, env.sweet_id] - robot.data.root_lin_vel_w
@@ -98,8 +52,8 @@ def actor_raw(env, asset_cfg=None, side=0):
     )
     return torch.cat(
         (
-            forward * sign,
-            position,
+            forward,
+            root,
             quat_apply_inverse(robot.data.root_quat_w, ball - root),
             quat_apply_inverse(robot.data.root_quat_w, velocity - robot.data.root_lin_vel_w),
             robot.data.root_lin_vel_b,
@@ -118,77 +72,23 @@ def actor_raw(env, asset_cfg=None, side=0):
     )
 
 
-def fallen(env):
-    if not getattr(env, "_ground_ready", False):
-        return torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
-    root_z = env.robot.data.root_pos_w[:, 2] - env.scene.env_origins[:, 2]
-    return (root_z < 0.45) | (env.robot.data.projected_gravity_b[:, 2] > -0.70710678)
-
-
-def reset_standing(env, env_ids):
-    if getattr(env.cfg, "pipeline_replay", False) or getattr(env.cfg, "pipeline_adaptive_curriculum", False):
-        sampled = env.sampled_lesson[env_ids].detach().cpu().tolist()
-        pose = torch.tensor([LESSONS[index].pose for index in sampled], device=env.device)
-        yaw = torch.tensor([LESSONS[index].yaw for index in sampled], device=env.device)
-        reset_body(env, env_ids, pose_scale=pose, yaw_range=yaw)
-    else:
-        reset_body(env, env_ids)
-    robot = env.scene["robot_0"]
-    state = robot.data.root_state_w[env_ids].clone()
-    p, _ = points(len(env_ids), env.device, getattr(env.cfg, "evaluation", False))
-    if env.cfg.contact_warmup:
-        p[:] = torch.tensor((-3.5, 0.0), device=env.device)
-    state[:, :2] = p + env.scene.env_origins[env_ids, :2]
-    robot.write_root_state_to_sim(state, env_ids=env_ids)
-
-
-def actor_observation(env, asset_cfg=None, side=0):
-    provider = getattr(env, "pipeline_provider", None)
-    if provider is not None:
-        return provider.actor_observation(env, asset_cfg, side)
-    if not hasattr(env, "pipeline_spec"):
-        raise RuntimeError("v4策略需要pipeline_provider；禁止无上层指令时静默输出全零观测")
-    if not getattr(env, "_pipeline_ready", False):
-        return torch.zeros(env.num_envs, 206, device=env.device)
-    if side != 0:
-        raise RuntimeError("比赛侧1必须通过pipeline_provider执行180度规范坐标转换")
-    share = getattr(env, "_pipeline_observation_scope", False) and asset_cfg is None
-    if share and env._pipeline_actor_cache is not None:
-        return env._pipeline_actor_cache
-    raw = actor_raw(env, asset_cfg, 0)
+def actor_observation(env):
+    """206 维：固定尺度后的 202 维原始量，加保持标志、发球标志、包年龄和是否收到过指令。"""
+    raw = raw_actor_observation(env)
     no_ball = ~env.require_hit | env.holding
-    for start, end in ((5, 11), (181, 183), (194, 197), (198, 202)):
+    for start, end in BALL_COLUMNS:
         raw[:, start:end] = torch.where(no_ball[:, None], 0.0, raw[:, start:end])
     raw[:, 197] = torch.where(env.holding, 0.0, raw[:, 197]).clamp(-20, 120)
-    if not hasattr(env, "_pipeline_observation_affine"):
-        env._pipeline_observation_affine = observation_affine(env.device)
-    scale, bias = env._pipeline_observation_affine
-    # 包年龄只属于活动指令；保持不透露年龄和截断长度。
+    scale, bias = env.observation_affine
     age = torch.where(env.holding, 0.0, env.clock - env.frontend.packet_time).clamp(0, 1)
     extra = torch.stack(
         (env.holding.float(), (env.serve & ~env.holding).float(), age, (env.frontend.task_id >= 0).float()), -1
     )
-    result = torch.cat((raw * scale + bias, extra), -1)
-    if share:
-        env._pipeline_actor_cache = result
-    return result
-
-
-def compute_observations(env, update_history=True):
-    """只在本次manager.compute内复用；末观测bootstrap与reset后计算绝不共用。"""
-    env._pipeline_observation_scope = True
-    env._pipeline_actor_cache = None
-    try:
-        return env.observation_manager.compute(update_history=update_history)
-    finally:
-        env._pipeline_observation_scope = False
-        env._pipeline_actor_cache = None
+    return torch.cat((raw * scale + bias, extra), -1)
 
 
 def critic_observation(env):
-    a = actor_observation(env)
-    if not getattr(env, "_pipeline_ready", False):
-        return torch.cat((a, torch.zeros(env.num_envs, 32, device=env.device)), -1)
+    """238 维：actor 观测加 32 维特权信息（真实目标、脚接触、任务内部状态）。"""
     root = env.robot.data.root_pos_w - env.scene.env_origins
     feet = (env.scene.sensors["feet_contact"].data.net_forces_w.norm(dim=-1) > 3).float()
     target = torch.cat(
@@ -226,10 +126,13 @@ def critic_observation(env):
         ),
         -1,
     )
-    extra = torch.cat((target, feet, state), -1).clamp(-2, 2)
-    if extra.shape[-1] != 32:
-        raise RuntimeError(f"Critic字段维数{extra.shape}")
-    return torch.cat((a, extra), -1)
+    privileged = torch.cat((target, feet, state), -1).clamp(-2, 2)
+    return torch.cat((actor_observation(env), privileged), -1)
+
+
+def fallen(env):
+    root_z = env.robot.data.root_pos_w[:, 2] - env.scene.env_origins[:, 2]
+    return (root_z < 0.45) | (env.robot.data.projected_gravity_b[:, 2] > -0.70710678)
 
 
 def timeout(env):

@@ -2,10 +2,10 @@
 
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import torch
 
-INTERFACE = "unified_command_206_238_v4"
 BOUNDS = (-6.55, -1.25, -2.44, 2.44)
 DIAMETER = math.hypot(BOUNDS[1] - BOUNDS[0], BOUNDS[3] - BOUNDS[2])
 
@@ -137,29 +137,21 @@ LESSONS = (
     ),
 )
 
-# 只在显式开启pipeline_replay的S1训练中使用；考试/录像始终保持单课分布。
-# 数值按reset试次定义，实际环境步因窗口长度不同而单独计数。
-S1_REPLAY = {
-    2: ((0, 0.05), (1, 0.15), (2, 0.80)),
-    3: ((0, 0.05), (1, 0.15), (2, 0.10), (3, 0.70)),
-    4: ((0, 0.05), (1, 0.15), (2, 0.05), (3, 0.05), (4, 0.70)),
-}
-
-
-def replay_weight_dict(lesson):
-    """机器可读冻结比例；键用字符串以便和JSON训练证据逐值比较。"""
-    if lesson not in S1_REPLAY:
-        raise ValueError("混合回放目前只批准S1a/S1b/S1c")
-    return {str(key): float(value) for key, value in S1_REPLAY[lesson]}
-
-
-def sample_replay_lessons(lesson, count, device):
-    if lesson not in S1_REPLAY:
-        raise ValueError("当前课没有获批的S1回放分布")
-    weights = torch.zeros(len(LESSONS), device=device)
-    for key, value in S1_REPLAY[lesson]:
-        weights[key] = value
-    return torch.multinomial(weights, count, replacement=True)
+def lesson_table(device):
+    """把课程表按字段转成张量，用 table.<字段>[env.lesson] 逐环境查当前课的参数。"""
+    columns = dict(
+        pose=[lesson.pose for lesson in LESSONS],
+        yaw=[lesson.yaw for lesson in LESSONS],
+        windows=[lesson.windows for lesson in LESSONS],
+        hit_fraction=[lesson.hit_fraction for lesson in LESSONS],
+        height_low=[lesson.heights[0] for lesson in LESSONS],
+        height_high=[lesson.heights[1] for lesson in LESSONS],
+        noise=[lesson.noise for lesson in LESSONS],
+        direction_required=[lesson.direction_required for lesson in LESSONS],
+        magnitude_required=[lesson.magnitude_required for lesson in LESSONS],
+        legal_required=[lesson.legal_required for lesson in LESSONS],
+    )
+    return SimpleNamespace(**dict((name, torch.tensor(values, device=device)) for name, values in columns.items()))
 
 
 def motion_reference(distance):
@@ -174,19 +166,17 @@ def time_budget(distance, category, fraction):
     return torch.ceil(motion_reference(distance) * (lower + fraction * (upper - lower)) / 0.02) * 0.02
 
 
-def points(count, device, stratified=False):
-    if stratified:
-        cell = torch.arange(count, device=device) % 36
-    else:
-        kinds = torch.multinomial(torch.tensor((0.5, 0.3, 0.2), device=device), count, True)
-        groups = [[], [], []]
-        for x in range(6):
-            for y in range(6):
-                groups[int(x in (0, 5)) + int(y in (0, 5))].append(x * 6 + y)
-        cell = torch.empty(count, device=device, dtype=torch.long)
-        for k, group in enumerate(groups):
-            ids = (kinds == k).nonzero().flatten()
-            cell[ids] = torch.tensor(group, device=device)[torch.randint(len(group), (len(ids),), device=device)]
+def points(count, device):
+    """场内 6x6 格分层采样站位：内部/边缘/角格按 50/30/20。"""
+    kinds = torch.multinomial(torch.tensor((0.5, 0.3, 0.2), device=device), count, True)
+    groups = [[], [], []]
+    for x in range(6):
+        for y in range(6):
+            groups[int(x in (0, 5)) + int(y in (0, 5))].append(x * 6 + y)
+    cell = torch.empty(count, device=device, dtype=torch.long)
+    for k, group in enumerate(groups):
+        ids = (kinds == k).nonzero().flatten()
+        cell[ids] = torch.tensor(group, device=device)[torch.randint(len(group), (len(ids),), device=device)]
     unit = (torch.stack((cell // 6, cell % 6), -1) + torch.rand(count, 2, device=device)) / 6
     lo = torch.tensor((BOUNDS[0], BOUNDS[2]), device=device)
     width = torch.tensor((BOUNDS[1] - BOUNDS[0], BOUNDS[3] - BOUNDS[2]), device=device)

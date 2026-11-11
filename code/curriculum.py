@@ -9,15 +9,9 @@ class LearningProgressSampler:
     def __init__(self, lesson_count: int, device: torch.device, exploration: float = 0.25, lessons=None):
         self.lesson_count = lesson_count
         self.exploration = exploration
-        lessons = tuple(range(lesson_count)) if lessons is None else tuple(lessons)
-        if (
-            not lessons
-            or len(set(lessons)) != len(lessons)
-            or any(not isinstance(lesson, int) or not 0 <= lesson < lesson_count for lesson in lessons)
-        ):
-            raise ValueError("课程集合必须包含不重复的有效课程索引")
+        lessons = list(lessons or range(lesson_count))
         self.uniform = torch.zeros(lesson_count, device=device)
-        self.uniform[list(lessons)] = 1 / len(lessons)
+        self.uniform[lessons] = 1 / len(lessons)
         self.fast_score = torch.zeros(lesson_count, device=device)
         self.slow_score = torch.zeros(lesson_count, device=device)
         self.seen = torch.zeros(lesson_count, device=device, dtype=torch.bool)

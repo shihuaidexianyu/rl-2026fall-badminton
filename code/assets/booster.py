@@ -120,18 +120,10 @@ BOOSTER_T1_CFG = ArticulationCfg(
     },
 )
 
+# 动作 1.0 对应的关节目标偏移：0.5 × 力矩上限 / 刚度（按关节名正则给出）
 T1_ACTION_SCALE = {}
-for a in BOOSTER_T1_CFG.actuators.values():
-    e = a.effort_limit_sim
-    s = a.stiffness
-    d = a.damping
-    names = a.joint_names_expr
-    if not isinstance(e, dict):
-        e = {n: e for n in names}
-    if not isinstance(s, dict):
-        s = {n: s for n in names}
-    if not isinstance(d, dict):
-        d = {n: d for n in names}
-    for n in names:
-        if n in e and n in s and s[n]:
-            T1_ACTION_SCALE[n] = 0.5 * e[n] / s[n]
+for cfg in BOOSTER_T1_CFG.actuators.values():
+    for name in cfg.joint_names_expr:
+        effort = cfg.effort_limit_sim[name] if isinstance(cfg.effort_limit_sim, dict) else cfg.effort_limit_sim
+        stiffness = cfg.stiffness[name] if isinstance(cfg.stiffness, dict) else cfg.stiffness
+        T1_ACTION_SCALE[name] = 0.5 * effort / stiffness

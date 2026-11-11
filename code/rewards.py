@@ -25,7 +25,7 @@ def update_task(env):
     speed = env.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
     angular = env.robot.data.root_ang_vel_w.norm(dim=-1)
     tilt = torch.acos((-env.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
-    feet = env.scene.sensors["feet_contact"].data.net_forces_w.norm(dim=-1).amax(-1) > 3
+    feet = env.feet_sensor.data.net_forces_w.norm(dim=-1).amax(-1) > 3
     racket = env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 3
     stable = (distance <= 0.2) & (speed <= 0.25) & (angular <= 0.5) & (tilt <= math.pi / 12) & feet & ~racket
     env.stable_time.copy_(torch.where(stable, env.stable_time + env.step_dt, 0.0))
@@ -73,9 +73,9 @@ def update_task(env):
     env.angle_error.copy_(torch.rad2deg(torch.acos(cosine.clamp(-1, 1))))
     env.magnitude_error.copy_((impulse.norm(dim=-1) - goal.norm(dim=-1)).abs() / goal.norm(dim=-1).clamp_min(1e-8))
     env.time_error.copy_(torch.where(env.hit_seen, (env.hit_time - env.deadline).abs(), 2.0))
-    direction_required = env._lesson_direction_required[env.sampled_lesson]
-    magnitude_required = env._lesson_magnitude_required[env.sampled_lesson]
-    legal_required = env._lesson_legal_required[env.sampled_lesson]
+    direction_required = env.lesson_table.direction_required[env.lesson]
+    magnitude_required = env.lesson_table.magnitude_required[env.lesson]
+    legal_required = env.lesson_table.legal_required[env.lesson]
     score = torch.exp(-(env.time_error / 0.08).square())
     score *= torch.where(direction_required, torch.exp(-(env.angle_error / 10).square()), 1.0)
     score *= torch.where(magnitude_required, torch.exp(-(env.magnitude_error / 0.2).square()), 1.0)
@@ -84,7 +84,7 @@ def update_task(env):
     due = moving & (env.clock >= env.deadline - 1e-6) & ~env.deadline_scored
     env.deadline_ready[due] = env.stable_time[due] >= 0.3 - 1e-6
     env.deadline_scored |= due
-    tail = torch.where(env.require_hit, 0.6 if env.cfg.contact_warmup else 5.0, 0.3)
+    tail = torch.where(env.require_hit, env.hit_tail, 0.3)
     scored = moving & (env.clock >= env.deadline + tail - 1e-6)
     fell = fallen(env)
     hit_ok = (
@@ -115,9 +115,8 @@ def update_task(env):
         & ~fell
     )
     command_ok &= scored & ~env.recovery_command
-    env.command_hit_ok |= command_ok & env.require_hit
     env.successful_commands += command_ok.long()
-    if env.adaptive_curriculum:
+    if env.sampler is not None:
         movement_quality = movement_performance_score(distance, env.initial_distance, quality)
         env.command_movement_quality.copy_(torch.where(moving & before, movement_quality, env.command_movement_quality))
         hit_window = moving & env.require_hit & ((env.clock - env.deadline).abs() < 0.45)
@@ -149,13 +148,12 @@ def update_task(env):
     env.hold_good_steps += (stable & env.holding).float()
     env.hold_total_steps += env.holding.float()
     reward -= 40 * fell
-    env.task_reward_integral.copy_(reward)
-    env.task_done[:] = False
+    env.step_task_reward.copy_(reward)
     hold_quality = env.hold_good_steps / env.hold_total_steps.clamp_min(1)
     success = strict_episode_success(
         hold_quality, env.successful_commands, env.planned_commands, env.recovery_commands, fell
     )
-    return success, fell, distance, speed, tilt
+    return success, fell
 
 
 def hold_rate(quality, stable, angular, racket):
@@ -164,7 +162,7 @@ def hold_rate(quality, stable, angular, racket):
 
 
 def task_reward(env):
-    return env.task_reward_integral / env.step_dt
+    return env.step_task_reward / env.step_dt
 
 
 def normalized_power(env, asset_cfg):

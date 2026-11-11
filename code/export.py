@@ -4,7 +4,7 @@
 
     python code/export.py baseline              # 最近一次 *_baseline 训练里最新的存档
     python code/export.py baseline 7000         # 指定轮数，也可以写成 baseline@7000
-    python code/export.py logs/rsl_rl/badmintonlab_game/<目录>/model_7000.pt
+    python code/export.py logs/rsl_rl/badmintonlab_pipeline_v4/<目录>/model_7000.pt
     python code/export.py baseline 7000 --output /abs/path/policy.pt
     python code/export.py --list                # 列出所有训练目录和存档
 
@@ -44,7 +44,7 @@ from pathlib import Path
 import torch
 
 REPO = Path(__file__).resolve().parents[1]
-LOG_ROOT = REPO / "logs" / "rsl_rl" / "badmintonlab_game"
+LOG_ROOT = REPO / "logs" / "rsl_rl" / "badmintonlab_pipeline_v4"
 POLICY_CACHE = REPO / "logs" / "eval" / "policies"
 EVAL_OBS_DIM, EVAL_ACTION_DIM = 120, 23  # play 分支默认 player_cfg 的模型接口
 CHECK_BATCHES = (1, 7, 256, 4096)
