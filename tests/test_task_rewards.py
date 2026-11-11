@@ -23,10 +23,12 @@ NAMESPACE = {"torch": torch, "math": math, "CommandFrontend": load_file("command
 NAMESPACE.update({name: getattr(METRICS, name) for name in (
     "movement_performance_score", "contact_performance_score", "command_performance_score", "strict_episode_success"
 )})
+LESSONS_FILE = load_file("lessons")
+NAMESPACE.update({name: getattr(LESSONS_FILE, name) for name in ("LESSONS", "time_budget", "targets")})
 for filename, names in (
     ("observations.py", ("fallen", "foot_support")),
-    ("env.py", ("_allocate_state", "_judge_ball")),
-    ("rewards.py", ("contact_approach_reward", "completed_single_contact", "update_task", "hold_rate")),
+    ("env.py", ("_allocate_state", "_judge_ball", "_reveal_commands")),
+    ("rewards.py", ("contact_approach_reward", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate")),
 ):
     tree = ast.parse((ROOT / filename).read_text())
     nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -58,7 +60,7 @@ def make_env():
     env.ready_seen[:] = True
     env.planned_commands[:] = 1
     env.issued_commands[:] = 1
-    env.hit_commands[:] = 1
+    env.hit_command_slots[:, 0] = 1
     env.previous_potential[:] = 1.
     env.previous_racket_distance[:] = 0
     env.require_hit[:] = True
@@ -89,6 +91,97 @@ def test_prepared_hit_receives_feedback_and_success_after_recovery():
     assert env.successful_commands.item() == 1
     settle(env)
     assert env.successful_commands.item() == 1  # 不能重复结算
+    assert env.successful_command_slots[0].tolist() == [1, 0, 0]
+    assert env.successful_hit_command_slots[0].tolist() == [1, 0, 0]
+
+
+def test_unrequested_direction_and_magnitude_still_shape_the_quality_bonus():
+    env = make_env()
+    env.measured_impulse[:] = torch.tensor([0., 0., 2.3]) * .00519  # 停拍等球：冲量小且接近竖直
+    NAMESPACE["update_task"](env)
+    assert env.reward_components[0, 0] == 4
+    assert 2. < env.reward_components[0, 1].item() < 3.
+    settle(env)
+    assert env.successful_commands.item() == 1  # 这门课不要求方向/大小，严格成功不变
+
+
+def test_resolved_shot_settles_early_once_stable_and_pulls_the_schedule_forward():
+    env = make_env()
+    env.next_command_time[:] = 1. + env.hit_tail + 4.
+    env.window_end[:] = torch.inf
+    for resolved, clock, stable_time, expected in (
+        (False, 1.62, .3, False),  # 球还在飞
+        (True, 1.5, .3, False),  # 截止后不足 0.6 s
+        (True, 1.6, 0., False),  # 还没重新稳定
+        (True, 1.62, .3, True),
+    ):
+        env.rule_resolved[:] = resolved
+        env.clock[:] = clock
+        env.stable_time[:] = stable_time
+        env.hit_event.zero_()
+        env.contact_end_event.zero_()
+        NAMESPACE["update_task"](env)
+        assert env.command_scored.item() == expected, (resolved, clock, stable_time)
+    assert env.successful_commands.item() == 1
+    torch.testing.assert_close(env.next_command_time, torch.tensor([1.62 + 4.]))
+    assert torch.isinf(env.window_end).all()
+
+    last = make_env()
+    last.rule_resolved[:] = True
+    last.clock[:] = 2.
+    last.next_command_time[:] = torch.inf
+    last.window_end[:] = 1. + last.hit_tail + 4.
+    NAMESPACE["update_task"](last)
+    torch.testing.assert_close(last.window_end, torch.tensor([2. + 4.]))
+    assert torch.isinf(last.next_command_time).all()
+
+
+def test_new_command_starts_with_clean_reward_accounting():
+    env = make_env()
+    env.fault_rewarded[:] = True
+    env.legal_rewarded[:] = True
+    env.contact_reward_paid[:] = 4.
+    env.quality_reward_paid[:] = 8.
+    env.clock[:] = env.next_command_time[:] = 10.
+    env.planned_commands[:] = 2
+    env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+    env.force_hit = False
+    env.cfg.contact_warmup = False
+    env._park_ball = env._send = env._sample_incoming = env._sample_impulse = lambda ids: None
+    env._hold_duration = lambda ids: torch.full((len(ids),), 2.)
+    NAMESPACE["_reveal_commands"](env)
+    assert env.issued_commands.item() == 2
+    assert not env.fault_rewarded.item() and not env.legal_rewarded.item()
+    assert env.contact_reward_paid.item() == 0 and env.quality_reward_paid.item() == 0
+
+
+def test_swing_motion_at_contact_does_not_void_a_prepared_hit():
+    def contact(ready_seen=True, offset=0., tilt_degrees=0.):
+        env = make_env()
+        env.hit_seen.zero_()
+        env.hit_ready.zero_()
+        env.contact_count.zero_()
+        env.released[:] = True
+        env.ready_seen[:] = ready_seen
+        env.racket_sensor = NS(data=NS(force_matrix_w=torch.tensor([[[[2., 0., 0.]]]])))
+        env.ball = NS(data=NS(root_pos_w=torch.tensor([[.5, 0., 1.]]), root_lin_vel_w=torch.zeros(1, 3)))
+        env.robot.data.root_pos_w[:, 0] = offset
+        env.robot.data.root_lin_vel_w[:] = torch.tensor([1., 0., 0.])  # 挥拍带动躯干
+        env.robot.data.root_ang_vel_w[:] = torch.tensor([0., 0., 3.])
+        radians = math.radians(tilt_degrees)
+        env.robot.data.projected_gravity_b[:] = torch.tensor([[math.sin(radians), 0., -math.cos(radians)]])
+        NAMESPACE["is_net_fault"] = lambda *_: torch.tensor([False])
+        NAMESPACE["is_out_of_bounds"] = lambda *_: torch.tensor([False])
+        NAMESPACE["observations"] = NS(foot_support=NAMESPACE["foot_support"])
+        env.cfg.court = NS()
+        NAMESPACE["_judge_ball"](env, torch.zeros(1, 3), torch.zeros(1, 3))
+        assert env.hit_seen.item()
+        return env.hit_ready.item()
+
+    assert contact()
+    assert not contact(ready_seen=False)  # 此前没有稳定过
+    assert not contact(offset=.3)  # 离开站位
+    assert not contact(tilt_degrees=20.)  # 躯干倾倒
 
 
 def test_unprepared_unsupported_or_high_serve_cannot_collect_contact_bonuses():

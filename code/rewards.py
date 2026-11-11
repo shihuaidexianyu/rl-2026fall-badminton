@@ -23,6 +23,11 @@ def completed_single_contact(hit_seen, contact_count, contact_open):
     return hit_seen & (contact_count == 1) & ~contact_open
 
 
+def command_settlement_reward(command_ok, scored, recovery_command):
+    """恢复命令只提供移动/稳定反馈，不施加不可避免的命令失败惩罚。"""
+    return 8 * command_ok - 4 * (scored & ~command_ok & ~recovery_command)
+
+
 def update_task(env):
     """每个控制步结算一次任务反馈，同时更新命令与保持统计。"""
     root = env.robot.data.root_pos_w - env.scene.env_origins
@@ -94,8 +99,18 @@ def update_task(env):
     magnitude_required = env.lesson_table.magnitude_required[env.lesson]
     legal_required = env.lesson_table.legal_required[env.lesson]
     score = torch.exp(-(env.time_error / 0.08).square())
-    score *= torch.where(direction_required, torch.exp(-(env.angle_error / 10).square()), 1.0)
-    score *= torch.where(magnitude_required, torch.exp(-(env.magnitude_error / 0.2).square()), 1.0)
+    # 不要求方向/大小的初级课也用宽核给另一半质量分：把拍面停在击球点等球落上去，
+    # 冲量很小、方向接近竖直，只能拿到约三成；真正朝目标挥出去才拿满。严格成功判定不受影响。
+    score *= torch.where(
+        direction_required,
+        torch.exp(-(env.angle_error / 10).square()),
+        0.5 + 0.5 * torch.exp(-(env.angle_error / 30).square()),
+    )
+    score *= torch.where(
+        magnitude_required,
+        torch.exp(-(env.magnitude_error / 0.2).square()),
+        0.5 + 0.5 * torch.exp(-(env.magnitude_error / 0.5).square()),
+    )
     fault = env.double_fault | env.serve_fault | env.net_fault | env.out_fault
     fell = fallen(env)
     prepared_hit = (
@@ -118,7 +133,17 @@ def update_task(env):
     env.deadline_ready[due] = env.stable_time[due] >= 0.3 - 1e-6
     env.deadline_scored |= due
     tail = torch.where(env.require_hit, env.hit_tail, 0.3)
-    scored = moving & (env.clock >= env.deadline + tail - clock_eps)
+    full_tail = env.clock >= env.deadline + tail - clock_eps
+    # 击球结果已经确定（球落地或违例）、接触已结束且重新稳定 0.3 s 时提前结算，不再空等完整尾巴。
+    # 成功条件不变；只把后面的保持和下一条命令（或 window_end）整体提前同样的时间。
+    early = (
+        env.require_hit & env.rule_resolved & ~env.contact_open
+        & (env.clock >= env.deadline + 0.6 - clock_eps) & (env.stable_time >= 0.3 - 1e-6)
+    )
+    scored = moving & (full_tail | early)
+    advance = torch.where(scored & ~full_tail, env.deadline + tail - env.clock, torch.zeros_like(env.clock))
+    env.next_command_time -= advance
+    env.window_end -= advance
     hit_ok = (
         completed_single_contact(env.hit_seen, env.contact_count, env.contact_open)
         & prepared_hit
@@ -143,6 +168,11 @@ def update_task(env):
     command_ok &= scored & ~env.recovery_command
     env.successful_commands += command_ok.long()
     env.successful_hit_commands += (command_ok & env.require_hit).long()
+    # 分命令序号的成功计数；episode 日志里的击球成功率和连续多拍成功都由它汇总
+    done = command_ok.nonzero().flatten()
+    ordinal = env.issued_commands[done] - 1
+    env.successful_command_slots[done, ordinal] += 1
+    env.successful_hit_command_slots[done, ordinal] += env.require_hit[done].long()
     settled_hit = scored & env.require_hit
     env.failed_preparation_commands += (settled_hit & env.hit_seen & ~env.hit_ready).long()
     env.failed_support_commands += (settled_hit & env.hit_seen & ~env.grounded_hit).long()
@@ -172,7 +202,7 @@ def update_task(env):
         )
         env.command_curriculum_quality.copy_(torch.where(moving, command_quality, env.command_curriculum_quality))
         env.curriculum_quality_sum += env.command_curriculum_quality * (scored & ~env.recovery_command).float()
-    settlement = 8 * command_ok - 4 * (scored & ~command_ok & ~env.recovery_command)
+    settlement = command_settlement_reward(command_ok, scored, env.recovery_command)
     reward -= 40 * fell
     env.reward_components += torch.stack((contact_bonus, quality_bonus, rule_bonus, settlement, reward), dim=-1)
     reward += contact_bonus + quality_bonus + rule_bonus + settlement

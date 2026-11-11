@@ -7,6 +7,7 @@ argparse 不认识的参数作为 Hydra 覆盖项交给配置，例如 env.lesso
 """
 
 import argparse
+import math
 import os
 import sys
 import traceback
@@ -25,7 +26,13 @@ parser.add_argument("--resume", action="store_true", help="从 --checkpoint 加�
 parser.add_argument("--checkpoint", default=None, help="续训用的 model_N.pt")
 parser.add_argument("--reset_optimizer", action="store_true", help="续训时只加载网络权重，Adam 从头开始（换课程或奖励时用）")
 parser.add_argument("--reset_curriculum", action="store_true", help="更换课程集合或权重时，重新初始化选课状态")
-parser.add_argument("--learning_rate", type=float, default=None, help="续训时改用这个学习率")
+parser.add_argument(
+    "--reset_action_std",
+    type=float,
+    default=None,
+    help="续训加载后把所有关节的探索标准差重置为该值；用于从保持课切换到新技能",
+)
+parser.add_argument("--learning_rate", type=float, default=None, help="改用这个学习率（续训时覆盖存档里的值）")
 parser.add_argument("--cpu_threads", type=int, default=None, help="PyTorch CPU 线程数")
 parser.add_argument("--sim_threads", type=int, default=16, help="Kit/TBB 工作线程数")
 parser.add_argument("--physics_threads", type=int, default=4, help="PhysX CPU 工作线程数")
@@ -35,6 +42,8 @@ if args.resume != bool(args.checkpoint):
     parser.error("续训必须同时给出 --resume 和 --checkpoint")
 if (args.reset_optimizer or args.reset_curriculum) and not args.resume:
     parser.error("--reset_optimizer/--reset_curriculum 需要 --resume")
+if args.reset_action_std is not None and (not args.resume or args.reset_action_std <= 0):
+    parser.error("--reset_action_std 必须与 --resume 一起使用，且数值大于 0")
 if args.max_iterations is not None and args.max_iterations < 1:
     parser.error("--max_iterations 必须为正数")
 if args.learning_rate is not None and (not 1e-5 <= args.learning_rate <= 1e-3):
@@ -89,20 +98,33 @@ def main(env_cfg, agent_cfg):
     print(f"[INFO] 训练目录：{log_dir}")
 
     env = RslRlVecEnvWrapper(gym.make(args.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
+    # PipelineRunner 把选课器接到 PPO 更新上，并把选课状态、学习率和随机流写进存档
     runner = PipelineRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     if args.resume:
         print(f"[INFO] 续训：{args.checkpoint}")
         configured_rate = runner.alg.learning_rate
-        runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer,
-                    reset_curriculum=args.reset_curriculum, restore_rng=args.seed is None)
+        runner.load(
+            args.checkpoint,
+            load_optimizer=not args.reset_optimizer,
+            reset_curriculum=args.reset_curriculum,
+            restore_rng=args.seed is None,
+        )
         # runner 构造时环境已 reset；恢复选课概率后重新为初始 episode 抽课。
         env.reset()
+        if args.reset_action_std is not None:
+            with torch.no_grad():
+                runner.alg.policy.log_std.fill_(math.log(args.reset_action_std))
         if args.learning_rate is not None:
             runner.alg.learning_rate = args.learning_rate
         elif args.reset_optimizer:
             runner.alg.learning_rate = configured_rate
         else:
             runner.alg.learning_rate = runner.alg.optimizer.param_groups[0]["lr"]
+            if runner.alg.learning_rate <= 2e-5:
+                print(
+                    f"[WARN] 存档学习率 {runner.alg.learning_rate:.3g} 已贴近自适应调度下限 1e-5，策略几乎不会更新；"
+                    "需要继续学习时加 --learning_rate 3e-4（可配合 --reset_optimizer）"
+                )
         for group in runner.alg.optimizer.param_groups:
             group["lr"] = runner.alg.learning_rate
         runner.current_learning_iteration += 1
@@ -112,6 +134,10 @@ def main(env_cfg, agent_cfg):
         for group in runner.alg.optimizer.param_groups:
             group["lr"] = runner.alg.learning_rate
     runner.alg.clamp_action_std()
+    if args.reset_action_std is not None:
+        actual_std = float(runner.alg.policy.log_std.exp()[0])
+        agent_cfg.policy.init_noise_std = actual_std
+        print(f"[INFO] 探索标准差已统一重置为 {actual_std:.6g}（请求值 {args.reset_action_std:.6g}）")
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
     # episode 由命令时间线截断，不随机化初始 episode 长度
@@ -122,6 +148,7 @@ def main(env_cfg, agent_cfg):
 if __name__ == "__main__":
     try:
         if args.resume:
+            # 续训默认继承存档目录里的 env/agent 配置；本次命令行的显式覆盖仍然优先
             install_saved_config(args.task, args.checkpoint)
         main()
     except Exception:

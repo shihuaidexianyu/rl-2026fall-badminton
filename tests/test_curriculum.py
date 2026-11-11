@@ -28,8 +28,35 @@ class LearningProgressSamplerTest(unittest.TestCase):
                 sampler.advance()
             self.assertGreater(float(sampler.progress[0]), 0)
             probabilities.append(sampler.probabilities.clone())
+        # 快估计 0.15、慢估计 0.015，进步量 0.135；噪声底 0.02 按基础分布各分一半
+        focus = (0.135 + 0.02 * 0.5) / (0.135 + 0.02)
+        expected = torch.tensor([0.25 * 0.5 + 0.75 * focus, 0.25 * 0.5 + 0.75 * (1 - focus)])
         for probability in probabilities:
-            torch.testing.assert_close(probability, torch.tensor([0.875, 0.125]))
+            torch.testing.assert_close(probability, expected)
+
+    def test_noise_level_differences_do_not_take_over_the_distribution(self):
+        sampler = CURRICULUM.LearningProgressSampler(4, "cpu")
+        ids = torch.arange(4).repeat_interleave(32)
+        sampler.update(ids, torch.full((128,), 0.65))
+        sampler.advance()
+        # 只有第 0 课的分数多了 0.025：快慢估计只差 0.0045，属于采样噪声量级
+        sampler.update(ids, torch.cat((torch.full((32,), 0.675), torch.full((96,), 0.65))))
+        sampler.advance()
+
+        self.assertLess(float(sampler.probabilities[0]), 0.4)
+        self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
+        self.assertAlmostEqual(float(sampler.probabilities.sum()), 1.0, places=6)
+
+    def test_regressing_lesson_is_sampled_more_not_less(self):
+        sampler = CURRICULUM.LearningProgressSampler(2, "cpu")
+        ids = torch.tensor([0] * 32 + [1] * 32)
+        sampler.update(ids, torch.full((64,), 0.8))
+        sampler.advance()
+        sampler.update(ids, torch.tensor([0.2] * 32 + [0.8] * 32))
+        sampler.advance()
+
+        self.assertGreater(float(sampler.progress[0]), 0)
+        self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
 
     def test_checkpoint_preserves_pending_samples_and_next_update(self):
         sampler = CURRICULUM.LearningProgressSampler(2, "cpu")
@@ -140,6 +167,29 @@ class LearningProgressSamplerTest(unittest.TestCase):
         self.assertGreater(float(sampler.progress[0]), 0.0)
         self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
         self.assertGreaterEqual(float(sampler.probabilities[1]), 0.25 / 2)
+    def test_fixed_base_weights_support_explicit_replay(self):
+        sampler = CURRICULUM.LearningProgressSampler(
+            4,
+            torch.device("cpu"),
+            exploration=1.0,
+            lessons=(0, 1, 2),
+            base_weights=(0.2, 0.2, 0.6, 0.0),
+        )
+
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.2, 0.2, 0.6, 0.0]))
+        sampler.update(torch.tensor([2] * 32), torch.ones(32))
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.2, 0.2, 0.6, 0.0]))
+
+    def test_base_weights_respect_the_selected_lesson_subset(self):
+        sampler = CURRICULUM.LearningProgressSampler(
+            4,
+            torch.device("cpu"),
+            exploration=1.0,
+            lessons=(1, 2),
+            base_weights=(1.0, 1.0, 3.0, 0.0),
+        )
+
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.0, 0.25, 0.75, 0.0]))
 
 
 if __name__ == "__main__":

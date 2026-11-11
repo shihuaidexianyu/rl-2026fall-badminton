@@ -28,57 +28,68 @@ class Lesson:
     commands: int = 2
 
 
+# 击球技能课（S2a–S4）不抽 20–60 s 的长保持：长保持由 S0/S1 和末段课负责，这里把样本留给击球本身
+SKILL_WINDOWS = (0.9, 0.1, 0.0)
+
 LESSONS = (
     Lesson("S0a_default"),
     Lesson("S0b_persistent", pose=1.0, yaw=math.pi, windows=(0.4, 0.3, 0.3)),
-    Lesson("S1a_near", (0.1, 0.5), 1.0, math.pi, (0.5, 0.3, 0.2)),
+    Lesson("S1a_near", (0.25, 0.5), 1.0, math.pi, (0.5, 0.3, 0.2), commands=1),
     Lesson("S1b_medium", (0.1, 2.0), 1.0, math.pi, (0.5, 0.3, 0.2)),
     Lesson("S1c_court", (0.1, DIAMETER), 1.0, math.pi, (0.4, 0.3, 0.3)),
-    Lesson("S2a_contact", (0.0, 0.0), 1.0, 0.26, hit_fraction=0.5),
-    Lesson("S2b_height_low", (0.1, 0.5), 1.0, 0.5, hit_fraction=0.6, heights=(0.75, 1.15)),
-    Lesson("S2c_height_high", (0.1, 0.5), 1.0, 0.8, hit_fraction=0.6, heights=(0.7, 1.65)),
+    Lesson("S2a_contact", (0.0, 0.0), 1.0, 0.26, windows=SKILL_WINDOWS, hit_fraction=0.5, noise=0.05),
+    Lesson("S2b_height_low", (0.1, 0.5), 1.0, 0.5, windows=SKILL_WINDOWS, hit_fraction=0.6, heights=(0.75, 1.15), noise=0.1),
+    Lesson("S2c_height_high", (0.1, 0.5), 1.0, 0.8, windows=SKILL_WINDOWS, hit_fraction=0.6, heights=(0.7, 1.65), noise=0.1),
     Lesson(
         "S3a_direction10",
         (0.1, 0.5),
         1.0,
         0.8,
+        windows=SKILL_WINDOWS,
         hit_fraction=0.6,
         heights=(0.8, 1.5),
         azimuth=10.0,
         direction_required=True,
+        noise=0.1,
     ),
     Lesson(
         "S3b_direction20",
         (0.1, 1.0),
         1.0,
         1.0,
+        windows=SKILL_WINDOWS,
         hit_fraction=0.6,
         heights=(0.7, 1.65),
         azimuth=20.0,
         direction_required=True,
+        noise=0.15,
     ),
     Lesson(
         "S3c_direction35",
         (0.1, 1.5),
         1.0,
         1.0,
+        windows=SKILL_WINDOWS,
         hit_fraction=0.6,
         heights=(0.7, 1.65),
         azimuth=35.0,
         direction_required=True,
+        noise=0.2,
     ),
     Lesson(
         "S4_impulse_legal",
         (0.1, 1.5),
         1.0,
         1.0,
+        windows=SKILL_WINDOWS,
         hit_fraction=0.6,
         heights=(0.7, 1.65),
         azimuth=35.0,
-        speeds=(5.0, 30.0),
+        speeds=(5.0, 12.0),
         direction_required=True,
         magnitude_required=True,
         legal_required=True,
+        noise=0.25,
     ),
     Lesson(
         "S5a_move_hit",
@@ -88,10 +99,11 @@ LESSONS = (
         hit_fraction=0.6,
         heights=(0.7, 1.65),
         azimuth=35.0,
-        speeds=(5.0, 30.0),
+        speeds=(5.0, 16.0),
         direction_required=True,
         magnitude_required=True,
         legal_required=True,
+        noise=0.3,
     ),
     Lesson(
         "S5b_court_hit",
@@ -101,10 +113,11 @@ LESSONS = (
         hit_fraction=0.6,
         heights=(0.7, 1.65),
         azimuth=35.0,
-        speeds=(5.0, 30.0),
+        speeds=(5.0, 20.0),
         direction_required=True,
         magnitude_required=True,
         legal_required=True,
+        noise=0.4,
     ),
     Lesson(
         "S6a_noise",
@@ -115,7 +128,7 @@ LESSONS = (
         0.6,
         (0.7, 1.65),
         35.0,
-        (5.0, 30.0),
+        (5.0, 25.0),
         True,
         True,
         True,
@@ -150,6 +163,9 @@ def lesson_table(device):
         height_low=[lesson.heights[0] for lesson in LESSONS],
         height_high=[lesson.heights[1] for lesson in LESSONS],
         noise=[lesson.noise for lesson in LESSONS],
+        azimuth=[lesson.azimuth for lesson in LESSONS],
+        speed_low=[lesson.speeds[0] for lesson in LESSONS],
+        speed_high=[lesson.speeds[1] for lesson in LESSONS],
         direction_required=[lesson.direction_required for lesson in LESSONS],
         magnitude_required=[lesson.magnitude_required for lesson in LESSONS],
         legal_required=[lesson.legal_required for lesson in LESSONS],
@@ -186,7 +202,7 @@ def points(count, device):
     return lo + unit * width, cell
 
 
-def targets(start, upper, return_recovery=False):
+def targets(start, upper, return_recovery=False, lower=0.1):
     """按当前起点可行距离发行，不把中央不可能的对角线题缩成已完成长距。"""
     n = len(start)
     dev = start.device
@@ -197,7 +213,7 @@ def targets(start, upper, return_recovery=False):
     nearest[:, 0] = nearest[:, 0].clamp(BOUNDS[0] + 0.002, BOUNDS[1] - 0.002)
     nearest[:, 1] = nearest[:, 1].clamp(BOUNDS[2] + 0.002, BOUNDS[3] - 0.002)
     minimum = (nearest - start).norm(dim=-1)
-    recovery = minimum > upper
+    recovery = (minimum > upper) | (upper < lower)
 
     # 每个距离阶梯均保留短距；最远组只在可行起点发行。
     group = torch.multinomial(torch.tensor((0.3, 0.35, 0.35), device=dev), n, True)
@@ -210,6 +226,7 @@ def targets(start, upper, return_recovery=False):
         torch.where(group == 1, torch.maximum(lo, upper * 0.65), upper),
     )
     lo = torch.maximum(lo, minimum + 0.001)
+    lo = torch.maximum(lo, torch.full_like(lo, float(lower)))
     hi = torch.maximum(lo, hi)
     radius = lo + (hi - lo) * torch.rand(n, device=dev)
     result = torch.empty_like(start)

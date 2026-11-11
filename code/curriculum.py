@@ -1,10 +1,11 @@
-"""按近期表现进步分配课别，同时保留均匀探索。"""
+"""按近期表现的变化（进步或退步）分配课别，同时保留基础分布探索。"""
 
 import torch
 
 
 class LearningProgressSampler:
     update_batch_size = 32
+    progress_floor = 0.02  # 快慢估计之差低于这个量级时视为噪声
 
     def __init__(self, lesson_count: int, device: torch.device, exploration: float = 0.25,
                  lessons=None, base_weights=None):
@@ -61,12 +62,12 @@ class LearningProgressSampler:
         self.pending_count[observed] = 0
         self.pending_score[observed] = 0
 
-        self.progress.copy_((self.fast_score - self.slow_score).clamp_min(0) * (self.uniform > 0))
-        progress_total = self.progress.sum()
-        progress_distribution = torch.where(
-            progress_total > 0,
-            self.progress / progress_total.clamp_min(1e-8),
-            self.uniform,
+        # 进步和退步都算学习信号：退步的课同样需要补样本
+        self.progress.copy_((self.fast_score - self.slow_score).abs() * (self.uniform > 0))
+        # 按「进步量 + 噪声底 × 基础分布」归一。快慢估计只差千分之几时仍基本按基础分布抽样，
+        # 不会把采样噪声放大成某一门课的绝大部分概率；进步量远大于噪声底时接近纯按进步加权。
+        progress_distribution = (self.progress + self.progress_floor * self.uniform) / (
+            self.progress.sum() + self.progress_floor
         )
         self.probabilities.copy_(self.exploration * self.uniform + (1 - self.exploration) * progress_distribution)
 

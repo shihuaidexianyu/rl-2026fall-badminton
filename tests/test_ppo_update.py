@@ -88,3 +88,25 @@ def test_gae_stops_at_done_and_keeps_rollout_end_bootstrap():
     # return is exactly 2; the other environment continues across the rollout.
     expected = torch.tensor([[6.04, 5.86144], [2., 6.752], [1035., 6.6]])
     torch.testing.assert_close(storage.returns[:, :, 0], expected)
+
+
+def test_each_ppo_update_advances_the_lesson_sampler_once():
+    alg, obs = algorithm()
+    calls = []
+    alg.sampler = type("Sampler", (), {"advance": lambda self: calls.append(1)})()
+    populate(alg, obs)
+    alg.update()
+    assert calls == [1]
+
+
+def test_training_entry_point_uses_the_runner_that_owns_the_sampler_and_checkpoints():
+    import ast
+
+    source = (Path(__file__).resolve().parents[1] / "code/train.py").read_text()
+    called = {
+        node.func.id for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    # 普通 OnPolicyRunner 不会推进选课器，也不保存选课状态和随机流
+    assert "PipelineRunner" in called and "install_saved_config" in called
+    assert "OnPolicyRunner" not in called

@@ -54,6 +54,11 @@ def strict_episode_success(hold_quality, successful_commands, planned_commands, 
     return (hold_quality >= 0.99) & (successful_commands == valid_planned_commands) & ~fell
 
 
+def continuous_multi_hit_success(episode_success, successful_hit_commands):
+    """连续多拍只承认完整 episode 中至少三次严格成功的击球命令。"""
+    return episode_success & (successful_hit_commands >= 3)
+
+
 def publish_episode_info(extras, episode_info):
     """Expose each reset batch once, preserving Isaac Lab's manager metrics."""
     manager_info = extras.pop("log", None)
@@ -90,6 +95,7 @@ def aggregate_episode_info(infos):
         "hit_direction_rate": ("direction_hits", "direction_requests"),
         "hit_magnitude_rate": ("magnitude_hits", "magnitude_requests"),
         "legal_return_rate": ("legal_hits", "legal_requests"),
+        "continuous_multi_hit_success": ("three_hit_successes", "three_hit_episodes"),
         "continuous_three_hit_success": ("three_hit_successes", "three_hit_episodes"),
         "recovery_command_rate": ("recovery_commands", "issued_commands"),
         "hit_failure/preparation": ("failed_preparation", "hits"),
@@ -103,10 +109,18 @@ def aggregate_episode_info(infos):
         if num is not None and den is not None and f"Pipeline/{metric}" in combined:
             combined[f"Pipeline/{metric}"] = num / den.clamp_min(1)
     for key in list(combined):
-        if key.endswith("/count/episodes") and key != "Pipeline/count/episodes":
+        if key.startswith("Pipeline/lesson/") and key.endswith("/count/episodes"):
             prefix = key.removesuffix("/count/episodes")
             combined[f"{prefix}/success"] = combined[f"{prefix}/count/successes"] / combined[key].clamp_min(1)
             combined[f"{prefix}/command_success_rate"] = (
                 combined[f"{prefix}/count/successful_commands"] / combined[f"{prefix}/count/commands"].clamp_min(1)
+            )
+        elif key.startswith("Pipeline/command/") and key.endswith("/count/episodes"):
+            prefix = key.removesuffix("/count/episodes")
+            combined[f"{prefix}/success_rate"] = (
+                combined[f"{prefix}/count/successes"] / combined[f"{prefix}/count/commands"].clamp_min(1)
+            )
+            combined[f"{prefix}/hit_success_rate"] = (
+                combined[f"{prefix}/count/successful_hits"] / combined[f"{prefix}/count/hits"].clamp_min(1)
             )
     return combined

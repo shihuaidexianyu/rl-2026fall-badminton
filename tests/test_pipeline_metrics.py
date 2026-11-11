@@ -176,6 +176,13 @@ class PipelineMetricsTest(unittest.TestCase):
         )
 
         torch.testing.assert_close(success, torch.tensor([True, True, False]))
+    def test_continuous_success_requires_three_strict_hit_commands_and_episode_success(self):
+        success = METRICS.continuous_multi_hit_success(
+            torch.tensor([True, True, True, False]),
+            torch.tensor([3, 2, 4, 3]),
+        )
+
+        torch.testing.assert_close(success, torch.tensor([True, False, True, False]))
 
 
 if __name__ == "__main__":

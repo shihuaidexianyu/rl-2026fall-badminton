@@ -93,13 +93,13 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     lesson = 0
     adaptive_curriculum = False
     curriculum_lessons = ()
-    curriculum_exploration = 0.25
-    curriculum_base_weights = ()  # 每课一个权重，基础分布可显式保留已学课程
+    curriculum_exploration = 0.25  # 基础分布所占比例；1.0 表示完全按 curriculum_base_weights 采样
+    curriculum_base_weights = ()  # 可选的逐课权重，用于显式保留 S0a/S0b 等回放课
     force_hit = False  # 有击球的课里每条命令都要求击球
     # 原地触球入门（只配 lesson=5）：固定站位和朝向，目标在持拍臂前方，2 s 准备，错过后 0.6 s 结算、0.4 s 后再发
     contact_warmup = False
-    contact_warmup_level = 0.0  # 0 为固定入门；逐步升到 1，过渡到普通课的姿态/目标/时间分布
-    incoming_velocity_min = (0.0, 0.0, 0.0)  # 释放时的来球速度范围，世界系；默认静止释放
+    contact_warmup_level = 0.0  # 0 为固定入门；逐次升到 1，过渡到普通课的姿态/目标/时间分布
+    incoming_velocity_min = (0.0, 0.0, 0.0)  # 释放时的来球速度范围（世界系）
     incoming_velocity_max = (0.0, 0.0, 0.0)
     contact_target_offset = (0.746656, -0.401710, -0.139178)
 
@@ -143,7 +143,7 @@ class PipelinePPORunnerCfg(RslRlOnPolicyRunnerCfg):
     )
     algorithm = PipelinePPOCfg(
         value_loss_coef=1.0,
-        use_clipped_value_loss=True,
+        use_clipped_value_loss=False,  # 回报量级约 ±40，按 clip_param=0.2 裁剪会让 critic 每轮最多挪 0.2
         clip_param=0.2,
         entropy_coef=0.003,
         num_learning_epochs=5,

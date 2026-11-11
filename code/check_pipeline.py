@@ -129,12 +129,18 @@ try:
                    (impulse.norm(dim=-1) * goal.norm(dim=-1)).clamp_min(1e-9)).clamp(-1, 1)))
         magnitude = (impulse.norm(dim=-1) - goal.norm(dim=-1)).abs() / goal.norm(dim=-1).clamp_min(1e-8)
         q = torch.exp(-((e.hit_time - e.deadline).abs() / .08).square())
-        q *= torch.where(e.lesson_table.direction_required[e.lesson], torch.exp(-(angle / 10).square()), 1.)
-        q *= torch.where(e.lesson_table.magnitude_required[e.lesson], torch.exp(-(magnitude / .2).square()), 1.)
+        q *= torch.where(e.lesson_table.direction_required[e.lesson], torch.exp(-(angle / 10).square()),
+                     .5 + .5 * torch.exp(-(angle / 30).square()))
+        q *= torch.where(e.lesson_table.magnitude_required[e.lesson], torch.exp(-(magnitude / .2).square()),
+                     .5 + .5 * torch.exp(-(magnitude / .5).square()))
         expected_quality = 8 * q * e.contact_end_event * eligible_contact * ~e.contact_open
         expected_quality -= (before['quality_reward_paid'] + expected_quality) * new_fault
         expected_rule = 4.0 * (e.legal_return & ~fault & ~before['legal_rewarded']) - 4.0 * new_fault
-        settled = ~before['command_scored'] & (e.clock >= e.deadline + torch.where(e.require_hit, e.hit_tail, .3) - 1e-6)
+        full_tail = e.clock >= e.deadline + torch.where(e.require_hit, e.hit_tail, .3) - 1e-6
+        # 击球结果已定、接触结束且重新稳定 0.3 s 时提前结算（stable_time 已是本步更新后的值）
+        early = (e.require_hit & e.rule_resolved & ~e.contact_open
+                 & (e.clock >= e.deadline + .6 - e.physics_dt * .1) & (e.stable_time >= .3 - 1e-6))
+        settled = ~before['command_scored'] & (full_tail | early)
         succeeded = e.successful_commands > before['successful_commands']
         expected_settlement = 8.0 * succeeded - 4.0 * (settled & ~succeeded & ~e.recovery_command)
         delta = e.reward_components - before['reward_components']

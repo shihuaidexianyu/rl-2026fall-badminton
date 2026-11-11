@@ -73,13 +73,14 @@ def main(env_cfg, agent_cfg):
         original_log = base._episode_log
 
         def record_episodes(ids, success, fell):
-            fields = ("issued_commands", "planned_commands", "recovery_commands", "hit_commands",
+            fields = ("issued_commands", "planned_commands", "recovery_commands",
                       "successful_commands", "successful_hit_commands", "contact_commands", "single_contact_commands",
                       "timely_hit_commands", "positioned_hit_commands", "legal_return_commands")
             for index in ids.tolist():
                 if counts[index] >= args.episodes:
                     continue
                 record = {name: int(getattr(base, name)[index]) for name in fields}
+                record["hit_commands"] = int(base.hit_command_slots[index].sum())
                 record.update(
                     env=index, episode=counts[index], lesson=int(base.lesson[index]),
                     fell=bool(fell[index]),
