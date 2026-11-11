@@ -21,6 +21,7 @@ NAMES = {
     "_legal_delta_v",
     "_observation_affine",
     "_heading_vector",
+    "_relative_ball",
     "reset",
     "_update_command",
 }
@@ -30,10 +31,21 @@ for node in ast.walk(TREE):
         node.decorator_list = []
         NODES.append(node)
 MODULE = ast.Module(body=NODES, type_ignores=[])
+
+
+def quat_apply_inverse(quaternion, vector):
+    """单位四元数逆旋转的轻量测试实现，避免为纯张量测试启动 Isaac。"""
+    w = quaternion[:, :1]
+    xyz = -quaternion[:, 1:]
+    twice_cross = 2 * torch.cross(xyz, vector, dim=-1)
+    return vector + w * twice_cross + torch.cross(xyz, twice_cross, dim=-1)
+
+
 NAMESPACE = {
     "torch": torch,
     "math": math,
     "Sequence": Sequence,
+    "quat_apply_inverse": quat_apply_inverse,
     "_FORECAST_DT": 0.02,
     "_CONTROL_DT": 0.02,
     "_FORECAST_STEPS": 150,
@@ -53,6 +65,26 @@ class PlayerConfigTest(unittest.TestCase):
 
         torch.testing.assert_close(actual[0], expected[0])
         torch.testing.assert_close(actual[1], expected[1])
+
+    def test_relative_ball_matches_training_before_and_after_release(self):
+        root = torch.tensor([[0.2, -0.1, 0.8]])
+        root_quat = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
+        root_velocity = torch.tensor([[0.2, -0.3, 0.4]])
+        preview = torch.tensor([[1.0, 0.5, 1.2]])
+        ball = torch.tensor([[2.0, 1.0, 1.4]])
+        velocity = torch.tensor([[3.0, 4.0, -2.0]])
+
+        position, speed = NAMESPACE["_relative_ball"](
+            root, root_quat, root_velocity, preview, ball, velocity, torch.tensor([False])
+        )
+        torch.testing.assert_close(position, torch.tensor([[-0.8, -0.6, 0.4]]))
+        torch.testing.assert_close(speed, torch.tensor([[0.2, -0.3, -0.4]]))
+
+        position, speed = NAMESPACE["_relative_ball"](
+            root, root_quat, root_velocity, preview, ball, velocity, torch.tensor([True])
+        )
+        torch.testing.assert_close(position, torch.tensor([[-1.8, -1.1, 0.6]]))
+        torch.testing.assert_close(speed, torch.tensor([[-2.8, -4.3, -2.4]]))
 
     def test_serve_plan_has_a_legal_low_contact_and_finite_delta_v(self):
         strike, hit_time, incoming = NAMESPACE["_hit_plan"](
@@ -91,7 +123,6 @@ class PlayerConfigTest(unittest.TestCase):
         n = 2
         fake = SimpleNamespace(
             clock=torch.ones(n),
-            packet=torch.ones((n, 10)),
             value=torch.ones((n, 10)),
             packet_time=torch.ones(n),
             task_id=torch.ones(n, dtype=torch.long),

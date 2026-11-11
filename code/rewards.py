@@ -18,6 +18,16 @@ def contact_approach_reward(distance, previous_distance, step_dt):
     return 4 * (previous_distance - distance) + 2 * step_dt / (1 + (distance / 0.4).square())
 
 
+def completed_single_contact(hit_seen, contact_count, contact_open):
+    """严格击球只承认已经结束的一次接触，持续贴球不算完成。"""
+    return hit_seen & (contact_count == 1) & ~contact_open
+
+
+def command_settlement_reward(command_ok, scored, recovery_command):
+    """恢复命令只提供移动/稳定反馈，不施加不可避免的命令失败惩罚。"""
+    return 8 * command_ok - 4 * (scored & ~command_ok & ~recovery_command)
+
+
 def update_task(env):
     """每个控制步结算一次任务反馈，同时更新命令与保持统计。"""
     root = env.robot.data.root_pos_w - env.scene.env_origins
@@ -88,8 +98,7 @@ def update_task(env):
     scored = moving & (env.clock >= env.deadline + tail - 1e-6)
     fell = fallen(env)
     hit_ok = (
-        env.hit_seen
-        & (env.contact_count == 1)
+        completed_single_contact(env.hit_seen, env.contact_count, env.contact_open)
         & env.grounded_hit
         & env.hit_ready
         & (env.time_error <= 0.08)
@@ -116,7 +125,6 @@ def update_task(env):
     )
     command_ok &= scored & ~env.recovery_command
     env.successful_commands += command_ok.long()
-    env.successful_hit_commands += (command_ok & env.require_hit).long()
     settled = scored.nonzero().flatten()
     ordinal = env.issued_commands[settled] - 1
     env.successful_command_slots[settled, ordinal] += command_ok[settled].long()
@@ -128,7 +136,9 @@ def update_task(env):
         env.command_racket_quality.copy_(
             torch.where(hit_window, torch.maximum(env.command_racket_quality, close), env.command_racket_quality)
         )
-        valid_contact = env.hit_seen & (env.contact_count == 1) & env.grounded_hit & ~fault
+        valid_contact = (
+            completed_single_contact(env.hit_seen, env.contact_count, env.contact_open) & env.grounded_hit & ~fault
+        )
         contact_quality = contact_performance_score(
             valid_contact,
             env.time_error,
@@ -145,7 +155,7 @@ def update_task(env):
         )
         env.command_curriculum_quality.copy_(torch.where(moving, command_quality, env.command_curriculum_quality))
         env.curriculum_quality_sum += env.command_curriculum_quality * (scored & ~env.recovery_command).float()
-    reward += 8 * command_ok - 4 * (scored & ~command_ok)
+    reward += command_settlement_reward(command_ok, scored, env.recovery_command)
     reward -= 4 * fault * scored
     reward += 4 * env.legal_return * scored
     env.command_scored |= scored
