@@ -86,6 +86,29 @@ class LearningProgressSamplerTest(unittest.TestCase):
         self.assertGreater(float(sampler.progress[0]), 0.0)
         self.assertGreater(float(sampler.probabilities[0]), float(sampler.probabilities[1]))
         self.assertGreaterEqual(float(sampler.probabilities[1]), 0.25 / 2)
+    def test_fixed_base_weights_support_explicit_replay(self):
+        sampler = CURRICULUM.LearningProgressSampler(
+            4,
+            torch.device("cpu"),
+            exploration=1.0,
+            lessons=(0, 1, 2),
+            base_weights=(0.2, 0.2, 0.6, 0.0),
+        )
+
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.2, 0.2, 0.6, 0.0]))
+        sampler.update(torch.tensor([2] * 32), torch.ones(32))
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.2, 0.2, 0.6, 0.0]))
+
+    def test_base_weights_respect_the_selected_lesson_subset(self):
+        sampler = CURRICULUM.LearningProgressSampler(
+            4,
+            torch.device("cpu"),
+            exploration=1.0,
+            lessons=(1, 2),
+            base_weights=(1.0, 1.0, 3.0, 0.0),
+        )
+
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([0.0, 0.25, 0.75, 0.0]))
 
 
 if __name__ == "__main__":

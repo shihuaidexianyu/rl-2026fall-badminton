@@ -20,11 +20,12 @@ python code/train.py --headless --num_envs 64 --max_iterations 2 --log_root /tmp
 
 # 正式训练放进 tmux 后台：会话 train-<名>，日志 ../logs/train-<名>-<时间>.log
 bl-train <名> --num_envs 8192 --max_iterations N \
-  [--resume --checkpoint /abs/model_N.pt [--reset_optimizer --learning_rate 3e-4]] \
+  [--resume --checkpoint /abs/model_N.pt [--reset_optimizer --learning_rate 3e-4] [--reset_action_std 0.3]] \
   env.lesson=5 agent.num_steps_per_env=24      # 结尾的 env.* / agent.* 是 Hydra 覆盖项
 
 bl-export <存档或训练名@轮数>     # 导出 TorchScript 并在新进程里自检（不启动 Isaac Sim）
 bl-eval <A> <B>           # 在 play 分支的官方评测环境里对战；A/B 可写 zero、.pt 或 训练名@轮数
+bl-eval /abs/policy206.pt zero --a-config /abs/code/player_cfg.py  # 206 维自定义观测
 ```
 
 - 外层 `../README.md` 里的 `scripts/rsl_rl/train.py` 已过时，现在的入口是 `code/train.py`（`bl-train` 调用的就是它）。
@@ -52,9 +53,9 @@ bl-eval <A> <B>           # 在 play 分支的官方评测环境里对战；A/B 
 
 - `env.lesson=<索引>` 固定单课。
 - `env.adaptive_curriculum=true` 时，`curriculum.LearningProgressSampler` 按 `metrics.py` 算出的局部表现分数分配抽样概率。这个分数只影响选课，不改变 PPO 奖励和严格成功判定（`Pipeline/success`、`command_success_rate`）。
-- 其余开关（`curriculum_lessons`、`force_hit`、`contact_warmup`）都是 `PipelineCfg` 的字段，命令行用 `env.<字段>=` 覆盖。
+- 其余开关（`curriculum_lessons`、`curriculum_exploration`、`curriculum_base_weights`、`force_hit`、`contact_warmup`）都是 `PipelineCfg` 的字段，命令行用 `env.<字段>=` 覆盖。S1a 每局一条命令，S6b 三条且全部要求击球。
 
-**接口。** actor 观测 206 维（202 维原始量按 `commands.observation_affine` 固定缩放，加 4 个标志），critic 观测 238 维，动作 23 维。网络不做经验归一化。官方评测（play 分支）的默认接口是 120 维观测 → 23 维动作的 TorchScript，`export.py` 遇到维数不同只发警告。
+**接口。** actor 观测 206 维（202 维原始量按 `commands.observation_affine` 固定缩放，加 4 个标志），critic 观测 238 维，动作 23 维。网络不做经验归一化。官方评测（play 分支）的默认接口是 120 维观测 → 23 维动作的 TorchScript；206 维模型必须配 `code/player_cfg.py`（历史、因果命令提供者、轨迹规划和 reset），评测用 `--a-config`/`--b-config` 安装。`export.py` 遇到维数不同只发警告。
 
 **评测与 play 分支。** `../eval-play` 是上游 play 分支的 worktree，它的导入名同样是 `badmintonlab_game`。`bl-eval`/`bl-play` 用 PYTHONPATH 让 play 分支的源码优先导入。不要在 `eval-play/` 里直接跑 `python scripts/rsl_rl/play.py`，那样加载到的是 main 的代码。
 

@@ -54,6 +54,11 @@ def strict_episode_success(hold_quality, successful_commands, planned_commands, 
     return (hold_quality >= 0.99) & (successful_commands == valid_planned_commands) & ~fell
 
 
+def continuous_multi_hit_success(episode_success, successful_hit_commands):
+    """连续多拍只承认完整 episode 中至少三次严格成功的击球命令。"""
+    return episode_success & (successful_hit_commands >= 3)
+
+
 def publish_episode_info(extras, episode_info):
     """Expose each reset batch once, preserving Isaac Lab's manager metrics."""
     manager_info = extras.pop("log", None)
