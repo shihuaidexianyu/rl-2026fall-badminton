@@ -181,6 +181,16 @@ def _heading_vector(forward, vector):
     return torch.stack((x * vector[:, 0] + y * vector[:, 1], -y * vector[:, 0] + x * vector[:, 1], vector[:, 2]), -1)
 
 
+def _relative_ball(root, root_quat, root_velocity, preview, ball, velocity, released):
+    """与训练一致：未释放时用预览位置，且球速通道为 0 - 机体速度。"""
+    ball = torch.where(released[:, None], ball, preview)
+    velocity = velocity * released[:, None]
+    return (
+        quat_apply_inverse(root_quat, ball - root),
+        quat_apply_inverse(root_quat, velocity - root_velocity),
+    )
+
+
 def _observation_affine(device):
     scale = torch.ones(202, device=device)
     bias = torch.zeros_like(scale)
@@ -208,8 +218,7 @@ class PipelineObservation(ManagerTermBase):
         self.q_history = None
         self.a_history = None
         self.clock = torch.zeros(n, device=device)
-        self.packet = torch.zeros((n, 10), device=device)
-        self.value = torch.zeros_like(self.packet)
+        self.value = torch.zeros((n, 10), device=device)
         self.packet_time = torch.full((n,), -torch.inf, device=device)
         self.task_id = torch.full((n,), -1, dtype=torch.long, device=device)
         self.holding = torch.ones(n, dtype=torch.bool, device=device)
@@ -227,7 +236,6 @@ class PipelineObservation(ManagerTermBase):
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.clock.device)
         self._fresh[ids] = True
         self.clock[ids] = 0
-        self.packet[ids] = 0
         self.value[ids] = 0
         self.packet_time[ids] = -torch.inf
         self.task_id[ids] = -1
@@ -247,7 +255,6 @@ class PipelineObservation(ManagerTermBase):
 
     def _receive(self, ids, packet):
         self.task_id[ids] += 1
-        self.packet[ids] = packet
         self.value[ids] = packet
         self.packet_time[ids] = self.clock[ids]
 
@@ -321,8 +328,6 @@ class PipelineObservation(ManagerTermBase):
         if new_step:
             unchanged = ~self._fresh
             self.clock[unchanged] += _CONTROL_DT
-            alpha = 1 - math.exp(-_CONTROL_DT / 0.06)
-            self.value[unchanged, :9] += alpha * (self.packet[unchanged, :9] - self.value[unchanged, :9])
             ids = unchanged.nonzero().flatten()
             self.q_history[:, ids] = torch.cat((joint[ids][None], self.q_history[:-1, ids]), dim=0)
             self.a_history[:, ids] = torch.cat((action[ids][None], self.a_history[:-1, ids]), dim=0)
@@ -350,11 +355,16 @@ class PipelineObservation(ManagerTermBase):
         shuttle = env.scene["shuttle"]
         preview = torch.cat((self.value[:, 2:4], self.value[:, 4:5]), -1)
         released = self.active & self.value[:, 9].bool() & (self.value[:, 5] - self.clock <= 0.23)
-        ball_w = shuttle.data.root_pos_w - origins
-        ball_delta_w = torch.where(released[:, None], ball_w - root_w, self._canonical(preview - root))
-        ball_position = quat_apply_inverse(robot.data.root_quat_w, ball_delta_w)
-        ball_velocity = quat_apply_inverse(
-            robot.data.root_quat_w, (shuttle.data.root_lin_vel_w - robot.data.root_lin_vel_w) * released[:, None]
+        ball = self._canonical(shuttle.data.root_pos_w - origins)
+        velocity = self._canonical(shuttle.data.root_lin_vel_w)
+        ball_position, ball_velocity = _relative_ball(
+            root,
+            robot.data.root_quat_w,
+            self._canonical(robot.data.root_lin_vel_w),
+            preview,
+            ball,
+            velocity,
+            released,
         )
         if self._sweet_id is None:
             self._sweet_id = robot.find_bodies("racket_sweet_spot")[0][0]

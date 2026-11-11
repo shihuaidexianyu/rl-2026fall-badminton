@@ -94,8 +94,6 @@ def main(env_cfg, agent_cfg):
         if args.reset_action_std is not None:
             with torch.no_grad():
                 runner.alg.policy.log_std.fill_(math.log(args.reset_action_std))
-            agent_cfg.init_noise_std = args.reset_action_std
-            print(f"[INFO] 探索标准差已统一重置为 {args.reset_action_std:.6g}")
         if args.learning_rate is not None:
             runner.alg.learning_rate = args.learning_rate
         elif args.reset_optimizer:
@@ -107,6 +105,10 @@ def main(env_cfg, agent_cfg):
         runner.current_learning_iteration += 1
         print(f"[INFO] Adam {'重置' if args.reset_optimizer else '沿用存档'}，学习率 {runner.alg.learning_rate:.6g}")
     runner.alg.clamp_action_std()
+    if args.reset_action_std is not None:
+        actual_std = float(runner.alg.policy.log_std.exp()[0])
+        agent_cfg.policy.init_noise_std = actual_std
+        print(f"[INFO] 探索标准差已统一重置为 {actual_std:.6g}（请求值 {args.reset_action_std:.6g}）")
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
     # episode 由命令时间线截断，不随机化初始 episode 长度

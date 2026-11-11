@@ -1,8 +1,11 @@
 """课程命令数、渐进噪声、目标距离和连续课时间线。"""
 
+import ast
 import importlib.util
+import math
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -10,6 +13,18 @@ PATH = Path(__file__).resolve().parents[1] / "code/lessons.py"
 SPEC = importlib.util.spec_from_file_location("pipeline_lessons", PATH)
 LESSONS_MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(LESSONS_MODULE)
+
+ENV_TREE = ast.parse((PATH.parent / "env.py").read_text())
+SAMPLE_IMPULSE = next(
+    node for node in ast.walk(ENV_TREE) if isinstance(node, ast.FunctionDef) and node.name == "_sample_impulse"
+)
+NAMESPACE = {
+    "torch": torch,
+    "math": math,
+    "LESSONS": LESSONS_MODULE.LESSONS,
+    "ballistic_valid": lambda position, delta_v: torch.zeros(len(position), dtype=torch.bool),
+}
+exec(compile(ast.Module(body=[SAMPLE_IMPULSE], type_ignores=[]), str(PATH.parent / "env.py"), "exec"), NAMESPACE)
 
 
 class LessonsTest(unittest.TestCase):
@@ -47,6 +62,23 @@ class LessonsTest(unittest.TestCase):
         self.assertFalse(recovery.any())
         torch.testing.assert_close(distance, distance.clamp(0.25, 0.5))
         self.assertTrue(torch.all((target >= low) & (target <= high)))
+
+    def test_failed_ballistic_sampling_becomes_non_hit_non_serve_recovery(self):
+        env = SimpleNamespace(
+            device="cpu",
+            lesson=torch.tensor([11]),
+            strike_target=torch.zeros(1, 3),
+            target_delta_v=torch.ones(1, 3),
+            recovery_command=torch.tensor([False]),
+            require_hit=torch.tensor([True]),
+            serve=torch.tensor([True]),
+        )
+
+        NAMESPACE["_sample_impulse"](env, torch.tensor([0]))
+
+        self.assertTrue(bool(env.recovery_command[0]))
+        self.assertFalse(bool(env.require_hit[0] | env.serve[0]))
+        torch.testing.assert_close(env.target_delta_v, torch.zeros(1, 3))
 
     def test_three_worst_case_commands_fit_episode_limit(self):
         distance = torch.tensor([LESSONS_MODULE.DIAMETER])
