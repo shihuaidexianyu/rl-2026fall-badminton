@@ -82,6 +82,8 @@ def test_player_shot_recovery_tail_finishes_on_the_sixth_control_tick():
         side=0,
         holding=torch.tensor([False]),
         active=torch.tensor([True]),
+        moving=torch.tensor([False]),
+        _begin_return=lambda _env, ids: None,
         hit_seen=torch.tensor([True]),
         own_hit_time=torch.tensor([3200.0 * 0.02]),
         clock=torch.tensor([3206.0 * 0.02]),

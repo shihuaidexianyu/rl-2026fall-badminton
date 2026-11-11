@@ -26,6 +26,8 @@ bl-train <名> --num_envs 8192 --max_iterations N \
 bl-export <存档或训练名@轮数>     # 导出 TorchScript 并在新进程里自检（不启动 Isaac Sim）
 bl-eval <A> <B>           # 在 play 分支的官方评测环境里对战；A/B 可写 zero、.pt 或 训练名@轮数
 bl-eval /abs/policy206.pt zero --a-config /abs/code/player_cfg.py  # 206 维自定义观测
+bl-watch <名> --gate 'hold_quality>=0.85,fall<=0.02'  # 给 Monitor 挂：只在完成/失败/异常/停滞/里程碑时出一行
+bl-watch <名> --once      # 一行当前状态，不记账
 ```
 
 - 外层 `../README.md` 里的 `scripts/rsl_rl/train.py` 已过时，现在的入口是 `code/train.py`（`bl-train` 调用的就是它）。

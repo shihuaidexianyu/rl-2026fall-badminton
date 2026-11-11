@@ -27,12 +27,26 @@ _HISTORY = (0, 1, 5)
 _CONTROL_DT = 0.02
 _FORECAST_DT = 0.02
 _FORECAST_STEPS = 150
+_READY = (-0.5 * _COURT.half_length, 0.0)  # 回位点：官方 reset 出生区的中心
+_RETURN_MIN_DISTANCE = 0.2  # 离回位点不到这个距离就不发回位命令（训练的稳定位置容差）
 
 
 def _advance_control_clock(clock_steps, clock, env_ids):
     """Derive per-episode time from integer control ticks, avoiding accumulated float drift."""
     clock_steps[env_ids] += 1
     clock[env_ids] = clock_steps[env_ids].to(clock.dtype) * _CONTROL_DT
+
+
+def _motion_reference(distance):
+    """与训练 lessons.motion_reference 相同的移动参考时间（含 0.34 s 稳定余量）。"""
+    return torch.where(distance <= 1.5, 2 * torch.sqrt(distance / 6), distance / 3 + 0.5) + 0.34
+
+
+def _stand_for(strike):
+    """击球点对应的站位：x 往后 0.4 m，y 往侧面 0.4 m，并限制在场内；与训练的几何关系相同。"""
+    stand_x = (strike[..., 0] - 0.4).clamp(_BOUNDS[0], _BOUNDS[1])
+    stand_y = torch.where(strike[..., 1] > -2.35, strike[..., 1] + 0.4, strike[..., 1] - 0.4)
+    return torch.stack((stand_x, stand_y.clamp(_BOUNDS[2], _BOUNDS[3])), -1)
 
 
 @torch.jit.script
@@ -85,8 +99,11 @@ def _first_descending_crossing(positions, velocities, level=1.0):
     return point, time, velocity
 
 
-def _hit_plan(position, velocity, drag_per_mass, gravity_z, serve=False):
-    """开球取 1 m 下落点；接球选择仍在己方场内、至少留出 0.35 s 的可达点。"""
+def _hit_plan(position, velocity, drag_per_mass, gravity_z, serve=False, robot_xy=None):
+    """开球取 1 m 下落点。接球在己方场内、高度 0.75–1.45 m、至少留出 0.35 s 的一段轨迹里选点：
+
+    给了机器人当前位置时，选“可用时间减去走到对应站位的参考时间”最大的点；否则取最早的点。
+    """
     positions, velocities = _rollout(
         position, velocity, _FORECAST_DT, _FORECAST_STEPS, drag_per_mass, gravity_z
     )
@@ -106,6 +123,11 @@ def _hit_plan(position, velocity, drag_per_mass, gravity_z, serve=False):
     last = positions.shape[0] - 1
     steps = torch.arange(last + 1, device=z.device)[:, None].expand_as(eligible)
     index = torch.where(eligible, steps, torch.full_like(steps, last)).amin(dim=0)
+    if robot_xy is not None:
+        distance = (_stand_for(positions) - robot_xy[None]).norm(dim=-1)
+        slack = torch.where(eligible, times - _motion_reference(distance), torch.full_like(z, -torch.inf))
+        # argmax 在并列时取最早的点
+        index = torch.where(eligible.any(dim=0), slack.argmax(dim=0), index)
     columns = torch.arange(z.shape[1], device=z.device)
     if bool(eligible.any()):
         chosen = index.clamp_max(last)
@@ -222,6 +244,8 @@ class PipelineObservation(ManagerTermBase):
         self.active = torch.zeros_like(self.holding)
         self.serve = torch.zeros_like(self.holding)
         self.hit_seen = torch.zeros_like(self.holding)
+        self.moving = torch.zeros_like(self.holding)  # 正在执行击球后的回位命令
+        self.stable_time = torch.zeros(n, device=device)
         self.own_hit_time = torch.full((n,), torch.inf, device=device)
         self._fresh = torch.ones_like(self.holding)
         self._step = -1
@@ -241,6 +265,8 @@ class PipelineObservation(ManagerTermBase):
         self.holding[ids] = True
         self.active[ids] = False
         self.serve[ids] = False
+        self.moving[ids] = False
+        self.stable_time[ids] = 0
         self.hit_seen[ids] = False
         self.own_hit_time[ids] = torch.inf
         if self.q_history is not None:
@@ -271,8 +297,10 @@ class PipelineObservation(ManagerTermBase):
         position = self._canonical(shuttle.data.root_pos_w[ids] - env.scene.env_origins[ids])
         velocity = self._canonical(shuttle.data.root_lin_vel_w[ids])
         drag = float(env.cfg.shuttle_drag_k) / float(env.cfg.shuttle_mass)
+        robot = env.scene[f"robot_{self.side}"]
+        robot_xy = self._canonical(robot.data.root_pos_w[ids] - env.scene.env_origins[ids])[:, :2]
         strike, flight_time, incoming = _hit_plan(
-            position, velocity, drag, float(env.cfg.gravity_z), serve=serve
+            position, velocity, drag, float(env.cfg.gravity_z), serve=serve, robot_xy=None if serve else robot_xy
         )
         viable = (
             (strike[:, 0] >= _BOUNDS[0]) & (strike[:, 0] <= -0.4)
@@ -285,24 +313,23 @@ class PipelineObservation(ManagerTermBase):
         ids, strike, flight_time, delta_v = ids[legal], strike[legal], flight_time[legal], delta_v[legal]
         if not len(ids):
             return
-        stand = torch.empty((len(ids), 2), device=env.device)
-        stand[:, 0] = strike[:, 0] - 0.4
-        stand[:, 1] = torch.where(strike[:, 1] > -2.35, strike[:, 1] + 0.4, strike[:, 1] - 0.4)
-        stand[:, 0] = stand[:, 0].clamp(_BOUNDS[0], _BOUNDS[1])
-        stand[:, 1] = stand[:, 1].clamp(_BOUNDS[2], _BOUNDS[3])
+        stand = _stand_for(strike)
         deadline = self.clock[ids] + flight_time
         packet = torch.cat((stand, strike, deadline[:, None], delta_v, torch.ones((len(ids), 1), device=env.device)), -1)
         self.holding[ids] = False
         self.active[ids] = True
+        self.moving[ids] = False
         self.serve[ids] = serve
         self.hit_seen[ids] = False
         self.own_hit_time[ids] = torch.inf
         self._receive(ids, packet)
 
-    def _update_command(self, env):
+    def _update_command(self, env, new_step=True):
         next_hitter, last_hitter = env.next_hitter, env.last_hitter
-        if self.holding.any():
-            ids = self.holding.nonzero().flatten()
+        # 轮到自己开球或对方刚击球：发击球命令；正在回位也立即改发
+        waiting = self.holding | self.moving
+        if waiting.any():
+            ids = waiting.nonzero().flatten()
             serve = (next_hitter[ids] == self.side) & (last_hitter[ids] < 0)
             incoming = (next_hitter[ids] == self.side) & (last_hitter[ids] == 1 - self.side)
             self._begin(env, ids[serve], True)
@@ -317,6 +344,54 @@ class PipelineObservation(ManagerTermBase):
             )
             self.holding[ids[done]] = True
             self.active[ids[done]] = False
+            self._begin_return(env, ids[done])
+        if new_step and self.moving.any():
+            self._advance_return(env)
+
+    def _begin_return(self, env, ids):
+        """自己击完球后回到回位点：发一条不击球的移动命令；本来就在附近时直接保持。"""
+        if not len(ids):
+            return
+        robot = env.scene[f"robot_{self.side}"]
+        root = self._canonical(robot.data.root_pos_w[ids] - env.scene.env_origins[ids])
+        ready = torch.tensor(_READY, device=self.clock.device).expand(len(ids), -1)
+        distance = (ready - root[:, :2]).norm(dim=-1)
+        far = distance > _RETURN_MIN_DISTANCE
+        ids, ready, distance = ids[far], ready[far], distance[far]
+        if not len(ids):
+            return
+        # 时限取训练中档时限的下沿（参考时间 × 1.35），对齐到控制步
+        budget = torch.ceil(_motion_reference(distance) * 1.35 / _CONTROL_DT - 1e-4) * _CONTROL_DT
+        offset = torch.tensor((0.4, -0.4), device=self.clock.device)
+        strike = torch.cat((ready + offset, torch.ones_like(distance)[:, None]), -1)  # 不击球时观测里会被清零
+        no_hit = torch.zeros((len(ids), 4), device=self.clock.device)  # Δv 3 维 + 是否击球
+        packet = torch.cat((ready, strike, (self.clock[ids] + budget)[:, None], no_hit), -1)
+        self.holding[ids] = False
+        self.moving[ids] = True
+        self.serve[ids] = False
+        self.stable_time[ids] = 0
+        self._receive(ids, packet)
+
+    def _advance_return(self, env):
+        """回位命令每控制步更新一次：按训练的稳定条件累计稳定时长，到位稳定 0.3 s 或超时 0.3 s 后转入保持。
+
+        提交侧读不到脚和球拍的接触传感器，所以稳定条件里没有这两项。
+        """
+        ids = self.moving.nonzero().flatten()
+        robot = env.scene[f"robot_{self.side}"]
+        root = self._canonical(robot.data.root_pos_w[ids] - env.scene.env_origins[ids])
+        stable = (
+            ((root[:, :2] - self.value[ids, :2]).norm(dim=-1) <= 0.2 + 1e-6)
+            & (robot.data.root_lin_vel_w[ids, :2].norm(dim=-1) <= 0.25 + 1e-6)
+            & (robot.data.root_ang_vel_w[ids].norm(dim=-1) <= 0.5 + 1e-6)
+            & (robot.data.projected_gravity_b[ids, 2] <= -math.cos(math.pi / 12))
+        )
+        self.stable_time[ids] = torch.where(stable, self.stable_time[ids] + _CONTROL_DT, 0.0)
+        arrived = self.stable_time[ids] >= 0.3 - 1e-6
+        expired = self.clock[ids] >= self.value[ids, 5] + 0.3 - 1e-6
+        done = ids[arrived | expired]
+        self.moving[done] = False
+        self.holding[done] = True
 
     def __call__(self, env, asset_cfg: SceneEntityCfg, side: int):
         # 管理器初始化探测时，play 环境还没有创建回合状态。
@@ -355,7 +430,7 @@ class PipelineObservation(ManagerTermBase):
                 (env.next_hitter[fresh_ids] == self.side) & (env.last_hitter[fresh_ids] < 0)
             ]
             self._begin(env, serve, True)
-        self._update_command(env)
+        self._update_command(env, new_step)
         self._fresh[:] = False
 
         origins = env.scene.env_origins

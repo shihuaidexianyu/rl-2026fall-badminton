@@ -22,6 +22,12 @@ NAMES = {
     "_heading_vector",
     "_relative_ball",
     "_advance_control_clock",
+    "_motion_reference",
+    "_stand_for",
+    "_canonical",
+    "_receive",
+    "_begin_return",
+    "_advance_return",
     "reset",
     "_update_command",
 }
@@ -50,6 +56,8 @@ NAMESPACE = {
     "_CONTROL_DT": 0.02,
     "_FORECAST_STEPS": 150,
     "_BOUNDS": (-6.55, -1.25, -2.44, 2.44),
+    "_READY": (-3.35, 0.0),
+    "_RETURN_MIN_DISTANCE": 0.2,
 }
 exec(compile(MODULE, str(PATH), "exec"), NAMESPACE)
 
@@ -137,6 +145,8 @@ class PlayerConfigTest(unittest.TestCase):
             active=torch.ones(n, dtype=torch.bool),
             serve=torch.ones(n, dtype=torch.bool),
             hit_seen=torch.ones(n, dtype=torch.bool),
+            moving=torch.ones(n, dtype=torch.bool),
+            stable_time=torch.ones(n),
             own_hit_time=torch.ones(n),
             _fresh=torch.zeros(n, dtype=torch.bool),
             q_history=torch.ones(6, n, 23),
@@ -150,7 +160,9 @@ class PlayerConfigTest(unittest.TestCase):
         self.assertEqual(int(fake.task_id[1]), -1)
         self.assertTrue(bool(fake.holding[1]))
         self.assertTrue(bool(fake._fresh[1]))
-        self.assertFalse(bool(fake.active[1] | fake.serve[1] | fake.hit_seen[1]))
+        self.assertFalse(bool(fake.active[1] | fake.serve[1] | fake.hit_seen[1] | fake.moving[1]))
+        self.assertEqual(float(fake.stable_time[1]), 0)
+        self.assertTrue(bool(fake.moving[0]))
         self.assertEqual(int(fake.task_id[0]), 1)
         self.assertEqual(int(fake.clock_steps[0]), 1)
         torch.testing.assert_close(fake.q_history[:, 1], torch.zeros(6, 23))
@@ -166,6 +178,7 @@ class PlayerConfigTest(unittest.TestCase):
         fake = SimpleNamespace(
             side=0,
             holding=torch.tensor([True]),
+            moving=torch.tensor([False]),
             active=torch.tensor([False]),
             hit_seen=torch.tensor([False]),
             own_hit_time=torch.tensor([torch.inf]),
@@ -180,7 +193,14 @@ class PlayerConfigTest(unittest.TestCase):
         NAMESPACE["_update_command"](fake, incoming)
         self.assertEqual(calls, [(torch.tensor([0]), False)])
 
+        # 正在回位时对方击球，同样立即改发接球命令
+        calls.clear()
+        fake.holding[0], fake.moving[0] = False, True
+        NAMESPACE["_update_command"](fake, incoming, new_step=False)
+        self.assertEqual(calls, [(torch.tensor([0]), False)])
+
     def test_own_hit_enters_hold_only_after_contact_tail(self):
+        returns = []
         fake = SimpleNamespace(
             side=0,
             holding=torch.tensor([False]),
@@ -189,6 +209,8 @@ class PlayerConfigTest(unittest.TestCase):
             own_hit_time=torch.tensor([torch.inf]),
             clock=torch.tensor([1.0]),
             _begin=lambda *_args: self.fail("击球后不应重新发接球命令"),
+            moving=torch.tensor([False]),
+            _begin_return=lambda _env, ids: returns.append(ids.tolist()) if len(ids) else None,
         )
         env = SimpleNamespace(next_hitter=torch.tensor([1]), last_hitter=torch.tensor([0]), physics_dt=0.001)
 
@@ -199,6 +221,84 @@ class PlayerConfigTest(unittest.TestCase):
         NAMESPACE["_update_command"](fake, env)
         self.assertTrue(bool(fake.holding[0]))
         self.assertFalse(bool(fake.active[0]))
+        self.assertEqual(returns, [[0]])  # 接触尾巴结束后发一次回位命令
+
+    def test_motion_reference_matches_training(self):
+        spec = importlib.util.spec_from_file_location("pipeline_lessons", ROOT / "code/lessons.py")
+        lessons = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lessons)
+        distance = torch.linspace(0, 8, 161)
+        torch.testing.assert_close(NAMESPACE["_motion_reference"](distance), lessons.motion_reference(distance))
+
+    def test_hit_plan_picks_the_most_reachable_point_of_the_hittable_stretch(self):
+        drag = 0.00110 / 0.00519
+        ball, velocity = torch.tensor([[-0.5, 0.0, 2.2]]), torch.tensor([[-3.5, 0.0, 1.0]])
+        earliest, early_time, _ = NAMESPACE["_hit_plan"](ball, velocity, drag, -9.81)
+        self.assertAlmostEqual(float(earliest[0, 2]), 1.45, delta=0.1)
+        # 机器人站在最早点对应的站位上：仍选最早一段
+        near = NAMESPACE["_stand_for"](earliest)
+        chosen, chosen_time, _ = NAMESPACE["_hit_plan"](ball, velocity, drag, -9.81, robot_xy=near)
+        self.assertGreater(float(chosen[0, 2]), 1.2)
+        # 机器人在后场：选更晚、更低、离它更近的点，可用时间更多
+        far = torch.tensor([[-6.0, 0.0]])
+        chosen, chosen_time, incoming = NAMESPACE["_hit_plan"](ball, velocity, drag, -9.81, robot_xy=far)
+        self.assertLess(float(chosen[0, 2]), float(earliest[0, 2]) - 0.3)
+        self.assertGreaterEqual(float(chosen[0, 2]), 0.75 - 1e-6)
+        self.assertGreater(float(chosen_time[0]), float(early_time[0]) + 0.05)
+        self.assertLess(float(chosen[0, 0]), float(earliest[0, 0]))
+        self.assertLess(float(incoming[0, 2]), 0)
+
+    def test_return_command_goes_to_ready_position_and_holds_after_arrival(self):
+        def robot_at(x, y):
+            data = SimpleNamespace(
+                root_pos_w=torch.tensor([[x, y, 0.7]]), root_lin_vel_w=torch.zeros(1, 3),
+                root_ang_vel_w=torch.zeros(1, 3), projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0]]),
+            )
+            return SimpleNamespace(data=data)
+
+        class Scene(dict):
+            env_origins = torch.zeros(1, 3)
+
+        def provider(x, y):
+            fake = SimpleNamespace(
+                side=0, sign=1.0, clock=torch.tensor([2.0]), value=torch.zeros(1, 10), task_id=torch.tensor([3]),
+                packet_time=torch.tensor([1.0]), holding=torch.tensor([True]), moving=torch.tensor([False]),
+                serve=torch.tensor([True]), stable_time=torch.tensor([0.0]),
+            )
+            fake._canonical = lambda vector: NAMESPACE["_canonical"](fake, vector)
+            fake._receive = lambda ids, packet: NAMESPACE["_receive"](fake, ids, packet)
+            env = SimpleNamespace(scene=Scene(robot_0=robot_at(x, y)))
+            return fake, env
+
+        fake, env = provider(-5.5, 1.0)
+        NAMESPACE["_begin_return"](fake, env, torch.tensor([0]))
+        self.assertTrue(bool(fake.moving[0]) and not bool(fake.holding[0] | fake.serve[0]))
+        self.assertEqual(int(fake.task_id[0]), 4)
+        torch.testing.assert_close(fake.value[0, :2], torch.tensor([-3.35, 0.0]))
+        torch.testing.assert_close(fake.value[0, 6:], torch.zeros(4))  # 不击球、Δv 为 0
+        distance = torch.tensor([math.hypot(2.15, 1.0)])
+        budget = torch.ceil(NAMESPACE["_motion_reference"](distance) * 1.35 / 0.02 - 1e-4) * 0.02
+        torch.testing.assert_close(fake.value[0, 5:6], 2.0 + budget)
+        # 还没到：不转保持；到位后稳定 0.3 s 才转保持
+        NAMESPACE["_advance_return"](fake, env)
+        self.assertTrue(bool(fake.moving[0]))
+        env.scene["robot_0"] = robot_at(-3.35, 0.05)
+        for step in range(15):
+            self.assertTrue(bool(fake.moving[0]), step)
+            NAMESPACE["_advance_return"](fake, env)
+        self.assertFalse(bool(fake.moving[0]))
+        self.assertTrue(bool(fake.holding[0]))
+        # 超时 0.3 s 也转保持
+        fake, env = provider(-5.5, 1.0)
+        NAMESPACE["_begin_return"](fake, env, torch.tensor([0]))
+        fake.clock[0] = fake.value[0, 5] + 0.3
+        NAMESPACE["_advance_return"](fake, env)
+        self.assertTrue(bool(fake.holding[0]) and not bool(fake.moving[0]))
+        # 本来就在回位点附近：不发命令，继续保持
+        fake, env = provider(-3.4, 0.1)
+        NAMESPACE["_begin_return"](fake, env, torch.tensor([0]))
+        self.assertTrue(bool(fake.holding[0]) and not bool(fake.moving[0]))
+        self.assertEqual(int(fake.task_id[0]), 3)
 
 
 if __name__ == "__main__":
