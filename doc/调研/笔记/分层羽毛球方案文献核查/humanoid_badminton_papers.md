@@ -1,6 +1,6 @@
 # 两篇人形羽毛球论文核查：BWB（arXiv 2511.11218）与 HBL（arXiv 2609.31840）
 
-简称沿用 `doc/调研/笔记/racket_sports.md`：**BWB** = Liu 等《Humanoid Whole-Body Badminton …》；**HBL** = Cui 等《Humanoid Badminton: Learning Dynamic Racket Skills from Limited Human Motion Data》。全文于 2026-11-04（CST）直接下载 arXiv HTML 全文逐段核对，BWB 的 v1–v4 四个版本都读了，HBL 的 v1、v2 都读了。“推断”一律放在 Inferences 小节。
+简称沿用 `doc/调研/笔记/LATENT人形网球论文-羽毛球启示/racket_sports.md`：**BWB** = Liu 等《Humanoid Whole-Body Badminton …》；**HBL** = Cui 等《Humanoid Badminton: Learning Dynamic Racket Skills from Limited Human Motion Data》。全文于 2026-11-04（CST）直接下载 arXiv HTML 全文逐段核对，BWB 的 v1–v4 四个版本都读了，HBL 的 v1、v2 都读了。“推断”一律放在 Inferences 小节。
 
 ## 问题 1：两篇论文是否存在？设计文档的概述与原文有哪些出入？
 
@@ -60,7 +60,7 @@
 - 文档说 HBL“先学目标条件技能，再由高层规划网络组合技能，最后做动作风格优化”：**结构正确，但两处不准。** (a) 技能来自约 30 分钟视频重建并重定向的人类动作，用跟踪奖励学成，文档没提这一前提；(b) 第三阶段的判别器输入是“潜码–上下文”对 $(z_t,[s_t,a_{t-1}])$，正样本是 Stage 1 自己的约 1000 万对 rollout，奖励为 $r^{style}=-\log(1-D)$，规划器继续训练而低层冻结。它约束的是规划器怎么用潜码，不是直接在关节轨迹上做 AMP 式风格优化；作者另把 AMP 当作基线做了比较。 — [v2 §3.3、附录 A.4、§4.2](https://arxiv.org/html/2609.31840v2)
 - “组合技能”的方式：规划器每个 50 Hz 步输出连续潜码，不是从离散技能库中挑选。PCA 显示正手、反手、起跳三类潜码在触球前 400 ms 还大量重叠，越接近触球分得越开。 — [v2 附录 C.2](https://arxiv.org/html/2609.31840v2)
 - 文档说 HBL 为 CoRL 2026：作者在 arXiv comments 和项目页上自述，未找到独立的 OpenReview 记录。 — [arXiv abs](https://arxiv.org/abs/2609.31840)；[项目页](https://sunlight02.github.io/humanoid-badminton/)
-- 本地笔记有一处需要更正：`doc/调研/笔记/racket_sports.md` 推断 BWB“很可能用的是 Booster T1”，但 BWB v1–v3 明写平台为自研的 Phybot C1。 — [v1 §III](https://arxiv.org/html/2511.11218v1)；[v3 附录 VII-A](https://arxiv.org/html/2511.11218v3)
+- 本地笔记有一处需要更正：`doc/调研/笔记/LATENT人形网球论文-羽毛球启示/racket_sports.md` 推断 BWB“很可能用的是 Booster T1”，但 BWB v1–v3 明写平台为自研的 Phybot C1。 — [v1 §III](https://arxiv.org/html/2511.11218v1)；[v3 附录 VII-A](https://arxiv.org/html/2511.11218v3)
 
 #### 文献条目（供 BibTeX）
 - `liu2025humanoid`：Chenhao Liu, Leyun Jiang, Ningyuan Tian, Yibo Wang, Kairan Yao, Jinchen Fu, Xiaoyu Ren（v4 作者栏写作 “Jincheng Fu”）。“Humanoid Whole-Body Badminton via an Annealed Reinforcement Learning Curriculum”，arXiv:2511.11218 [cs.RO]，v1 2025-11-14 / v4 2026-09-14，无正式发表信息。v1–v3 题为 “…via Multi-Stage Reinforcement Learning”。URL https://arxiv.org/abs/2511.11218。`/home/hw/badminton-research/references.bib` 里已有此条，题目与作者和 v4 一致。 — [arXiv abs](https://arxiv.org/abs/2511.11218)
