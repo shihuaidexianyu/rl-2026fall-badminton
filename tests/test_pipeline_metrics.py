@@ -13,6 +13,21 @@ SPEC.loader.exec_module(METRICS)
 
 
 class PipelineMetricsTest(unittest.TestCase):
+    def test_failure_and_recovery_rates_weight_attempts_instead_of_reset_batches(self):
+        first = {"Pipeline/count/episodes": torch.tensor(1), "Pipeline/count/hits": torch.tensor(3),
+                 "Pipeline/count/faults": torch.tensor(3), "Pipeline/hit_failure/fault": torch.tensor(1.),
+                 "Pipeline/count/issued_commands": torch.tensor(3),
+                 "Pipeline/count/recovery_commands": torch.tensor(0),
+                 "Pipeline/recovery_command_rate": torch.tensor(0.)}
+        second = {"Pipeline/count/episodes": torch.tensor(9), "Pipeline/count/hits": torch.tensor(1),
+                  "Pipeline/count/faults": torch.tensor(0), "Pipeline/hit_failure/fault": torch.tensor(0.),
+                  "Pipeline/count/issued_commands": torch.tensor(1),
+                  "Pipeline/count/recovery_commands": torch.tensor(1),
+                  "Pipeline/recovery_command_rate": torch.tensor(1.)}
+        actual = METRICS.aggregate_episode_info([first, second])
+        torch.testing.assert_close(actual["Pipeline/hit_failure/fault"], torch.tensor(.75))
+        torch.testing.assert_close(actual["Pipeline/recovery_command_rate"], torch.tensor(.25))
+
     def test_rollout_aggregation_sums_attempts_and_uses_all_lesson_keys(self):
         first = {"Pipeline/count/episodes": torch.tensor(1), "Pipeline/count/commands": torch.tensor(1),
                  "Pipeline/count/successful_commands": torch.tensor(0), "Pipeline/command_success_rate": torch.tensor(0.),

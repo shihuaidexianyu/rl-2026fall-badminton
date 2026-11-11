@@ -63,6 +63,7 @@ select = ["E4", "E7", "E9", "F", "I"]
 "code/train.py" = ["E402", "I001"]
 "code/play.py" = ["E402", "I001"]
 "code/evaluate.py" = ["E402", "I001"]
+"code/check_pipeline.py" = ["E402", "I001"]
 # Re-export Isaac Lab's MDP terms together with task-specific terms.
 "**/mdp/__init__.py" = ["F401", "F403"]
 

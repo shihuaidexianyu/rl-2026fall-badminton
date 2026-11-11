@@ -1,7 +1,12 @@
 """PPO 扩展：时间截断用 reset 前的真实末观测估值，学习率上限和动作标准差限幅。"""
 
 import math
+import os
+import random
+import tempfile
+from pathlib import Path
 
+import numpy as np
 import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.runners import OnPolicyRunner
@@ -21,6 +26,8 @@ class PipelinePPO(PPO):
     @learning_rate.setter
     def learning_rate(self, value):
         # rsl-rl 的自适应调度在 [1e-5, 1e-2] 之间调学习率，这里把上限收紧到 max_learning_rate
+        if not math.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError("学习率必须为有限正数")
         self._learning_rate = max(1e-5, min(self.max_learning_rate, float(value)))
 
     def clamp_action_std(self):
@@ -59,9 +66,26 @@ class PipelineRunner(OnPolicyRunner):
         infos = dict(infos or {})
         if self.alg.sampler is not None:
             infos["curriculum"] = self.alg.sampler.state_dict()
-        super().save(path, infos)
+        infos["training_state"] = {
+            "learning_rate": self.alg.optimizer.param_groups[0]["lr"],
+            "total_timesteps": getattr(self, "tot_timesteps", 0),
+            "total_time": getattr(self, "tot_time", 0.0),
+            "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
+                    "torch": torch.get_rng_state(),
+                    "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None},
+        }
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Write beside the target, flush, then publish with one filesystem rename.
+        # An interrupted save cannot replace an already usable checkpoint.
+        with tempfile.TemporaryDirectory(prefix=".checkpoint-", dir=path.parent) as directory:
+            pending = Path(directory) / path.name
+            super().save(str(pending), infos)
+            with pending.open("rb") as stream:
+                os.fsync(stream.fileno())
+            os.replace(pending, path)
 
-    def load(self, path, load_optimizer=True, map_location=None, reset_curriculum=False):
+    def load(self, path, load_optimizer=True, map_location=None, reset_curriculum=False, restore_rng=True):
         infos = super().load(path, load_optimizer=load_optimizer, map_location=map_location)
         if self.alg.sampler is not None and not reset_curriculum:
             state = (infos or {}).get("curriculum")
@@ -69,6 +93,20 @@ class PipelineRunner(OnPolicyRunner):
                 self.alg.sampler.load_state_dict(state)
             else:
                 print("[INFO] 存档没有选课状态，从基础分布开始")
+        training = (infos or {}).get("training_state", {})
+        self.tot_timesteps = training.get("total_timesteps", 0)
+        self.tot_time = training.get("total_time", 0.0)
+        if load_optimizer:
+            self.alg.learning_rate = self.alg.optimizer.param_groups[0]["lr"]
+        if restore_rng and "rng" in training:
+            rng = training["rng"]
+            random.setstate(rng["python"])
+            np.random.set_state(rng["numpy"])
+            torch.set_rng_state(rng["torch"].cpu())
+            if rng["cuda"] is not None and torch.cuda.is_available():
+                if len(rng["cuda"]) != torch.cuda.device_count():
+                    raise ValueError("存档 CUDA 随机状态的设备数量不同；使用 --seed 显式重设随机流")
+                torch.cuda.set_rng_state_all([state.cpu() for state in rng["cuda"]])
         return infos
 
     def log(self, locs, *args, **kwargs):

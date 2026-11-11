@@ -9,6 +9,7 @@ argparse 不认识的参数作为 Hydra 覆盖项交给配置，例如 env.lesso
 import argparse
 import os
 import sys
+import traceback
 from datetime import datetime
 
 from isaaclab.app import AppLauncher
@@ -30,6 +31,14 @@ parser.add_argument("--sim_threads", type=int, default=16, help="Kit/TBB 工作�
 parser.add_argument("--physics_threads", type=int, default=4, help="PhysX CPU 工作线程数")
 AppLauncher.add_app_launcher_args(parser)
 args, hydra_args = parser.parse_known_args()
+if args.resume != bool(args.checkpoint):
+    parser.error("续训必须同时给出 --resume 和 --checkpoint")
+if (args.reset_optimizer or args.reset_curriculum) and not args.resume:
+    parser.error("--reset_optimizer/--reset_curriculum 需要 --resume")
+if args.max_iterations is not None and args.max_iterations < 1:
+    parser.error("--max_iterations 必须为正数")
+if args.learning_rate is not None and (not 1e-5 <= args.learning_rate <= 1e-3):
+    parser.error("--learning_rate 必须在 [1e-5, 1e-3] 内")
 sys.argv = [sys.argv[0]] + hydra_args
 args.kit_args = " ".join(
     (
@@ -49,6 +58,7 @@ from isaaclab_rl.rsl_rl import RslRlVecEnvWrapper
 from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import badmintonlab_game.tasks  # noqa: F401
+from badmintonlab_game.checkpoint import install_saved_config
 from badmintonlab_game.policy import PipelinePPO, PipelineRunner
 
 # rsl-rl 用 eval(class_name) 在 on_policy_runner 模块里找算法类
@@ -67,6 +77,8 @@ def main(env_cfg, agent_cfg):
         agent_cfg.max_iterations = args.max_iterations
     if args.seed is not None:
         agent_cfg.seed = args.seed
+    if args.learning_rate is not None:
+        agent_cfg.algorithm.learning_rate = args.learning_rate
     if args.device is not None:
         env_cfg.sim.device = agent_cfg.device = args.device
     agent_cfg.run_name = args.run_name
@@ -81,7 +93,8 @@ def main(env_cfg, agent_cfg):
     if args.resume:
         print(f"[INFO] 续训：{args.checkpoint}")
         configured_rate = runner.alg.learning_rate
-        runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer, reset_curriculum=args.reset_curriculum)
+        runner.load(args.checkpoint, load_optimizer=not args.reset_optimizer,
+                    reset_curriculum=args.reset_curriculum, restore_rng=args.seed is None)
         # runner 构造时环境已 reset；恢复选课概率后重新为初始 episode 抽课。
         env.reset()
         if args.learning_rate is not None:
@@ -94,6 +107,10 @@ def main(env_cfg, agent_cfg):
             group["lr"] = runner.alg.learning_rate
         runner.current_learning_iteration += 1
         print(f"[INFO] Adam {'重置' if args.reset_optimizer else '沿用存档'}，学习率 {runner.alg.learning_rate:.6g}")
+    elif args.learning_rate is not None:
+        runner.alg.learning_rate = args.learning_rate
+        for group in runner.alg.optimizer.param_groups:
+            group["lr"] = runner.alg.learning_rate
     runner.alg.clamp_action_std()
     dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
     dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
@@ -103,5 +120,15 @@ def main(env_cfg, agent_cfg):
 
 
 if __name__ == "__main__":
-    main()
-    simulation_app.close()
+    try:
+        if args.resume:
+            install_saved_config(args.task, args.checkpoint)
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        simulation_app.app.post_quit(1)
+        raise
+    finally:
+        simulation_app.close()

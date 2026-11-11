@@ -9,6 +9,7 @@ import json
 import os
 import sys
 import time
+import traceback
 
 from isaaclab.app import AppLauncher
 
@@ -40,6 +41,7 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 from rsl_rl.runners import OnPolicyRunner
 
 import badmintonlab_game.tasks  # noqa: F401
+from badmintonlab_game.checkpoint import install_saved_config
 from badmintonlab_game.policy import PipelinePPO
 
 rsl_rl.runners.on_policy_runner.PipelinePPO = PipelinePPO
@@ -81,7 +83,7 @@ def main(env_cfg, agent_cfg):
                 record.update(
                     env=index, episode=counts[index], lesson=int(base.lesson[index]),
                     fell=bool(fell[index]),
-                    success=bool(success[index] & (base.clock[index] >= base.window_end[index] - 1e-6)),
+                    success=bool(success[index] & (base.clock[index] >= base.window_end[index] - base.physics_dt * 0.1)),
                     duration_s=float(base.clock[index]),
                     hold_quality=float(base.hold_good_steps[index] / base.hold_total_steps[index].clamp_min(1)),
                 )
@@ -131,6 +133,13 @@ def main(env_cfg, agent_cfg):
 
 if __name__ == "__main__":
     try:
+        install_saved_config(args.task, args.checkpoint)
         main()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        simulation_app.app.post_quit(1)
+        raise
     finally:
         simulation_app.close()

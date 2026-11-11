@@ -80,8 +80,17 @@ class LearningProgressSampler:
             state["uniform"].to(self.uniform), self.uniform
         ):
             raise ValueError("续训课程集合或基础权重已改变；请显式传入 --reset_curriculum")
-        for name in ("fast_score", "slow_score", "seen", "pending_count", "pending_score",
-                     "last_score", "progress", "probabilities"):
+        names = ("fast_score", "slow_score", "seen", "pending_count", "pending_score",
+                 "last_score", "progress", "probabilities")
+        for name in names:
+            value = state[name]
+            if value.shape != self.uniform.shape or not torch.isfinite(value).all() or (value < 0).any():
+                raise ValueError(f"存档选课状态无效：{name}")
+        probabilities = state["probabilities"]
+        if (not torch.isclose(probabilities.sum(), torch.ones((), device=probabilities.device))
+                or (probabilities[self.uniform.to(probabilities.device) == 0] != 0).any()):
+            raise ValueError("存档选课概率没有归一化或包含未选课程")
+        for name in names:
             getattr(self, name).copy_(state[name].to(getattr(self, name)))
 
     def sample(self, count: int) -> torch.Tensor:

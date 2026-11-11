@@ -137,7 +137,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.magnitude_error = zeros()
         self.time_error = zeros()
         # 指令传输：带噪声、延迟和丢包的 10 维包
-        self.command_uid = zeros(dtype=torch.long)
+        self.command_uid = zeros(dtype=torch.long)  # monotonic per-env packet epoch; never reset at episode boundaries
         self.pending_valid = zeros(dtype=torch.bool)
         self.pending_packet = zeros(10)
         self.pending_stamp = zeros()
@@ -278,6 +278,9 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.strike_target[ids] = root
         self.stand_target[ids] = root[:, :2]
         self.frontend.reset(ids)
+        # Invalidate delayed packets from the previous episode. The monotonically
+        # increasing uid makes an already delivered stale packet harmless too.
+        self.pending_valid[ids] = False
         self.q_history[:, ids] = (self.robot.data.joint_pos[ids] - self.robot.data.default_joint_pos[ids])[None]
         self.a_history[:, ids] = 0
         self._park_ball(ids)
@@ -412,7 +415,8 @@ class PipelineEnv(ManagerBasedRLEnv):
 
     def _reveal_commands(self):
         ids = (
-            ((self.clock >= self.next_command_time - 1e-6) & (self.issued_commands < self.planned_commands))
+            ((self.clock >= self.next_command_time - self.physics_dt * 0.1)
+             & (self.issued_commands < self.planned_commands))
             .nonzero()
             .flatten()
         )
@@ -635,7 +639,8 @@ class PipelineEnv(ManagerBasedRLEnv):
     def _apply_ball_forces(self):
         """到点释放球，并按二次阻力 + 重力给球施加外力（球体本身关闭了 PhysX 重力）。"""
         ids = (
-            (self.require_hit & ~self.released & ~self.command_scored & (self.clock >= self.deadline - 0.23))
+            (self.require_hit & ~self.released & ~self.command_scored
+             & (self.clock >= self.deadline - 0.23 - self.physics_dt * 0.1))
             .nonzero()
             .flatten()
         )
@@ -674,11 +679,11 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.grounded_hit[first] = feet[first]
         root = self.robot.data.root_pos_w - self.scene.env_origins
         ready = (
-            ((root[:, :2] - self.stand_target).norm(dim=-1) <= 0.2)
-            & (self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1) <= 0.25)
+            ((root[:, :2] - self.stand_target).norm(dim=-1) <= 0.2 + 1e-6)
+            & (self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1) <= 0.25 + 1e-6)
             & (self.robot.data.projected_gravity_b[:, 2] <= -math.cos(math.pi / 12))  # 倾角 ≤ 15°
             & (self.stable_time >= 0.3 - 1e-6)
-            & (self.robot.data.root_ang_vel_w.norm(dim=-1) <= 0.5)
+            & (self.robot.data.root_ang_vel_w.norm(dim=-1) <= 0.5 + 1e-6)
             & ~(self.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1)
                 .flatten(1).amax(-1) > 3)
         )
@@ -710,7 +715,7 @@ class PipelineEnv(ManagerBasedRLEnv):
 
     def _episode_log(self, ids, success, fell):
         """reset 前汇总这些环境本 episode 的指标；自适应选课在这里更新进步估计。"""
-        success = success[ids] & (self.clock[ids] >= self.window_end[ids] - 1e-6) & ~fell[ids]
+        success = success[ids] & (self.clock[ids] >= self.window_end[ids] - self.physics_dt * 0.1) & ~fell[ids]
         fell = fell[ids]
         lesson = self.lesson[ids]
         hits = self.hit_commands[ids]
@@ -756,6 +761,10 @@ class PipelineEnv(ManagerBasedRLEnv):
             "magnitude_hits": self.magnitude_hit_commands[ids],
             "magnitude_requests": hits * table.magnitude_required[lesson],
             "legal_hits": self.legal_return_commands[ids], "legal_requests": hits * table.legal_required[lesson],
+            "issued_commands": self.issued_commands[ids], "recovery_commands": self.recovery_commands[ids],
+            "failed_preparation": self.failed_preparation_commands[ids],
+            "failed_support": self.failed_support_commands[ids],
+            "failed_recovery": self.failed_recovery_commands[ids], "faults": self.fault_commands[ids],
         }.items():
             log[f"Pipeline/count/{name}"] = value.sum()
         for name, count in (

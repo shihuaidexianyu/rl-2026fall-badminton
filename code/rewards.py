@@ -32,14 +32,17 @@ def update_task(env):
     tilt = torch.acos((-env.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
     feet = foot_support(env).any(dim=-1)
     racket = env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 3
-    stable = (distance <= 0.2) & (speed <= 0.25) & (angular <= 0.5) & (tilt <= math.pi / 12) & feet & ~racket
+    upright = env.robot.data.projected_gravity_b[:, 2] <= -math.cos(math.pi / 12)
+    stable = ((distance <= 0.2 + 1e-6) & (speed <= 0.25 + 1e-6)
+              & (angular <= 0.5 + 1e-6) & upright & feet & ~racket)
     env.stable_time.copy_(torch.where(stable, env.stable_time + env.step_dt, 0.0))
     moving = ~env.command_scored
-    before = env.clock <= env.deadline + 1e-6
+    clock_eps = env.physics_dt * 0.1  # covers float32 clock cancellation through the 300 s horizon
+    before = env.clock <= env.deadline + clock_eps
     ready = moving & before & (env.stable_time >= 0.3 - 1e-6) & ~env.ready_seen
     env.ready_seen |= ready
     env.holding |= ready & ~env.require_hit
-    env.holding |= env.hit_seen & ~env.contact_open & (env.clock >= env.hit_time + 0.12)
+    env.holding |= env.hit_seen & ~env.contact_open & (env.clock >= env.hit_time + 0.12 - clock_eps)
     quality = (
         torch.exp(
             -(distance / 0.2).square()
@@ -53,8 +56,12 @@ def update_task(env):
     potential = 1 - (distance / env.initial_distance.clamp_min(0.5)).clamp(0, 1)
     reward = 2 * (potential - env.previous_potential) * moving * before
     env.previous_potential.copy_(potential)
-    reward += env.step_dt * hold_rate(quality, stable, angular, racket) * env.holding
-    reward += env.step_dt / 0.6 * quality * moving * before * (env.clock >= env.deadline - 0.6)
+    # Shot outcomes share the same stability feedback window: the latest valid
+    # contact (+80 ms) plus 120 ms recovery. A failed/illegal early touch must not
+    # unlock seconds of extra hold reward compared with a clean miss.
+    hold_feedback = torch.where(env.require_hit, env.clock >= env.deadline + 0.2 - clock_eps, env.holding)
+    reward += env.step_dt * hold_rate(quality, stable, angular, racket) * hold_feedback
+    reward += env.step_dt / 0.6 * quality * moving * before * (env.clock >= env.deadline - 0.6 - clock_eps)
     reward += 2 * ready
     fraction = ((env.clock - env.command_issue) / (env.command_budget - 0.3).clamp_min(0.1)).clamp(0, 1)
     reward -= 0.25 * env.step_dt * (potential - fraction).abs() * moving * before * (env.initial_distance > 0.2)
@@ -74,7 +81,15 @@ def update_task(env):
     cosine = (impulse * goal).sum(-1) / (impulse.norm(dim=-1) * goal.norm(dim=-1)).clamp_min(1e-9)
     env.angle_error.copy_(torch.rad2deg(torch.acos(cosine.clamp(-1, 1))))
     env.magnitude_error.copy_((impulse.norm(dim=-1) - goal.norm(dim=-1)).abs() / goal.norm(dim=-1).clamp_min(1e-8))
-    env.time_error.copy_(torch.where(env.hit_seen, (env.hit_time - env.deadline).abs(), 2.0))
+    # Both instants lie on the physics clock. Subtract on that grid so float32
+    # cancellation in a long episode cannot turn exactly 80 ms into a failure.
+    hit_ticks = torch.round((env.hit_time - env.deadline) / env.physics_dt)
+    env.time_error.copy_(torch.where(env.hit_seen, hit_ticks.abs() * env.physics_dt, 2.0))
+    # Numerical roundoff guards, far below the simulator's spatial/time resolution.
+    time_ok = env.time_error <= 0.08 + 1e-6
+    position_ok = env.hit_position_error <= 0.15 + 1e-6
+    direction_ok = env.angle_error <= 10 + 1e-4
+    magnitude_ok = env.magnitude_error <= 0.2 + 1e-6
     direction_required = env.lesson_table.direction_required[env.lesson]
     magnitude_required = env.lesson_table.magnitude_required[env.lesson]
     legal_required = env.lesson_table.legal_required[env.lesson]
@@ -85,7 +100,7 @@ def update_task(env):
     fell = fallen(env)
     prepared_hit = (
         env.hit_seen & (env.contact_count == 1) & env.grounded_hit & env.hit_ready & env.ready_seen
-        & (env.time_error <= 0.08) & (env.hit_position_error <= 0.15) & ~fault & ~fell
+        & time_ok & position_ok & ~fault & ~fell
     )
     contact_bonus = 4 * (env.hit_event & prepared_hit).float()
     quality_bonus = 8 * score * env.contact_end_event * prepared_hit * ~env.contact_open
@@ -99,26 +114,26 @@ def update_task(env):
     new_legal = env.legal_return & ~fault & ~env.legal_rewarded
     rule_bonus = 4 * new_legal.float() - 4 * new_fault.float()
     env.legal_rewarded |= new_legal
-    due = moving & (env.clock >= env.deadline - 1e-6) & ~env.deadline_scored
+    due = moving & (env.clock >= env.deadline - clock_eps) & ~env.deadline_scored
     env.deadline_ready[due] = env.stable_time[due] >= 0.3 - 1e-6
     env.deadline_scored |= due
     tail = torch.where(env.require_hit, env.hit_tail, 0.3)
-    scored = moving & (env.clock >= env.deadline + tail - 1e-6)
+    scored = moving & (env.clock >= env.deadline + tail - clock_eps)
     hit_ok = (
         completed_single_contact(env.hit_seen, env.contact_count, env.contact_open)
         & prepared_hit
     )
-    hit_ok &= ~direction_required | (env.angle_error <= 10)
-    hit_ok &= ~magnitude_required | (env.magnitude_error <= 0.2)
+    hit_ok &= ~direction_required | direction_ok
+    hit_ok &= ~magnitude_required | magnitude_ok
     hit_ok &= ~legal_required | (env.legal_return & ~fault)
     hit_commands = scored & env.require_hit
     single_contact = hit_commands & env.hit_seen & (env.contact_count == 1)
     env.ready_commands += (scored & env.ready_seen & ~env.recovery_command).long()
     env.single_contact_commands += single_contact.long()
-    env.timely_hit_commands += (single_contact & (env.time_error <= 0.08)).long()
-    env.positioned_hit_commands += (single_contact & (env.hit_position_error <= 0.15)).long()
-    env.direction_hit_commands += (single_contact & direction_required & (env.angle_error <= 10)).long()
-    env.magnitude_hit_commands += (single_contact & magnitude_required & (env.magnitude_error <= 0.2)).long()
+    env.timely_hit_commands += (single_contact & time_ok).long()
+    env.positioned_hit_commands += (single_contact & position_ok).long()
+    env.direction_hit_commands += (single_contact & direction_required & direction_ok).long()
+    env.magnitude_hit_commands += (single_contact & magnitude_required & magnitude_ok).long()
     env.legal_return_commands += (single_contact & legal_required & env.legal_return & ~fault).long()
     command_ok = (
         torch.where(env.require_hit, hit_ok & env.ready_seen, env.deadline_ready)
@@ -163,8 +178,11 @@ def update_task(env):
     reward += contact_bonus + quality_bonus + rule_bonus + settlement
     env.command_scored |= scored
     env.holding |= scored
-    env.hold_good_steps += (stable & env.holding).float()
-    env.hold_total_steps += env.holding.float()
+    # `holding` also suppresses ball observations during the post-hit result
+    # tail. Only count the post-settlement hold window in the strict 99% metric.
+    metric_hold = env.holding & (env.command_scored | scored)
+    env.hold_good_steps += (stable & metric_hold).float()
+    env.hold_total_steps += metric_hold.float()
     env.step_task_reward.copy_(reward)
     hold_quality = env.hold_good_steps / env.hold_total_steps.clamp_min(1)
     success = strict_episode_success(

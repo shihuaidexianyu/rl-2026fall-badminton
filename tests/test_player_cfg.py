@@ -21,6 +21,7 @@ NAMES = {
     "_legal_delta_v",
     "_heading_vector",
     "_relative_ball",
+    "_advance_control_clock",
     "reset",
     "_update_command",
 }
@@ -128,6 +129,7 @@ class PlayerConfigTest(unittest.TestCase):
         n = 2
         fake = SimpleNamespace(
             clock=torch.ones(n),
+            clock_steps=torch.ones(n, dtype=torch.long),
             value=torch.ones((n, 10)),
             packet_time=torch.ones(n),
             task_id=torch.ones(n, dtype=torch.long),
@@ -144,11 +146,13 @@ class PlayerConfigTest(unittest.TestCase):
         NAMESPACE["reset"](fake, torch.tensor([1]))
 
         self.assertEqual(float(fake.clock[1]), 0)
+        self.assertEqual(int(fake.clock_steps[1]), 0)
         self.assertEqual(int(fake.task_id[1]), -1)
         self.assertTrue(bool(fake.holding[1]))
         self.assertTrue(bool(fake._fresh[1]))
         self.assertFalse(bool(fake.active[1] | fake.serve[1] | fake.hit_seen[1]))
         self.assertEqual(int(fake.task_id[0]), 1)
+        self.assertEqual(int(fake.clock_steps[0]), 1)
         torch.testing.assert_close(fake.q_history[:, 1], torch.zeros(6, 23))
         torch.testing.assert_close(fake.a_history[:, 1], torch.zeros(6, 23))
 
@@ -168,11 +172,11 @@ class PlayerConfigTest(unittest.TestCase):
             clock=torch.tensor([1.0]),
             _begin=begin,
         )
-        waiting = SimpleNamespace(next_hitter=torch.tensor([1]), last_hitter=torch.tensor([0]))
+        waiting = SimpleNamespace(next_hitter=torch.tensor([1]), last_hitter=torch.tensor([0]), physics_dt=0.001)
         NAMESPACE["_update_command"](fake, waiting)
         self.assertEqual(calls, [])
 
-        incoming = SimpleNamespace(next_hitter=torch.tensor([0]), last_hitter=torch.tensor([1]))
+        incoming = SimpleNamespace(next_hitter=torch.tensor([0]), last_hitter=torch.tensor([1]), physics_dt=0.001)
         NAMESPACE["_update_command"](fake, incoming)
         self.assertEqual(calls, [(torch.tensor([0]), False)])
 
@@ -186,7 +190,7 @@ class PlayerConfigTest(unittest.TestCase):
             clock=torch.tensor([1.0]),
             _begin=lambda *_args: self.fail("击球后不应重新发接球命令"),
         )
-        env = SimpleNamespace(next_hitter=torch.tensor([1]), last_hitter=torch.tensor([0]))
+        env = SimpleNamespace(next_hitter=torch.tensor([1]), last_hitter=torch.tensor([0]), physics_dt=0.001)
 
         NAMESPACE["_update_command"](fake, env)
         self.assertTrue(bool(fake.hit_seen[0]))
@@ -271,6 +275,7 @@ def test_all_206_columns_match_training_on_both_sides():
         action[:, side * 23:(side + 1) * 23] = history_a[0]
         env = SimpleNamespace(
             num_envs=2, device="cpu", scene=scene, _sim_step_counter=42,
+            physics_dt=0.001,
             next_hitter=torch.full((2,), side), last_hitter=torch.full((2,), 1 - side),
             action_manager=SimpleNamespace(action=action, get_term=lambda _: SimpleNamespace(action_dim=23)),
         )

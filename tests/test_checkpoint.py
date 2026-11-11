@@ -1,10 +1,13 @@
 """真实 checkpoint 保存/恢复选课状态，以及 PPO 截断 bootstrap 的边界。"""
 
 import importlib.util
+import random
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
+import pytest
 import torch
 
 PATH = Path(__file__).resolve().parents[1] / "code/policy.py"
@@ -72,3 +75,94 @@ def test_terminal_bootstrap_uses_only_reset_before_timeout_observation():
     with patch.object(POLICY.PPO, "process_env_step") as parent:
         algorithm.process_env_step(None, rewards, torch.tensor([1, 1, 0]), finite_horizon)
         torch.testing.assert_close(parent.call_args.args[1], rewards)
+
+
+def test_checkpoint_restores_optimizer_counters_and_random_streams(tmp_path):
+    original = runner()
+    original.tot_timesteps = 123456
+    original.tot_time = 12.5
+    original.alg.network = original.alg.policy
+    loss = original.alg.network(torch.ones(3, 2)).square().mean()
+    loss.backward()
+    original.alg.optimizer.step()
+    original.alg.optimizer.param_groups[0]["lr"] = .000123
+    path = str(tmp_path / "model.pt")
+    original.save(path)
+    expected = (random.random(), np.random.rand(), torch.rand(7))
+    restored = runner()
+    restored.load(path)
+    actual = (random.random(), np.random.rand(), torch.rand(7))
+    assert expected[:2] == actual[:2]
+    torch.testing.assert_close(expected[2], actual[2], rtol=0, atol=0)
+    assert restored.tot_timesteps == 123456 and restored.tot_time == 12.5
+    assert restored.alg.learning_rate == .000123
+    for left, right in zip(original.alg.optimizer.state.values(), restored.alg.optimizer.state.values()):
+        for key in left:
+            torch.testing.assert_close(left[key], right[key], rtol=0, atol=0)
+
+
+def test_interrupted_save_cannot_destroy_previous_checkpoint(tmp_path):
+    original = runner()
+    path = str(tmp_path / "model.pt")
+    original.save(path)
+    previous = Path(path).read_bytes()
+
+    def interrupted(_value, target):
+        Path(target).write_bytes(b"partial checkpoint")
+        raise OSError("simulated interrupted write")
+
+    with patch.object(POLICY.torch, "save", interrupted), pytest.raises(OSError, match="interrupted"):
+        original.save(path)
+    assert Path(path).read_bytes() == previous
+    assert not list(tmp_path.glob(".checkpoint-*"))
+    restored = runner()
+    restored.load(path)
+    torch.testing.assert_close(restored.alg.policy.weight, original.alg.policy.weight)
+
+
+def test_invalid_curriculum_state_is_rejected_before_tensor_mutation():
+    sampler = CURRICULUM.LearningProgressSampler(2, "cpu")
+    for key, value in (("probabilities", torch.tensor([float("nan"), .5])),
+                       ("probabilities", torch.tensor([.1, .2])),
+                       ("pending_count", torch.tensor([-1, 0]))):
+        state = sampler.state_dict()
+        state[key] = value
+        with pytest.raises(ValueError, match="存档选课"):
+            sampler.load_state_dict(state)
+        assert not sampler.seen.any()
+        torch.testing.assert_close(sampler.probabilities, torch.tensor([.5, .5]))
+
+
+def test_resumed_next_ppo_update_matches_uninterrupted_update_on_the_same_batch(tmp_path):
+    spec = importlib.util.spec_from_file_location("ppo_update_fixture", PATH.parents[1] / "tests/test_ppo_update.py")
+    fixture = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fixture)
+    original = runner()
+    original.alg, obs = fixture.algorithm()
+    original.alg.sampler = None
+    fixture.populate(original.alg, obs)
+    original.alg.update()
+    checkpoint = str(tmp_path / "model.pt")
+    original.save(checkpoint)
+    fixture.populate(original.alg, obs)
+    expected_losses = original.alg.update()
+    expected = {key: value.clone() for key, value in original.alg.policy.state_dict().items()}
+    restored = runner()
+    restored.alg, restored_obs = fixture.algorithm()
+    restored.alg.sampler = None
+    restored.load(checkpoint)
+    fixture.populate(restored.alg, restored_obs)
+    actual_losses = restored.alg.update()
+    assert expected_losses == actual_losses
+    for key, value in expected.items():
+        torch.testing.assert_close(restored.alg.policy.state_dict()[key], value, atol=0, rtol=0)
+
+
+def test_learning_rate_setter_rejects_non_finite_and_can_leave_floor():
+    algorithm = object.__new__(POLICY.PipelinePPO)
+    algorithm.max_learning_rate = 1e-3
+    algorithm._learning_rate = 1e-5
+    with pytest.raises(ValueError, match="学习率必须"):
+        algorithm.learning_rate = float("nan")
+    algorithm.learning_rate = 7.5e-4
+    assert algorithm.learning_rate == 7.5e-4

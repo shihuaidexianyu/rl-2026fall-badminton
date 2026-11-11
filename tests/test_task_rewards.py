@@ -34,7 +34,8 @@ for filename, names in (
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519), device="cpu", step_dt=0.02, hit_tail=5.0, sampler=None)
+    env = NS(cfg=NS(shuttle_mass=0.00519), device="cpu", step_dt=0.02, physics_dt=0.001,
+             hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
     env.scene = NS(env_origins=torch.zeros(1, 3), sensors={"racket_ground_contact_0": ground})
@@ -138,6 +139,160 @@ def test_direction_magnitude_and_legal_conditions_remain_strict():
             env.measured_impulse *= 2
         settle(env)
         assert env.successful_commands.item() == 0
+
+
+def test_timing_boundary_is_symmetric_and_stable_late_in_an_episode():
+    for deadline in (1., 120., 299.):
+        for offset_ms in (-81, -80, 80, 81):
+            env = make_env()
+            env.deadline[:] = deadline
+            env.hit_time[:] = deadline + offset_ms * env.physics_dt
+            env.clock[:] = deadline + env.hit_tail
+            NAMESPACE["update_task"](env)
+            expected = int(abs(offset_ms) <= 80)
+            assert env.successful_commands.item() == expected, (deadline, offset_ms)
+            assert env.timely_hit_commands.item() == expected
+            assert (env.contact_reward_paid.item() > 0) == bool(expected)
+
+
+def test_direction_and_magnitude_boundaries_allow_roundoff_but_reject_real_excess():
+    for angle in (10., 10.001):
+        env = make_env()
+        env.lesson_table.direction_required[5] = True
+        radians = math.radians(angle)
+        env.measured_impulse[:] = env.measured_impulse.norm(dim=-1)[:, None] * torch.tensor(
+            [[math.cos(radians), math.sin(radians), 0.]]
+        )
+        settle(env)
+        assert env.successful_commands.item() == int(angle == 10.)
+        assert env.direction_hit_commands.item() == int(angle == 10.)
+    for scale in (.8, 1.2, .799, 1.201):
+        env = make_env()
+        env.lesson_table.magnitude_required[5] = True
+        env.measured_impulse *= scale
+        settle(env)
+        expected = int(scale in (.8, 1.2))
+        assert env.successful_commands.item() == expected
+        assert env.magnitude_hit_commands.item() == expected
+
+
+def test_position_boundary_allows_world_coordinate_cancellation_but_rejects_excess():
+    for x, expected in ((5.9, 1), (5.9001, 0)):
+        env = make_env()
+        env.hit_position_error[:] = (torch.tensor([x, 0., 1.]) - torch.tensor([5.75, 0., 1.])).norm()
+        settle(env)
+        assert env.successful_commands.item() == expected
+        assert env.positioned_hit_commands.item() == expected
+
+
+def test_exact_stability_tilt_limit_is_not_rejected_by_acos_roundoff():
+    for angle, expected in ((15., 1), (15.001, 0)):
+        env = make_env()
+        radians = math.radians(angle)
+        env.robot.data.projected_gravity_b[:] = torch.tensor([[math.sin(radians), 0., -math.cos(radians)]])
+        settle(env)
+        assert env.successful_commands.item() == expected
+
+
+def test_readiness_at_a_long_episode_deadline_uses_the_same_clock_grid():
+    env = make_env()
+    env.require_hit[:] = False
+    env.hit_seen[:] = False
+    env.ready_seen[:] = False
+    env.stable_time[:] = .28
+    env.deadline[:] = torch.tensor(270.) + torch.tensor(5.)
+    # One of the many pairs that differ when summed vs multiplied in float32.
+    ticks = torch.arange(100000, 299000, 20)
+    issued = ticks.float() * .001
+    deadlines = issued + 2.
+    clock = (ticks + 2000).float() * .001
+    index = ((clock - deadlines) > 1e-6).nonzero()[0, 0]
+    env.deadline[:] = deadlines[index]
+    env.clock[:] = clock[index]
+    NAMESPACE["update_task"](env)
+    assert env.ready_seen.item()
+    assert env.deadline_ready.item()
+
+
+def trajectory_return(scenario, tail):
+    """Controlled physical-state traces; equal stability except specified errors."""
+    env = make_env()
+    env.hit_tail = tail
+    env.deadline[:] = env.command_budget[:] = 2.
+    for name in ("hit_seen", "hit_event", "contact_end_event", "hit_ready", "grounded_hit", "ready_seen", "holding"):
+        getattr(env, name).zero_()
+    env.stable_time.zero_()
+    env.contact_count.zero_()
+    env.measured_impulse.zero_()
+    discounted_return = 0.
+    for step in range(1, round((2. + tail + .4) / env.step_dt) + 1):
+        time = step * env.step_dt
+        env.clock[:] = time
+        env.hit_event.zero_()
+        env.contact_end_event.zero_()
+        env.robot.data.root_lin_vel_w.zero_()
+        if scenario == "unprepared" and 1.98 <= time <= 2.:
+            env.robot.data.root_lin_vel_w[:, 0] = .3
+        if scenario != "miss" and step == 100:
+            env.hit_seen[:] = env.hit_event[:] = env.contact_end_event[:] = True
+            env.contact_count[:] = 1
+            env.hit_time[:] = 2.
+            env.hit_ready[:] = scenario != "unprepared"
+            env.grounded_hit[:] = True
+            env.measured_impulse[:] = env.target_delta_v * env.cfg.shuttle_mass
+        if scenario == "net_fault" and step == round((2. + min(tail - .02, 2.)) / env.step_dt):
+            env.net_fault[:] = True
+        if scenario == "double_hit" and step == 110:
+            env.double_fault[:] = True
+            env.contact_count[:] = 2
+        if scenario == "fall" and step == 110:
+            env.robot.data.root_pos_w[:, 2] = .3
+        _, fell = NAMESPACE["update_task"](env)
+        discounted_return += .999 ** (step - 1) * float(env.step_task_reward[0])
+        if fell.item():
+            break
+    return discounted_return, env.successful_commands.item()
+
+
+def test_shot_reward_ranking_does_not_pay_failed_contact_for_extra_hold_time():
+    for tail in (.6, 5.):
+        outcomes = {name: trajectory_return(name, tail) for name in (
+            "success", "miss", "unprepared", "net_fault", "double_hit", "fall"
+        )}
+        assert outcomes["success"][1] == 1
+        assert all(outcomes[name][1] == 0 for name in outcomes if name != "success")
+        clean_miss = outcomes["miss"][0]
+        assert outcomes["success"][0] > clean_miss
+        assert outcomes["unprepared"][0] <= clean_miss
+        assert outcomes["net_fault"][0] < clean_miss
+        assert outcomes["double_hit"][0] < clean_miss
+        assert outcomes["fall"][0] < min(value[0] for name, value in outcomes.items() if name != "fall")
+
+
+def test_strict_hold_metric_starts_after_hit_command_settlement():
+    env = make_env()
+    env.clock[:] = 1.2
+    env.hit_time[:] = 1.
+    env.command_scored[:] = False
+    env.holding[:] = False
+    env.contact_open[:] = False
+    NAMESPACE["update_task"](env)
+    assert env.holding.item()  # observation mode may recover during the shot tail
+    assert env.hold_total_steps.item() == 0
+
+    env.clock[:] = env.deadline + env.hit_tail
+    NAMESPACE["update_task"](env)
+    assert env.command_scored.item()
+    assert env.hold_total_steps.item() == 1
+    assert env.hold_good_steps.item() == 1
+
+    # Later idle hold contributes normally; failed contact and clean miss share
+    # the same post-settlement denominator.
+    env.clock[:] += env.step_dt
+    env.hit_seen.zero_()
+    env.contact_count.zero_()
+    NAMESPACE["update_task"](env)
+    assert env.hold_total_steps.item() == 2
 
 
 def test_recovery_command_does_not_receive_an_unavoidable_failure_penalty():

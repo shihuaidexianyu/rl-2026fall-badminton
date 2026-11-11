@@ -91,6 +91,11 @@ def aggregate_episode_info(infos):
         "hit_magnitude_rate": ("magnitude_hits", "magnitude_requests"),
         "legal_return_rate": ("legal_hits", "legal_requests"),
         "continuous_three_hit_success": ("three_hit_successes", "three_hit_episodes"),
+        "recovery_command_rate": ("recovery_commands", "issued_commands"),
+        "hit_failure/preparation": ("failed_preparation", "hits"),
+        "hit_failure/support": ("failed_support", "hits"),
+        "hit_failure/recovery": ("failed_recovery", "hits"),
+        "hit_failure/fault": ("faults", "hits"),
     }
     for metric, (numerator, denominator) in rates.items():
         num = combined.get(f"Pipeline/count/{numerator}")

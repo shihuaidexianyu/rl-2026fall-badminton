@@ -141,4 +141,5 @@ def fallen(env):
 
 
 def timeout(env):
-    return (env.clock >= env.window_end - 1e-6) | (env.episode_length_buf >= env.max_episode_length)
+    return ((env.clock >= env.window_end - env.physics_dt * 0.1)
+            | (env.episode_length_buf >= env.max_episode_length))

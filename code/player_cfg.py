@@ -29,6 +29,12 @@ _FORECAST_DT = 0.02
 _FORECAST_STEPS = 150
 
 
+def _advance_control_clock(clock_steps, clock, env_ids):
+    """Derive per-episode time from integer control ticks, avoiding accumulated float drift."""
+    clock_steps[env_ids] += 1
+    clock[env_ids] = clock_steps[env_ids].to(clock.dtype) * _CONTROL_DT
+
+
 @torch.jit.script
 def _rollout(
     position: torch.Tensor,
@@ -207,6 +213,7 @@ class PipelineObservation(ManagerTermBase):
         self.sign = 1.0 if self.side == 0 else -1.0
         self.q_history = None
         self.a_history = None
+        self.clock_steps = torch.zeros(n, dtype=torch.long, device=device)
         self.clock = torch.zeros(n, device=device)
         self.value = torch.zeros((n, 10), device=device)
         self.packet_time = torch.full((n,), -torch.inf, device=device)
@@ -226,6 +233,7 @@ class PipelineObservation(ManagerTermBase):
             ids = torch.arange(len(self.clock), device=self.clock.device)[ids]
         ids = torch.as_tensor(ids, dtype=torch.long, device=self.clock.device)
         self._fresh[ids] = True
+        self.clock_steps[ids] = 0
         self.clock[ids] = 0
         self.value[ids] = 0
         self.packet_time[ids] = -torch.inf
@@ -304,7 +312,9 @@ class PipelineObservation(ManagerTermBase):
             own_hit = (last_hitter[ids] == self.side) & ~self.hit_seen[ids]
             self.hit_seen[ids] |= own_hit
             self.own_hit_time[ids[own_hit]] = self.clock[ids[own_hit]]
-            done = self.hit_seen[ids] & (self.clock[ids] >= self.own_hit_time[ids] + 0.12 - 1e-6)
+            done = self.hit_seen[ids] & (
+                self.clock[ids] >= self.own_hit_time[ids] + 0.12 - env.physics_dt * 0.1
+            )
             self.holding[ids[done]] = True
             self.active[ids[done]] = False
 
@@ -323,13 +333,14 @@ class PipelineObservation(ManagerTermBase):
             self.q_history = joint[None].repeat(6, 1, 1)
             self.a_history = torch.zeros_like(self.q_history)
         if len(fresh_ids):
+            self.clock_steps[fresh_ids] = 0
             self.clock[fresh_ids] = 0
             self.q_history[:, fresh_ids] = joint[fresh_ids]
             self.a_history[:, fresh_ids] = 0
         if new_step:
             unchanged = ~self._fresh
-            self.clock[unchanged] += _CONTROL_DT
             ids = unchanged.nonzero().flatten()
+            _advance_control_clock(self.clock_steps, self.clock, ids)
             self.q_history[:, ids] = torch.cat((joint[ids][None], self.q_history[:-1, ids]), dim=0)
             self.a_history[:, ids] = torch.cat((action[ids][None], self.a_history[:-1, ids]), dim=0)
         else:
