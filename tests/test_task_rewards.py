@@ -32,11 +32,13 @@ for filename, names in (
 ):
     tree = ast.parse((ROOT / filename).read_text())
     nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
+    # 模块级常量（例如 MOVE_POTENTIAL_WEIGHT）一并加载，测试与实现用同一个数
+    nodes += [node for node in tree.body if isinstance(node, ast.Assign) and filename == "rewards.py"]
     exec(compile(ast.Module(body=nodes, type_ignores=[]), filename, "exec"), NAMESPACE)
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519), device="cpu", step_dt=0.02, physics_dt=0.001,
+    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0), device="cpu", step_dt=0.02, physics_dt=0.001,
              hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
@@ -444,3 +446,75 @@ def test_physics_contact_edges_count_once_and_flag_double_hit():
     NAMESPACE["_judge_ball"](env, zero, zero)
     assert env.double_fault.item()
     assert env.rule_resolved.item()
+
+
+def test_moving_halfway_to_the_stand_target_pays_half_the_potential_weight():
+    env = make_env()
+    for name in ("require_hit", "hit_seen", "hit_event", "contact_end_event", "ready_seen", "holding", "command_scored"):
+        getattr(env, name).zero_()
+    env.contact_count.zero_()
+    env.stable_time.zero_()
+    env.stand_target[:] = torch.tensor([.25, 0.])  # 机器人在原点，离站位 0.25 m
+    env.initial_distance[:] = .5
+    env.previous_potential[:] = 0.
+    env.deadline[:] = env.command_budget[:] = 2.
+    env.command_issue[:] = 0.
+    NAMESPACE["update_task"](env)
+    # 势能从 0 到 0.5：得 0.5 × MOVE_POTENTIAL_WEIGHT；其余移动期项（截止前质量、节奏偏差）都是 1e-2 量级
+    expected = .5 * NAMESPACE["MOVE_POTENTIAL_WEIGHT"]
+    assert abs(env.reward_components[0, 4].item() - expected) < .02
+    assert NAMESPACE["MOVE_POTENTIAL_WEIGHT"] >= 6.
+    # 往回走同样的距离要原样扣回去，来回晃不能刷分
+    env.robot.data.root_pos_w[:, 0] = -.25
+    NAMESPACE["update_task"](env)
+    assert abs(env.reward_components[0, 4].item()) < .04
+
+
+def test_landing_after_a_real_step_is_rewarded_only_while_a_move_is_needed():
+    def moving_env(distance=.3):
+        env = make_env()
+        env.cfg.step_reward_weight = 1.
+        for name in ("require_hit", "hit_seen", "hit_event", "contact_end_event", "ready_seen", "holding", "command_scored"):
+            getattr(env, name).zero_()
+        env.contact_count.zero_()
+        env.stand_target[:] = torch.tensor([distance, 0.])
+        env.initial_distance[:] = distance
+        env.previous_potential[:] = 1 - distance / max(distance, .5)  # 势能不变，只看落脚项
+        env.deadline[:] = env.command_budget[:] = 2.
+        return env
+
+    def step(env, left_down):
+        env.feet_sensor.data.force_matrix_w[0, 0, 0, 2] = 10. if left_down else 0.
+        before = env.reward_components[0, 4].item()
+        NAMESPACE["update_task"](env)
+        return env.reward_components[0, 4].item() - before
+
+    env = moving_env()
+    for _ in range(10):  # 左脚离地 10 个控制步 = 0.2 s
+        assert abs(step(env, False)) < .02
+    gained = step(env, True)
+    assert abs(gained - .15) < .02  # (0.2 − 0.05) s × 1.0
+    assert env.foot_air_time[0].tolist() == [0., 0.]
+    # 抖一下（1 个控制步）不算迈步
+    step(env, False)
+    assert abs(step(env, True)) < .02
+    # 每条命令封顶
+    env.step_reward_paid[:] = 2.95
+    for _ in range(20):
+        step(env, False)
+    assert abs(step(env, True) - .05) < .02
+    # 已在站位容差内：不给
+    near = moving_env(distance=.15)
+    for _ in range(10):
+        step(near, False)
+    step(near, True)
+    assert near.step_reward_paid.item() == 0  # 其余移动期项（截止前稳定质量）在这里不为 0，只看落脚奖励
+
+
+def test_fall_penalty_follows_the_config():
+    for penalty in (40., 10.):
+        env = make_env()
+        env.cfg.fall_penalty = penalty
+        env.robot.data.root_pos_w[:, 2] = .3
+        NAMESPACE["update_task"](env)
+        assert -penalty - 1 < env.reward_components[0, 4].item() < -penalty + 1

@@ -179,6 +179,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.command_curriculum_quality = zeros()
         self.curriculum_quality_sum = zeros()
         self.step_task_reward = zeros()  # 本控制步的任务奖励，reward manager 的 task 项读取
+        self.foot_air_time = zeros(2)  # 两脚各自已离地多久（控制步计）
+        self.step_reward_paid = zeros()  # 当前命令已付的落脚奖励
         self.q_history = torch.zeros(6, n, 23, device=device)
         self.a_history = torch.zeros_like(self.q_history)
 
@@ -218,6 +220,8 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.hold_good_steps,
             self.hold_total_steps,
             self.step_task_reward,
+            self.foot_air_time,
+            self.step_reward_paid,
             self.contact_count,
             self.budget_category,
             self.issued_commands,
@@ -528,6 +532,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.next_hitter,
             self.contact_reward_paid,
             self.quality_reward_paid,
+            self.step_reward_paid,
         ):
             buffer[ids] = 0
         # 违例处罚、合法回球奖励和已付触球奖励都按命令记账，新命令从零开始

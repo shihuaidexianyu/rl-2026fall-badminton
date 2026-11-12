@@ -12,6 +12,10 @@ from .metrics import (
 )
 from .observations import fallen, foot_support
 
+# 移动命令里“朝目标靠近”的势能奖励系数：走完全程（初始距离 ≥0.5 m 时）共得这么多。
+# 原来是 2，S1a 上策略学成原地不动（走到位只多拿约 17，迈步摔倒要亏约 65），2026-11-12 提到 6。
+MOVE_POTENTIAL_WEIGHT = 6.0
+
 
 def contact_approach_reward(distance, previous_distance, step_dt):
     """Reward approach before the shot and retain a broad proximity signal."""
@@ -35,7 +39,8 @@ def update_task(env):
     speed = env.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
     angular = env.robot.data.root_ang_vel_w.norm(dim=-1)
     tilt = torch.acos((-env.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
-    feet = foot_support(env).any(dim=-1)
+    support = foot_support(env)
+    feet = support.any(dim=-1)
     racket = env.scene.sensors["racket_ground_contact_0"].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1) > 3
     upright = env.robot.data.projected_gravity_b[:, 2] <= -math.cos(math.pi / 12)
     stable = ((distance <= 0.2 + 1e-6) & (speed <= 0.25 + 1e-6)
@@ -59,8 +64,18 @@ def update_task(env):
         * ~racket
     )
     potential = 1 - (distance / env.initial_distance.clamp_min(0.5)).clamp(0, 1)
-    reward = 2 * (potential - env.previous_potential) * moving * before
+    reward = MOVE_POTENTIAL_WEIGHT * (potential - env.previous_potential) * moving * before
     env.previous_potential.copy_(potential)
+    # 需要移动时奖励真正的迈步：每次落脚按这只脚腾空了多久计，去掉 0.05 s 抖动、最多算 0.3 s；
+    # 只在离站位 >0.2 m 且截止前生效，每条命令封顶，原地踏步刷不了多少
+    landed = support & (env.foot_air_time > 0)
+    air = (env.foot_air_time * env.step_dt - 0.05).clamp(0, 0.30)
+    need_move = moving & before & (distance > 0.2 + 1e-6)
+    step = env.cfg.step_reward_weight * (landed * air).sum(dim=-1) * need_move
+    step = torch.minimum(step, (env.cfg.step_reward_cap - env.step_reward_paid).clamp_min(0))
+    env.step_reward_paid += step
+    reward += step
+    env.foot_air_time.copy_(torch.where(support, 0.0, env.foot_air_time + 1))
     # Shot outcomes share the same stability feedback window: the latest valid
     # contact (+80 ms) plus 120 ms recovery. A failed/illegal early touch must not
     # unlock seconds of extra hold reward compared with a clean miss.
@@ -203,7 +218,7 @@ def update_task(env):
         env.command_curriculum_quality.copy_(torch.where(moving, command_quality, env.command_curriculum_quality))
         env.curriculum_quality_sum += env.command_curriculum_quality * (scored & ~env.recovery_command).float()
     settlement = command_settlement_reward(command_ok, scored, env.recovery_command)
-    reward -= 40 * fell
+    reward -= env.cfg.fall_penalty * fell
     env.reward_components += torch.stack((contact_bonus, quality_bonus, rule_bonus, settlement, reward), dim=-1)
     reward += contact_bonus + quality_bonus + rule_bonus + settlement
     env.command_scored |= scored

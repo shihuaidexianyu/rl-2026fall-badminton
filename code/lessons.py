@@ -28,15 +28,16 @@ class Lesson:
     commands: int = 2
 
 
-# 击球技能课（S2a–S4）不抽 20–60 s 的长保持：长保持由 S0/S1 和末段课负责，这里把样本留给击球本身
+# 移动和击球技能课（S1a–S4）不抽 20–60 s 的长保持：长保持由 S0 和末段课负责。
+# 长保持会放大“迈步摔倒”的代价（摔倒后整段保持奖励都拿不到），让策略宁可原地不动。
 SKILL_WINDOWS = (0.9, 0.1, 0.0)
 
 LESSONS = (
     Lesson("S0a_default"),
     Lesson("S0b_persistent", pose=1.0, yaw=math.pi, windows=(0.4, 0.3, 0.3)),
-    Lesson("S1a_near", (0.25, 0.5), 1.0, math.pi, (0.5, 0.3, 0.2), commands=1),
-    Lesson("S1b_medium", (0.1, 2.0), 1.0, math.pi, (0.5, 0.3, 0.2)),
-    Lesson("S1c_court", (0.1, DIAMETER), 1.0, math.pi, (0.4, 0.3, 0.3)),
+    Lesson("S1a_near", (0.25, 0.5), 1.0, math.pi, SKILL_WINDOWS, commands=1),
+    Lesson("S1b_medium", (0.1, 2.0), 1.0, math.pi, SKILL_WINDOWS),
+    Lesson("S1c_court", (0.1, DIAMETER), 1.0, math.pi, SKILL_WINDOWS),
     Lesson("S2a_contact", (0.0, 0.0), 1.0, 0.26, windows=SKILL_WINDOWS, hit_fraction=0.5, noise=0.05),
     Lesson("S2b_height_low", (0.1, 0.5), 1.0, 0.5, windows=SKILL_WINDOWS, hit_fraction=0.6, heights=(0.75, 1.15), noise=0.1),
     Lesson("S2c_height_high", (0.1, 0.5), 1.0, 0.8, windows=SKILL_WINDOWS, hit_fraction=0.6, heights=(0.7, 1.65), noise=0.1),

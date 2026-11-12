@@ -102,6 +102,12 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     incoming_velocity_min = (0.0, 0.0, 0.0)  # 释放时的来球速度范围（世界系）
     incoming_velocity_max = (0.0, 0.0, 0.0)
     contact_target_offset = (0.746656, -0.401710, -0.139178)
+    # 摔倒的一次性扣分；摔倒同时终止 episode，后面的奖励本来也拿不到
+    fall_penalty = 40.0
+    # 需要移动时（离站位 >0.2 m、截止前），每次落脚按该脚腾空时长奖励（去掉 0.05 s 抖动、最多算 0.35 s）；
+    # 0 为关闭。每条命令最多拿 step_reward_cap，防止原地踏步刷分
+    step_reward_weight = 0.0
+    step_reward_cap = 3.0
 
     def __post_init__(self):
         self.decimation = 20

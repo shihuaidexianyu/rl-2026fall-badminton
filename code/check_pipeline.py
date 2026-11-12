@@ -113,7 +113,7 @@ try:
             'reward_components', 'fault_rewarded', 'legal_rewarded', 'command_scored',
             'contact_reward_paid', 'quality_reward_paid', 'successful_commands', 'ready_seen',
             'stable_time', 'previous_potential', 'previous_racket_distance', 'holding',
-            'hold_good_steps', 'hold_total_steps')}
+            'hold_good_steps', 'hold_total_steps', 'foot_air_time', 'step_reward_paid')}
         success, fell = original_task(e)
         fault = e.double_fault | e.serve_fault | e.net_fault | e.out_fault
         # Oracle for discrete events, independent of shaping and success helper functions.
@@ -170,7 +170,7 @@ try:
         timely = e.clock <= e.deadline + eps
         ready = moving & timely & (e.stable_time >= .3-1e-6) & ~before['ready_seen']
         potential = 1 - (distance/e.initial_distance.clamp_min(.5)).clamp(0, 1)
-        expected_shaping = 2 * (potential-before['previous_potential']) * moving * timely
+        expected_shaping = rewards.MOVE_POTENTIAL_WEIGHT * (potential-before['previous_potential']) * moving * timely
         holding_before_settlement = before['holding'] | (ready & ~e.require_hit)
         holding_before_settlement |= e.hit_seen & ~e.contact_open & (e.clock >= e.hit_time+.12-eps)
         feedback = torch.where(e.require_hit, e.clock >= e.deadline+.2-eps, holding_before_settlement)
@@ -183,7 +183,11 @@ try:
         racket_distance = (e.robot.data.body_pos_w[:, e.sweet_id]-e.scene.env_origins-e.strike_target).norm(dim=-1)
         expected_shaping += (4*(before['previous_racket_distance']-racket_distance)
                            +2*e.step_dt/(1+(racket_distance/.4)**2)) * moving * timely * e.require_hit * ~e.hit_seen
-        expected_shaping -= 40*fell
+        landed = observations.foot_support(e) & (before['foot_air_time'] > 0)
+        air = (before['foot_air_time']*e.step_dt-.05).clamp(0, .3)
+        step = e.cfg.step_reward_weight * (landed*air).sum(-1) * moving * timely * (distance > .200001)
+        expected_shaping += torch.minimum(step, (e.cfg.step_reward_cap-before['step_reward_paid']).clamp_min(0))
+        expected_shaping -= e.cfg.fall_penalty*fell
         close(delta[:, 4], expected_shaping, 'continuous_shaping', atol=1e-4)
         close(delta.sum(-1), e.step_task_reward, 'task_breakdown', atol=6e-5)
         assert (e.contact_reward_paid <= 4 + 1e-5).all(), 'Repeated contact bonus'

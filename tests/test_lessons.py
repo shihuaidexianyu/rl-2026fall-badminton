@@ -138,7 +138,7 @@ class LessonsTest(unittest.TestCase):
         self.assertTrue(all(lesson.speeds[0] == 5.0 for lesson in lessons))
 
     def test_skill_lessons_do_not_spend_samples_on_the_longest_holds(self):
-        for lesson in LESSONS_MODULE.LESSONS[5:12]:
+        for lesson in LESSONS_MODULE.LESSONS[2:12]:  # S1a–S4
             self.assertEqual(lesson.windows[2], 0.0, lesson.name)
             self.assertAlmostEqual(sum(lesson.windows), 1.0)
         self.assertGreater(LESSONS_MODULE.LESSONS[1].windows[2], 0)
