@@ -1,5 +1,7 @@
 # 奖励工程、课程与工具链核查（分层羽毛球方案的 7 条技术主张）
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../分层羽毛球方案文献核查.md)。旧无状态/规则限制与 dt 补偿需按当前 08 决策记录及代码调用链重读；命令提供者已有实现。
+
 > 核查范围：Isaac Lab 2.3.2（服务器上安装的 wheel，`isaaclab` 扩展版本 0.54.2，`isaaclab_rl` 0.4.7）、RSL-RL 3.1.2（`rsl_rl_lib-3.1.2`）、PyTorch 2.7.0+cu128，以及 legged_gym、humanoid-gym、unitree_rl_gym、Booster Gym、Berkeley Humanoid、Walk These Ways 的 GitHub 源码（2026-11-04 浅克隆，提交号见各条）。
 > 行号核对方式：Isaac Lab 的 `reward_manager.py`、`envs/mdp/rewards.py`、`manager_based_rl_env.py`、`exporter.py`、G1 `rough_env_cfg.py`、`articulation_data.py`、`terrain_importer.py`、`actuator_pd.py`，以及 rsl_rl 的 `ppo.py`、`rollout_storage.py`，两边都对过：一边是服务器上的安装副本，一边是 GitHub 上 `v2.3.2` / `v3.1.2` 标签的原始文件，行号一致。其余 Isaac Lab 文件只在安装副本里核对过，按理应该和标签一致，但没有逐个比对。
 > 所有"权重"都照配置文件原样抄录。除特别说明外，各框架都会把权重乘以控制步长 dt，所以配置里写的是"每秒"量纲，**每步实际值 = 权重 × dt**。
@@ -33,7 +35,7 @@
 ## 2. 势函数塑形 r = γΦ(s′) − Φ(s)，Φ = −距离：不变性条件、回合终止与时限的坑、GAE、γ 是否要和 PPO 一致
 
 ### Takeaway
-Ng 等（1999）证明：塑形项必须是 F = γΦ(s′) − Φ(s) 的形式，并且 γ 必须是被优化目标的 γ，才能保证最优策略不变。回合制任务还要求在**真正终止**的状态上令 Φ = 0（Grześ 2017），否则 γ^N Φ(s_N) 这一项会随策略变化，从而改变最优策略。时限截断不算终止，RSL-RL 对超时会用价值做自举（bootstrap），所以超时那一步应保留真实的 Φ。用 PPO 时 γ 应取 0.995。如果取 1（即"距离差"进度奖励，Isaac Lab 经典 Humanoid 就是这么写的），就等价于正确的塑形项再加上每步 −(1−γ)·d 的距离惩罚，不再严格保持策略不变。我们现在的 `progress_reward` 被截断、又按阶段开关，不是势函数形式。
+Ng 等（1999）的标准势函数塑形 F = γΦ(s′) − Φ(s) 在其通用奖励变换条件下保证策略不变，γ 应与任务目标一致；这不证明特定任务中其他奖励一定改变最优策略。有限任务通常在真正终态令 Φ = 0，否则可能留下随策略变化的 γ^NΦ(s_N)。只为采样截断的继续任务保留末状态并一致自举；任务本身到期结束时则按终态处理，不能把所有 timeout 都当继续任务。0.995 是本项目配置，不是 PPO 的通用常数。普通距离差、裁剪与额外门控不能自动获得该保证。此处的 `progress_reward` 是旧实现，当前任务项与 dt 调用链见综合归纳。
 
 ### Cited Findings
 - Ng、Harada、Russell（1999）Theorem 1 原文：F 是 potential-based shaping function 的定义为存在 Φ 使 "F(s,a,s′) = γΦ(s′) − Φ(s)"，并且 "that F is a potential-based shaping function is a necessary and sufficient condition for it to guarantee consistency with the optimal policy"。Corollary 2：在这一形式下，如果 γ = 1 还要求 Φ(s₀) = 0（s₀ 是吸收态），此时 "Q*_M′(s,a) = Q*_M(s,a) − Φ(s)"，V 也同理。对无折扣（γ=1）的 MDP，论文假设存在吸收态 s₀，并且所有策略都是 proper 的（以概率 1 进入 s₀）。— [Ng et al. 1999（作者主页 PDF）](https://people.eecs.berkeley.edu/~russell/papers/icml99-shaping.pdf)

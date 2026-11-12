@@ -1,5 +1,7 @@
 # 计算运动控制理论：为什么生物运动平滑、没有多余动作、能精确停稳，以及如何转成人形机器人 RL 的奖励与训练设计
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../运动神经科学对抑制抖动的启示.md)。疾病与机器人只作机制类比；题录核实不等于内容或因果核实，翻转率不能单独确定频率与振荡来源。
+
 > 写作日期：2026-11-04。面向 Booster T1 羽毛球步法训练（PPO，Isaac Lab，50 Hz，23 关节，右手持拍）。
 >
 > **核实标注：**
@@ -62,7 +64,7 @@
 - **奖励塑形理论：** 只有"势函数差"形式的塑形奖励 `F = γΦ(s') − Φ(s)` 能保证不改变最优策略；其他形式的附加奖励可能改变最优策略。[记忆；链接为记忆中的课程阅读材料地址，未核实可访问] — [Ng, Harada & Russell 1999, ICML](https://people.eecs.berkeley.edu/~pabbeel/cs287-fa09/readings/NgHaradaRussell-shaping-ICML1999.pdf)
 
 ### Inferences
-- **门控静止惩罚为什么会被利用：** （1）它对运动本身计费，而不是对努力计费，违背 OFC 的代价结构；（2）门控条件（躯干速度 < 0.2 m/s 且靠近目标）由策略自己控制，于是代价曲面在门控边界上出现断崖，"保持比 0.2 m/s 快"就能整段避开惩罚。legged_gym 的 stand_still 能用，是因为它门控在**外生变量**（命令）上，策略改变不了。规则：**门控只能放在策略无法操纵的变量上**（例如离击球的剩余时间、外部命令），不要放在策略自身的速度或位置上。[推测]
+- **门控静止惩罚为什么会被利用：** （1）它对运动本身计费，而不是对努力计费，违背 OFC 的代价结构；（2）门控条件（躯干速度 < 0.2 m/s 且靠近目标）由策略自己控制，于是代价曲面在门控边界上出现断崖，"保持比 0.2 m/s 快"就能整段避开惩罚。legged_gym 的 stand_still 能用，是因为它门控在**外生变量**（命令）上，策略改变不了。规则：**优先用外生命令定义任务阶段；状态门控并非一律错误，但必须检查是否可绕过代价**（例如离击球的剩余时间、外部命令），不要放在策略自身的速度或位置上。[推测]
 - 按 Ng 等（1999），这种门控惩罚不是势函数塑形，会改变最优策略；所以"以 0.45 m/s 穿过"不是 bug，而是在当前奖励下合理的最优解。[推测，基于该定理]
 - **"穿过目标"恰好是 OFC 对拦截任务的预测：** 如果代价不含击球时刻的速度项，最优解就不会刹车（刹车耗努力，又损失精度，这正是 Liu & Todorov 的稳定性-精度折衷）。真实羽毛球击球常常是在移动或弓步中完成的，所以先要想清楚任务要的是"拦截式"还是"停稳就绪式"；如果要停稳，就必须把**击球时刻的躯干速度和就绪姿态写进代价和成功判定**，而不是用门控惩罚间接逼。[推测]
 - **最小干预式奖励（推测）：** 定义任务变量 `y = f(s)`：击球点相对拍面可达区的误差、支撑面内的质心、躯干朝向、两脚站距、击球时刻的躯干水平速度等。奖励 = −Σ 在关键时刻（或关键窗口内）的 `‖y − y*‖²_W` − Σ 始终生效的努力（所有关节的 `τ²` 或 `|τ·q̇|`）。**不惩罚左臂的姿态本身**：左臂关节角对击球来说大部分落在 UCM 内，但它的运动要耗能，努力项会自然压住乱甩；左臂对全身角动量和平衡的影响才是任务相关的，可以通过质心/角动量项间接约束。
@@ -127,7 +129,7 @@
   - 噪声增大（σ = 0.4）有助于间歇性；无延迟（Δ = 0）时间歇的小增益策略不出现；
   - 作者自述参数搜索有限，结论需要更多验证。
   [本次核实全文前 10 万字符] — [Takazawa et al. 2024, Biol Cybern 118:229–248](https://doi.org/10.1007/s00422-024-00993-0)；[PMC 全文](https://pmc.ncbi.nlm.nih.gov/articles/PMC11289178/)
-- Zhao、Hodossy、Jing、Todoh & Farina（2024）用延迟 RL 平衡单节倒立摆，得到的最优控制器是间歇的而非连续的，且该策略是从奖励学习中涌现、没有预先设定。[本次核实摘要，全文未读] — [Zhao et al. 2024, Med Eng Phys（题："Delayed reinforcement learning converges to intermittent control for human quiet stance"）](https://www.researchsquare.com/article/rs-4221173/v1)
+- Zhao、Hodossy、Jing、Todoh & Farina（2024）用延迟 RL 平衡单节倒立摆，得到的最优控制器是间歇的而非连续的，且该策略是从奖励学习中涌现、没有预先设定。[本次核实摘要，全文未读] — [Zhao et al. 2024, Med Eng Phys（题："Delayed reinforcement learning converges to intermittent control for human quiet stance"）](https://doi.org/10.1016/j.medengphy.2024.104197)
 - 更早的会议论文（Marini、Hughes、Morasso & Masia，EMBC 2016）报告：RL 学到的反馈控制器在摆接近稳定平衡/稳定流形时间歇关闭。[本次核实，仅搜索摘要；题目未核实]
 - **RL 中"学会何时行动"的框架：** Lazy-MDP 增加一个"偷懒"动作，把控制交给默认策略，并惩罚非偷懒动作，使智能体只在关键状态行动；在 Atari 上以随机默认策略也能接近 DQN，且只在一部分状态接管。[本次核实摘要] — [Jacq, Ferret, Pietquin & Geist, AAMAS 2022（arXiv 2203.08542）](https://arxiv.org/abs/2203.08542v1)
 - 事件触发控制的深度 RL（同时学控制策略和"何时通信/更新"）。[记忆] — [Baumann, Zhu, Martius & Trimpe, CDC 2018（arXiv 1809.05152）](https://arxiv.org/abs/1809.05152)
@@ -290,7 +292,7 @@
 | Bottaro2005 | Bottaro A, Casadio M, Morasso PG, Sanguineti V | 2005 | Body sway during quiet standing: is it the residual chattering of an intermittent stabilization process? | Hum Mov Sci 24(4):588–615 | 10.1016/j.humov.2005.07.006 | V |
 | Milton2009 | Milton J, Cabrera JL, Ohira T, Tajima S, Tonosaki Y, Eurich CW, Campbell SA | 2009 | The time-delayed inverted pendulum: implications for human balance control | Chaos 19(2):026110 | 10.1063/1.3141429 | M |
 | Takazawa2024 | Takazawa T, Suzuki Y, Nakamura A, Matsuo R, Morasso P, Nomura T | 2024 | How the brain can be trained to achieve an intermittent control strategy for stabilizing quiet stance by means of reinforcement learning | Biol Cybern 118(3–4):229–248 | 10.1007/s00422-024-00993-0 | V |
-| Zhao2024 | Zhao Y（名未核实）, Hodossy B, Jing ?, Todoh M, Farina D | 2024 | Delayed reinforcement learning converges to intermittent control for human quiet stance | Med Eng Phys（卷页未核实） | 预印本 https://www.researchsquare.com/article/rs-4221173/v1 | 部分 V |
+| Zhao2024 | Yongkun Zhao, Balint K. Hodossy, Shibo Jing, Masahiro Todoh, Dario Farina | 2024 | Delayed reinforcement learning converges to intermittent control for human quiet stance | Med Eng Phys 130:104197 | https://doi.org/10.1016/j.medengphy.2024.104197 | 题录更正，内容核实范围同上 |
 | Marini2016 | Marini F, Hughes CML, Morasso P, Masia L | 2016 | 题目未核实 | EMBC 2016 | 未核实 | 未核实 |
 | Jacq2022 | Jacq A, Ferret J, Pietquin O, Geist M | 2022 | Lazy-MDPs: towards interpretable reinforcement learning by learning when to act | AAMAS 2022 | arXiv 2203.08542 | V |
 | Baumann2018 | Baumann D, Zhu J-J, Martius G, Trimpe S | 2018 | Deep reinforcement learning for event-triggered control | IEEE CDC 2018 | arXiv 1809.05152 | M |

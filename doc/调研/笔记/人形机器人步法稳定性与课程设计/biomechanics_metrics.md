@@ -1,11 +1,13 @@
 # Biomechanics of bipedal locomotion and badminton footwork → reward terms, constraints and evaluation metrics for a simulated Booster T1
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../人形机器人步法稳定性与课程设计.md)。人体经验律和 LIP/刚腿模型只在各自假设下成立，不能作为 T1 的硬速度或稳定边界。
+
 Legend (applies to every section): **[calc]** = my own calculation from the cited inputs (method stated); **[snippet]** = taken from a search-result summary, full text not read; **[unverified]** = could not confirm in a primary source. Times are given for adult human players unless stated. Compiled 2026-11-04.
 
 ## Q1. Walking (inverted pendulum) vs running (spring-mass), the Fr ≈ 0.5 walk–run transition, step length/cadence, double support, flight phase — and the speeds this implies for a 0.5–0.6 m leg
 
 ### Takeaway
-Bipeds of very different leg lengths switch from walking to running at about the same Froude number Fr = v²/(gL) ≈ 0.5. For the T1 (hip-to-sole leg length ≈ 0.555–0.558 m from the official URDF) that is ≈ 1.64–1.66 m/s, and Fr = 1 (the theoretical upper limit for walking) is ≈ 2.3 m/s. The ±1 m/s command range in Booster's own training config is only Fr ≈ 0.18, i.e. slow walking. Covering badminton distances inside badminton time budgets therefore requires running, hopping or bounding gaits with flight phases. Gait shaping that assumes walking (fixed swing period, fixed double-support fraction) should not be imposed at those speeds.
+Bipeds of very different leg lengths switch from walking to running at about the same Froude number Fr = v²/(gL) ≈ 0.5. For the T1 (hip-to-sole leg length ≈ 0.555–0.558 m from the official URDF) that is ≈ 1.64–1.66 m/s, and Fr = 1 (a limit within a rigid-leg circular-arc model, not a universal walking limit) is ≈ 2.3 m/s. The ±1 m/s command range in Booster's own training config is only Fr ≈ 0.18, i.e. slow walking. Whether a T1 task needs running or flight must be measured for its actual distance, deadline and dynamics; the Froude estimate alone does not establish this. Gait shaping that assumes walking (fixed swing period, fixed double-support fraction) should not be imposed at those speeds.
 
 ### Cited Findings
 - **Froude number.** Fr = v²/(gL) is the ratio of centripetal to gravitational force, (m v²/L)/(m g) — [Wikipedia: Transition from walking to running](https://en.wikipedia.org/wiki/Transition_from_walking_to_running).

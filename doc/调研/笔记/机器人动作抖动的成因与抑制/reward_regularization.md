@@ -1,5 +1,7 @@
 # 用奖励项、正则化与约束抑制腿式/人形机器人 RL 策略的抖动
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../机器人动作抖动的成因与抑制.md)。旧 5 ms 参数不代表当前 1 ms 配置；带宽计算、翻转率和局部雅可比不能单独排除闭环或数值因素。
+
 > 调研时间：2026-11-04（CST）。代码引用尽量钉在具体版本：Isaac Lab 用 `v2.3.2` 标签；mjlab 用 main 分支 commit `dcdf6ce`（2026-11-01）；其余仓库用默认分支在 2026-11-04 的状态。所有代码数值都是直接从源文件读出的；论文数值来自 arXiv 原文（PDF 用 mutool 抽取文本，或读 arXiv HTML 版）。
 > 记号：`a_t` 为策略输出（未乘 action_scale），`s` 为 action_scale，`q*` 为 PD 目标角 = `q_default + s·a`，`Δt` 为控制周期。**下文所有框架（legged_gym、unitree_rl_gym、Humanoid-Gym、Booster Gym、HumanoidVerse、Isaac Lab、mjlab）都在内部把权重再乘以控制周期 dt**，所以在同为 50 Hz 时权重可以直接比较。
 

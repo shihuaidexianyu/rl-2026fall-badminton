@@ -1,5 +1,8 @@
 % references.bib -- BibTeX library of external sources cited in the badminton research reports and notes
 % Encoding: UTF-8. Entries are sorted by citation key. Built 2026-11-05.
+% Maintenance 2026-11-12: corrected Rudin's proceedings publication year and added
+% citation associations for the LATENT report/notes and the locomotion comparison.
+% Existing citation keys are retained. Metadata checks do not certify every content claim.
 %
 % Citation keys
 %   papers, books, abstracts, specs with personal authors:  <firstauthorlastname><year><firstsignificanttitleword>
@@ -3814,15 +3817,20 @@
 @inproceedings{rudin2021learning,
   author = {Nikita Rudin and David Hoeller and Philipp Reist and Marco Hutter},
   title = {{Learning to Walk in Minutes Using Massively Parallel Deep Reinforcement Learning}},
-  booktitle = {Conference on Robot Learning (CoRL)},
-  year = {2021},
+  booktitle = {Proceedings of the 5th Conference on Robot Learning},
+  series = {Proceedings of Machine Learning Research},
+  volume = {164},
+  pages = {91--100},
+  year = {2022},
   eprint = {2109.11978},
   archivePrefix = {arXiv},
   primaryClass = {cs.RO},
-  url = {https://arxiv.org/abs/2109.11978},
+  url = {https://proceedings.mlr.press/v164/rudin22a.html},
+  related_urls = {https://arxiv.org/abs/2109.11978},
+  note = {CoRL 2021 conference; proceedings published in 2022. Existing citation key retained for compatibility},
   urldate = {2026-11-05},
   keywords = {framework, legged-gym, curriculum, quadruped, reward},
-  cited_in = {framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, shaping_lineage.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md}
+  cited_in = {framework_rewards.md, time_constrained_curriculum.md, curriculum_and_sports.md, shaping_lineage.md, 分层羽毛球方案文献核查.md, reward_curriculum_tooling.md, 人形移动训练方案对比与整合.md}
 }
 
 
@@ -3839,7 +3847,7 @@
   url = {https://arxiv.org/abs/2209.12827},
   urldate = {2026-11-05},
   keywords = {quadruped, time-budget, navigation, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, sports_robot_precedents.md, time_constrained_curriculum.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 人形移动训练方案对比与整合.md}
 }
 
 
@@ -4503,7 +4511,7 @@
   url = {https://arxiv.org/abs/2404.19173},
   urldate = {2026-11-05},
   keywords = {humanoid, reward, stability, evaluation},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, curriculum_and_sports.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md, 人形移动训练方案对比与整合.md}
 }
 
 
@@ -4517,7 +4525,7 @@
   url = {https://arxiv.org/abs/2506.15132},
   urldate = {2026-11-05},
   keywords = {framework, humanoid, booster-t1, reward},
-  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, sports_robot_precedents.md, time_constrained_curriculum.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md}
+  cited_in = {人形机器人步法稳定性与课程设计.md, biomechanics_metrics.md, framework_rewards.md, paper_reward_shaping.md, sports_robot_precedents.md, time_constrained_curriculum.md, policy_architecture.md, sim_actuator_causes.md, reward_regularization.md, 机器人动作抖动的成因与抑制.md, 运动神经科学对抑制抖动的启示.md, bioinspired_robotics_rl.md, 人形移动训练方案对比与整合.md}
 }
 
 
@@ -4939,7 +4947,7 @@
   url = {https://arxiv.org/abs/2603.12686},
   urldate = {2026-11-05},
   keywords = {humanoid, tennis, racket-sports, footwork},
-  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, humanoid_badminton_papers.md, racket_sport_robots.md}
+  cited_in = {sports_robot_precedents.md, curriculum_and_sports.md, 机器人动作抖动的成因与抑制.md, 分层羽毛球方案文献核查.md, humanoid_badminton_papers.md, racket_sport_robots.md, LATENT-人形网球论文-羽毛球启示.md, LATENT_paper.md, motion_priors.md, racket_sports.md}
 }
 
 

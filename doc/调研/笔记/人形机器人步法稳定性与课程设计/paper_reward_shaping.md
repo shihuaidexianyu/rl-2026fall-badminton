@@ -1,5 +1,7 @@
 # 无动捕模仿条件下，让双足/人形 RL 步态稳定、成形的奖励塑形与约束：文献笔记
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../人形机器人步法稳定性与课程设计.md)。人体经验律和 LIP/刚腿模型只在各自假设下成立，不能作为 T1 的硬速度或稳定边界。
+
 > 写作约定：先结论后细节；公式和参数尽量按原文抄录，符号沿用原文；"[较早]"标记 2022 年以前的结果；"未核实"表示只在二手摘要或推断中出现、没在原文里看到。除特别说明，所有 PDF 均于 2026-11-04 从 arXiv 下载后在本地抽取文本核对。
 > 术语速查：**ZMP**（zero moment point，地面上接触力水平力矩为零的点，平足不翻转要求它落在支撑多边形内）；**support polygon**（支撑多边形，接触点的凸包）；**capture point / DCM / XCoM**（在线性倒立摆 LIP 模型下三者等价：x + ẋ·√(z/g)，即"踩到这里就能停下"的点；XCoM 到支撑多边形边缘的距离叫 margin of stability，MoS）；**CAM**（centroidal angular momentum，绕质心的整体角动量）；**duty / swing ratio**（一个步态周期内支撑/摆动所占比例，摆动比 > 0.5 才可能出现腾空相即"跑"）。
 
@@ -29,7 +31,7 @@
 #### HugWBC（Xue et al.，RSS 2025，Unitree H1 实机）
 - 行为命令 b_t = [f, l, h, p, w, ψ, φ_1, φ_2, φ_stance]：步频、最大抬脚高度、躯干高度、俯仰、腰部偏航、左右相位差、两脚相位、duty。φ_{t+1,1} = φ_{t,1} + f·dt，φ_2 = φ_1 + ψ；走 ψ = 0.5，双脚跳 ψ = 0；站立时两脚相位固定 0.25；单脚跳时腾空腿相位固定 0.75 — [HugWBC](https://arxiv.org/abs/2502.03206)
 - C(φ) = Φ(φ̄/σ)[1−Φ((φ̄−0.5)/σ)] + Φ((φ̄−1)/σ)[1−Φ((φ̄−1.5)/σ)]，φ̄ 是按 duty 把支撑段映射到 [0,0.5]、摆动段映射到 [0.5,1] 的"均一化相位"；但论文对所有步态都固定 φ_stance = 0.5。脚注说"跑"可以由高速度 + 小 duty 命令得到，但正文并未训练小 duty — [HugWBC](https://arxiv.org/abs/2502.03206)
-- 接触—摆动奖励 r_contact = −Σ_i[1−C(φ_i)][1−exp(−‖f_i‖²/σ_cf)] − Σ_i C(φ_i)[1−exp(−‖v_i,xy‖²/σ_cv)]，σ_cf = 50、σ_cv = 5，权重 −2；抬脚轨迹奖励 Σ_i[1−C(φ_i)](l_target − l_foot)²，目标高度由五次多项式生成（保证摆动起止速度/加速度为零），权重 −30；躯干高度 −40；髋关节偏离 −2；"feet symmetry"（两脚相位相同时惩罚两脚 xz 位置差）−5；终止 −200；线速度跟踪 exp(−‖·‖²/0.2) 权重 2 — [HugWBC](https://arxiv.org/abs/2502.03206)
+- 接触—摆动奖励 r_contact = −Σ_i[1−C(φ_i)][1−exp(−‖f_i‖²/σ_cf)] − Σ_i C(φ_i)[1−exp(−‖v_i,xy‖²/σ_cv)]，σ_cf = 50、σ_cv = 5，权重 −2；抬脚轨迹奖励 `Σ_i[1−C(φ_i)](l_target − l_foot)²`，目标高度由五次多项式生成（保证摆动起止速度/加速度为零），权重 −30；躯干高度 −40；髋关节偏离 −2；"feet symmetry"（两脚相位相同时惩罚两脚 xz 位置差）−5；终止 −200；线速度跟踪 exp(−‖·‖²/0.2) 权重 2 — [HugWBC](https://arxiv.org/abs/2502.03206)
 - 命令范围：vx 课程从 [−0.6, 0.6] 扩到 [−0.6, 2.0] m/s；f ∈ [1.5, 3.5] Hz；l ∈ [0.1, 0.35] m。作者观察到高速时跟踪误差更大，"dynamic stability of the robot decreases at high speeds"；单脚跳需单独策略 — [HugWBC](https://arxiv.org/abs/2502.03206)
 
 #### Booster Gym（2025，Booster T1 实机）——与本项目同一机器人
@@ -101,7 +103,7 @@ WTW 的 Raibert 奖励是"脚在机体坐标系下的 xy 位置"与"名义站位
 - WTW 抬脚高度（代码）：摆动相位 phases_swing 从 0 升到 1 再降回 0，target = h_cmd·phases_swing + 0.02（脚半径），奖励 Σ(target − foot_z)²·(1 − C)，权重 −0.6；命令范围 0.03–0.25 m — [WTW 代码](https://github.com/Improbable-AI/walk-these-ways/blob/master/go1_gym/envs/rewards/corl_rewards.py)；[WTW](https://arxiv.org/abs/2212.03238)
 - WTW 其他固定辅助项：v_z² −4e−4；‖ω_xy‖² −2e−5；foot slip |v_foot,xy|² −8e−4；大腿/小腿碰撞 −0.02；关节限位 −0.2；|τ|² −2e−5；|q̇|² −2e−5；|q̈|² −5e−9；一阶/二阶动作平滑各 −2e−3 — [WTW](https://arxiv.org/abs/2212.03238)
 - WTW 定量：更高抬脚提升平台地形通过率并优于无步态约束基线；不同步态的功率（J/s）在 3.0 m/s 时 trotting 98±9、pronking 112±5、bounding 127±35、无步态基线 102±14 — [WTW](https://arxiv.org/abs/2212.03238)
-- HugWBC 抬脚：Σ_i[1−C(φ_i)](l_target − l_foot)²，l_target 由五次多项式给出，满足"支撑期速度/加速度为零、摆动结束时速度/加速度为零、相位切换处速度和加速度连续"，作者认为这有利于稳定和省能；权重 −30 — [HugWBC](https://arxiv.org/abs/2502.03206)
+- HugWBC 抬脚：`Σ_i[1−C(φ_i)](l_target − l_foot)²`，l_target 由五次多项式给出，满足"支撑期速度/加速度为零、摆动结束时速度/加速度为零、相位切换处速度和加速度连续"，作者认为这有利于稳定和省能；权重 −30 — [HugWBC](https://arxiv.org/abs/2502.03206)
 - Booster Gym（T1）：feet slip 1_stance·‖v_feet‖² −0.1；feet yaw ‖ψ_feet − ψ_base‖² −1.0；feet roll −0.1；feet distance max(d_ref − d_feet, 0) −1.0（只罚两脚太近） — [Booster Gym](https://arxiv.org/abs/2506.15132)
 - Isaac Lab `feet_slide`（G1 权重 −0.1）罚接触状态下脚的水平速度 — [Isaac Lab rewards.py](https://github.com/isaac-sim/IsaacLab/blob/v2.3.2/source/isaaclab_tasks/isaaclab_tasks/manager_based/locomotion/velocity/mdp/rewards.py)
 - Kim 2024 把落脚类目标写成平均约束：接触点平均水平速度（防滑）阈值四足 0.2 m/s、Atlas 0.5 m/s；摆动顶点处的抬脚高度 c_fc = −Σ D_leg/n_leg，阈值四足 −0.05 至 −0.07 m、Atlas −0.15 m；脚高上限（防抬太高）Atlas 0.2 m；步态模式用相位 sin(Φ) < 0 判摆动的概率约束，阈值 0.25 — [Kim 2024](https://arxiv.org/abs/2308.12517)

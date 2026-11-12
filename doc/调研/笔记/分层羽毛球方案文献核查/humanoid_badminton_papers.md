@@ -1,5 +1,7 @@
 # 两篇人形羽毛球论文核查：BWB（arXiv 2511.11218）与 HBL（arXiv 2609.31840）
 
+> 整理说明（2026-11-12）：本文件是检索底稿，事实、摘要、记忆与推断沿用原标记。归纳及纠错见[统一结论](../../00-调研归纳与结论.md)与[主题报告](../../分层羽毛球方案文献核查.md)。旧无状态/规则限制与 dt 补偿需按当前 08 决策记录及代码调用链重读；命令提供者已有实现。
+
 简称沿用 `doc/调研/笔记/LATENT人形网球论文-羽毛球启示/racket_sports.md`：**BWB** = Liu 等《Humanoid Whole-Body Badminton …》；**HBL** = Cui 等《Humanoid Badminton: Learning Dynamic Racket Skills from Limited Human Motion Data》。全文于 2026-11-04（CST）直接下载 arXiv HTML 全文逐段核对，BWB 的 v1–v4 四个版本都读了，HBL 的 v1、v2 都读了。“推断”一律放在 Inferences 小节。
 
 ## 问题 1：两篇论文是否存在？设计文档的概述与原文有哪些出入？
