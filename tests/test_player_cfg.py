@@ -24,6 +24,7 @@ NAMES = {
     "_advance_control_clock",
     "_motion_reference",
     "_stand_for",
+    "_goes_out",
     "_canonical",
     "_receive",
     "_begin_return",
@@ -58,6 +59,8 @@ NAMESPACE = {
     "_BOUNDS": (-6.55, -1.25, -2.44, 2.44),
     "_READY": (-3.35, 0.0),
     "_RETURN_MIN_DISTANCE": 0.2,
+    "_OUT_LIMITS": (6.7, 2.59),
+    "_OUT_MARGIN": 0.1,
 }
 exec(compile(MODULE, str(PATH), "exec"), NAMESPACE)
 
@@ -167,6 +170,26 @@ class PlayerConfigTest(unittest.TestCase):
         self.assertEqual(int(fake.clock_steps[0]), 1)
         torch.testing.assert_close(fake.q_history[:, 1], torch.zeros(6, 23))
         torch.testing.assert_close(fake.a_history[:, 1], torch.zeros(6, 23))
+
+    def test_spawn_is_the_serve_stand_point(self):
+        # 出生点必须正好是官方开球点 1 m 下落点对应的站位，开球才不用走（doc/05 §3.2）
+        court = SimpleNamespace(half_length=6.7, singles_half_width=2.59)
+        assign = next(
+            node for node in TREE.body
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "_SPAWN"
+        )
+        spawn = eval(compile(ast.Expression(assign.value), str(PATH), "eval"), {"_COURT": court})
+        strike, _, _ = NAMESPACE["_hit_plan"](
+            torch.tensor([[-0.5 * 6.7 + 0.8, 0.0, 2.2]]), torch.zeros(1, 3), 0.00110 / 0.00519, -9.81, serve=True
+        )
+        torch.testing.assert_close(NAMESPACE["_stand_for"](strike)[0], torch.tensor(spawn), atol=1e-5, rtol=0)
+
+    def test_balls_that_leave_the_court_are_not_received(self):
+        position = torch.tensor([[-3.0, 0.0, 1.5], [-6.0, 0.0, 1.5], [-3.0, 2.3, 1.2], [-6.75, 0.0, 1.0]])
+        velocity = torch.tensor([[-3.0, 0.0, -1.0], [-5.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 0.0]])
+        out = NAMESPACE["_goes_out"](position, velocity, 0.00110 / 0.00519, -9.81)
+        # 场内落地要接；飞过底线、飞过边线不接；刚出界 5 cm（在余量内）仍然接
+        self.assertEqual(out.tolist(), [False, True, True, False])
 
     def test_waiting_does_not_hit_but_opponent_hit_starts_incoming_command(self):
         calls = []

@@ -18,6 +18,7 @@ from .curriculum import LearningProgressSampler
 from .lessons import LESSONS, ballistic_valid, incoming_flight, lesson_table, points, targets, time_budget
 from .metrics import continuous_multi_hit_success, curriculum_performance_score, masked_mean_rate, publish_episode_info
 from .sampling import StandingKinematics
+from .teacher import FootworkTeacher
 
 
 class PipelineEnv(ManagerBasedRLEnv):
@@ -202,6 +203,8 @@ class PipelineEnv(ManagerBasedRLEnv):
             [0.03 if "Shoulder" in name or "Elbow" in name else 0.015 for name in self.robot.joint_names],
             device=self.device,
         )
+        # 步法老师只产生行为克隆标签，见 teacher.py
+        self.teacher = FootworkTeacher(self.cfg.footwork_teacher, self) if self.cfg.footwork_teacher else None
         super().load_managers()
 
     # ------------------------------------------------------------------ reset
@@ -211,6 +214,8 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.lesson[ids] = self.sampler.sample(len(ids))
         super()._reset_idx(ids)
         self._reset_robot(ids)
+        if self.teacher is not None:
+            self.teacher.reset(ids)
         root = self.robot.data.root_pos_w[ids] - self.scene.env_origins[ids]
         for buffer in (
             self.clock,
@@ -666,6 +671,8 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.recorder_manager.record_post_reset(ids)
         publish_episode_info(self.extras, log)
         self._reveal_commands()
+        if self.teacher is not None:
+            self.teacher.update(self, observations.raw_actor_observation)
         self.command_manager.compute(dt=self.step_dt)
         self.obs_buf = self.observation_manager.compute(update_history=True)
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras

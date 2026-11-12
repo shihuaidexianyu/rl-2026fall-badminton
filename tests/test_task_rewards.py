@@ -38,7 +38,7 @@ for filename, names in (
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
+    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, velocity_tracking_weight=0.0, velocity_tracking_speed=0.4, velocity_tracking_sigma=0.1, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
              hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
@@ -565,6 +565,25 @@ def test_stall_penalty_applies_only_when_a_move_is_needed_and_the_robot_is_still
             item.robot.data.root_lin_vel_w[:, 0] = velocity
         gained = shaping_after_step(env) - shaping_after_step(reference)
         assert abs(gained - expected) < 1e-4, (distance, velocity, gained)
+
+
+def test_velocity_tracking_prefers_walking_toward_the_target_over_leaning_or_standing():
+    gains = {}
+    for velocity in (0., .06, .4, -.4):
+        env, reference = move_command_env(), move_command_env()
+        env.cfg.velocity_tracking_weight = 1.
+        for item in (env, reference):
+            item.robot.data.root_lin_vel_w[:, 0] = velocity
+        gains[velocity] = shaping_after_step(env) - shaping_after_step(reference)
+    # 目标在 +x 方向 0.4 m 处：参考速度 0.4 m/s；sigma 0.1 时站着约 0.2、倾身约 0.31、走对拿满
+    assert abs(gains[.4] - .02) < 1e-5
+    assert abs(gains[0.] - .02 * math.exp(-1.6)) < 1e-5
+    assert gains[0.] < gains[.06] < gains[.4]
+    assert gains[-.4] < gains[0.]
+    # 已到站位容差内：不给
+    near, reference = move_command_env(distance=.15), move_command_env(distance=.15)
+    near.cfg.velocity_tracking_weight = 1.
+    assert abs(shaping_after_step(near) - shaping_after_step(reference)) < 1e-6
 
 
 def test_single_stance_is_rewarded_every_step_by_the_shorter_of_the_two_feet_modes():

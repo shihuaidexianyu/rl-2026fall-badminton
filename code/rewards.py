@@ -95,6 +95,13 @@ def update_task(env):
     reward += env.step_dt * env.cfg.direction_reward_weight * cosine * moving_fast * need_move
     # 停滞惩罚：需要移动却几乎不动
     reward -= env.step_dt * env.cfg.stall_penalty * ~moving_fast * need_move
+    # 速度跟踪（legged_gym tracking_lin_vel 的站位版）：参考速度指向站位，大小 velocity_tracking_speed，
+    # 离容差边界 0.1 m 内线性减小。倾身漂移只有几厘米每秒，拿不到这一项，只有迈步才行
+    reference_speed = (2 * (distance - 0.1)).clamp(0, env.cfg.velocity_tracking_speed)
+    reference = to_target / distance.clamp_min(1e-6)[:, None] * reference_speed[:, None]
+    error = (env.robot.data.root_lin_vel_w[:, :2] - reference).square().sum(-1)
+    tracking_reward = torch.exp(-error / env.cfg.velocity_tracking_sigma)
+    reward += env.step_dt * env.cfg.velocity_tracking_weight * tracking_reward * need_move
     # 单脚支撑（Isaac Lab feet_air_time_positive_biped）：只有一只脚着地时，按两脚当前状态时长的较小者逐步给分，最多 0.4 s
     mode_time = torch.where(support, env.foot_contact_time, env.foot_air_time) * env.step_dt
     single = support.sum(dim=-1) == 1

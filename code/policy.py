@@ -1,4 +1,4 @@
-"""PPO 扩展：时间截断用 reset 前的真实末观测估值，学习率上限和动作标准差限幅。"""
+"""PPO 扩展：时间截断用 reset 前的真实末观测估值，学习率上限、动作标准差限幅和步法老师的行为克隆。"""
 
 import math
 import os
@@ -14,10 +14,25 @@ from tensordict import TensorDict
 
 
 class PipelinePPO(PPO):
-    def __init__(self, policy, action_std_min, action_std_max, max_learning_rate, **kwargs):
+    def __init__(
+        self, policy, action_std_min, action_std_max, max_learning_rate, teacher_learning_rate=0.0,
+        teacher_iterations=1000, teacher_epochs=2, teacher_mini_batches=8, **kwargs,
+    ):
         self.log_std_bounds = (math.log(action_std_min), math.log(action_std_max))
         self.max_learning_rate = max_learning_rate
         super().__init__(policy, **kwargs)
+        # 行为克隆：teacher 由 PipelineRunner 指向环境里的 FootworkTeacher（没有老师时为 None）
+        self.teacher = None
+        self.teacher_learning_rate = float(teacher_learning_rate)
+        self.teacher_iterations = max(1, int(teacher_iterations))
+        self.teacher_epochs = int(teacher_epochs)
+        self.teacher_mini_batches = int(teacher_mini_batches)
+        self.teacher_updates = 0
+        self.teacher_actions = self.teacher_masks = None
+        self.teacher_optimizer = (
+            torch.optim.Adam(self.policy.actor.parameters(), lr=self.teacher_learning_rate)
+            if self.teacher_learning_rate > 0 else None
+        )
 
     @property
     def learning_rate(self):
@@ -34,8 +49,55 @@ class PipelinePPO(PPO):
         with torch.no_grad():
             self.policy.log_std.clamp_(*self.log_std_bounds)
 
+    def act(self, obs):
+        actions = super().act(obs)
+        if self.teacher is not None and self.teacher_optimizer is not None:
+            # 环境在上一步末尾（或 reset 时）为当前观测算好了老师动作，按 rollout 步序存下
+            if self.teacher_actions is None:
+                with torch.inference_mode(False):
+                    shape = (self.storage.num_transitions_per_env, self.storage.num_envs)
+                    self.teacher_actions = torch.zeros(*shape, actions.shape[-1], device=self.device)
+                    self.teacher_masks = torch.zeros(shape, dtype=torch.bool, device=self.device)
+            self.teacher_actions[self.storage.step] = self.teacher.action
+            self.teacher_masks[self.storage.step] = self.teacher.mask
+        return actions
+
+    def teacher_update(self):
+        """在本轮 rollout 里带老师标签的状态上做几步行为克隆，只改 actor 均值，不动标准差和 critic。
+
+        状态来自学生自己的 rollout，相当于 DAgger；学习率线性退火，到 teacher_iterations 次后为 0。
+        """
+        rate = self.teacher_learning_rate * max(0.0, 1.0 - self.teacher_updates / self.teacher_iterations)
+        self.teacher_updates += 1
+        mask = self.teacher_masks.flatten()
+        result = {"teacher_fraction": mask.float().mean().item(), "teacher_learning_rate": rate}
+        if rate <= 0 or not mask.any():
+            return result
+        for group in self.teacher_optimizer.param_groups:
+            group["lr"] = rate
+        observations = self.storage.observations.flatten(0, 1)[mask]
+        targets = self.teacher_actions.flatten(0, 1)[mask]
+        weight = self.teacher.joint_weight
+        total = before = 0.0
+        count = 0
+        for _ in range(self.teacher_epochs):
+            for batch in torch.randperm(len(targets), device=targets.device).chunk(self.teacher_mini_batches):
+                mean = self.policy.act_inference(observations[batch])
+                loss = ((mean - targets[batch]).square() * weight).sum(-1).mean()
+                self.teacher_optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.policy.actor.parameters(), self.max_grad_norm)
+                self.teacher_optimizer.step()
+                before = before if count else loss.item()
+                total += loss.item()
+                count += 1
+        result.update(teacher_loss=before, teacher_loss_after=total / count)
+        return result
+
     def update(self):
         losses = super().update()
+        if self.teacher is not None and self.teacher_optimizer is not None:
+            losses.update(self.teacher_update())
         if not all(math.isfinite(value) for value in losses.values()):
             raise FloatingPointError(f"PPO 损失出现非有限值：{losses}")
         self.clamp_action_std()
@@ -61,6 +123,9 @@ class PipelineRunner(OnPolicyRunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.alg.sampler = self.env.unwrapped.sampler
+        self.alg.teacher = getattr(self.env.unwrapped, "teacher", None)
+        if (self.alg.teacher is None) != (self.alg.teacher_optimizer is None):
+            raise ValueError("env.footwork_teacher 与 agent.algorithm.teacher_learning_rate 要同时给出")
 
     def save(self, path, infos=None):
         infos = dict(infos or {})

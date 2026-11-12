@@ -192,6 +192,10 @@ try:
         cosine = (e.robot.data.root_lin_vel_w[:, :2]*(e.stand_target-root[:, :2])).sum(-1)/(speed*distance).clamp_min(1e-6)
         expected_shaping += e.step_dt*e.cfg.direction_reward_weight*cosine*fast*need
         expected_shaping -= e.step_dt*e.cfg.stall_penalty*(~fast)*need
+        to_target = e.stand_target-root[:, :2]
+        v_ref = to_target/distance.clamp_min(1e-6)[:, None]*(2*(distance-.1)).clamp(0, e.cfg.velocity_tracking_speed)[:, None]
+        v_err = (e.robot.data.root_lin_vel_w[:, :2]-v_ref).square().sum(-1)
+        expected_shaping += e.step_dt*e.cfg.velocity_tracking_weight*torch.exp(-v_err/e.cfg.velocity_tracking_sigma)*need
         feet_down = observations.foot_support(e)
         air_now = torch.where(feet_down, 0., before['foot_air_time']+1)
         contact_now = torch.where(feet_down, before['foot_contact_time']+1, 0.)

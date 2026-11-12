@@ -114,6 +114,10 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     direction_reward_weight = 0.0  # 需要移动时，每秒按速度方向与目标方向夹角的余弦给分（Rudin et al. 2022）
     stall_penalty = 0.0  # 需要移动却水平速度 <0.05 m/s 时每秒扣的分
     single_stance_weight = 0.0  # 需要移动时，单脚支撑每秒按两脚状态时长较小者给分（最多 0.4 s，Isaac Lab biped）
+    # 需要移动时每秒给 weight × exp(−|v − v_ref|² / sigma)；v_ref 指向站位，大小 speed（离容差边界近时减小）
+    velocity_tracking_weight = 0.0
+    velocity_tracking_speed = 0.4  # m/s
+    velocity_tracking_sigma = 0.1  # (m/s)²；原地不动约得 0.2，倾身漂移约 0.3，按参考速度走得 1
     # 步态时钟（Booster Gym T1）：需要移动时按 gait_frequency 内随机步频推进相位，actor/critic 观测末尾加 cos/sin；
     # 打开后 actor 为 208 维、critic 为 240 维，与 206 维提交接口不兼容，采用前要同步 player_cfg.py
     gait_clock = False
@@ -122,6 +126,10 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     gait_swing_period = 0.2
     # 202 维原始观测的固定尺度版本，见 commands.observation_affine；导出时从 params/env.yaml 读回
     observation_scale_version = 1
+    # 步法老师（11-04 训好、会走的 fw_big 存档路径），空字符串为关闭。打开后，在需要移动、离站位超过
+    # teacher_distance、且不要求击球的控制步算老师动作，作为 PipelinePPO 行为克隆的标签（见 teacher.py）
+    footwork_teacher = ""
+    teacher_distance = 0.3  # m，与老师训练时的到位容差相同；更近的精确停稳留给强化学习
 
     def __post_init__(self):
         self.decimation = 20
@@ -142,6 +150,12 @@ class PipelinePPOCfg(RslRlPpoAlgorithmCfg):
     action_std_min = 0.02
     action_std_max = 1.2
     max_learning_rate = 1e-3  # rsl-rl 自适应调度默认上限是 1e-2
+    # 行为克隆（env.footwork_teacher 给出老师时生效）：每次 PPO 更新后，在本轮 rollout 中带老师标签的状态上
+    # 让 actor 均值贴近老师动作；学习率从 teacher_learning_rate 线性降到 0，用 teacher_iterations 次更新
+    teacher_learning_rate = 0.0
+    teacher_iterations = 1000
+    teacher_epochs = 2
+    teacher_mini_batches = 8
 
 
 @configclass

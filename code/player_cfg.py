@@ -29,6 +29,11 @@ _FORECAST_DT = 0.02
 _FORECAST_STEPS = 150
 _READY = (-0.5 * _COURT.half_length, 0.0)  # 回位点：官方 reset 出生区的中心
 _RETURN_MIN_DISTANCE = 0.2  # 离回位点不到这个距离就不发回位命令（训练的稳定位置容差）
+# 官方开球点（player 0 视角）在 x = −0.5 × 半场长 + 0.8、y = 0，球从 2.2 m 静止下落。
+# 出生点取这个击球点对应的站位（与 _stand_for 相同：往后 0.4 m、往左 0.4 m），开球不用走。
+_SPAWN = (-0.5 * _COURT.half_length + 0.8 - 0.4, 0.4)
+_OUT_LIMITS = (_COURT.half_length, _COURT.singles_half_width)  # 官方出界判定的单打边界
+_OUT_MARGIN = 0.1  # 预测越界超过这个余量才放过来球
 
 
 def _advance_control_clock(clock_steps, clock, env_ids):
@@ -145,6 +150,16 @@ def _hit_plan(position, velocity, drag_per_mass, gravity_z, serve=False, robot_x
         hit_time[missing] = fallback[1]
         incoming[missing] = fallback[2]
     return point, hit_time.clamp_min(_CONTROL_DT), incoming
+
+
+def _goes_out(position, velocity, drag_per_mass, gravity_z):
+    """来球落地前会不会飞出单打边界。官方在空中连续判出界、判最后击球方输，所以这种球不接。"""
+    positions, _ = _rollout(position, velocity, _FORECAST_DT, _FORECAST_STEPS, drag_per_mass, gravity_z)
+    flying = torch.cumprod((positions[..., 2] > 0.03).to(torch.int32), dim=0).bool()
+    beyond = (positions[..., 0].abs() > _OUT_LIMITS[0] + _OUT_MARGIN) | (
+        positions[..., 1].abs() > _OUT_LIMITS[1] + _OUT_MARGIN
+    )
+    return (flying & beyond).any(dim=0)
 
 
 def _legal_delta_v(strike, incoming, drag_per_mass, gravity_z, return_valid=False):
@@ -297,6 +312,11 @@ class PipelineObservation(ManagerTermBase):
         position = self._canonical(shuttle.data.root_pos_w[ids] - env.scene.env_origins[ids])
         velocity = self._canonical(shuttle.data.root_lin_vel_w[ids])
         drag = float(env.cfg.shuttle_drag_k) / float(env.cfg.shuttle_mass)
+        if not serve:
+            stay = ~_goes_out(position, velocity, drag, float(env.cfg.gravity_z))
+            ids, position, velocity = ids[stay], position[stay], velocity[stay]
+            if not len(ids):
+                return
         robot = env.scene[f"robot_{self.side}"]
         robot_xy = self._canonical(robot.data.root_pos_w[ids] - env.scene.env_origins[ids])[:, :2]
         strike, flight_time, incoming = _hit_plan(
@@ -519,7 +539,11 @@ class ObsCfg(ObsGroup):
 
 
 def _events(side):
-    x = 0.5 * _COURT.half_length
+    """出生位姿固定在开球站位、关节取默认角：开球每次都是同一个原地挥拍（doc/05 §3.2）。
+
+    player 1 绕 z 轴转 180° 到对面半场。
+    """
+    x, y = _SPAWN if side == 0 else (-_SPAWN[0], -_SPAWN[1])
     yaw = 0.0 if side == 0 else math.pi
 
     @configclass
@@ -530,12 +554,12 @@ def _events(side):
             params={
                 "asset_cfg": SceneEntityCfg(f"robot_{side}"),
                 "pose_range": {
-                    "x": (-x - 0.35, -x + 0.35) if side == 0 else (x - 0.35, x + 0.35),
-                    "y": (-0.15 * _COURT.singles_half_width, 0.15 * _COURT.singles_half_width),
-                    "z": (-0.01, 0.01),
-                    "roll": (-0.03, 0.03),
-                    "pitch": (-0.03, 0.03),
-                    "yaw": (yaw - 0.12, yaw + 0.12),
+                    "x": (x, x),
+                    "y": (y, y),
+                    "z": (0.0, 0.0),
+                    "roll": (0.0, 0.0),
+                    "pitch": (0.0, 0.0),
+                    "yaw": (yaw, yaw),
                 },
                 "velocity_range": {axis: (0.0, 0.0) for axis in ("x", "y", "z", "roll", "pitch", "yaw")},
             },
@@ -545,7 +569,7 @@ def _events(side):
             mode="reset",
             params={
                 "asset_cfg": SceneEntityCfg(f"robot_{side}", joint_names=[".*"]),
-                "position_range": (0.95, 1.05),
+                "position_range": (1.0, 1.0),
                 "velocity_range": (0.0, 0.0),
             },
         )
