@@ -108,6 +108,20 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     # 0 为关闭。每条命令最多拿 step_reward_cap，防止原地踏步刷分
     step_reward_weight = 0.0
     step_reward_cap = 3.0
+    # 以下来自公开的人形行走训练配置（见 doc/04 §12），默认关闭：
+    survival_reward = 0.0  # 活着每秒给的分（Booster T1 0.25、Unitree G1 0.15，均为乘 dt 前的原值）
+    only_positive_rewards = False  # 活着时每步总奖励截到不小于 0，摔倒扣分照扣（legged_gym、Booster 默认开）
+    direction_reward_weight = 0.0  # 需要移动时，每秒按速度方向与目标方向夹角的余弦给分（Rudin et al. 2022）
+    stall_penalty = 0.0  # 需要移动却水平速度 <0.05 m/s 时每秒扣的分
+    single_stance_weight = 0.0  # 需要移动时，单脚支撑每秒按两脚状态时长较小者给分（最多 0.4 s，Isaac Lab biped）
+    # 步态时钟（Booster Gym T1）：需要移动时按 gait_frequency 内随机步频推进相位，actor/critic 观测末尾加 cos/sin；
+    # 打开后 actor 为 208 维、critic 为 240 维，与 206 维提交接口不兼容，采用前要同步 player_cfg.py
+    gait_clock = False
+    gait_frequency = (1.0, 2.0)  # Hz
+    gait_swing_weight = 0.0  # 每秒：左脚在相位 0.25±period/2、右脚在 0.75±period/2 内离地各给这么多
+    gait_swing_period = 0.2
+    # 202 维原始观测的固定尺度版本，见 commands.observation_affine；导出时从 params/env.yaml 读回
+    observation_scale_version = 1
 
     def __post_init__(self):
         self.decimation = 20

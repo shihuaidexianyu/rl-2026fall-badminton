@@ -113,7 +113,7 @@ try:
             'reward_components', 'fault_rewarded', 'legal_rewarded', 'command_scored',
             'contact_reward_paid', 'quality_reward_paid', 'successful_commands', 'ready_seen',
             'stable_time', 'previous_potential', 'previous_racket_distance', 'holding',
-            'hold_good_steps', 'hold_total_steps', 'foot_air_time', 'step_reward_paid')}
+            'hold_good_steps', 'hold_total_steps', 'foot_air_time', 'foot_contact_time', 'step_reward_paid')}
         success, fell = original_task(e)
         fault = e.double_fault | e.serve_fault | e.net_fault | e.out_fault
         # Oracle for discrete events, independent of shaping and success helper functions.
@@ -187,6 +187,18 @@ try:
         air = (before['foot_air_time']*e.step_dt-.05).clamp(0, .3)
         step = e.cfg.step_reward_weight * (landed*air).sum(-1) * moving * timely * (distance > .200001)
         expected_shaping += torch.minimum(step, (e.cfg.step_reward_cap-before['step_reward_paid']).clamp_min(0))
+        need = moving & timely & (distance > .200001)
+        fast = speed > .05
+        cosine = (e.robot.data.root_lin_vel_w[:, :2]*(e.stand_target-root[:, :2])).sum(-1)/(speed*distance).clamp_min(1e-6)
+        expected_shaping += e.step_dt*e.cfg.direction_reward_weight*cosine*fast*need
+        expected_shaping -= e.step_dt*e.cfg.stall_penalty*(~fast)*need
+        feet_down = observations.foot_support(e)
+        air_now = torch.where(feet_down, 0., before['foot_air_time']+1)
+        contact_now = torch.where(feet_down, before['foot_contact_time']+1, 0.)
+        mode = torch.where(feet_down, contact_now, air_now)*e.step_dt
+        single = feet_down.sum(-1) == 1
+        expected_shaping += e.step_dt*e.cfg.single_stance_weight*torch.where(single[:, None], mode, 0.).amin(-1).clamp(max=.4)*need
+        expected_shaping += e.step_dt*e.cfg.survival_reward*(~fell)
         expected_shaping -= e.cfg.fall_penalty*fell
         close(delta[:, 4], expected_shaping, 'continuous_shaping', atol=1e-4)
         close(delta.sum(-1), e.step_task_reward, 'task_breakdown', atol=6e-5)
@@ -266,7 +278,8 @@ try:
         for name, expected in regularizers.items():
             i = base.reward_manager._term_names.index(name)
             close(terms[:, i], expected*dt, 'regularizer_' + name)
-        latest['reward'] = actual.clone()
+        latest['reward'] = (rewards.clip_living_reward(actual, base.cfg.fall_penalty, latest['fell'])
+              if base.cfg.only_positive_rewards else actual.clone())
         return actual
 
     base.reward_manager.compute = reward_probe

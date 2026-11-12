@@ -54,23 +54,41 @@ _CHECKPOINT = re.compile(r"model_(\d+)\.pt")
 
 
 class PipelineInputPolicy(torch.nn.Module):
-    """官方输入为原始 206 维，固定尺度与网络一起编译进提交模型。"""
+    """官方输入为原始物理量（202 维）加不缩放的状态列，固定尺度与网络一起编译进提交模型。"""
 
-    def __init__(self, policy, scale, bias):
+    def __init__(self, policy, scale, bias, extra=4):
         super().__init__()
         self.policy = policy
-        self.register_buffer("scale", torch.cat((scale, torch.ones(4))))
-        self.register_buffer("bias", torch.cat((bias, torch.zeros(4))))
+        self.register_buffer("scale", torch.cat((scale, torch.ones(extra))))
+        self.register_buffer("bias", torch.cat((bias, torch.zeros(extra))))
 
     def forward(self, observations: torch.Tensor) -> torch.Tensor:
         return self.policy(observations * self.scale + self.bias)
 
 
-def pipeline_affine():
+def pipeline_affine(version=1):
     spec = importlib.util.spec_from_file_location("_pipeline_commands", Path(__file__).with_name("commands.py"))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.observation_affine()
+    return module.observation_affine(version=version)
+
+
+# 206 维：4 个状态列；208 维：再加 2 列步态时钟（env.gait_clock=true）
+PIPELINE_DIMS = (206, 208)
+
+
+def saved_scale_version(run_dir: Path) -> int:
+    """训练时用的观测尺度版本；旧存档的 params/env.yaml 里没有这个字段，按第一版处理。"""
+    path = Path(run_dir) / "params" / "env.yaml"
+    text = path.read_text() if path.is_file() else ""
+    match = re.search(r"^observation_scale_version:\s*(\d+)\s*$", text, re.M)
+    return int(match.group(1)) if match else 1
+
+
+def input_label(num_obs: int, version: int) -> str:
+    if num_obs not in PIPELINE_DIMS:
+        return "normalizer"
+    return "pipeline206_affine" if (num_obs, version) == (206, 1) else f"pipeline{num_obs}_affine_v{version}"
 
 
 def log(message: str) -> None:
@@ -214,7 +232,7 @@ def cached_export(checkpoint: Path, output: Path) -> dict | None:
         and meta.get("selfcheck", {}).get("passed")
         and output.stat().st_mtime >= checkpoint.stat().st_mtime
         and meta.get("size_bytes") == output.stat().st_size
-        and meta.get("input_preprocessing") == ("pipeline206_affine" if meta.get("obs_dim") == 206 else "normalizer")
+        and meta.get("input_preprocessing") == input_label(meta.get("obs_dim"), saved_scale_version(checkpoint.parent))
     )
     return meta if fresh else None
 
@@ -230,11 +248,14 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
 
     policy, iteration, num_obs, num_actions = load_policy(checkpoint)
     normalizer = policy.actor_obs_normalizer
-    pipeline_input = num_obs == 206
+    pipeline_input = num_obs in PIPELINE_DIMS
+    version = saved_scale_version(checkpoint.parent)
     log(
         f"存档 {checkpoint}（第 {iteration} 轮）：观测 {num_obs} 维 → 动作 {num_actions} 维，"
         f"观测归一化{'已打包' if policy.actor_obs_normalization else '未启用'}"
     )
+    if num_obs == 208:
+        log("注意：208 维模型带步态时钟，当前 code/player_cfg.py 只生成 206 维，提交前要先给它加上时钟")
     if (num_obs, num_actions) != (EVAL_OBS_DIM, EVAL_ACTION_DIM):
         log(
             f"注意：play 分支默认接口是 {EVAL_OBS_DIM} → {EVAL_ACTION_DIM}；"
@@ -246,8 +267,8 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
         tmp = Path(tmp)
         isaaclab_export_policy_as_jit()(policy, normalizer=normalizer, path=str(tmp), filename="policy.pt")
         if pipeline_input:
-            scale, bias = pipeline_affine()
-            wrapped = PipelineInputPolicy(torch.jit.load(str(tmp / "policy.pt")), scale, bias).eval()
+            scale, bias = pipeline_affine(version)
+            wrapped = PipelineInputPolicy(torch.jit.load(str(tmp / "policy.pt")), scale, bias, num_obs - 202).eval()
             torch.jit.save(torch.jit.script(wrapped), str(tmp / "policy.pt"))
 
         # 参考答案：训练网络的确定性推理。输入按归一化统计量采样，量级接近真实观测。
@@ -280,7 +301,8 @@ def export(checkpoint: Path, output: Path | None = None, force: bool = False) ->
         "obs_dim": num_obs,
         "action_dim": num_actions,
         "obs_normalization": bool(policy.actor_obs_normalization),
-        "input_preprocessing": "pipeline206_affine" if pipeline_input else "normalizer",
+        "input_preprocessing": input_label(num_obs, version),
+        "observation_scale_version": version,
         "normalizer_samples": int(normalizer.count) if hasattr(normalizer, "count") else None,
         "size_bytes": output.stat().st_size,
         "exported_at": datetime.datetime.now().isoformat(timespec="seconds"),

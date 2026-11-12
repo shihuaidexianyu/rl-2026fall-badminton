@@ -28,7 +28,7 @@ NAMESPACE.update({name: getattr(LESSONS_FILE, name) for name in ("LESSONS", "tim
 for filename, names in (
     ("observations.py", ("fallen", "foot_support")),
     ("env.py", ("_allocate_state", "_judge_ball", "_reveal_commands")),
-    ("rewards.py", ("contact_approach_reward", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate")),
+    ("rewards.py", ("contact_approach_reward", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate", "clip_living_reward")),
 ):
     tree = ast.parse((ROOT / filename).read_text())
     nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -38,7 +38,7 @@ for filename, names in (
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0), device="cpu", step_dt=0.02, physics_dt=0.001,
+    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
              hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
@@ -518,3 +518,113 @@ def test_fall_penalty_follows_the_config():
         env.robot.data.root_pos_w[:, 2] = .3
         NAMESPACE["update_task"](env)
         assert -penalty - 1 < env.reward_components[0, 4].item() < -penalty + 1
+
+
+def move_command_env(distance=.4):
+    """机器人在原点、离站位 distance、正在执行移动命令；势能项不变，只看新加的项。"""
+    env = make_env()
+    for name in ("require_hit", "hit_seen", "hit_event", "contact_end_event", "ready_seen", "holding", "command_scored"):
+        getattr(env, name).zero_()
+    env.contact_count.zero_()
+    env.stand_target[:] = torch.tensor([distance, 0.])
+    env.initial_distance[:] = distance
+    env.previous_potential[:] = 1 - distance / max(distance, .5)
+    env.deadline[:] = env.command_budget[:] = 2.
+    return env
+
+
+def shaping_after_step(env):
+    before = env.reward_components[0, 4].item()
+    NAMESPACE["update_task"](env)
+    return env.reward_components[0, 4].item() - before
+
+
+def test_direction_reward_follows_the_heading_of_motion_not_its_speed():
+    for velocity, sign in (((.3, 0.), 1.), ((2., 0.), 1.), ((-.3, 0.), -1.), ((0., .3), 0.)):
+        env = move_command_env()
+        env.cfg.direction_reward_weight = 1.
+        env.robot.data.root_lin_vel_w[:, :2] = torch.tensor(velocity)
+        reference = move_command_env()
+        reference.robot.data.root_lin_vel_w[:, :2] = torch.tensor(velocity)
+        gained = shaping_after_step(env) - shaping_after_step(reference)
+        assert abs(gained - sign * .02) < 1e-4, (velocity, gained)
+    # 已到站位容差内：不给
+    near = move_command_env(distance=.15)
+    near.cfg.direction_reward_weight = 1.
+    near.robot.data.root_lin_vel_w[:, 0] = .3
+    reference = move_command_env(distance=.15)
+    reference.robot.data.root_lin_vel_w[:, 0] = .3
+    assert abs(shaping_after_step(near) - shaping_after_step(reference)) < 1e-6
+
+
+def test_stall_penalty_applies_only_when_a_move_is_needed_and_the_robot_is_still():
+    for distance, velocity, expected in ((.4, 0., -.02), (.4, .3, 0.), (.15, 0., 0.)):
+        env, reference = move_command_env(distance), move_command_env(distance)
+        env.cfg.stall_penalty = 1.
+        for item in (env, reference):
+            item.robot.data.root_lin_vel_w[:, 0] = velocity
+        gained = shaping_after_step(env) - shaping_after_step(reference)
+        assert abs(gained - expected) < 1e-4, (distance, velocity, gained)
+
+
+def test_single_stance_is_rewarded_every_step_by_the_shorter_of_the_two_feet_modes():
+    env, reference = move_command_env(), move_command_env()
+    env.cfg.single_stance_weight = 1.
+    gains = []
+    for step in range(30):
+        for item in (env, reference):
+            item.feet_sensor.data.force_matrix_w[0, 0, 0, 2] = 0. if step < 25 else 10.  # 左脚离地 25 步
+        gains.append(shaping_after_step(env) - shaping_after_step(reference))
+    # 第一步：右脚已着地 1 步、左脚腾空 1 步 → 0.02 s；之后逐步增长，0.4 s 封顶
+    assert abs(gains[0] - .02 * .02) < 1e-5
+    assert abs(gains[9] - .02 * .2) < 1e-5
+    assert abs(gains[24] - .02 * .4) < 1e-5
+    assert abs(gains[25]) < 1e-6  # 双脚着地不给
+
+
+def test_survival_reward_is_paid_only_while_alive():
+    env = make_env()
+    env.cfg.survival_reward = .5
+    reference = make_env()
+    assert abs(shaping_after_step(env) - shaping_after_step(reference) - .5 * .02) < 1e-6
+    fallen, fallen_reference = make_env(), make_env()
+    fallen.cfg.survival_reward = .5
+    for item in (fallen, fallen_reference):
+        item.robot.data.root_pos_w[:, 2] = .3
+    assert abs(shaping_after_step(fallen) - shaping_after_step(fallen_reference)) < 1e-6
+
+
+def test_living_reward_is_clipped_at_zero_but_the_fall_penalty_still_applies():
+    clip = NAMESPACE["clip_living_reward"]
+    total = torch.tensor([-3., 2., -12., -8.])
+    fell = torch.tensor([False, False, True, True])
+    torch.testing.assert_close(clip(total, 10., fell), torch.tensor([0., 2., -10., -8.]))
+
+
+def test_gait_clock_advances_only_while_moving_and_rewards_feet_lifted_in_their_window():
+    env, reference = move_command_env(), move_command_env()
+    env.cfg.gait_swing_weight = 1.
+    for item in (env, reference):
+        item.gait_frequency[:] = 1.
+        item.gait_phase[:] = .23
+        item.feet_sensor.data.force_matrix_w[0, 0, 0, 2] = 0.  # 左脚离地
+    gained = shaping_after_step(env) - shaping_after_step(reference)
+    assert env.gait_active.item()
+    assert abs(env.gait_phase.item() - .25) < 1e-6  # 1 Hz × 20 ms
+    assert abs(gained - .02) < 1e-6  # 左脚在 0.25±0.1 窗口内离地：每秒 1 分 × 20 ms
+    # 左脚窗口外离地不给；右脚窗口（0.75±0.1）内右脚着地也不给
+    env.gait_phase[:] = .48
+    assert abs(shaping_after_step(env) - shaping_after_step(reference)) < 1e-6
+    # 相位对 1 取余
+    env.gait_phase[:] = .99
+    NAMESPACE["update_task"](env)
+    assert abs(env.gait_phase.item() - .01) < 1e-5
+    # 到位（容差内）：时钟停，不给分
+    near = move_command_env(distance=.15)
+    near.cfg.gait_swing_weight = 1.
+    near.gait_frequency[:] = 1.
+    near.gait_phase[:] = .23
+    near.feet_sensor.data.force_matrix_w[0, 0, 0, 2] = 0.
+    NAMESPACE["update_task"](near)
+    assert not near.gait_active.item()
+    assert abs(near.gait_phase.item() - .23) < 1e-6

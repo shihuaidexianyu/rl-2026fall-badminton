@@ -89,6 +89,11 @@ def actor_observation(env):
     extra = torch.stack(
         (env.holding.float(), (env.serve & ~env.holding).float(), age, (env.frontend.task_id >= 0).float()), -1
     )
+    if env.cfg.gait_clock:
+        # 步态时钟（Booster Gym）：不需要移动时置 0
+        angle = 2 * torch.pi * env.gait_phase
+        clock = torch.stack((angle.cos(), angle.sin()), -1) * env.gait_active[:, None]
+        extra = torch.cat((extra, clock), -1)
     return torch.cat((raw * scale + bias, extra), -1)
 
 

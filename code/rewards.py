@@ -17,6 +17,16 @@ from .observations import fallen, foot_support
 MOVE_POTENTIAL_WEIGHT = 6.0
 
 
+def clip_living_reward(total, fall_penalty, fell):
+    """只把“活着时”的每步总奖励截到不小于 0，摔倒扣分在截断之后照扣。
+
+    同 legged_gym / Booster Gym 的 only_positive_rewards：早期策略活着每步净负时，
+    截断后摔倒不再比活着划算，避免学成“尽快摔倒”。
+    """
+    penalty = fall_penalty * fell.float()
+    return (total + penalty).clamp_min(0) - penalty
+
+
 def contact_approach_reward(distance, previous_distance, step_dt):
     """Reward approach before the shot and retain a broad proximity signal."""
     return 4 * (previous_distance - distance) + 2 * step_dt / (1 + (distance / 0.4).square())
@@ -76,6 +86,27 @@ def update_task(env):
     env.step_reward_paid += step
     reward += step
     env.foot_air_time.copy_(torch.where(support, 0.0, env.foot_air_time + 1))
+    env.foot_contact_time.copy_(torch.where(support, env.foot_contact_time + 1, 0.0))
+    # 以下三项都只在需要移动（离站位 >0.2 m、截止前）时生效，默认权重为 0
+    # 方向探索（Rudin et al. 2022 的 r_bias）：基座水平速度与目标方向夹角的余弦，与速度大小无关
+    to_target = env.stand_target - root[:, :2]
+    cosine = (env.robot.data.root_lin_vel_w[:, :2] * to_target).sum(-1) / (speed * distance).clamp_min(1e-6)
+    moving_fast = speed > 0.05
+    reward += env.step_dt * env.cfg.direction_reward_weight * cosine * moving_fast * need_move
+    # 停滞惩罚：需要移动却几乎不动
+    reward -= env.step_dt * env.cfg.stall_penalty * ~moving_fast * need_move
+    # 单脚支撑（Isaac Lab feet_air_time_positive_biped）：只有一只脚着地时，按两脚当前状态时长的较小者逐步给分，最多 0.4 s
+    mode_time = torch.where(support, env.foot_contact_time, env.foot_air_time) * env.step_dt
+    single = support.sum(dim=-1) == 1
+    stance = torch.where(single[:, None], mode_time, 0.0).amin(dim=-1).clamp(max=0.4)
+    reward += env.step_dt * env.cfg.single_stance_weight * stance * need_move
+    # 步态时钟：需要移动时推进相位，在各自的摆动窗口内离地给分；到位或截止后时钟停、观测置 0
+    env.gait_active.copy_(need_move & (env.gait_frequency > 0))
+    env.gait_phase.copy_(torch.fmod(env.gait_phase + env.step_dt * env.gait_frequency * env.gait_active, 1.0))
+    half = 0.5 * env.cfg.gait_swing_period
+    left_swing = ((env.gait_phase - 0.25).abs() < half) & ~support[:, 0]
+    right_swing = ((env.gait_phase - 0.75).abs() < half) & ~support[:, 1]
+    reward += env.step_dt * env.cfg.gait_swing_weight * (left_swing.float() + right_swing.float()) * env.gait_active
     # Shot outcomes share the same stability feedback window: the latest valid
     # contact (+80 ms) plus 120 ms recovery. A failed/illegal early touch must not
     # unlock seconds of extra hold reward compared with a clean miss.
@@ -218,6 +249,7 @@ def update_task(env):
         env.command_curriculum_quality.copy_(torch.where(moving, command_quality, env.command_curriculum_quality))
         env.curriculum_quality_sum += env.command_curriculum_quality * (scored & ~env.recovery_command).float()
     settlement = command_settlement_reward(command_ok, scored, env.recovery_command)
+    reward += env.step_dt * env.cfg.survival_reward * (~fell).float()
     reward -= env.cfg.fall_penalty * fell
     env.reward_components += torch.stack((contact_bonus, quality_bonus, rule_bonus, settlement, reward), dim=-1)
     reward += contact_bonus + quality_bonus + rule_bonus + settlement

@@ -400,10 +400,19 @@ def test_all_206_columns_match_training_on_both_sides():
                 released=torch.ones(2, dtype=torch.bool), require_hit=torch.ones(2, dtype=torch.bool),
                 holding=provider.holding, serve=provider.serve, hit_seen=provider.hit_seen,
                 observation_affine=commands.observation_affine("cpu"),
+                cfg=SimpleNamespace(gait_clock=False),  # 提交接口是不带步态时钟的 206 维
             )
             expected = training_namespace["actor_observation"](training)
             scaled = actual.clone()
             scale, bias = commands.observation_affine("cpu")
             scaled[:, :202] = actual[:, :202] * scale + bias
             torch.testing.assert_close(scaled, expected)
+            # 打开步态时钟：前 206 列不变，末尾多 cos/sin 两列，不需要移动的环境置 0
+            training.cfg = SimpleNamespace(gait_clock=True)
+            training.gait_phase = torch.tensor([0.25, 0.6])
+            training.gait_active = torch.tensor([True, False])
+            with_clock = training_namespace["actor_observation"](training)
+            assert with_clock.shape[1] == 208
+            torch.testing.assert_close(with_clock[:, :206], expected)
+            torch.testing.assert_close(with_clock[:, 206:], torch.tensor([[0., 1.], [0., 0.]]), atol=1e-6, rtol=0)
     torch.testing.assert_close(results[0], results[1], atol=3e-6, rtol=1e-6)

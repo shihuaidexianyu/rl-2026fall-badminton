@@ -180,6 +180,10 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.curriculum_quality_sum = zeros()
         self.step_task_reward = zeros()  # 本控制步的任务奖励，reward manager 的 task 项读取
         self.foot_air_time = zeros(2)  # 两脚各自已离地多久（控制步计）
+        self.foot_contact_time = zeros(2)  # 两脚各自已连续着地多久（控制步计）
+        self.gait_phase = zeros()  # 步态时钟相位，[0, 1)
+        self.gait_frequency = zeros()  # 当前命令的步频（Hz）；0 表示这条命令不走
+        self.gait_active = zeros(dtype=torch.bool)  # 本控制步是否需要移动（时钟在走）
         self.step_reward_paid = zeros()  # 当前命令已付的落脚奖励
         self.q_history = torch.zeros(6, n, 23, device=device)
         self.a_history = torch.zeros_like(self.q_history)
@@ -191,7 +195,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.racket_sensor = self.scene.sensors["racket_contact_0"]
         self.feet_sensor = self.scene.sensors["feet_contact"]
         self.sweet_id = self.robot.find_bodies("racket_sweet_spot")[0][0]
-        self.observation_affine = observation_affine(self.device)
+        self.observation_affine = observation_affine(self.device, version=self.cfg.observation_scale_version)
         self.standing_kinematics = StandingKinematics(self.robot.joint_names, self.device)
         # 重置时的关节扰动幅度：肩、肘 0.03 rad，其余 0.015 rad
         self.reset_joint_spread = torch.tensor(
@@ -221,6 +225,9 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.hold_total_steps,
             self.step_task_reward,
             self.foot_air_time,
+            self.foot_contact_time,
+            self.gait_phase,
+            self.gait_frequency,
             self.step_reward_paid,
             self.contact_count,
             self.budget_category,
@@ -287,6 +294,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.out_fault,
             self.fault_rewarded,
             self.legal_rewarded,
+            self.gait_active,
         ):
             flag[ids] = False
         self.best_racket_distance[ids] = torch.inf
@@ -456,6 +464,10 @@ class PipelineEnv(ManagerBasedRLEnv):
         category = torch.multinomial(torch.tensor((0.2, 0.4, 0.4), device=self.device), len(ids), True)
         self.budget_category[ids] = category
         self.initial_distance[ids] = distance
+        if self.cfg.gait_clock:
+            low, high = self.cfg.gait_frequency
+            frequency = low + torch.rand(len(ids), device=self.device) * (high - low)
+            self.gait_frequency[ids] = torch.where(distance > 0.2, frequency, 0.0)
         hit_fraction = self.lesson_table.hit_fraction[lesson]
         self.require_hit[ids] = torch.rand(len(ids), device=self.device) < hit_fraction
         if self.force_hit:
@@ -638,6 +650,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+        if self.cfg.only_positive_rewards:
+            self.reward_buf = rewards.clip_living_reward(self.reward_buf, self.cfg.fall_penalty, fell)
         # 时间截断的 episode 由 PipelinePPO 用 reset 前的末观测估值 bootstrap
         terminal = (self.reset_time_outs & ~self.reset_terminated).nonzero().flatten()
         self.extras["terminal_ids"] = terminal
