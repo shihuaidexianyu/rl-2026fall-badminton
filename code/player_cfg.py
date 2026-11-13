@@ -152,6 +152,11 @@ def _hit_plan(position, velocity, drag_per_mass, gravity_z, serve=False, robot_x
     return point, hit_time.clamp_min(_CONTROL_DT), incoming
 
 
+def _ball_released(active, require_hit, serve, time_to_deadline):
+    """官方开球从回合重置起就是真实落球；其他训练兼容命令仍在截止前 0.23 s 切换。"""
+    return active & require_hit & (serve | (time_to_deadline <= 0.23))
+
+
 def _goes_out(position, velocity, drag_per_mass, gravity_z):
     """来球落地前会不会飞出单打边界。官方在空中连续判出界、判最后击球方输，所以这种球不接。"""
     positions, _ = _rollout(position, velocity, _FORECAST_DT, _FORECAST_STEPS, drag_per_mass, gravity_z)
@@ -461,7 +466,9 @@ class PipelineObservation(ManagerTermBase):
         forward = forward * self.sign
         shuttle = env.scene["shuttle"]
         preview = torch.cat((self.value[:, 2:4], self.value[:, 4:5]), -1)
-        released = self.active & self.value[:, 9].bool() & (self.value[:, 5] - self.clock <= 0.23)
+        released = _ball_released(
+            self.active, self.value[:, 9].bool(), self.serve, self.value[:, 5] - self.clock
+        )
         ball = self._canonical(shuttle.data.root_pos_w - origins)
         velocity = self._canonical(shuttle.data.root_lin_vel_w)
         ball_position, ball_velocity = _relative_ball(
@@ -538,6 +545,16 @@ class ObsCfg(ObsGroup):
         self.concatenate_terms = True
 
 
+def reset_joint_targets(env, env_ids, asset_cfg: SceneEntityCfg):
+    """把 reset 写回时送入执行器的目标设为当前关节姿态，避免延迟队列残留 0 目标。"""
+    asset = env.scene[asset_cfg.name]
+    position = asset.data.joint_pos[env_ids][:, asset_cfg.joint_ids]
+    zeros = torch.zeros_like(position)
+    asset.set_joint_position_target(position, joint_ids=asset_cfg.joint_ids, env_ids=env_ids)
+    asset.set_joint_velocity_target(zeros, joint_ids=asset_cfg.joint_ids, env_ids=env_ids)
+    asset.set_joint_effort_target(zeros, joint_ids=asset_cfg.joint_ids, env_ids=env_ids)
+
+
 def _events(side):
     """出生位姿固定在开球站位、关节取默认角：开球每次都是同一个原地挥拍（doc/05 §3.2）。
 
@@ -574,6 +591,12 @@ def _events(side):
             },
         )
 
+        reset_joint_targets = EventTerm(
+            func=reset_joint_targets,
+            mode="reset",
+            params={"asset_cfg": SceneEntityCfg(f"robot_{side}", joint_names=[".*"])},
+        )
+
     return SideEvents()
 
 
@@ -592,3 +615,4 @@ def install(env_cfg, side: int):
     events = _events(side)
     setattr(env_cfg.events, f"reset_player_{side}_root", copy.deepcopy(events.reset_root))
     setattr(env_cfg.events, f"reset_player_{side}_joints", copy.deepcopy(events.reset_joints))
+    setattr(env_cfg.events, f"reset_player_{side}_joint_targets", copy.deepcopy(events.reset_joint_targets))

@@ -2,6 +2,30 @@
 
 import torch
 
+S1B_MIN_TRAVEL_SPEED = 0.55
+S1B_MIN_ARRIVAL_RATE = 0.60
+S1B_MIN_DEADLINE_STABLE_RATE = 0.60
+S1B_MAX_FALL_RATE = 0.02
+
+
+def s1b_acceptance(travel_speed, arrival_rate, deadline_stable_rate, fall_rate):
+    """固定 S1b 的四项硬门槛；任何一项非有限或越界都不能通过。"""
+    values = {
+        "travel_speed": float(travel_speed),
+        "arrival_rate": float(arrival_rate),
+        "deadline_stable_rate": float(deadline_stable_rate),
+        "fall_rate": float(fall_rate),
+    }
+    checks = {
+        "travel_speed": values["travel_speed"] >= S1B_MIN_TRAVEL_SPEED,
+        "arrival_rate": values["arrival_rate"] >= S1B_MIN_ARRIVAL_RATE,
+        "deadline_stable_rate": values["deadline_stable_rate"] >= S1B_MIN_DEADLINE_STABLE_RATE,
+        "fall_rate": values["fall_rate"] <= S1B_MAX_FALL_RATE,
+    }
+    return {name: bool(torch.isfinite(torch.tensor(value)) and checks[name]) for name, value in values.items()} | {
+        "passed": all(checks.values()) and all(torch.isfinite(torch.tensor(value)) for value in values.values())
+    }
+
 
 def masked_mean_rate(numerator, denominator):
     """Average per-episode rates, excluding episodes with no matching attempts."""

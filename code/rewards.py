@@ -96,8 +96,11 @@ def update_task(env):
     # 停滞惩罚：需要移动却几乎不动
     reward -= env.step_dt * env.cfg.stall_penalty * ~moving_fast * need_move
     # 速度跟踪（legged_gym tracking_lin_vel 的站位版）：参考速度指向站位，大小 velocity_tracking_speed，
-    # 离容差边界 0.1 m 内线性减小。倾身漂移只有几厘米每秒，拿不到这一项，只有迈步才行
-    reference_speed = (2 * (distance - 0.1)).clamp(0, env.cfg.velocity_tracking_speed)
+    # 近端按可配置的线性减速曲线收速。默认 2×(distance−0.1) 会把 0.25 m 目标压到 0.3 m/s；
+    # 短距离提速实验只改这条曲线，长距离上限和严格停稳判定不变。倾身漂移拿不到高额奖励。
+    reference_speed = (env.cfg.velocity_tracking_gain * (distance - env.cfg.velocity_tracking_deadband)).clamp(
+        0, env.cfg.velocity_tracking_speed
+    )
     reference = to_target / distance.clamp_min(1e-6)[:, None] * reference_speed[:, None]
     error = (env.robot.data.root_lin_vel_w[:, :2] - reference).square().sum(-1)
     tracking_reward = torch.exp(-error / env.cfg.velocity_tracking_sigma)
@@ -114,6 +117,10 @@ def update_task(env):
     left_swing = ((env.gait_phase - 0.25).abs() < half) & ~support[:, 0]
     right_swing = ((env.gait_phase - 0.75).abs() < half) & ~support[:, 1]
     reward += env.step_dt * env.cfg.gait_swing_weight * (left_swing.float() + right_swing.float()) * env.gait_active
+    # 到位后停步：截止前已进站位容差，双脚都着地且身体基本不动时每秒给分。
+    # 与上面只在需要移动时奖励迈步的各项相反，专治到点后原地踏步
+    settle = moving & before & (distance <= 0.2 + 1e-6) & support.all(dim=-1)
+    reward += env.step_dt * env.cfg.settle_weight * torch.exp(-(speed / 0.25).square()) * settle
     # Shot outcomes share the same stability feedback window: the latest valid
     # contact (+80 ms) plus 120 ms recovery. A failed/illegal early touch must not
     # unlock seconds of extra hold reward compared with a clean miss.
@@ -121,6 +128,10 @@ def update_task(env):
     reward += env.step_dt * hold_rate(quality, stable, angular, racket) * hold_feedback
     reward += env.step_dt / 0.6 * quality * moving * before * (env.clock >= env.deadline - 0.6 - clock_eps)
     reward += 2 * ready
+    # 到位奖励不能只区分“截止前到了没有”：同样的成功命令，越早停稳得分越高。
+    # 本来就在容差内的命令不给，避免白拿全额加速奖励；正奖励也不受 only_positive_rewards 截断影响。
+    time_left = ((env.deadline - env.clock) / env.command_budget.clamp_min(0.1)).clamp(0, 1)
+    reward += env.cfg.early_arrival_weight * ready * time_left * (env.initial_distance > 0.2)
     fraction = ((env.clock - env.command_issue) / (env.command_budget - 0.3).clamp_min(0.1)).clamp(0, 1)
     reward -= 0.25 * env.step_dt * (potential - fraction).abs() * moving * before * (env.initial_distance > 0.2)
     sweet = env.robot.data.body_pos_w[:, env.sweet_id] - env.scene.env_origins
@@ -166,12 +177,16 @@ def update_task(env):
     )
     fault = env.double_fault | env.serve_fault | env.net_fault | env.out_fault
     fell = fallen(env)
-    prepared_hit = (
-        env.hit_seen & (env.contact_count == 1) & env.grounded_hit & env.hit_ready & env.ready_seen
+    physical_hit = (
+        env.hit_seen & (env.contact_count == 1) & env.grounded_hit & env.hit_ready
         & time_ok & position_ok & ~fault & ~fell
     )
-    contact_bonus = 4 * (env.hit_event & prepared_hit).float()
-    quality_bonus = 8 * score * env.contact_end_event * prepared_hit * ~env.contact_open
+    prepared_hit = physical_hit & env.ready_seen
+    # 官方固定开球从 t=0 就开始挥拍，0.516 s 内还要先凑够 0.3 s ready 会屏蔽所有接触反馈。
+    # 只对 official_serve 的奖励承认实际支撑/站位/姿态合格的接触；严格成功仍要求 ready_seen。
+    rewarded_hit = physical_hit & (env.ready_seen | env.cfg.official_serve)
+    contact_bonus = 4 * (env.hit_event & rewarded_hit).float()
+    quality_bonus = 8 * score * env.contact_end_event * rewarded_hit * ~env.contact_open
     env.contact_reward_paid += contact_bonus
     env.quality_reward_paid += quality_bonus
     # 后续连击/下网等违例一旦确定就处罚，并收回当前命令的触球反馈，只执行一次。
@@ -220,6 +235,8 @@ def update_task(env):
     )
     command_ok &= scored & ~env.recovery_command
     env.successful_commands += command_ok.long()
+    if env.cfg.moving_stop:
+        env.moving_stop_successes += (command_ok & env.stop_command).long()
     env.successful_hit_commands += (command_ok & env.require_hit).long()
     # 分命令序号的成功计数；episode 日志里的击球成功率和连续多拍成功都由它汇总
     done = command_ok.nonzero().flatten()

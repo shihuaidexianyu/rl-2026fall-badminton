@@ -15,7 +15,16 @@ from . import observations, rewards
 from .assets.court import is_net_fault, is_out_of_bounds
 from .commands import CommandFrontend, observation_affine
 from .curriculum import LearningProgressSampler
-from .lessons import LESSONS, ballistic_valid, incoming_flight, lesson_table, points, targets, time_budget
+from .lessons import (
+    LESSONS,
+    ballistic_valid,
+    incoming_flight,
+    lesson_table,
+    official_serve_plan,
+    points,
+    targets,
+    time_budget,
+)
 from .metrics import continuous_multi_hit_success, curriculum_performance_score, masked_mean_rate, publish_episode_info
 from .sampling import StandingKinematics
 from .teacher import FootworkTeacher
@@ -30,6 +39,21 @@ class PipelineEnv(ManagerBasedRLEnv):
             cfg.contact_warmup and (cfg.lesson != 5 or cfg.adaptive_curriculum)
         ):
             raise ValueError("contact_warmup 只用于固定 lesson=5；contact_warmup_level 必须在 [0,1] 内")
+        if cfg.official_serve and (
+            cfg.adaptive_curriculum or cfg.contact_warmup or LESSONS[cfg.lesson].hit_fraction <= 0
+        ):
+            raise ValueError("official_serve 只用于含击球的固定单课，且不能与 contact_warmup 同用")
+        if cfg.official_serve and (cfg.incoming_velocity_min != (0.0, 0.0, 0.0)
+                                   or cfg.incoming_velocity_max != (0.0, 0.0, 0.0)):
+            raise ValueError("official_serve 使用官方 2.2 m 静止落球，不能再设置 incoming_velocity_min/max")
+        if cfg.moving_stop and (
+            cfg.adaptive_curriculum or cfg.lesson not in (2, 3) or cfg.contact_warmup or cfg.official_serve
+        ):
+            raise ValueError("moving_stop 只用于固定 lesson=2 或 3，不能与自适应课程、contact_warmup、official_serve 同用")
+        if cfg.moving_stop_speed <= 0 or len(cfg.moving_stop_budget) != 2 or not 0 < cfg.moving_stop_budget[0] <= cfg.moving_stop_budget[1]:
+            raise ValueError("moving_stop_speed 必须为正，moving_stop_budget 必须是递增的上下限")
+        if len(cfg.moving_stop_event_weights) != 4 or any(weight < 0 for weight in cfg.moving_stop_event_weights) or sum(cfg.moving_stop_event_weights) <= 0:
+            raise ValueError("moving_stop_event_weights 必须是保持/近距/中距/停车四项非负权重")
         self.lesson_table = lesson_table(device)
         self.lesson = torch.full((n,), cfg.lesson, device=device, dtype=torch.long)
         if cfg.adaptive_curriculum:
@@ -53,7 +77,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             for name in ("direction_required", "magnitude_required", "legal_required")
             if any(getattr(LESSONS[index], name) for index in lessons_in_use)
         ]
-        self.force_hit = cfg.force_hit or cfg.contact_warmup
+        self.force_hit = cfg.force_hit or cfg.contact_warmup or cfg.official_serve
         self.hit_tail = 0.6 + 4.4 * cfg.contact_warmup_level if cfg.contact_warmup else 5.0
         self.incoming_min = torch.tensor(cfg.incoming_velocity_min, device=device)
         self.incoming_max = torch.tensor(cfg.incoming_velocity_max, device=device)
@@ -74,6 +98,12 @@ class PipelineEnv(ManagerBasedRLEnv):
             velocity += (cfg.gravity_z - cfg.shuttle_drag_k / cfg.shuttle_mass * abs(velocity) * velocity) * self.physics_dt
             self.drop_height -= velocity * self.physics_dt
         self.drop_velocity = velocity
+        self.official_plan = (
+            official_serve_plan(
+                cfg.court.half_length, cfg.shuttle_mass, cfg.shuttle_drag_k, cfg.gravity_z, device=self.device
+            )
+            if cfg.official_serve else None
+        )
         self._reset_idx(torch.arange(n, device=self.device))
 
     def _allocate_state(self, n, device):
@@ -100,6 +130,15 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.command_issue = zeros()
         self.command_budget = zeros()
         self.budget_category = zeros(dtype=torch.long)
+        # 独立起停辅助任务：0 保持、1 近距、2 中距、3 真实移动后停车；-1 表示未启用。
+        self.auxiliary_event = zeros(dtype=torch.long)
+        self.stop_command = zeros(dtype=torch.bool)
+        self.moving_stop_opportunities = zeros(dtype=torch.long)
+        self.moving_stop_speed_reached = zeros(dtype=torch.long)
+        self.moving_stop_successes = zeros(dtype=torch.long)
+        self.stop_start_speed = zeros()
+        self.auxiliary_event_counts = zeros(4, dtype=torch.long)
+        self.auxiliary_step_counts = zeros(4, dtype=torch.long)
         self.initial_distance = zeros()
         self.stable_time = zeros()
         self.previous_potential = zeros()
@@ -180,6 +219,9 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.command_curriculum_quality = zeros()
         self.curriculum_quality_sum = zeros()
         self.step_task_reward = zeros()  # 本控制步的任务奖励，reward manager 的 task 项读取
+        self.raw_reward = zeros()  # 非负截断前的环境总奖励
+        self.reward_clip_delta = zeros()  # 截断使实际奖励增加了多少
+        self.reward_clip_active = zeros(dtype=torch.bool)  # 活着时的总奖励是否被截到零
         self.foot_air_time = zeros(2)  # 两脚各自已离地多久（控制步计）
         self.foot_contact_time = zeros(2)  # 两脚各自已连续着地多久（控制步计）
         self.gait_phase = zeros()  # 步态时钟相位，[0, 1)
@@ -236,6 +278,12 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.step_reward_paid,
             self.contact_count,
             self.budget_category,
+            self.moving_stop_opportunities,
+            self.moving_stop_speed_reached,
+            self.moving_stop_successes,
+            self.stop_start_speed,
+            self.auxiliary_event_counts,
+            self.auxiliary_step_counts,
             self.issued_commands,
             self.successful_commands,
             self.ready_commands,
@@ -300,6 +348,7 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.fault_rewarded,
             self.legal_rewarded,
             self.gait_active,
+            self.stop_command,
         ):
             flag[ids] = False
         self.best_racket_distance[ids] = torch.inf
@@ -313,17 +362,40 @@ class PipelineEnv(ManagerBasedRLEnv):
         self._park_ball(ids)
         self.holding[ids] = True
         self.command_scored[ids] = True
-        # 固定单课时 20% 的 episode 只练保持；自适应选课按课别决定（S0 两课只保持）
-        if self.sampler is None:
+        # 固定单课默认保留 20% 纯保持；独立起停辅助任务改用 10/45/30/15% 的事件配额。
+        self.auxiliary_event[ids] = -1
+        if self.cfg.moving_stop:
+            weights = torch.tensor(self.cfg.moving_stop_event_weights, device=self.device)
+            event = torch.multinomial(weights, len(ids), replacement=True)
+            self.auxiliary_event[ids] = event
+            self.auxiliary_event_counts[ids, event] = 1
+            active = event > 0
+            commands = torch.where(event == 3, 2, 1)
+            self.moving_stop_opportunities[ids] = (event == 3).long()
+        elif self.sampler is None:
             active = (torch.rand(len(ids), device=self.device) >= 0.2) & (self.cfg.lesson >= 2)
+            commands = self.lesson_table.commands[self.lesson[ids]]
         else:
             active = self.lesson[ids] >= 2
-        if self.cfg.contact_warmup:
+            commands = self.lesson_table.commands[self.lesson[ids]]
+        if self.cfg.contact_warmup or self.cfg.official_serve:
             active[:] = True
-        self.planned_commands[ids] = active.long() * self.lesson_table.commands[self.lesson[ids]]
-        self.next_command_time[ids] = torch.where(active, 0.5 + torch.rand(len(ids), device=self.device), torch.inf)
+        commands = 1 if self.cfg.official_serve else commands
+        self.planned_commands[ids] = active.long() * commands
+        self.next_command_time[ids] = torch.where(
+            active, 0.0 if self.cfg.official_serve else 0.5 + torch.rand(len(ids), device=self.device), torch.inf
+        )
         self.window_end[ids] = torch.where(active, torch.inf, self._hold_duration(ids))
         self._send(ids, holding=True)
+        if self.cfg.official_serve:
+            # 在 reset 内直接发出唯一一条命令，并从 t=0 释放官方球；首个观测与首个动作就处于开球状态。
+            self._reveal_commands()
+            state = torch.zeros(len(ids), 13, device=self.device)
+            state[:, :3] = self.official_plan.start + self.scene.env_origins[ids]
+            state[:, 3] = 1
+            self.ball.write_root_state_to_sim(state, env_ids=ids)
+            self.released[ids] = True
+            self.previous_ball[ids] = state[:, :3] - self.scene.env_origins[ids]
 
     def _reset_robot(self, ids):
         """按当前课的扰动强度随机关节和朝向，脚底贴地，站位在场内分层采样。"""
@@ -333,6 +405,11 @@ class PipelineEnv(ManagerBasedRLEnv):
         if self.cfg.contact_warmup:
             pose_scale = pose_scale * self.cfg.contact_warmup_level
             yaw_range = yaw_range * self.cfg.contact_warmup_level
+        if self.cfg.moving_stop:
+            yaw_range = math.radians(15.0)
+        if self.cfg.official_serve:
+            pose_scale = torch.zeros_like(pose_scale)
+            yaw_range = 0.0
         joints = self.robot.data.default_joint_pos[ids].clone()
         joints += (torch.rand_like(joints) * 2 - 1) * self.reset_joint_spread * pose_scale[:, None]
         limits = self.robot.data.soft_joint_pos_limits[ids]
@@ -342,14 +419,25 @@ class PipelineEnv(ManagerBasedRLEnv):
         state = self.robot.data.default_root_state[ids].clone()
         state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
         height = self.standing_kinematics.grounded_height(joints, matrix_from_quat(state[:, 3:7]))
+        if self.cfg.official_serve:
+            # player_cfg 的 reset_root_state_uniform 在默认根高度上加 0；不要用另一套脚底贴地高度替换它。
+            height = self.robot.data.default_root_state[ids, 2]
         state[:, 2] = height + self.scene.env_origins[ids, 2]
         state[:, 7:] = 0
-        position, _ = points(n, self.device)
+        if self.cfg.official_serve:
+            position = self.official_plan.stand[:2].expand(n, 2)
+        else:
+            position, _ = points(n, self.device)
         if self.cfg.contact_warmup:
             origin = torch.tensor((-3.5, 0.0), device=self.device)
             position = origin + self.cfg.contact_warmup_level * (position - origin)
         state[:, :2] = position + self.scene.env_origins[ids, :2]
         self.robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=ids)
+        # reset 末尾 scene.write_data_to_sim 还会把当前目标送入执行器一次；先设成新姿态，
+        # 否则延迟队列最早一项是初始化的 0 目标，长延迟环境首步会受到错误力矩。
+        self.robot.set_joint_position_target(joints, env_ids=ids)
+        self.robot.set_joint_velocity_target(torch.zeros_like(joints), env_ids=ids)
+        self.robot.set_joint_effort_target(torch.zeros_like(joints), env_ids=ids)
         self.robot.write_root_state_to_sim(state, env_ids=ids)
 
     def _park_ball(self, ids):
@@ -399,6 +487,9 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.frontend.receive(ids, packet, self.command_uid[ids], self.clock[ids])
             return
         noise = self.lesson_table.noise[self.lesson[ids]]
+        if self.cfg.official_serve:
+            # 提交侧由 player_cfg 在 reset 时直接生成确定命令，没有训练课的数据包噪声或投递延迟。
+            noise = torch.zeros_like(noise)
         self.packet_noise[ids] = self.packet_noise_scale * noise[:, None]
         packet[:, :5] += (2 * torch.rand(len(ids), 5, device=self.device) - 1) * (0.05 * noise[:, None])
         packet[:, 5] += (2 * torch.rand(len(ids), device=self.device) - 1) * (0.04 * noise)
@@ -422,6 +513,8 @@ class PipelineEnv(ManagerBasedRLEnv):
         if not len(ids):
             return
         noise = self.lesson_table.noise[self.lesson[ids]]
+        if self.cfg.official_serve:
+            return
         ids, noise = ids[noise > 0], noise[noise > 0]
         if not len(ids):
             return
@@ -454,17 +547,35 @@ class PipelineEnv(ManagerBasedRLEnv):
         for lesson_id in lesson.unique().tolist():
             local = (lesson == lesson_id).nonzero().flatten()
             selected = ids[local]
-            upper = LESSONS[lesson_id].distance[1]
-            if upper > 0:
-                self.stand_target[selected], self.recovery_command[selected] = targets(
-                    root[local, :2],
-                    upper,
-                    return_recovery=True,
-                    lower=LESSONS[lesson_id].distance[0],
-                )
+            if self.cfg.moving_stop:
+                event = self.auxiliary_event[selected]
+                stopping = (event == 3) & (self.issued_commands[selected] == 1)
+                self.stand_target[selected[stopping]] = root[local[stopping], :2]
+                self.recovery_command[selected[stopping]] = False
+                for lower, upper, near in ((0.25, 0.5, True), (0.5, 1.0, False)):
+                    choose = ~stopping & ((event == 1) if near else ((event == 2) | (event == 3)))
+                    chosen = selected[choose]
+                    if len(chosen):
+                        self.stand_target[chosen], self.recovery_command[chosen] = targets(
+                            root[local[choose], :2], upper, return_recovery=True, lower=lower
+                        )
+                # 停车事件的前置移动只负责产生真实行走状态，不进入命令成功分母。
+                lead = (event == 3) & (self.issued_commands[selected] == 0)
+                self.recovery_command[selected[lead]] = True
             else:
-                self.stand_target[selected] = root[local, :2]
-                self.recovery_command[selected] = False
+                upper = LESSONS[lesson_id].distance[1]
+                if upper > 0:
+                    self.stand_target[selected], self.recovery_command[selected] = targets(
+                        root[local, :2],
+                        upper,
+                        return_recovery=True,
+                        lower=LESSONS[lesson_id].distance[0],
+                    )
+                else:
+                    self.stand_target[selected] = root[local, :2]
+                    self.recovery_command[selected] = False
+        if self.cfg.moving_stop:
+            self.stop_command[ids] = (self.auxiliary_event[ids] == 3) & (self.issued_commands[ids] == 1)
         distance = (self.stand_target[ids] - root[:, :2]).norm(dim=-1)
         category = torch.multinomial(torch.tensor((0.2, 0.4, 0.4), device=self.device), len(ids), True)
         self.budget_category[ids] = category
@@ -480,11 +591,19 @@ class PipelineEnv(ManagerBasedRLEnv):
         # 恢复命令只要求回场，不生成击球任务，也不进入击球成功率分母。
         self.require_hit[ids] &= ~self.recovery_command[ids]
         self.serve[ids] = self.require_hit[ids] & (torch.rand(len(ids), device=self.device) < 0.25)
+        if self.cfg.official_serve:
+            self.serve[ids] = self.require_hit[ids]
         budget = time_budget(distance, category, torch.rand(len(ids), device=self.device))
         budget = torch.where(self.require_hit[ids], budget + 0.6, budget)
         if self.cfg.contact_warmup:
             budget = 2.0 + self.cfg.contact_warmup_level * (budget - 2.0)
             budget = torch.ceil(budget / self.step_dt) * self.step_dt
+        if self.cfg.moving_stop:
+            low, high = self.cfg.moving_stop_budget
+            budget = low + torch.rand(len(ids), device=self.device) * (high - low)
+            budget = torch.ceil(budget / self.step_dt) * self.step_dt
+        if self.cfg.official_serve:
+            budget = self.official_plan.hit_time.expand(len(ids))
         self.command_budget[ids] = budget
         self.command_issue[ids] = self.clock[ids]
         self.deadline[ids] = self.clock[ids] + budget
@@ -510,6 +629,12 @@ class PipelineEnv(ManagerBasedRLEnv):
         if len(hits):
             self._sample_incoming(hits)
             self._sample_impulse(hits)
+        if self.cfg.official_serve:
+            # 固定开球使用与提交侧完全相同的合法 Δv；不接受随机候选失败后降级成不击球命令。
+            self.recovery_command[ids] = False
+            self.require_hit[ids] = True
+            self.serve[ids] = True
+            self.target_delta_v[ids] = self.official_plan.delta_v
         self.recovery_commands[ids] += self.recovery_command[ids].long()
         ordinal = self.issued_commands[ids]
         self.recovery_command_slots[ids, ordinal] += self.recovery_command[ids].long()
@@ -566,6 +691,26 @@ class PipelineEnv(ManagerBasedRLEnv):
         last = self.issued_commands[ids] == self.planned_commands[ids]
         self.next_command_time[ids] = torch.where(last, torch.inf, next_time)
         self.window_end[ids] = torch.where(last, next_time, torch.inf)
+        if self.cfg.moving_stop:
+            lead = (self.auxiliary_event[ids] == 3) & (self.issued_commands[ids] == 1)
+            # 前置移动达到目标速度才切换；达不到则在原截止时间失败结算，不能无限等待。
+            self.next_command_time[ids] = torch.where(lead, torch.inf, self.next_command_time[ids])
+            self.window_end[ids] = torch.where(lead, self.deadline[ids] + 0.3, self.window_end[ids])
+
+    def _schedule_moving_stop(self):
+        """达到目标速度后只切换任务命令；身体、动作历史和执行器队列全部保持原状。"""
+        if not self.cfg.moving_stop:
+            return
+        for kind in range(4):
+            self.auxiliary_step_counts[:, kind] += (self.auxiliary_event == kind).long()
+        speed = self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
+        reached = (
+            (self.auxiliary_event == 3) & (self.issued_commands == 1) & ~self.command_scored
+            & (self.clock < self.deadline - self.physics_dt * 0.1) & (speed >= self.cfg.moving_stop_speed)
+        )
+        self.next_command_time[reached] = self.clock[reached]
+        self.moving_stop_speed_reached[reached] = 1
+        self.stop_start_speed[reached] = speed[reached]
 
     def _sample_impulse(self, ids):
         """按课程采样目标击球冲量；要求合法回球的课用弹道筛掉过不了网或出界的请求。"""
@@ -614,7 +759,11 @@ class PipelineEnv(ManagerBasedRLEnv):
 
     def _sample_incoming(self, ids):
         """采样释放时的世界系来速，并反推释放点，使球在截止时到达击球点。"""
-        if self.varied_incoming:
+        if self.cfg.official_serve:
+            self.release_velocity[ids] = 0
+            self.release_offset[ids] = self.official_plan.start - self.strike_target[ids]
+            self.incoming_at_hit[ids] = self.official_plan.incoming
+        elif self.varied_incoming:
             velocity = self.incoming_min + torch.rand(len(ids), 3, device=self.device) * (
                 self.incoming_max - self.incoming_min
             )
@@ -650,13 +799,28 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.a_history.copy_(torch.cat((self.action_manager.action[None], self.a_history[:-1]), 0))
         self.episode_length_buf += 1
         self.common_step_counter += 1
+        self._schedule_moving_stop()
         success, fell = rewards.update_task(self)
         self.reset_buf = self.termination_manager.compute()
         self.reset_terminated = self.termination_manager.terminated
         self.reset_time_outs = self.termination_manager.time_outs
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
+        self.raw_reward.copy_(self.reward_buf)
         if self.cfg.only_positive_rewards:
-            self.reward_buf = rewards.clip_living_reward(self.reward_buf, self.cfg.fall_penalty, fell)
+            living = self.reward_buf + self.cfg.fall_penalty * fell.float()
+            self.reward_clip_active.copy_(living < 0)
+            clipped = rewards.clip_living_reward(self.reward_buf, self.cfg.fall_penalty, fell)
+            self.reward_clip_delta.copy_(clipped - self.reward_buf)
+            self.reward_buf = clipped
+        else:
+            self.reward_clip_active.zero_()
+            self.reward_clip_delta.zero_()
+        self.extras["reward_diagnostics"] = {
+            "raw": self.raw_reward,
+            "used": self.reward_buf,
+            "clip_delta": self.reward_clip_delta,
+            "clip_active": self.reward_clip_active,
+        }
         # 时间截断的 episode 由 PipelinePPO 用 reset 前的末观测估值 bootstrap
         terminal = (self.reset_time_outs & ~self.reset_terminated).nonzero().flatten()
         self.extras["terminal_ids"] = terminal
@@ -672,7 +836,7 @@ class PipelineEnv(ManagerBasedRLEnv):
         publish_episode_info(self.extras, log)
         self._reveal_commands()
         if self.teacher is not None:
-            self.teacher.update(self, observations.raw_actor_observation)
+            self.teacher.update(self, observations.raw_actor_observation, observations.actor_observation)
         self.command_manager.compute(dt=self.step_dt)
         self.obs_buf = self.observation_manager.compute(update_history=True)
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
@@ -745,7 +909,11 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.grounded_hit[first] = observations.foot_support(self).any(dim=-1)[first]
             # 挥拍本身会带来躯干速度和角速度，触球瞬间不再要求静止：
             # 只要求此前已 ready、仍在站位 0.2 m 内、躯干直立、球拍未触地；击后恢复由结算时的稳定 0.3 s 把关。
-            self.hit_ready[first] = (in_place & self.ready_seen)[first]
+            # 普通课沿用“此前 ready”作为接触准备条件；官方开球从 t=0 挥拍，hit_ready 只记录
+            # 接触瞬间的实际站位/姿态，ready_seen 仍在严格成功判定中单独检查，不能省略。
+            self.hit_ready[first] = (
+                in_place[first] if self.cfg.official_serve else (in_place & self.ready_seen)[first]
+            )
         self.contact_count += new.long()
         impulse = self.cfg.shuttle_mass * (self.ball.data.root_lin_vel_w - velocity_before - acceleration * self.physics_dt)
         self.measured_impulse += impulse * self.contact_open[:, None]
@@ -803,6 +971,22 @@ class PipelineEnv(ManagerBasedRLEnv):
         active = self.planned_commands[ids] > 0
         log["Pipeline/active_episode_success"] = masked_mean_rate((success & active).long(), active.long())
         log["Pipeline/hold_only_success"] = masked_mean_rate((success & ~active).long(), (~active).long())
+        if self.cfg.moving_stop:
+            opportunities = self.moving_stop_opportunities[ids]
+            reached = self.moving_stop_speed_reached[ids]
+            stopped = self.moving_stop_successes[ids]
+            log["Pipeline/moving_stop/speed_reached_rate"] = masked_mean_rate(reached, opportunities)
+            log["Pipeline/moving_stop/stop_success_given_speed"] = masked_mean_rate(stopped, reached)
+            log["Pipeline/moving_stop/joint_success_rate"] = masked_mean_rate(stopped, opportunities)
+            log["Pipeline/moving_stop/start_speed"] = masked_mean_rate(self.stop_start_speed[ids], reached)
+            log["Pipeline/count/moving_stop_opportunities"] = opportunities.sum()
+            log["Pipeline/count/moving_stop_speed_reached"] = reached.sum()
+            log["Pipeline/count/moving_stop_successes"] = stopped.sum()
+            events = self.auxiliary_event_counts[ids].sum(dim=0)
+            steps = self.auxiliary_step_counts[ids].sum(dim=0)
+            for kind, name in enumerate(("hold", "near", "medium", "moving_stop")):
+                log[f"Pipeline/moving_stop/event_share/{name}"] = events[kind] / events.sum().clamp_min(1)
+                log[f"Pipeline/moving_stop/control_step_share/{name}"] = steps[kind] / steps.sum().clamp_min(1)
         for index, item in enumerate(LESSONS):
             selected = lesson == index
             if selected.any():

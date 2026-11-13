@@ -263,6 +263,109 @@ def targets(start, upper, return_recovery=False, lower=0.1):
     return (result, recovery) if return_recovery else result
 
 
+def legal_delta_v(strike, incoming, mass=0.00519, drag=0.00110, gravity_z=-9.81):
+    """与 player_cfg 相同的确定性合法出球候选；返回期望出球速度减去预测来速。"""
+    n, device = strike.shape[0], strike.device
+    speeds = torch.tensor((6.0, 8.0, 10.0, 12.0, 16.0, 20.0), device=device)
+    elevations = torch.tensor((0.2, 0.4, 0.65, 0.9), device=device)
+    speed, elevation = torch.meshgrid(speeds, elevations, indexing="ij")
+    speed, elevation = speed.flatten(), elevation.flatten()
+    azimuth = torch.atan2(-strike[:, 1], 3.5 - strike[:, 0]).clamp(-math.radians(35), math.radians(35))
+    direction = torch.stack(
+        (
+            elevation.cos()[None] * azimuth[:, None].cos(),
+            elevation.cos()[None] * azimuth[:, None].sin(),
+            elevation.sin()[None].expand(n, -1),
+        ),
+        dim=-1,
+    )
+    outgoing = speed[None, :, None] * direction
+    count = outgoing.shape[1]
+    position = strike[:, None].expand(-1, count, -1).reshape(-1, 3)
+    velocity = outgoing.reshape(-1, 3)
+    positions = [position]
+    gravity = torch.tensor((0.0, 0.0, gravity_z), device=device)
+    for _ in range(150):
+        k1 = gravity - drag / mass * velocity.norm(dim=-1, keepdim=True) * velocity
+        u = velocity + 0.01 * k1
+        k2 = gravity - drag / mass * u.norm(dim=-1, keepdim=True) * u
+        u = velocity + 0.01 * k2
+        k3 = gravity - drag / mass * u.norm(dim=-1, keepdim=True) * u
+        u = velocity + 0.02 * k3
+        k4 = gravity - drag / mass * u.norm(dim=-1, keepdim=True) * u
+        position = position + 0.02 * velocity + 0.02**2 / 6 * (k1 + k2 + k3)
+        velocity = velocity + 0.02 / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        positions.append(position)
+    positions = torch.stack(positions).reshape(151, n, count, 3)
+    active = torch.ones((n, count), dtype=torch.bool, device=device)
+    crossed = torch.zeros_like(active)
+    bad = torch.zeros_like(active)
+    landed = torch.zeros_like(active)
+    land = torch.zeros((n, count, 2), device=device)
+    for index in range(150):
+        old, new = positions[index], positions[index + 1]
+        cross = active & (old[..., 0] < 0) & (new[..., 0] >= 0)
+        fraction = (-old[..., 0] / (new[..., 0] - old[..., 0]).clamp_min(1e-9)).clamp(0, 1)
+        at = old + fraction[..., None] * (new - old)
+        net = 1.524 + (1.55 - 1.524) * at[..., 1].abs() / 3.05
+        bad |= cross & (at[..., 2] < net + 0.04)
+        crossed |= cross
+        bad |= active & ((new[..., 0].abs() > 6.65) | (new[..., 1].abs() > 2.54))
+        ground = active & (new[..., 2] <= 0.03)
+        valid_ground = ground & crossed & (new[..., 0] > 0) & ~bad
+        landed |= valid_ground
+        land = torch.where(valid_ground[..., None], new[..., :2], land)
+        active &= ~(ground | bad)
+        if not bool(active.any()):
+            break
+    score = (land[..., 0] - 3.5).square() + land[..., 1].square() + 0.002 * speed[None]
+    chosen = torch.where(landed, score, torch.full_like(score, torch.inf)).argmin(dim=1)
+    selected = outgoing[torch.arange(n, device=device), chosen]
+    fallback = torch.tensor((8.0, 0.0, 3.0), device=device)
+    selected = torch.where(landed.any(dim=1)[:, None], selected, fallback.expand(n, -1))
+    return selected - incoming
+
+
+def official_serve_plan(half_length, mass=0.00519, drag=0.00110, gravity_z=-9.81, device="cpu"):
+    """官方固定开球：2.2 m 静止落球，预测首次下降经过 1 m 的点、时刻和来速。
+
+    与 player_cfg 的 20 ms RK4 外推及线性插值保持一致；返回值不带 batch 维。
+    """
+    start = torch.tensor((-0.5 * half_length + 0.8, 0.0, 2.2), device=device)
+    position = start.clone()
+    velocity = torch.zeros(3, device=device)
+    positions, velocities = [position], [velocity]
+    gravity = torch.tensor((0.0, 0.0, gravity_z), device=device)
+    for _ in range(150):
+        k1 = gravity - drag / mass * velocity.norm() * velocity
+        u = velocity + 0.01 * k1
+        k2 = gravity - drag / mass * u.norm() * u
+        u = velocity + 0.01 * k2
+        k3 = gravity - drag / mass * u.norm() * u
+        u = velocity + 0.02 * k3
+        k4 = gravity - drag / mass * u.norm() * u
+        position = position + 0.02 * velocity + 0.02**2 / 6 * (k1 + k2 + k3)
+        velocity = velocity + 0.02 / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+        positions.append(position)
+        velocities.append(velocity)
+    positions, velocities = torch.stack(positions), torch.stack(velocities)
+    descending = (positions[:, 2] <= 1.0) & (velocities[:, 2] <= 0)
+    if not descending.any():
+        raise RuntimeError("官方落球在 3 s 预测窗口内没有经过 1 m 击球高度")
+    index = descending.nonzero()[0, 0]
+    previous = (index - 1).clamp_min(0)
+    z0, z1 = positions[previous, 2], positions[index, 2]
+    fraction = ((z0 - 1.0) / (z0 - z1).clamp_min(1e-6)).clamp(0, 1) if index > 0 else torch.tensor(0.0, device=device)
+    strike = positions[previous] + fraction * (positions[index] - positions[previous])
+    incoming = velocities[previous] + fraction * (velocities[index] - velocities[previous])
+    hit_time = (previous + fraction) * 0.02
+    stand = torch.stack((strike[0] - 0.4, strike[1] + 0.4))
+    delta_v = legal_delta_v(strike[None], incoming[None], mass, drag, gravity_z)[0]
+    return SimpleNamespace(
+        start=start, strike=strike, stand=stand, hit_time=hit_time, incoming=incoming, delta_v=delta_v
+    )
+
+
 @torch.jit.script
 def incoming_flight(velocity: torch.Tensor, mass: float = 0.00519, drag: float = 0.00110,
                     dt: float = 0.001, gravity: float = -9.81) -> tuple[torch.Tensor, torch.Tensor]:

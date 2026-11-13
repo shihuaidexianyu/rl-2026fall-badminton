@@ -2,6 +2,7 @@
 
     python code/train.py --headless --run_name test --num_envs 4 --max_iterations 2
     python code/train.py --headless --run_name next --resume --checkpoint /abs/model_N.pt [--reset_optimizer --learning_rate 3e-4]
+    python code/train.py --headless --run_name new_stage --resume --checkpoint /abs/model_N.pt --reset_training_state
 
 argparse 不认识的参数作为 Hydra 覆盖项交给配置，例如 env.lesson=5 env.contact_warmup=true agent.num_steps_per_env=24。
 """
@@ -27,6 +28,11 @@ parser.add_argument("--checkpoint", default=None, help="续训用的 model_N.pt"
 parser.add_argument("--reset_optimizer", action="store_true", help="续训时只加载网络权重，Adam 从头开始（换课程或奖励时用）")
 parser.add_argument("--reset_curriculum", action="store_true", help="更换课程集合或权重时，重新初始化选课状态")
 parser.add_argument(
+    "--reset_training_state",
+    action="store_true",
+    help="显式开启新训练阶段：重置 warmup 进度、BC 日程和 BC Adam；PPO Adam 是否重置仍由 --reset_optimizer 决定",
+)
+parser.add_argument(
     "--reset_action_std",
     type=float,
     default=None,
@@ -40,8 +46,8 @@ AppLauncher.add_app_launcher_args(parser)
 args, hydra_args = parser.parse_known_args()
 if args.resume != bool(args.checkpoint):
     parser.error("续训必须同时给出 --resume 和 --checkpoint")
-if (args.reset_optimizer or args.reset_curriculum) and not args.resume:
-    parser.error("--reset_optimizer/--reset_curriculum 需要 --resume")
+if (args.reset_optimizer or args.reset_curriculum or args.reset_training_state) and not args.resume:
+    parser.error("--reset_optimizer/--reset_curriculum/--reset_training_state 需要 --resume")
 if args.reset_action_std is not None and (not args.resume or args.reset_action_std <= 0):
     parser.error("--reset_action_std 必须与 --resume 一起使用，且数值大于 0")
 if args.max_iterations is not None and args.max_iterations < 1:
@@ -98,7 +104,7 @@ def main(env_cfg, agent_cfg):
     print(f"[INFO] 训练目录：{log_dir}")
 
     env = RslRlVecEnvWrapper(gym.make(args.task, cfg=env_cfg), clip_actions=agent_cfg.clip_actions)
-    # PipelineRunner 把选课器接到 PPO 更新上，并把选课状态、学习率和随机流写进存档
+    # PipelineRunner 把选课器接到 PPO 更新上，并保存选课、warmup/BC 进度、学习率和随机流
     runner = PipelineRunner(env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
     if args.resume:
         print(f"[INFO] 续训：{args.checkpoint}")
@@ -108,6 +114,7 @@ def main(env_cfg, agent_cfg):
             load_optimizer=not args.reset_optimizer,
             reset_curriculum=args.reset_curriculum,
             restore_rng=args.seed is None,
+            reset_training_state=args.reset_training_state,
         )
         # runner 构造时环境已 reset；恢复选课概率后重新为初始 episode 抽课。
         env.reset()
@@ -123,7 +130,7 @@ def main(env_cfg, agent_cfg):
             if runner.alg.learning_rate <= 2e-5:
                 print(
                     f"[WARN] 存档学习率 {runner.alg.learning_rate:.3g} 已贴近自适应调度下限 1e-5，策略几乎不会更新；"
-                    "需要继续学习时加 --learning_rate 3e-4（可配合 --reset_optimizer）"
+                    "需要继续学习时显式给 --learning_rate；标准差小（约 0.1）的策略建议沿用 Adam、给 1e-4，并加 agent.algorithm.critic_warmup_iterations=50（3e-4 加 --reset_optimizer 会在几次更新内把策略带坏）"
                 )
         for group in runner.alg.optimizer.param_groups:
             group["lr"] = runner.alg.learning_rate

@@ -16,11 +16,15 @@ from tensordict import TensorDict
 class PipelinePPO(PPO):
     def __init__(
         self, policy, action_std_min, action_std_max, max_learning_rate, teacher_learning_rate=0.0,
-        teacher_iterations=1000, teacher_epochs=2, teacher_mini_batches=8, **kwargs,
+        teacher_iterations=1000, teacher_epochs=2, teacher_mini_batches=8, critic_warmup_iterations=0, **kwargs,
     ):
         self.log_std_bounds = (math.log(action_std_min), math.log(action_std_max))
         self.max_learning_rate = max_learning_rate
         super().__init__(policy, **kwargs)
+        # 同一训练阶段的前 critic_warmup_iterations 次 PPO 更新只训 critic：续训换了难度或奖励时旧 critic 估值偏差很大
+        # （价值损失可达数百），用它算的优势基本是噪声，几十次更新就能把 actor 带坏
+        self.critic_warmup_iterations = max(0, int(critic_warmup_iterations))
+        self.ppo_updates = 0
         # 行为克隆：teacher 由 PipelineRunner 指向环境里的 FootworkTeacher（没有老师时为 None）
         self.teacher = None
         self.teacher_learning_rate = float(teacher_learning_rate)
@@ -29,10 +33,37 @@ class PipelinePPO(PPO):
         self.teacher_mini_batches = int(teacher_mini_batches)
         self.teacher_updates = 0
         self.teacher_actions = self.teacher_masks = None
+        self._reward_diagnostic_sums = {}
+        self._reward_diagnostic_count = 0
         self.teacher_optimizer = (
             torch.optim.Adam(self.policy.actor.parameters(), lr=self.teacher_learning_rate)
             if self.teacher_learning_rate > 0 else None
         )
+
+    def training_state_dict(self):
+        """返回 PPO 优化器之外的训练进度；它随 checkpoint 的 infos 一起保存。"""
+        return {
+            "ppo_updates": self.ppo_updates,
+            "teacher_updates": self.teacher_updates,
+            "teacher_optimizer_state_dict": (
+                self.teacher_optimizer.state_dict() if self.teacher_optimizer is not None else None
+            ),
+        }
+
+    def load_training_state_dict(self, state, load_optimizer=True):
+        """恢复同一训练阶段的进度；旧存档没有这些字段时由调用方明确按新阶段处理。"""
+        self.ppo_updates = int(state["ppo_updates"])
+        self.teacher_updates = int(state["teacher_updates"])
+        teacher_state = state.get("teacher_optimizer_state_dict")
+        if load_optimizer and self.teacher_optimizer is not None and teacher_state is not None:
+            self.teacher_optimizer.load_state_dict(teacher_state)
+
+    def reset_training_state(self):
+        """显式开启新阶段：重新预热并重启 BC 日程，但是否重置 PPO Adam 仍由 resume 参数决定。"""
+        self.ppo_updates = 0
+        self.teacher_updates = 0
+        if self.teacher_optimizer is not None:
+            self.teacher_optimizer = torch.optim.Adam(self.policy.actor.parameters(), lr=self.teacher_learning_rate)
 
     @property
     def learning_rate(self):
@@ -95,19 +126,54 @@ class PipelinePPO(PPO):
         return result
 
     def update(self):
-        losses = super().update()
-        if self.teacher is not None and self.teacher_optimizer is not None:
+        warmup = self.ppo_updates < self.critic_warmup_iterations
+        if not warmup:
+            losses = super().update()
+        else:
+            # 冻结 actor 均值网络和标准差：没有梯度的参数 Adam 不更新、也不积累动量。actor 不变则 KL 为 0，
+            # 自适应调度本不会动学习率，结束后仍显式恢复，保证预热前后学习率一致
+            frozen = [p for name, p in self.policy.named_parameters() if not name.startswith("critic.") and p.requires_grad]
+            rate = self.learning_rate
+            for parameter in frozen:
+                parameter.requires_grad_(False)
+            try:
+                losses = super().update()
+            finally:
+                for parameter in frozen:
+                    parameter.requires_grad_(True)
+                self.learning_rate = rate
+                for group in self.optimizer.param_groups:
+                    group["lr"] = rate
+        losses["critic_warmup"] = float(warmup)
+        if not warmup and self.teacher is not None and self.teacher_optimizer is not None:
             losses.update(self.teacher_update())
+        if self._reward_diagnostic_count:
+            for name, total in self._reward_diagnostic_sums.items():
+                losses[f"reward/{name}"] = (total / self._reward_diagnostic_count).item()
+            self._reward_diagnostic_sums = {}
+            self._reward_diagnostic_count = 0
         if not all(math.isfinite(value) for value in losses.values()):
             raise FloatingPointError(f"PPO 损失出现非有限值：{losses}")
-        self.clamp_action_std()
+        self.ppo_updates += 1
+        if not warmup:
+            self.clamp_action_std()
         if getattr(self, "sampler", None) is not None:
             self.sampler.advance()
         return losses
 
+    def _record_reward_diagnostics(self, diagnostics, count):
+        """逐步只在 GPU 上累加，PPO 更新时才同步为日志标量。"""
+        for name, value in diagnostics.items():
+            total = value.detach().float().sum()
+            self._reward_diagnostic_sums[name] = self._reward_diagnostic_sums.get(name, 0.0) + total
+        self._reward_diagnostic_count += count
+
     def process_env_step(self, obs, rewards, dones, extras):
         # rsl-rl 默认用动作前的 V(s) 补时间截断；这里改用环境在 reset 前算好的末观测。
         extras = dict(extras)
+        diagnostics = extras.pop("reward_diagnostics", None)
+        if diagnostics is not None:
+            self._record_reward_diagnostics(diagnostics, len(rewards))
         timeouts = extras.pop("time_outs", None)
         ids = extras["terminal_ids"]
         rewards = rewards.clone()
@@ -118,7 +184,7 @@ class PipelinePPO(PPO):
 
 
 class PipelineRunner(OnPolicyRunner):
-    """把选课状态放入现有 checkpoint 的 infos，续训保持相同的选课语义。"""
+    """把选课、warmup/BC 进度和随机流接入现有 checkpoint，续训保持相同的训练语义。"""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -131,6 +197,7 @@ class PipelineRunner(OnPolicyRunner):
         infos = dict(infos or {})
         if self.alg.sampler is not None:
             infos["curriculum"] = self.alg.sampler.state_dict()
+        infos["algorithm_state"] = self.alg.training_state_dict()
         infos["training_state"] = {
             "learning_rate": self.alg.optimizer.param_groups[0]["lr"],
             "total_timesteps": getattr(self, "tot_timesteps", 0),
@@ -150,7 +217,10 @@ class PipelineRunner(OnPolicyRunner):
                 os.fsync(stream.fileno())
             os.replace(pending, path)
 
-    def load(self, path, load_optimizer=True, map_location=None, reset_curriculum=False, restore_rng=True):
+    def load(
+        self, path, load_optimizer=True, map_location=None, reset_curriculum=False, restore_rng=True,
+        reset_training_state=False,
+    ):
         infos = super().load(path, load_optimizer=load_optimizer, map_location=map_location)
         if self.alg.sampler is not None and not reset_curriculum:
             state = (infos or {}).get("curriculum")
@@ -158,6 +228,14 @@ class PipelineRunner(OnPolicyRunner):
                 self.alg.sampler.load_state_dict(state)
             else:
                 print("[INFO] 存档没有选课状态，从基础分布开始")
+        algorithm_state = (infos or {}).get("algorithm_state")
+        if reset_training_state:
+            self.alg.reset_training_state()
+            print("[INFO] 已显式开启新训练阶段：warmup 与 BC 日程从头开始")
+        elif algorithm_state is not None:
+            self.alg.load_training_state_dict(algorithm_state, load_optimizer=load_optimizer)
+        else:
+            print("[INFO] 存档没有 warmup/BC 进度，按新训练阶段从第 0 次更新开始")
         training = (infos or {}).get("training_state", {})
         self.tot_timesteps = training.get("total_timesteps", 0)
         self.tot_time = training.get("total_time", 0.0)

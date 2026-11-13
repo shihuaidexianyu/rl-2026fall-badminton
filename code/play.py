@@ -22,6 +22,8 @@ parser.add_argument("--real-time", action="store_true", help="按仿真时间放
 parser.add_argument("--video", action="store_true", help="录一段视频后退出")
 parser.add_argument("--video_length", type=int, default=200, help="视频长度（控制步）")
 parser.add_argument("--video_folder", default=None, help="默认 <存档目录>/videos/play")
+parser.add_argument("--follow", action="store_true", help="相机跟随 0 号环境的机器人（右前方 3 m 近景），默认是固定的半场全景")
+parser.add_argument("--hybrid_teacher", action="store_true", help="远处用 env.footwork_teacher 的动作，近处用 checkpoint 策略")
 parser.add_argument("--episodes", type=int, default=0, help="每个环境统计指定数目的完整 episode 后退出")
 parser.add_argument("--max_steps", type=int, default=None, help="诊断控制步上限；未完成会保存结果并报错")
 parser.add_argument("--metrics", default=None, help="独立诊断 JSON 路径，需与 --episodes 一起使用")
@@ -51,6 +53,12 @@ rsl_rl.runners.on_policy_runner.PipelinePPO = PipelinePPO
 def main(env_cfg, agent_cfg):
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = agent_cfg.seed = args.seed
+    if args.follow:
+        # asset_name 默认是 None，Hydra 不让改成字符串，只能在这里设；eye/lookat 是相对机器人根部的偏移
+        env_cfg.viewer.origin_type = "asset_root"
+        env_cfg.viewer.asset_name = "robot_0"
+        env_cfg.viewer.eye = (1.8, -2.4, 0.5)
+        env_cfg.viewer.lookat = (0.0, 0.0, -0.15)
     if args.device is not None:
         env_cfg.sim.device = agent_cfg.device = args.device
     env = gym.make(args.task, cfg=env_cfg, render_mode="rgb_array" if args.video else None)
@@ -67,6 +75,8 @@ def main(env_cfg, agent_cfg):
     runner.load(args.checkpoint, load_optimizer=False)
     policy = runner.get_inference_policy(device=env.device)
     base = env.unwrapped
+    if args.hybrid_teacher and base.teacher is None:
+        raise ValueError("--hybrid_teacher 需要同时设置 env.footwork_teacher")
     counts = [0] * base.num_envs
     records = []
     if args.episodes:
@@ -101,7 +111,10 @@ def main(env_cfg, agent_cfg):
             break
         start = time.perf_counter()
         with torch.inference_mode():
-            obs, _, _, _ = env.step(policy(obs))
+            action = policy(obs)
+            if args.hybrid_teacher:
+                action = torch.where(base.teacher.mask[:, None], base.teacher.action, action)
+            obs, _, _, _ = env.step(action)
         step += 1
         if args.real_time:
             time.sleep(max(env.unwrapped.step_dt - (time.perf_counter() - start), 0.0))
@@ -113,6 +126,7 @@ def main(env_cfg, agent_cfg):
             "num_envs": base.num_envs, "episodes_per_env": args.episodes, "complete": min(counts) >= args.episodes,
             "completed_episodes": len(records), "per_env_completed": counts,
             "contact_warmup": bool(env_cfg.contact_warmup), "contact_warmup_level": float(env_cfg.contact_warmup_level),
+            "official_serve": bool(env_cfg.official_serve),
             "success_rate": sum(item["success"] for item in records) / max(len(records), 1),
             "fall_rate": sum(item["fell"] for item in records) / max(len(records), 1),
             "command_success_rate": sum(item["successful_commands"] for item in records) / attempts if attempts else None,

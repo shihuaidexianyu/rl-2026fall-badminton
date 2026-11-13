@@ -75,6 +75,40 @@ def test_teacher_observation_reuses_181_raw_columns_and_adds_ball_turn_and_forec
     torch.testing.assert_close(obs[0, 181:183], torch.tensor([0.0, 1.0]))
 
 
+def test_stability_expert_covers_near_tail_and_holding_but_not_hit_commands():
+    n = 4
+    teacher = TEACHER.FootworkTeacher.__new__(TEACHER.FootworkTeacher)
+    teacher.ball = SimpleNamespace(
+        served=torch.zeros(n, dtype=torch.bool), hit_clock=torch.zeros(n), advance=lambda dt: None,
+    )
+    teacher.uid = torch.zeros(n, dtype=torch.long)
+    teacher.action = torch.zeros(n, 2)
+    teacher.mask = torch.zeros(n, dtype=torch.bool)
+    teacher.distance = 0.3
+    teacher.time_margin = 0.3
+    teacher.stable = torch.nn.Linear(206, 2)
+    with torch.no_grad():
+        teacher.stable.weight.zero_()
+        teacher.stable.bias.copy_(torch.tensor([3.0, -2.0]))
+    robot = SimpleNamespace(data=SimpleNamespace(root_pos_w=torch.zeros(n, 3)))
+    env = SimpleNamespace(
+        robot=robot, scene=SimpleNamespace(env_origins=torch.zeros(n, 3)), step_dt=0.02,
+        issued_commands=torch.tensor([1, 1, 1, 0]),
+        command_scored=torch.tensor([True, False, False, False]),
+        holding=torch.tensor([False, True, False, False]),
+        require_hit=torch.tensor([False, False, True, False]),
+        command_uid=torch.zeros(n, dtype=torch.long), clock=torch.zeros(n), deadline=torch.ones(n),
+        stand_target=torch.zeros(n, 2),
+    )
+
+    def no_raw_observation(env):
+        raise AssertionError("近端停稳标签不应调用步法老师的原始观测")
+
+    teacher.update(env, no_raw_observation, lambda env: torch.zeros(n, 206))
+    torch.testing.assert_close(teacher.mask, torch.tensor([True, True, False, False]))
+    torch.testing.assert_close(teacher.action[:2], torch.tensor([[3.0, -2.0], [3.0, -2.0]]))
+
+
 def algorithm(teacher_learning_rate=1e-2):
     torch.manual_seed(44302)
     obs = TensorDict({"policy": torch.randn(4, 3), "critic": torch.randn(4, 5)}, batch_size=[4])

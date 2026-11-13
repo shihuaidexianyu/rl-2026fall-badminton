@@ -4,8 +4,9 @@ fw_big 在旧步法环境里训练：同一台 T1、同一套执行器（4 Hz、
 同样的动作尺度和关节顺序。它的 189 维观测里有 181 维与本环境 202 维原始观测的前 181 列相同
 （朝向、位置、球、本体速度和重力、关节角与动作的 0/1/5 步隔帧历史）。
 它没有显式目标：要站的位置 S 藏在来球里，击球参考点 H = S + (0.45, -0.45)，即球下降经过 1.0 m 处。
-这里给每条移动命令发一个只存在于老师观测里的虚拟球，飞到 H 的时间取命令剩余时间减 0.3 s，夹到 1.0–2.4 s，
-再按旧 player_cfg 的写法算回合标志和落点预测。老师只产生标签，不控制机器人，也不进入奖励。
+这里给每条移动命令发一个只存在于老师观测里的虚拟球，飞到 H 的飞行时间取命令剩余时间减
+teacher_time_margin（默认 0.3 s），夹到 1.0–2.4 s，再按旧 player_cfg 的写法算回合标志和落点预测。
+老师只产生标签，不控制机器人，也不进入奖励。
 """
 
 import torch
@@ -180,7 +181,21 @@ class FootworkTeacher:
             raise ValueError(f"{path} 不是 189 维观测、23 维动作的 fw_big 存档")
         self.mean = state["actor_obs_normalizer._mean"].to(device)
         self.std = state["actor_obs_normalizer._std"].to(device)
+        self.stable = None
+        if env.cfg.stability_teacher:
+            stable_state = torch.load(env.cfg.stability_teacher, map_location=device, weights_only=False)["model_state_dict"]
+            layers = []
+            for i in range(5):
+                weight = stable_state[f"actor.{2 * i}.weight"]
+                linear = torch.nn.Linear(weight.shape[1], weight.shape[0])
+                linear.weight.data.copy_(weight)
+                linear.bias.data.copy_(stable_state[f"actor.{2 * i}.bias"])
+                layers += [linear, torch.nn.ELU()] if i < 4 else [linear]
+            self.stable = torch.nn.Sequential(*layers).to(device).eval().requires_grad_(False)
+            if self.stable[0].in_features != 206 or self.stable[-1].out_features != 23:
+                raise ValueError(f"{env.cfg.stability_teacher} 不是 206 维观测、23 维动作的停稳专家")
         self.distance = env.cfg.teacher_distance
+        self.time_margin = env.cfg.teacher_time_margin
         self.ball = VirtualBall(n, device, env.cfg.shuttle_drag_k / env.cfg.shuttle_mass)
         self.uid = torch.full((n,), -1, dtype=torch.long, device=device)
         self.action = torch.zeros(n, 23, device=device)
@@ -193,23 +208,33 @@ class FootworkTeacher:
         self.uid[ids] = -1
         self.mask[ids] = False
 
-    def update(self, env, raw_observation):
+    def update(self, env, raw_observation, actor_observation=None):
         """在 _reveal_commands 之后、算观测之前调用；raw_observation(env) 返回 202 维未缩放的原始观测。"""
         self.ball.advance(env.step_dt)
         root = env.robot.data.root_pos_w - env.scene.env_origins
         active = (env.issued_commands > 0) & ~env.command_scored & ~env.holding
         new = (active & (env.command_uid != self.uid)).nonzero().flatten()
         if len(new):
-            flight = (env.deadline[new] - env.clock[new] - 0.3).clamp(*TABLE_FLIGHT[:2])
+            flight = (env.deadline[new] - env.clock[new] - self.time_margin).clamp(*TABLE_FLIGHT[:2])
             self.ball.serve(new, env.stand_target[new], env.clock[new], flight)
             self.uid[new] = env.command_uid[new]
         flying = self.ball.served & (env.clock < self.ball.hit_clock)
         distance = (env.stand_target - root[:, :2]).norm(dim=-1)
-        self.mask = active & flying & ~env.require_hit & (env.clock <= env.deadline) & (distance > self.distance)
-        ids = self.mask.nonzero().flatten()
+        far = active & flying & ~env.require_hit & (env.clock <= env.deadline) & (distance > self.distance)
+        ids = far.nonzero().flatten()
         if len(ids):
             obs = self.observation(env, raw_observation(env)[ids], ids, flying[ids])
             self.action[ids] = self.actor((obs - self.mean) / (self.std + 0.01))
+        self.mask = far
+        if self.stable is not None:
+            # 停稳专家也覆盖 ready 后的 holding 和命令结算后的尾巴；只监督远端仍会冲掉近端刹停。
+            if actor_observation is None:
+                raise ValueError("双专家蒸馏需要 actor_observation 回调")
+            stable = (env.issued_commands > 0) & ~env.require_hit & ~far
+            ids = stable.nonzero().flatten()
+            if len(ids):
+                self.action[ids] = self.stable(actor_observation(env)[ids])
+            self.mask = far | stable
 
     def observation(self, env, raw, ids, flying):
         robot = env.robot

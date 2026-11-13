@@ -202,6 +202,8 @@ try:
         mode = torch.where(feet_down, contact_now, air_now)*e.step_dt
         single = feet_down.sum(-1) == 1
         expected_shaping += e.step_dt*e.cfg.single_stance_weight*torch.where(single[:, None], mode, 0.).amin(-1).clamp(max=.4)*need
+        settle = moving & timely & (distance <= .200001) & feet_down.all(-1)
+        expected_shaping += e.step_dt*e.cfg.settle_weight*torch.exp(-(speed/.25)**2)*settle
         expected_shaping += e.step_dt*e.cfg.survival_reward*(~fell)
         expected_shaping -= e.cfg.fall_penalty*fell
         close(delta[:, 4], expected_shaping, 'continuous_shaping', atol=1e-4)

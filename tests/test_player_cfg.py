@@ -21,6 +21,7 @@ NAMES = {
     "_legal_delta_v",
     "_heading_vector",
     "_relative_ball",
+    "_ball_released",
     "_advance_control_clock",
     "_motion_reference",
     "_stand_for",
@@ -30,6 +31,7 @@ NAMES = {
     "_begin_return",
     "_advance_return",
     "reset",
+    "reset_joint_targets",
     "_update_command",
 }
 NODES = []
@@ -53,6 +55,7 @@ NAMESPACE = {
     "math": math,
     "Sequence": Sequence,
     "quat_apply_inverse": quat_apply_inverse,
+    "SceneEntityCfg": SimpleNamespace,
     "_FORECAST_DT": 0.02,
     "_CONTROL_DT": 0.02,
     "_FORECAST_STEPS": 150,
@@ -171,6 +174,33 @@ class PlayerConfigTest(unittest.TestCase):
         torch.testing.assert_close(fake.q_history[:, 1], torch.zeros(6, 23))
         torch.testing.assert_close(fake.a_history[:, 1], torch.zeros(6, 23))
 
+    def test_reset_joint_targets_use_the_new_pose(self):
+        calls = {}
+
+        class Asset:
+            data = SimpleNamespace(joint_pos=torch.tensor([[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]]))
+
+            def set_joint_position_target(self, target, **kwargs):
+                calls["position"] = (target.clone(), kwargs)
+
+            def set_joint_velocity_target(self, target, **kwargs):
+                calls["velocity"] = (target.clone(), kwargs)
+
+            def set_joint_effort_target(self, target, **kwargs):
+                calls["effort"] = (target.clone(), kwargs)
+
+        asset = Asset()
+        env = SimpleNamespace(scene={"robot": asset})
+        env_ids = torch.tensor([1])
+        asset_cfg = SimpleNamespace(name="robot", joint_ids=torch.tensor([0, 2]))
+        NAMESPACE["reset_joint_targets"](env, env_ids, asset_cfg)
+        expected = torch.tensor([[0.4, 0.6]])
+        torch.testing.assert_close(calls["position"][0], expected)
+        torch.testing.assert_close(calls["velocity"][0], torch.zeros_like(expected))
+        torch.testing.assert_close(calls["effort"][0], torch.zeros_like(expected))
+        for _, kwargs in calls.values():
+            assert kwargs["env_ids"] is env_ids and kwargs["joint_ids"] is asset_cfg.joint_ids
+
     def test_spawn_is_the_serve_stand_point(self):
         # 出生点必须正好是官方开球点 1 m 下落点对应的站位，开球才不用走（doc/05 §3.2）
         court = SimpleNamespace(half_length=6.7, singles_half_width=2.59)
@@ -183,6 +213,29 @@ class PlayerConfigTest(unittest.TestCase):
             torch.tensor([[-0.5 * 6.7 + 0.8, 0.0, 2.2]]), torch.zeros(1, 3), 0.00110 / 0.00519, -9.81, serve=True
         )
         torch.testing.assert_close(NAMESPACE["_stand_for"](strike)[0], torch.tensor(spawn), atol=1e-5, rtol=0)
+
+    def test_official_serve_plan_and_release_match_the_training_mode(self):
+        spec = importlib.util.spec_from_file_location("pipeline_lessons_official", ROOT / "code/lessons.py")
+        lessons = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lessons)
+        plan = lessons.official_serve_plan(6.7)
+        strike, hit_time, incoming = NAMESPACE["_hit_plan"](
+            plan.start[None], torch.zeros(1, 3), 0.00110 / 0.00519, -9.81, serve=True
+        )
+        torch.testing.assert_close(plan.strike, strike[0])
+        torch.testing.assert_close(plan.hit_time, hit_time[0])
+        torch.testing.assert_close(plan.incoming, incoming[0])
+        expected_delta_v = NAMESPACE["_legal_delta_v"](strike, incoming, 0.00110 / 0.00519, -9.81)
+        torch.testing.assert_close(plan.delta_v, expected_delta_v[0])
+        torch.testing.assert_close(plan.stand, NAMESPACE["_stand_for"](strike)[0])
+        self.assertAlmostEqual(float(plan.hit_time), 0.516, places=3)
+
+        active = torch.tensor([True, True, True, True, False])
+        require_hit = torch.ones(5, dtype=torch.bool)
+        serve = torch.tensor([True, False, False, True, True])
+        countdown = torch.tensor([0.50, 0.50, 0.23, -0.01, 0.50])
+        actual = NAMESPACE["_ball_released"](active, require_hit, serve, countdown)
+        torch.testing.assert_close(actual, torch.tensor([True, False, True, True, False]))
 
     def test_balls_that_leave_the_court_are_not_received(self):
         position = torch.tensor([[-3.0, 0.0, 1.5], [-6.0, 0.0, 1.5], [-3.0, 2.3, 1.2], [-6.75, 0.0, 1.0]])

@@ -176,6 +176,26 @@ class PipelineMetricsTest(unittest.TestCase):
         )
 
         torch.testing.assert_close(success, torch.tensor([True, True, False]))
+    def test_s1b_acceptance_keeps_all_four_hard_thresholds(self):
+        passed = METRICS.s1b_acceptance(.55, .60, .60, .02)
+        self.assertTrue(passed["passed"])
+        cases = [
+            (.549, .60, .60, .02, "travel_speed"),
+            (.55, .599, .60, .02, "arrival_rate"),
+            (.55, .60, .599, .02, "deadline_stable_rate"),
+            (.55, .60, .60, .021, "fall_rate"),
+        ]
+        for speed, arrival, stable, fall, failed in cases:
+            with self.subTest(failed=failed):
+                result = METRICS.s1b_acceptance(speed, arrival, stable, fall)
+                self.assertFalse(result[failed])
+                self.assertFalse(result["passed"])
+
+    def test_s1b_acceptance_rejects_non_finite_metrics(self):
+        result = METRICS.s1b_acceptance(float("nan"), .8, .8, 0.0)
+        self.assertFalse(result["travel_speed"])
+        self.assertFalse(result["passed"])
+
     def test_continuous_success_requires_three_strict_hit_commands_and_episode_success(self):
         success = METRICS.continuous_multi_hit_success(
             torch.tensor([True, True, True, False]),

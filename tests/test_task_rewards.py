@@ -27,7 +27,7 @@ LESSONS_FILE = load_file("lessons")
 NAMESPACE.update({name: getattr(LESSONS_FILE, name) for name in ("LESSONS", "time_budget", "targets")})
 for filename, names in (
     ("observations.py", ("fallen", "foot_support")),
-    ("env.py", ("_allocate_state", "_judge_ball", "_reveal_commands")),
+    ("env.py", ("_allocate_state", "_judge_ball", "_reveal_commands", "_schedule_moving_stop", "_command_packet", "_send", "_deliver")),
     ("rewards.py", ("contact_approach_reward", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate", "clip_living_reward")),
 ):
     tree = ast.parse((ROOT / filename).read_text())
@@ -38,7 +38,7 @@ for filename, names in (
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, velocity_tracking_weight=0.0, velocity_tracking_speed=0.4, velocity_tracking_sigma=0.1, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
+    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, official_serve=False, moving_stop=False, moving_stop_speed=0.55, moving_stop_budget=(3.0, 5.0), moving_stop_event_weights=(0.1, 0.45, 0.3, 0.15), direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, settle_weight=0.0, early_arrival_weight=0.0, velocity_tracking_weight=0.0, velocity_tracking_speed=0.4, velocity_tracking_gain=2.0, velocity_tracking_deadband=0.1, velocity_tracking_sigma=0.1, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
              hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
@@ -157,9 +157,143 @@ def test_new_command_starts_with_clean_reward_accounting():
     assert env.contact_reward_paid.item() == 0 and env.quality_reward_paid.item() == 0
 
 
+def make_moving_stop_env():
+    env = make_env()
+    env.cfg.moving_stop = True
+    env.cfg.contact_warmup = False
+    env.cfg.official_serve = False
+    env.force_hit = False
+    env.lesson[:] = 3
+    env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+    env.robot.data.root_pos_w[:] = torch.tensor([-3.0, 0.0, 0.7])
+    env.clock[:] = env.next_command_time[:] = 1.0
+    env.planned_commands[:] = 2
+    env.issued_commands.zero_()
+    aux = 3
+    env.auxiliary_event[:] = aux
+    env.moving_stop_opportunities[:] = 1
+    env._park_ball = env._send = env._sample_incoming = env._sample_impulse = lambda ids: None
+    env._hold_duration = lambda ids: torch.full((len(ids),), 2.0)
+    return env
+
+
+def test_moving_stop_interrupts_real_motion_without_resetting_body_history():
+    env = make_moving_stop_env()
+    env.q_history.fill_(0.37)
+    env.a_history.fill_(-0.21)
+    q_history, a_history = env.q_history.clone(), env.a_history.clone()
+
+    NAMESPACE["_reveal_commands"](env)
+
+    assert env.issued_commands.item() == 1
+    assert env.recovery_command.item()  # 前置移动不进入严格成功分母
+    assert not env.stop_command.item()
+    assert 0.5 - 1e-6 <= env.initial_distance.item() <= 1.0 + 1e-6
+    assert 3.0 <= env.command_budget.item() <= 5.0
+    assert torch.isinf(env.next_command_time).all()
+    torch.testing.assert_close(env.window_end, env.deadline + 0.3)
+
+    env.clock[:] = 2.0
+    env.robot.data.root_lin_vel_w[:] = torch.tensor([0.6, 0.0, 0.0])
+    NAMESPACE["_schedule_moving_stop"](env)
+    assert env.moving_stop_speed_reached.item() == 1
+    torch.testing.assert_close(env.stop_start_speed, torch.tensor([0.6]))
+    torch.testing.assert_close(env.next_command_time, env.clock)
+
+    # 仿真已经把机器人走到新位置；切停止命令只写任务状态，不写回身体或历史。
+    env.robot.data.root_pos_w[:] = torch.tensor([-2.7, 0.1, 0.7])
+    NAMESPACE["_reveal_commands"](env)
+
+    assert env.issued_commands.item() == 2
+    assert env.stop_command.item() and not env.recovery_command.item()
+    torch.testing.assert_close(env.stand_target, torch.tensor([[-2.7, 0.1]]))
+    torch.testing.assert_close(env.initial_distance, torch.zeros(1))
+    torch.testing.assert_close(env.q_history, q_history)
+    torch.testing.assert_close(env.a_history, a_history)
+    assert env.moving_stop_speed_reached.item() == 1  # 切换命令不重复计数
+
+
+def test_moving_stop_requires_speed_before_deadline():
+    env = make_moving_stop_env()
+    NAMESPACE["_reveal_commands"](env)
+    env.clock[:] = 2.0
+    env.robot.data.root_lin_vel_w[:] = torch.tensor([0.54, 0.0, 0.0])
+    NAMESPACE["_schedule_moving_stop"](env)
+    assert env.moving_stop_speed_reached.item() == 0
+    assert torch.isinf(env.next_command_time).all()
+
+    env.robot.data.root_lin_vel_w[:] = torch.tensor([0.8, 0.0, 0.0])
+    env.clock[:] = env.deadline + 0.01
+    NAMESPACE["_schedule_moving_stop"](env)
+    assert env.moving_stop_speed_reached.item() == 0  # 截止后才加速不算达到停车前提
+
+
+def test_moving_stop_success_is_counted_only_after_actual_stable_stop():
+    env = make_moving_stop_env()
+    NAMESPACE["_reveal_commands"](env)
+    env.clock[:] = 2.0
+    env.robot.data.root_lin_vel_w[:] = torch.tensor([0.6, 0.0, 0.0])
+    NAMESPACE["_schedule_moving_stop"](env)
+    NAMESPACE["_reveal_commands"](env)
+    env.robot.data.root_lin_vel_w.zero_()
+    env.clock[:] = env.deadline + 0.3
+    env.stable_time[:] = 0.3
+
+    NAMESPACE["update_task"](env)
+
+    assert env.successful_commands.item() == 1
+    assert env.moving_stop_successes.item() == 1
+    # 两次发行中前置移动被排除，停车命令保留完整成功/失败分母。
+    assert env.issued_commands.item() - env.recovery_commands.item() == 1
+
+
+def test_official_serve_overrides_random_command_and_uses_fixed_delta_v():
+    env = make_env()
+    env.clock.zero_()
+    env.next_command_time.zero_()
+    env.issued_commands.zero_()
+    env.hit_command_slots.zero_()
+    env.planned_commands.fill_(1)
+    env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+    env.force_hit = True
+    env.cfg.contact_warmup = False
+    env.cfg.official_serve = True
+    env.official_plan = NS(hit_time=torch.tensor(0.516), delta_v=torch.tensor([8.0, 0.0, 7.3]))
+    env.recovery_command.fill_(True)
+    env._park_ball = env._send = env._sample_incoming = env._sample_impulse = lambda ids: None
+    env._hold_duration = lambda ids: torch.full((len(ids),), 2.0)
+
+    NAMESPACE["_reveal_commands"](env)
+
+    assert env.require_hit.item() and env.serve.item()
+    assert not env.recovery_command.item()
+    torch.testing.assert_close(env.deadline, torch.tensor([0.516]))
+    torch.testing.assert_close(env.target_delta_v, env.official_plan.delta_v[None])
+    assert env.hit_command_slots[0, 0].item() == 1
+
+
+def test_official_serve_delivers_exact_first_packet_without_delay_or_noise():
+    env = make_env()
+    env.cfg.official_serve = True
+    env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+    env.packet_noise_scale = 1.0
+    env.frontend = NAMESPACE["CommandFrontend"](1, "cpu")
+    env._command_packet = lambda selected: NAMESPACE["_command_packet"](env, selected)
+    env._deliver = lambda: NAMESPACE["_deliver"](env)
+    ids = torch.tensor([0])
+
+    NAMESPACE["_send"](env, ids)
+
+    assert not env.pending_valid.item()
+    assert env.frontend.task_id.item() == env.command_uid.item()
+    torch.testing.assert_close(env.packet_noise, torch.zeros_like(env.packet_noise))
+    torch.testing.assert_close(env.frontend.value, NAMESPACE["_command_packet"](env, ids))
+
+
 def test_swing_motion_at_contact_does_not_void_a_prepared_hit():
-    def contact(ready_seen=True, offset=0., tilt_degrees=0.):
+    def contact(ready_seen=True, offset=0., tilt_degrees=0., official=False):
         env = make_env()
+        env.cfg.official_serve = official
         env.hit_seen.zero_()
         env.hit_ready.zero_()
         env.contact_count.zero_()
@@ -181,9 +315,31 @@ def test_swing_motion_at_contact_does_not_void_a_prepared_hit():
         return env.hit_ready.item()
 
     assert contact()
-    assert not contact(ready_seen=False)  # 此前没有稳定过
+    assert not contact(ready_seen=False)  # 普通课仍要求此前已经稳定过
+    assert contact(ready_seen=False, official=True)  # 官方开球只把实际姿态写入 hit_ready
     assert not contact(offset=.3)  # 离开站位
     assert not contact(tilt_degrees=20.)  # 躯干倾倒
+
+
+def test_official_contact_reward_does_not_relax_strict_ready_requirement():
+    official = make_env()
+    official.cfg.official_serve = True
+    official.ready_seen.zero_()
+    official.robot.data.root_lin_vel_w[:] = torch.tensor([1.0, 0.0, 0.0])  # 挥拍时未形成 ready
+    NAMESPACE["update_task"](official)
+    assert official.reward_components[0, 0].item() == 4
+    assert official.reward_components[0, 1].item() > 0
+    official.robot.data.root_lin_vel_w.zero_()
+    official.stable_time.fill_(0.29)
+    official.ready_seen.zero_()
+    settle(official)
+    assert official.successful_commands.item() == 0  # 严格成功仍要求 ready_seen
+
+    ordinary = make_env()
+    ordinary.ready_seen.zero_()
+    ordinary.robot.data.root_lin_vel_w[:] = torch.tensor([1.0, 0.0, 0.0])
+    NAMESPACE["update_task"](ordinary)
+    torch.testing.assert_close(ordinary.reward_components[0, :2], torch.zeros(2))
 
 
 def test_unprepared_unsupported_or_high_serve_cannot_collect_contact_bonuses():
@@ -448,6 +604,38 @@ def test_physics_contact_edges_count_once_and_flag_double_hit():
     assert env.rule_resolved.item()
 
 
+def test_early_arrival_bonus_prefers_faster_real_moves_and_is_paid_once():
+    def run(clock, weight=12., initial_distance=.5):
+        env = make_env()
+        env.cfg.early_arrival_weight = weight
+        for name in ("require_hit", "hit_seen", "hit_event", "contact_end_event", "ready_seen", "holding", "command_scored"):
+            getattr(env, name).zero_()
+        env.contact_count.zero_()
+        env.clock[:] = clock
+        env.command_issue[:] = 0.
+        env.deadline[:] = env.command_budget[:] = 2.
+        env.initial_distance[:] = initial_distance
+        NAMESPACE["update_task"](env)
+        assert env.ready_seen.item()
+        return env, env.step_task_reward.item()
+
+    _, baseline = run(.5, weight=0.)
+    early, early_reward = run(.5)
+    _, late_reward = run(1.5)
+    assert math.isclose(early_reward - baseline, 12. * (2. - .5) / 2., abs_tol=1e-6)
+    assert early_reward > late_reward
+
+    # ready_seen 已经置位后不能重复拿加速奖励。
+    early.clock[:] += early.step_dt
+    _, previous = NAMESPACE["update_task"](early)
+    assert early.step_task_reward.item() < early_reward - 8.
+
+    # 本来就在容差内的命令不拿这份奖励。
+    _, trivial = run(.5, initial_distance=.2)
+    _, trivial_baseline = run(.5, weight=0., initial_distance=.2)
+    assert math.isclose(trivial, trivial_baseline, abs_tol=1e-6)
+
+
 def test_moving_halfway_to_the_stand_target_pays_half_the_potential_weight():
     env = make_env()
     for name in ("require_hit", "hit_seen", "hit_event", "contact_end_event", "ready_seen", "holding", "command_scored"):
@@ -586,6 +774,26 @@ def test_velocity_tracking_prefers_walking_toward_the_target_over_leaning_or_sta
     assert abs(shaping_after_step(near) - shaping_after_step(reference)) < 1e-6
 
 
+def test_velocity_tracking_short_range_deceleration_profile_is_configurable():
+    gains = {}
+    for profile in ("default", "short_fast"):
+        for velocity in (.3, .6):
+            env, reference = move_command_env(distance=.25), move_command_env(distance=.25)
+            env.cfg.velocity_tracking_weight = 1.
+            env.cfg.velocity_tracking_speed = 1.2
+            if profile == "short_fast":
+                env.cfg.velocity_tracking_gain = 3.
+                env.cfg.velocity_tracking_deadband = .05
+            for item in (env, reference):
+                item.robot.data.root_lin_vel_w[:, 0] = velocity
+            gains[profile, velocity] = shaping_after_step(env) - shaping_after_step(reference)
+    # 默认在 0.25 m 处要求 0.3 m/s；短距离曲线改为 0.6 m/s，两者都给满分 0.02。
+    assert abs(gains["default", .3] - .02) < 1e-5
+    assert abs(gains["short_fast", .6] - .02) < 1e-5
+    assert gains["default", .3] > gains["default", .6]
+    assert gains["short_fast", .6] > gains["short_fast", .3]
+
+
 def test_single_stance_is_rewarded_every_step_by_the_shorter_of_the_two_feet_modes():
     env, reference = move_command_env(), move_command_env()
     env.cfg.single_stance_weight = 1.
@@ -599,6 +807,23 @@ def test_single_stance_is_rewarded_every_step_by_the_shorter_of_the_two_feet_mod
     assert abs(gains[9] - .02 * .2) < 1e-5
     assert abs(gains[24] - .02 * .4) < 1e-5
     assert abs(gains[25]) < 1e-6  # 双脚着地不给
+
+
+def test_settle_reward_pays_both_feet_down_inside_the_tolerance_only():
+    gains = dict()
+    cases = (("站住", .15, 0., True), ("踏步", .15, 0., False), ("滑动", .15, .25, True), ("未到", .4, 0., True))
+    for name, distance, velocity, left_down in cases:
+        env, reference = move_command_env(distance), move_command_env(distance)
+        env.cfg.settle_weight = 2.
+        for item in (env, reference):
+            item.robot.data.root_lin_vel_w[:, 0] = velocity
+            item.feet_sensor.data.force_matrix_w[0, 0, 0, 2] = 10. if left_down else 0.
+        gains[name] = shaping_after_step(env) - shaping_after_step(reference)
+    # 0.2 m 容差内双脚着地、不动：每秒 2 分，一步 0.04
+    assert abs(gains["站住"] - .04) < 1e-6
+    assert abs(gains["踏步"]) < 1e-6  # 有一只脚在空中不给
+    assert abs(gains["滑动"] - .04 * math.exp(-1)) < 1e-6
+    assert abs(gains["未到"]) < 1e-6  # 还没进容差不给
 
 
 def test_survival_reward_is_paid_only_while_alive():

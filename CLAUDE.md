@@ -18,9 +18,13 @@ ruff check code tests
 # 冒烟训练（约 1 分钟，大部分是 Isaac Sim 启动）
 python code/train.py --headless --num_envs 64 --max_iterations 2 --log_root /tmp/smoke
 
+# 固定 S1b 诊断：默认确定性、沿用存档 seed，单模型模式会清空两个教师
+python code/diagnose_s1b.py --headless --checkpoint /abs/model_N.pt --num_envs 256 --steps 750
+# 跨模型用同一 --seed；采样敏感性用 --stochastic [--std_scale 0.5]
+
 # 正式训练放进 tmux 后台：会话 train-<名>，日志 ../logs/train-<名>-<时间>.log
 bl-train <名> --num_envs 8192 --max_iterations N \
-  [--resume --checkpoint /abs/model_N.pt [--reset_optimizer --learning_rate 3e-4] [--reset_action_std 0.3] [--reset_curriculum]] \
+  [--resume --checkpoint /abs/model_N.pt [--reset_optimizer --learning_rate 3e-4] [--reset_action_std 0.3] [--reset_curriculum] [--reset_training_state]] \
   env.lesson=5 agent.num_steps_per_env=24      # 结尾的 env.* / agent.* 是 Hydra 覆盖项
 
 bl-export <存档或训练名@轮数>     # 导出 TorchScript 并在新进程里自检（不启动 Isaac Sim）
@@ -28,10 +32,11 @@ bl-eval <A> <B>           # 在 play 分支的官方评测环境里对战；A/B 
 bl-eval /abs/policy206.pt zero --a-config /abs/code/player_cfg.py  # 206 维自定义观测
 bl-watch <名> --gate 'hold_quality>=0.85,fall<=0.02'  # 给 Monitor 挂：只在完成/失败/异常/停滞/里程碑时出一行
 bl-watch <名> --once      # 一行当前状态，不记账
+bl-dashboard [端口]       # 本地 Streamlit 实时 leaderboard，默认 8501，只监听本机
 ```
 
 - 外层 `../README.md` 里的 `scripts/rsl_rl/train.py` 已过时，现在的入口是 `code/train.py`（`bl-train` 调用的就是它）。
-- `--max_iterations` 指本次新增的更新次数。续训时如果课程或奖励变了，加 `--reset_optimizer`：保留权重，Adam 从头开始。 续训默认继承存档 `params/` 里的配置，命令行覆盖优先；课程集合或基础权重变了加 `--reset_curriculum`；启动时若提示存档学习率贴近 1e-5 下限，要显式给 `--learning_rate`。
+- `--max_iterations` 指本次新增的更新次数。续训时如果课程或奖励变了，加 `agent.algorithm.critic_warmup_iterations=50` 和 `--reset_training_state`：新阶段前 50 次更新冻结 actor、log_std 与 BC，只训 critic；普通进程重启不要加 reset，存档会恢复 warmup/BC 进度和 BC Adam。标准差小（约 0.1）、学习率已被压到 1e-5 的存档，要沿用 Adam（不加 `--reset_optimizer`），给 `--learning_rate 1e-4`。E3b/E3c 用 3e-4 加重置 Adam，几次更新就把策略带坏了。`--reset_optimizer` 保留权重，只让 PPO Adam 从头开始。续训默认继承存档 `params/` 里的配置，命令行覆盖优先；课程集合或基础权重变了加 `--reset_curriculum`；启动时若提示存档学习率贴近 1e-5 下限，要显式给 `--learning_rate`。旧存档没有 warmup/BC 进度时会明确按新阶段从第 0 次开始，不能声称精确恢复这些历史状态。
 - GPU 是共享的。启动 Isaac Sim 前先 `tmux ls` 看有没有正在跑的 `train-*`。
 
 ## 架构
@@ -55,7 +60,7 @@ bl-watch <名> --once      # 一行当前状态，不记账
 
 - `env.lesson=<索引>` 固定单课。
 - `env.adaptive_curriculum=true` 时，`curriculum.LearningProgressSampler` 按 `metrics.py` 算出的局部表现分数分配抽样概率。这个分数只影响选课，不改变 PPO 奖励和严格成功判定（`Pipeline/success`、`command_success_rate`）。
-- 其余开关（`curriculum_lessons`、`curriculum_exploration`、`curriculum_base_weights`、`force_hit`、`contact_warmup`）都是 `PipelineCfg` 的字段，命令行用 `env.<字段>=` 覆盖。S1a 每局一条命令，S6b 三条且全部要求击球。
+- 其余开关（`curriculum_lessons`、`curriculum_exploration`、`curriculum_base_weights`、`force_hit`、`contact_warmup`、`official_serve`、`moving_stop`）都是 `PipelineCfg` 的字段，命令行用 `env.<字段>=` 覆盖。S1a 每局一条命令，S6b 三条且全部要求击球。`official_serve=true` 只用于含击球的固定单课，需同时设 `contact_warmup=false`：它使用 player_cfg 的固定站位、官方 2.2 m 立即落球、同一合法目标 Δv 和无噪声首包；用法见 `doc/04-Pipeline-v4训练设计.md`。独立停车辅助用 `env.lesson=3 env.moving_stop=true env.adaptive_curriculum=false`，达到 0.55 m/s 后在真实运动状态中切入停止命令，不改变固定 S1b 验收。
 
 **接口。** actor 观测 206 维（202 维原始量按 `commands.observation_affine` 固定缩放，加 4 个标志），critic 观测 238 维，动作 23 维。网络不做经验归一化。官方评测（play 分支）的默认接口是 120 维观测 → 23 维动作的 TorchScript；206 维模型必须配 `code/player_cfg.py`（历史、因果命令提供者、轨迹规划和 reset），评测用 `--a-config`/`--b-config` 安装。`export.py` 遇到维数不同只发警告。
 

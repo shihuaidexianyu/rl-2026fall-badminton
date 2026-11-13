@@ -1,7 +1,10 @@
 """Real PPO updates: reward direction, actor/critic separation and GAE boundaries."""
 
+import copy
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 from rsl_rl.modules import ActorCritic
@@ -30,6 +33,17 @@ def algorithm():
     )
     alg.init_storage("rl", 2, 1, obs, [1])
     return alg, obs
+
+
+def enable_teacher(alg):
+    alg.teacher = SimpleNamespace(
+        action=torch.tensor([[.25], [-.25]]),
+        mask=torch.ones(2, dtype=torch.bool),
+        joint_weight=torch.ones(1),
+    )
+    alg.teacher_learning_rate = 1e-3
+    alg.teacher_iterations = 3
+    alg.teacher_optimizer = torch.optim.Adam(alg.policy.actor.parameters(), lr=alg.teacher_learning_rate)
 
 
 def populate(alg, obs, reward_sign=1.):
@@ -74,6 +88,139 @@ def test_zero_advantage_leaves_actor_and_std_unchanged_while_critic_learns():
         else:
             assert torch.equal(parameter, before[name]), name
     assert critic_changed
+
+
+def test_critic_warmup_freezes_actor_and_std_then_releases_them():
+    alg, obs = algorithm()
+    alg.critic_warmup_iterations = 2
+    rate = alg.learning_rate
+    for update in range(3):
+        populate(alg, obs)
+        before = {name: parameter.detach().clone() for name, parameter in alg.policy.named_parameters()}
+        losses = alg.update()
+        actor_changed = critic_changed = False
+        for name, parameter in alg.policy.named_parameters():
+            changed = not torch.equal(parameter, before[name])
+            if name.startswith("critic."):
+                critic_changed |= changed
+            else:
+                actor_changed |= changed
+            assert parameter.requires_grad, name
+        assert critic_changed
+        # 前两次只训 critic：actor、标准差和学习率都不动；第三次恢复正常 PPO
+        assert actor_changed == (update == 2)
+        assert losses["critic_warmup"] == float(update < 2)
+        assert alg.learning_rate == rate
+    # 冻结期间 actor 参数没有梯度，Adam 不为它们建状态，预热结束时动量从零开始
+    actor_steps = [int(alg.optimizer.state[p]["step"]) for n, p in alg.policy.named_parameters() if not n.startswith("critic.")]
+    assert actor_steps and all(step == 1 for step in actor_steps)
+
+
+def test_critic_warmup_freezes_bc_and_does_not_consume_its_schedule():
+    alg, obs = algorithm()
+    enable_teacher(alg)
+    alg.critic_warmup_iterations = 1
+    populate(alg, obs)
+    before = {name: parameter.detach().clone() for name, parameter in alg.policy.named_parameters()}
+    losses = alg.update()
+    assert losses["critic_warmup"] == 1.0
+    assert "teacher_learning_rate" not in losses
+    assert alg.ppo_updates == 1
+    assert alg.teacher_updates == 0
+    assert not alg.teacher_optimizer.state
+    for name, parameter in alg.policy.named_parameters():
+        if not name.startswith("critic."):
+            assert torch.equal(parameter, before[name]), name
+    populate(alg, obs)
+    losses = alg.update()
+    assert losses["critic_warmup"] == 0.0
+    assert alg.ppo_updates == 2
+    assert alg.teacher_updates == 1
+    assert alg.teacher_optimizer.state
+
+
+def test_training_state_round_trip_restores_progress_and_teacher_optimizer():
+    alg, obs = algorithm()
+    enable_teacher(alg)
+    populate(alg, obs)
+    alg.update()
+    state = copy.deepcopy(alg.training_state_dict())
+    restored, _ = algorithm()
+    enable_teacher(restored)
+    restored.load_training_state_dict(state)
+    assert restored.ppo_updates == alg.ppo_updates == 1
+    assert restored.teacher_updates == alg.teacher_updates == 1
+    original_state = next(iter(alg.teacher_optimizer.state.values()))
+    restored_state = next(iter(restored.teacher_optimizer.state.values()))
+    torch.testing.assert_close(restored_state["step"], original_state["step"])
+    torch.testing.assert_close(restored_state["exp_avg"], original_state["exp_avg"])
+    restored.reset_training_state()
+    assert restored.ppo_updates == restored.teacher_updates == 0
+    assert not restored.teacher_optimizer.state
+
+
+def test_runner_places_algorithm_state_in_checkpoint_infos(tmp_path, monkeypatch):
+    alg, obs = algorithm()
+    enable_teacher(alg)
+    alg.sampler = None
+    populate(alg, obs)
+    alg.update()
+    runner = object.__new__(POLICY.PipelineRunner)
+    runner.alg = alg
+    monkeypatch.setattr(
+        POLICY.OnPolicyRunner, "save", lambda self, path, infos: Path(path).write_bytes(b"checkpoint")
+    )
+    runner.save(tmp_path / "model_1.pt")
+    assert (tmp_path / "model_1.pt").read_bytes() == b"checkpoint"
+    saved_infos = None
+
+    def capture_save(self, path, infos):
+        nonlocal saved_infos
+        saved_infos = infos
+        Path(path).write_bytes(b"checkpoint")
+
+    monkeypatch.setattr(POLICY.OnPolicyRunner, "save", capture_save)
+    runner.save(tmp_path / "model_2.pt")
+    assert saved_infos["algorithm_state"]["ppo_updates"] == 1
+    assert saved_infos["algorithm_state"]["teacher_updates"] == 1
+    assert saved_infos["algorithm_state"]["teacher_optimizer_state_dict"] is not None
+
+    restored, _ = algorithm()
+    enable_teacher(restored)
+    restored.sampler = None
+    resumed = object.__new__(POLICY.PipelineRunner)
+    resumed.alg = restored
+    monkeypatch.setattr(POLICY.OnPolicyRunner, "load", lambda self, *args, **kwargs: saved_infos)
+    resumed.load("unused", restore_rng=False)
+    assert restored.ppo_updates == restored.teacher_updates == 1
+    assert restored.teacher_optimizer.state
+
+
+def test_reward_diagnostics_are_averaged_per_rollout_without_changing_rewards():
+    alg, obs = algorithm()
+    diagnostics = {
+        "raw": torch.tensor([1.0, -2.0]),
+        "used": torch.tensor([1.0, 0.0]),
+        "clip_delta": torch.tensor([0.0, 2.0]),
+        "clip_active": torch.tensor([False, True]),
+    }
+    extras = {"reward_diagnostics": diagnostics, "terminal_ids": torch.empty(0, dtype=torch.long)}
+    rewards = torch.tensor([1.0, 0.0])
+    with patch.object(POLICY.PPO, "process_env_step") as parent:
+        alg.process_env_step(obs, rewards, torch.zeros(2), extras)
+    forwarded = parent.call_args.args
+    torch.testing.assert_close(forwarded[1], rewards)
+    assert "reward_diagnostics" not in forwarded[3]
+    assert "reward_diagnostics" in extras  # 环境持有的字典不被就地修改
+    populate(alg, obs)
+    losses = alg.update()
+    assert losses["reward/raw"] == -0.5
+    assert losses["reward/used"] == 0.5
+    assert losses["reward/clip_delta"] == 1.0
+    assert losses["reward/clip_active"] == 0.5
+    populate(alg, obs)
+    losses = alg.update()
+    assert not any(name.startswith("reward/") for name in losses)
 
 
 def test_gae_stops_at_done_and_keeps_rollout_end_bootstrap():

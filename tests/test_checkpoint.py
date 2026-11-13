@@ -29,7 +29,26 @@ def runner():
     instance = object.__new__(POLICY.PipelineRunner)
     network = Network(2, 1)
     instance.alg = SimpleNamespace(policy=network, optimizer=torch.optim.Adam(network.parameters()),
-                                   sampler=CURRICULUM.LearningProgressSampler(2, "cpu"))
+                                   sampler=CURRICULUM.LearningProgressSampler(2, "cpu"),
+                                   ppo_updates=4, teacher_updates=2)
+
+    def training_state_dict():
+        return {
+            "ppo_updates": instance.alg.ppo_updates,
+            "teacher_updates": instance.alg.teacher_updates,
+            "teacher_optimizer_state_dict": None,
+        }
+
+    def load_training_state_dict(state, load_optimizer=True):
+        instance.alg.ppo_updates = state["ppo_updates"]
+        instance.alg.teacher_updates = state["teacher_updates"]
+
+    def reset_training_state():
+        instance.alg.ppo_updates = instance.alg.teacher_updates = 0
+
+    instance.alg.training_state_dict = training_state_dict
+    instance.alg.load_training_state_dict = load_training_state_dict
+    instance.alg.reset_training_state = reset_training_state
     instance.current_learning_iteration = 4
     instance.logger_type = "tensorboard"
     instance.disable_logs = True
