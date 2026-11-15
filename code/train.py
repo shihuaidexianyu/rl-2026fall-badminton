@@ -74,10 +74,12 @@ from isaaclab_tasks.utils.hydra import hydra_task_config
 
 import badmintonlab_game.tasks  # noqa: F401
 from badmintonlab_game.checkpoint import install_saved_config
+from badmintonlab_game.motion_prior import MotionPriorPPO
 from badmintonlab_game.policy import PipelinePPO, PipelineRunner
 
 # rsl-rl 用 eval(class_name) 在 on_policy_runner 模块里找算法类
 rsl_rl.runners.on_policy_runner.PipelinePPO = PipelinePPO
+rsl_rl.runners.on_policy_runner.MotionPriorPPO = MotionPriorPPO
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
 

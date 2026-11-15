@@ -57,10 +57,19 @@ def install_saved_config(task, checkpoint):
     """Install defaults before Hydra composes this command's explicit overrides."""
     import gymnasium as gym
 
-    from .config import PipelineCfg, PipelinePPORunnerCfg
-
     env_data, agent_data = saved_configs(checkpoint)
-    env, agent = PipelineCfg(), PipelinePPORunnerCfg()
+    if task == "BadmintonLab-GaitTracking-v0":
+        from .gait_tracking import GaitTrackingCfg, GaitTrackingRunnerCfg
+
+        env, agent = GaitTrackingCfg(), GaitTrackingRunnerCfg()
+    elif task == "BadmintonLab-GaitGoal-v0":
+        from .gait_goal import GaitGoalCfg, GaitGoalRunnerCfg
+
+        env, agent = GaitGoalCfg(), GaitGoalRunnerCfg()
+    else:
+        from .config import PipelineCfg, PipelinePPORunnerCfg
+
+        env, agent = PipelineCfg(), PipelinePPORunnerCfg()
     initialize_optional_fields(env, env_data)
     initialize_optional_fields(agent, agent_data)
     # Manager resolution may have expanded these ids for a different env count;

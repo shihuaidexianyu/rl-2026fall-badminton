@@ -97,7 +97,7 @@ class PlayerConfigTest(unittest.TestCase):
             -9.81,
             serve=True,
         )
-        delta_v = NAMESPACE["_legal_delta_v"](strike, incoming, 0.00110 / 0.00519, -9.81)
+        delta_v = NAMESPACE["_legal_delta_v"](strike, incoming, 0.00110 / 0.00519, -9.81, prefer_easy=True)
 
         self.assertGreater(float(hit_time[0]), 0.35)
         self.assertAlmostEqual(float(strike[0, 2]), 1.0, places=4)
@@ -105,6 +105,8 @@ class PlayerConfigTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(delta_v).all())
         # 目标 Δv 加上预测来速，才是期望出球速度。
         outgoing = incoming + delta_v
+        self.assertAlmostEqual(float(outgoing.norm()), 8.0, places=3)
+        self.assertLess(float(delta_v.norm()), 12.0)  # 选最容易的合法发球，而非 16 m/s 底线高球
         self.assertGreater(float(outgoing[0, 0]), 0)
         positions, _ = NAMESPACE["_rollout"](strike, outgoing, 0.02, 150, 0.00110 / 0.00519, -9.81)
         crossed_net = False
@@ -225,7 +227,7 @@ class PlayerConfigTest(unittest.TestCase):
         torch.testing.assert_close(plan.strike, strike[0])
         torch.testing.assert_close(plan.hit_time, hit_time[0])
         torch.testing.assert_close(plan.incoming, incoming[0])
-        expected_delta_v = NAMESPACE["_legal_delta_v"](strike, incoming, 0.00110 / 0.00519, -9.81)
+        expected_delta_v = NAMESPACE["_legal_delta_v"](strike, incoming, 0.00110 / 0.00519, -9.81, prefer_easy=True)
         torch.testing.assert_close(plan.delta_v, expected_delta_v[0])
         torch.testing.assert_close(plan.stand, NAMESPACE["_stand_for"](strike)[0])
         self.assertAlmostEqual(float(plan.hit_time), 0.516, places=3)

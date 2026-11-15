@@ -263,7 +263,7 @@ def targets(start, upper, return_recovery=False, lower=0.1):
     return (result, recovery) if return_recovery else result
 
 
-def legal_delta_v(strike, incoming, mass=0.00519, drag=0.00110, gravity_z=-9.81):
+def legal_delta_v(strike, incoming, mass=0.00519, drag=0.00110, gravity_z=-9.81, prefer_easy=False):
     """与 player_cfg 相同的确定性合法出球候选；返回期望出球速度减去预测来速。"""
     n, device = strike.shape[0], strike.device
     speeds = torch.tensor((6.0, 8.0, 10.0, 12.0, 16.0, 20.0), device=device)
@@ -319,6 +319,9 @@ def legal_delta_v(strike, incoming, mass=0.00519, drag=0.00110, gravity_z=-9.81)
         if not bool(active.any()):
             break
     score = (land[..., 0] - 3.5).square() + land[..., 1].square() + 0.002 * speed[None]
+    if prefer_easy:
+        # 正式发球先学最容易的合法过网，不为靠近对方底线额外要求很大的挥拍冲量。
+        score = (outgoing - incoming[:, None]).norm(dim=-1)
     chosen = torch.where(landed, score, torch.full_like(score, torch.inf)).argmin(dim=1)
     selected = outgoing[torch.arange(n, device=device), chosen]
     fallback = torch.tensor((8.0, 0.0, 3.0), device=device)
@@ -360,7 +363,7 @@ def official_serve_plan(half_length, mass=0.00519, drag=0.00110, gravity_z=-9.81
     incoming = velocities[previous] + fraction * (velocities[index] - velocities[previous])
     hit_time = (previous + fraction) * 0.02
     stand = torch.stack((strike[0] - 0.4, strike[1] + 0.4))
-    delta_v = legal_delta_v(strike[None], incoming[None], mass, drag, gravity_z)[0]
+    delta_v = legal_delta_v(strike[None], incoming[None], mass, drag, gravity_z, prefer_easy=True)[0]
     return SimpleNamespace(
         start=start, strike=strike, stand=stand, hit_time=hit_time, incoming=incoming, delta_v=delta_v
     )

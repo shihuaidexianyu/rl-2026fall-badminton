@@ -102,6 +102,8 @@ class PipelineCfg(ManagerBasedRLEnvCfg):
     # 官方固定开球：默认站姿与 player_cfg 出生点，球从 2.2 m 立即下落，reset 时直接发一条击球命令；
     # 不等待站稳、不使用训练课的 0.23 s 临时落球。只用于固定单课，可配 lesson=5 练接触或 lesson=11 练合法出球。
     official_serve = False
+    # 触球前的真实挥拍稠密反馈：甜区位置、有效拍面法向和甜区速度；0 为关闭，严格成功阈值不变。
+    swing_reward_weight = 0.0
     # 独立起停辅助任务：保持/近距/中距/运动中停车的事件配额为 10/45/30/15%，只用于固定 lesson=2 或 3。
     # 停车前置移动达到 moving_stop_speed 后立即在当前真实身体状态切入停止命令，不 reset 机器人或历史。
     moving_stop = False

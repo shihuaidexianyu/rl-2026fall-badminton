@@ -3,6 +3,7 @@
 import math
 
 import torch
+from isaaclab.utils.math import quat_apply
 
 from .metrics import (
     command_performance_score,
@@ -30,6 +31,22 @@ def clip_living_reward(total, fall_penalty, fell):
 def contact_approach_reward(distance, previous_distance, step_dt):
     """Reward approach before the shot and retain a broad proximity signal."""
     return 4 * (previous_distance - distance) + 2 * step_dt / (1 + (distance / 0.4).square())
+
+
+def racket_swing_quality(sweet_position, sweet_velocity, normal, ball_position, incoming, target_delta_v):
+    """触球前的宽范围挥拍反馈；有效恢复系数取定点碰撞实测值 0.75。"""
+    goal_norm = target_delta_v.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+    goal = target_delta_v / goal_norm
+    offset = ball_position - sweet_position
+    face = torch.where((offset * normal).sum(dim=-1, keepdim=True) >= 0, 1.0, -1.0)
+    active_normal = normal * face
+    alignment = (active_normal * goal).sum(dim=-1)
+    # 轻球正碰近似：Δv = (1 + e) × (u − v_in) 在有效法向上的分量。
+    desired_speed = (incoming * goal).sum(dim=-1, keepdim=True) + goal_norm / 1.75
+    velocity_score = torch.exp(-(((sweet_velocity - desired_speed * goal) / 2.0).square().mean(dim=-1)))
+    normal_score = torch.exp(-((1.0 - alignment) / 0.75).square())
+    position_score = torch.exp(-(offset.norm(dim=-1) / 0.2).square())
+    return (position_score + normal_score + velocity_score) / 3.0
 
 
 def completed_single_contact(hit_seen, contact_count, contact_open):
@@ -145,6 +162,25 @@ def update_task(env):
     approach = contact_approach_reward(racket_distance, env.previous_racket_distance, env.step_dt)
     reward += approach * moving * before * env.require_hit * ~env.hit_seen
     env.previous_racket_distance.copy_(racket_distance)
+    if env.cfg.swing_reward_weight:
+        normal = quat_apply(
+            env.robot.data.body_quat_w[:, env.sweet_id],
+            torch.tensor((1.0, 0.0, 0.0), device=env.device).expand(env.num_envs, -1),
+        )
+        swing = racket_swing_quality(
+            sweet,
+            env.robot.data.body_lin_vel_w[:, env.sweet_id],
+            normal,
+            env.ball.data.root_pos_w - env.scene.env_origins,
+            env.incoming_at_hit,
+            env.target_delta_v,
+        )
+        swing_window = (
+            env.require_hit & env.released & ~env.hit_seen
+            & (env.clock >= env.deadline - 0.45 - clock_eps)
+            & (env.clock <= env.deadline + 0.08 + clock_eps)
+        )
+        reward += env.cfg.swing_reward_weight * env.step_dt * swing * swing_window
     impulse = env.measured_impulse
     goal = env.target_delta_v * env.cfg.shuttle_mass
     cosine = (impulse * goal).sum(-1) / (impulse.norm(dim=-1) * goal.norm(dim=-1)).clamp_min(1e-9)
@@ -162,17 +198,23 @@ def update_task(env):
     direction_required = env.lesson_table.direction_required[env.lesson]
     magnitude_required = env.lesson_table.magnitude_required[env.lesson]
     legal_required = env.lesson_table.legal_required[env.lesson]
+    direction_width = torch.where(
+        direction_required & env.cfg.official_serve, 90.0, 10.0
+    )
+    magnitude_width = torch.where(
+        magnitude_required & env.cfg.official_serve, 2.0, 0.2
+    )
+    # 官方合法开球从“接触很好但方向/大小完全错误”的 O1 出发。10° 与 0.2 的窄核相乘会
+    # 在大误差区数值下溢成 0，O2 因而没有连续 Δv 改进信号；先用宽核提供梯度，严格阈值不变。
     score = torch.exp(-(env.time_error / 0.08).square())
-    # 不要求方向/大小的初级课也用宽核给另一半质量分：把拍面停在击球点等球落上去，
-    # 冲量很小、方向接近竖直，只能拿到约三成；真正朝目标挥出去才拿满。严格成功判定不受影响。
     score *= torch.where(
         direction_required,
-        torch.exp(-(env.angle_error / 10).square()),
+        torch.exp(-(env.angle_error / direction_width).square()),
         0.5 + 0.5 * torch.exp(-(env.angle_error / 30).square()),
     )
     score *= torch.where(
         magnitude_required,
-        torch.exp(-(env.magnitude_error / 0.2).square()),
+        torch.exp(-(env.magnitude_error / magnitude_width).square()),
         0.5 + 0.5 * torch.exp(-(env.magnitude_error / 0.5).square()),
     )
     fault = env.double_fault | env.serve_fault | env.net_fault | env.out_fault
@@ -185,8 +227,20 @@ def update_task(env):
     # 官方固定开球从 t=0 就开始挥拍，0.516 s 内还要先凑够 0.3 s ready 会屏蔽所有接触反馈。
     # 只对 official_serve 的奖励承认实际支撑/站位/姿态合格的接触；严格成功仍要求 ready_seen。
     rewarded_hit = physical_hit & (env.ready_seen | env.cfg.official_serve)
-    contact_bonus = 4 * (env.hit_event & rewarded_hit).float()
-    quality_bonus = 8 * score * env.contact_end_event * rewarded_hit * ~env.contact_open
+    face_weight = torch.ones_like(env.angle_error)
+    if env.cfg.official_serve:
+        # O4/O5 全部用碰撞盒侧沿碰球，仍能拿接触和质量奖励。只从奖励中排除偏离拍面中心
+        # 5 cm 的接触；prepared_hit 与严格成功仍沿用原 0.15 m 世界位置阈值，不偷改验收口径。
+        rewarded_hit &= env.hit_ball_local[:, 1:].norm(dim=-1) <= 0.05 + 1e-6
+        # O7 的 60° 硬门槛让甜区与法向奖励同时归零，能力反而退化。改为连续法向权重，
+        # 保留锥外梯度；严格方向成功仍是 10°，不把 shaping 权重当成验收条件。
+        target_direction = env.target_delta_v / env.target_delta_v.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+        face = torch.where(env.hit_ball_local[:, :1] >= 0, 1.0, -1.0)
+        active_normal = env.hit_racket_normal * face
+        alignment = (active_normal * target_direction).sum(dim=-1)
+        face_weight = alignment.clamp(0.0, 1.0)
+    contact_bonus = 4 * (env.hit_event & rewarded_hit).float() * face_weight
+    quality_bonus = 8 * score * env.contact_end_event * rewarded_hit * ~env.contact_open * face_weight
     env.contact_reward_paid += contact_bonus
     env.quality_reward_paid += quality_bonus
     # 后续连击/下网等违例一旦确定就处罚，并收回当前命令的触球反馈，只执行一次。

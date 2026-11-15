@@ -162,6 +162,9 @@ class PipelineEnv(ManagerBasedRLEnv):
         self.release_velocity = zeros(3)
         self.release_offset = zeros(3)
         self.incoming_at_hit = zeros(3)
+        self.hit_sweet_velocity = zeros(3)  # 首次触球时甜区线速度，仅用于回放诊断
+        self.hit_racket_normal = zeros(3)  # 首次触球时球拍局部 +x 法向，仅用于回放诊断
+        self.hit_ball_local = zeros(3)  # 球心相对甜区的拍面局部坐标，用于判断击中哪一面
         self.previous_ball = zeros(3)
         # 规则判定
         self.rule_resolved = zeros(dtype=torch.bool)
@@ -304,6 +307,9 @@ class PipelineEnv(ManagerBasedRLEnv):
             self.target_delta_v,
             self.release_offset,
             self.incoming_at_hit,
+            self.hit_sweet_velocity,
+            self.hit_racket_normal,
+            self.hit_ball_local,
             self.hit_position_error,
             self.angle_error,
             self.magnitude_error,
@@ -547,7 +553,11 @@ class PipelineEnv(ManagerBasedRLEnv):
         for lesson_id in lesson.unique().tolist():
             local = (lesson == lesson_id).nonzero().flatten()
             selected = ids[local]
-            if self.cfg.moving_stop:
+            if self.cfg.official_serve:
+                # 不论用初级接触课还是合法出球课，固定开球都保持 player_cfg 的站位与击球点。
+                self.stand_target[selected] = root[local, :2]
+                self.recovery_command[selected] = False
+            elif self.cfg.moving_stop:
                 event = self.auxiliary_event[selected]
                 stopping = (event == 3) & (self.issued_commands[selected] == 1)
                 self.stand_target[selected[stopping]] = root[local[stopping], :2]
@@ -913,6 +923,16 @@ class PipelineEnv(ManagerBasedRLEnv):
             # 接触瞬间的实际站位/姿态，ready_seen 仍在严格成功判定中单独检查，不能省略。
             self.hit_ready[first] = (
                 in_place[first] if self.cfg.official_serve else (in_place & self.ready_seen)[first]
+            )
+            self.hit_sweet_velocity[first] = self.robot.data.body_lin_vel_w[first, self.sweet_id]
+            normal = quat_apply(
+                self.robot.data.body_quat_w[first, self.sweet_id],
+                torch.tensor((1.0, 0.0, 0.0), device=self.device).expand(int(first.sum()), -1),
+            )
+            self.hit_racket_normal[first] = normal
+            self.hit_ball_local[first] = quat_apply_inverse(
+                self.robot.data.body_quat_w[first, self.sweet_id],
+                ball[first] - (self.robot.data.body_pos_w[first, self.sweet_id] - self.scene.env_origins[first]),
             )
         self.contact_count += new.long()
         impulse = self.cfg.shuttle_mass * (self.ball.data.root_lin_vel_w - velocity_before - acceleration * self.physics_dt)

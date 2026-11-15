@@ -167,7 +167,7 @@ def _goes_out(position, velocity, drag_per_mass, gravity_z):
     return (flying & beyond).any(dim=0)
 
 
-def _legal_delta_v(strike, incoming, drag_per_mass, gravity_z, return_valid=False):
+def _legal_delta_v(strike, incoming, drag_per_mass, gravity_z, return_valid=False, prefer_easy=False):
     """从少量确定性出球候选中选合法落点，再减去预测来速得到目标 Δv。"""
     n, device = strike.shape[0], strike.device
     speeds = torch.tensor((6.0, 8.0, 10.0, 12.0, 16.0, 20.0), device=device)
@@ -216,6 +216,9 @@ def _legal_delta_v(strike, incoming, drag_per_mass, gravity_z, return_valid=Fals
         if not bool(active.any()):
             break
     score = (land[..., 0] - 3.5).square() + land[..., 1].square() + 0.002 * speed[None]
+    if prefer_easy:
+        # 与训练 official_serve 一致：先选所需 Δv 最小的合法发球，不额外追求底线落点。
+        score = (outgoing - incoming[:, None]).norm(dim=-1)
     chosen = torch.where(landed, score, torch.full_like(score, torch.inf)).argmin(dim=1)
     selected = outgoing[torch.arange(n, device=device), chosen]
     fallback = torch.tensor((8.0, 0.0, 3.0), device=device)
@@ -334,7 +337,9 @@ class PipelineObservation(ManagerTermBase):
         ids, strike, flight_time, incoming = ids[viable], strike[viable], flight_time[viable], incoming[viable]
         if not len(ids):
             return
-        delta_v, legal = _legal_delta_v(strike, incoming, drag, float(env.cfg.gravity_z), return_valid=True)
+        delta_v, legal = _legal_delta_v(
+            strike, incoming, drag, float(env.cfg.gravity_z), return_valid=True, prefer_easy=serve
+        )
         ids, strike, flight_time, delta_v = ids[legal], strike[legal], flight_time[legal], delta_v[legal]
         if not len(ids):
             return

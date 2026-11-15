@@ -45,6 +45,76 @@ class PipelineMetricsTest(unittest.TestCase):
         torch.testing.assert_close(combined["Pipeline/success"], torch.tensor(.9))
         self.assertEqual(float(combined["Pipeline/lesson/S0a/success"]), 1.)
 
+    def test_goal_aggregation_uses_matching_samples_and_episode_counts(self):
+        first = {
+            "issued_episodes": 1, "initial_distance_sum": .5, "final_distance_sum": .1,
+            "arrived_before_deadline": 1, "deadline_stable": 0,
+            "grounded_speed_sum": 20, "grounded_samples": 100,
+            "moving_steps": 100, "root_speed_sum": 20,
+            "moving_grounded_speed_sum": 10, "moving_grounded_samples": 100,
+            "single_support_steps": 80, "double_support_steps": 10,
+            "moving_episodes": 1, "moving_duration_sum": 2,
+        }
+        second = {
+            "issued_episodes": 9, "initial_distance_sum": 9, "final_distance_sum": 1.8,
+            "arrived_before_deadline": 3, "deadline_stable": 2,
+            "grounded_speed_sum": 18, "grounded_samples": 900,
+            "moving_steps": 10, "root_speed_sum": 9,
+            "moving_grounded_speed_sum": 2, "moving_grounded_samples": 2,
+            "single_support_steps": 2, "double_support_steps": 4,
+            "moving_episodes": 9, "moving_duration_sum": .2,
+        }
+        batches = [{f"Goal/count/{key}": torch.tensor(value) for key, value in batch.items()}
+                   for batch in (first, second)]
+        # Batch means intentionally differ from the correct raw-sample aggregate.
+        for batch in batches:
+            batch["Goal/moving_root_speed_m_s"] = torch.tensor(99.)
+            batch["Goal/moving_grounded_foot_speed_m_s"] = torch.tensor(99.)
+            batch["Goal/final_distance_m"] = torch.tensor(99.)
+
+        combined = METRICS.aggregate_episode_info(batches)
+
+        expected = {
+            "initial_distance_m": .95, "final_distance_m": .19, "progress_m": .76,
+            "arrived_before_deadline_rate": .4, "deadline_stable_rate": .2,
+            "grounded_foot_speed_m_s": 38/1000,
+            "moving_root_speed_m_s": 29/110,
+            "moving_grounded_foot_speed_m_s": 12/102,
+            "moving_single_support_fraction": 82/110,
+            "moving_double_support_fraction": 14/110,
+            "moving_duration_s": .22, "moving_steps": 11,
+            "moving_grounded_contact_samples": 10.2,
+        }
+        for metric, value in expected.items():
+            with self.subTest(metric=metric):
+                torch.testing.assert_close(combined[f"Goal/{metric}"], torch.tensor(value, dtype=torch.float32))
+        self.assertEqual(float(combined["Goal/count/moving_steps"]), 110)
+
+        # The same raw data must give the same result regardless of reset grouping.
+        one_batch = {key: sum(batch[key] for batch in batches) for key in batches[0] if "/count/" in key}
+        regrouped = METRICS.aggregate_episode_info([one_batch])
+        for metric in expected:
+            torch.testing.assert_close(combined[f"Goal/{metric}"], regrouped[f"Goal/{metric}"])
+
+    def test_goal_aggregation_handles_no_issued_commands_or_movement_samples(self):
+        counts = {
+            "issued_episodes": 0, "initial_distance_sum": 0, "final_distance_sum": 0,
+            "arrived_before_deadline": 0, "deadline_stable": 0,
+            "grounded_speed_sum": 0, "grounded_samples": 0,
+            "moving_steps": 0, "root_speed_sum": 0,
+            "moving_grounded_speed_sum": 0, "moving_grounded_samples": 0,
+            "single_support_steps": 0, "double_support_steps": 0,
+            "moving_episodes": 0, "moving_duration_sum": 0,
+        }
+        combined = METRICS.aggregate_episode_info([
+            {f"Goal/count/{key}": torch.tensor(value) for key, value in counts.items()}
+        ])
+
+        for key, value in combined.items():
+            with self.subTest(metric=key):
+                self.assertTrue(torch.isfinite(value))
+                self.assertEqual(float(value), 0.)
+
     def test_mean_is_per_episode_and_excludes_empty_denominators(self):
         rate = METRICS.masked_mean_rate(torch.tensor([1, 0, 3]), torch.tensor([2, 0, 4]))
         torch.testing.assert_close(rate, torch.tensor(0.625))

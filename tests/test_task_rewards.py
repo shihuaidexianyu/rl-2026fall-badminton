@@ -19,7 +19,24 @@ def load_file(name):
 
 
 METRICS = load_file("metrics")
-NAMESPACE = {"torch": torch, "math": math, "CommandFrontend": load_file("commands").CommandFrontend}
+
+
+def quat_apply(quaternion, vector):
+    """单位四元数旋转的轻量测试实现，避免为纯张量测试启动 Isaac。"""
+    w = quaternion[:, :1]
+    xyz = quaternion[:, 1:]
+    twice_cross = 2 * torch.cross(xyz, vector, dim=-1)
+    return vector + w * twice_cross + torch.cross(xyz, twice_cross, dim=-1)
+
+
+def quat_apply_inverse(quaternion, vector):
+    return quat_apply(torch.cat((quaternion[:, :1], -quaternion[:, 1:]), dim=-1), vector)
+
+
+NAMESPACE = {
+    "torch": torch, "math": math, "quat_apply": quat_apply, "quat_apply_inverse": quat_apply_inverse,
+    "CommandFrontend": load_file("commands").CommandFrontend,
+}
 NAMESPACE.update({name: getattr(METRICS, name) for name in (
     "movement_performance_score", "contact_performance_score", "command_performance_score", "strict_episode_success"
 )})
@@ -28,7 +45,7 @@ NAMESPACE.update({name: getattr(LESSONS_FILE, name) for name in ("LESSONS", "tim
 for filename, names in (
     ("observations.py", ("fallen", "foot_support")),
     ("env.py", ("_allocate_state", "_judge_ball", "_reveal_commands", "_schedule_moving_stop", "_command_packet", "_send", "_deliver")),
-    ("rewards.py", ("contact_approach_reward", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate", "clip_living_reward")),
+    ("rewards.py", ("contact_approach_reward", "racket_swing_quality", "completed_single_contact", "command_settlement_reward", "update_task", "hold_rate", "clip_living_reward")),
 ):
     tree = ast.parse((ROOT / filename).read_text())
     nodes = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -38,7 +55,7 @@ for filename, names in (
 
 
 def make_env():
-    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, official_serve=False, moving_stop=False, moving_stop_speed=0.55, moving_stop_budget=(3.0, 5.0), moving_stop_event_weights=(0.1, 0.45, 0.3, 0.15), direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, settle_weight=0.0, early_arrival_weight=0.0, velocity_tracking_weight=0.0, velocity_tracking_speed=0.4, velocity_tracking_gain=2.0, velocity_tracking_deadband=0.1, velocity_tracking_sigma=0.1, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
+    env = NS(cfg=NS(shuttle_mass=0.00519, fall_penalty=40.0, step_reward_weight=0.0, step_reward_cap=3.0, survival_reward=0.0, only_positive_rewards=False, official_serve=False, swing_reward_weight=0.0, moving_stop=False, moving_stop_speed=0.55, moving_stop_budget=(3.0, 5.0), moving_stop_event_weights=(0.1, 0.45, 0.3, 0.15), direction_reward_weight=0.0, stall_penalty=0.0, single_stance_weight=0.0, settle_weight=0.0, early_arrival_weight=0.0, velocity_tracking_weight=0.0, velocity_tracking_speed=0.4, velocity_tracking_gain=2.0, velocity_tracking_deadband=0.1, velocity_tracking_sigma=0.1, gait_clock=False, gait_frequency=(1.0, 2.0), gait_swing_weight=0.0, gait_swing_period=0.2), device="cpu", step_dt=0.02, physics_dt=0.001,
              hit_tail=5.0, sampler=None)
     NAMESPACE["_allocate_state"](env, 1, "cpu")
     ground = NS(data=NS(force_matrix_w=torch.zeros(1, 1, 1, 3)))
@@ -47,6 +64,8 @@ def make_env():
         root_pos_w=torch.tensor([[0., 0., .7]]), root_lin_vel_w=torch.zeros(1, 3),
         root_ang_vel_w=torch.zeros(1, 3), projected_gravity_b=torch.tensor([[0., 0., -1.]]),
         body_pos_w=torch.tensor([[[.5, 0., 1.]]]),
+        body_lin_vel_w=torch.tensor([[[2., 0., 1.]]]),
+        body_quat_w=torch.tensor([[[1., 0., 0., 0.]]]),
     ))
     env.feet_sensor = NS(data=NS(force_matrix_w=torch.tensor([[[[0., 0., 10.]], [[0., 0., 10.]]]])))
     env.sweet_id = 0
@@ -74,6 +93,8 @@ def make_env():
     env.grounded_hit[:] = True
     env.hit_ready[:] = True
     env.target_delta_v[:] = torch.tensor([8., 0., 0.])
+    env.hit_racket_normal[:] = torch.tensor([1., 0., 0.])
+    env.hit_ball_local[:] = torch.tensor([0.03, 0., 0.])
     env.measured_impulse[:] = env.target_delta_v * .00519
     return env
 
@@ -105,6 +126,81 @@ def test_unrequested_direction_and_magnitude_still_shape_the_quality_bonus():
     assert 2. < env.reward_components[0, 1].item() < 3.
     settle(env)
     assert env.successful_commands.item() == 1  # 这门课不要求方向/大小，严格成功不变
+
+
+def test_official_legal_serve_has_broad_quality_feedback_without_relaxing_success():
+    def wrong_direction(official):
+        env = make_env()
+        env.lesson[:] = 11
+        env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+        env.cfg.official_serve = official
+        env.measured_impulse[:] = -env.target_delta_v * env.cfg.shuttle_mass  # 方向相反、大小正确
+        NAMESPACE["update_task"](env)
+        return env
+
+    ordinary = wrong_direction(False)
+    assert ordinary.reward_components[0, 1].item() == 0  # 旧窄核在 180° 误差时下溢
+    official = wrong_direction(True)
+    assert official.reward_components[0, 1].item() > 0.1  # 宽核仍提供非零改进信号
+    assert official.direction_hit_commands.item() == 0
+    settle(official)
+    assert official.successful_commands.item() == 0  # 严格方向与合法成功门槛没有改变
+
+
+def test_official_misoriented_face_gets_no_bonus_without_changing_strict_success():
+    env = make_env()
+    env.cfg.official_serve = True
+    env.hit_racket_normal[:] = torch.tensor([0., 1., 0.])  # 有效法向与目标相差 90°
+    NAMESPACE["update_task"](env)
+    torch.testing.assert_close(env.reward_components[0, :2], torch.zeros(2))
+    settle(env)
+    assert env.successful_commands.item() == 1  # 奖励新增朝向门槛，严格成功口径不变
+
+    env = make_env()
+    env.cfg.official_serve = True
+    env.hit_racket_normal[:] = torch.tensor([0.5, math.sqrt(0.75), 0.])  # 60°：连续权重 0.5
+    NAMESPACE["update_task"](env)
+    torch.testing.assert_close(env.reward_components[0, :2], torch.tensor([2., 4.]))
+
+    env = make_env()
+    env.cfg.official_serve = True
+    env.hit_racket_normal[:] = torch.tensor([1., 0., 0.])
+    NAMESPACE["update_task"](env)
+    torch.testing.assert_close(env.reward_components[0, :2], torch.tensor([4., 8.]))
+
+
+def test_swing_quality_rewards_centered_face_and_physical_forward_speed():
+    target = torch.tensor([[6.36867046, 0., 9.13669968]])
+    incoming = torch.tensor([[0., 0., -4.29520893]])
+    goal = target / target.norm(dim=-1, keepdim=True)
+    desired_speed = (incoming * goal).sum(dim=-1, keepdim=True) + target.norm(dim=-1, keepdim=True) / 1.75
+    ball = torch.zeros(3, 3)
+    normal = torch.cat((goal, -goal, torch.tensor([[0., 1., 0.]])))
+    offset = torch.cat((0.03 * goal, 0.03 * goal, torch.tensor([[0., .094, 0.]])))
+    velocity = torch.cat((desired_speed * goal, desired_speed * goal, torch.tensor([[0., 0., 3.]])))
+    quality = NAMESPACE["racket_swing_quality"](
+        ball - offset, velocity, normal, ball, incoming.expand(3, -1), target.expand(3, -1)
+    )
+    torch.testing.assert_close(quality[0], quality[1])  # 另一面朝向球时等价
+    assert quality[0].item() > 0.99
+    assert quality[0].item() > quality[2].item() + 0.2
+
+
+def test_official_edge_contact_gets_no_bonus_without_changing_strict_success():
+    env = make_env()
+    env.cfg.official_serve = True
+    env.hit_ball_local[0] = torch.tensor([-0.009, 0.094, -0.053])  # O4/O5 的侧沿接触
+    NAMESPACE["update_task"](env)
+    torch.testing.assert_close(env.reward_components[0, :2], torch.zeros(2))
+    settle(env)
+    assert env.positioned_hit_commands.item() == 1
+    assert env.successful_commands.item() == 1  # 原严格位置阈值与成功判定不变
+
+    env = make_env()
+    env.cfg.official_serve = True
+    env.hit_ball_local[0] = torch.tensor([0.03, 0.0, 0.0])  # 球心位于甜区正前方
+    NAMESPACE["update_task"](env)
+    torch.testing.assert_close(env.reward_components[0, :2], torch.tensor([4., 8.]))
 
 
 def test_resolved_shot_settles_early_once_stable_and_pulls_the_schedule_forward():
@@ -270,6 +366,30 @@ def test_official_serve_overrides_random_command_and_uses_fixed_delta_v():
     torch.testing.assert_close(env.deadline, torch.tensor([0.516]))
     torch.testing.assert_close(env.target_delta_v, env.official_plan.delta_v[None])
     assert env.hit_command_slots[0, 0].item() == 1
+
+
+def test_official_legal_lesson_keeps_the_same_fixed_stand_and_strike_targets():
+    env = make_env()
+    env.lesson[:] = 11  # S4 原本有随机站位范围，official_serve 必须覆盖它
+    env.clock.zero_()
+    env.next_command_time.zero_()
+    env.issued_commands.zero_()
+    env.hit_command_slots.zero_()
+    env.planned_commands.fill_(1)
+    env.lesson_table = LESSONS_FILE.lesson_table("cpu")
+    env.force_hit = True
+    env.cfg.contact_warmup = False
+    env.cfg.official_serve = True
+    env.robot.data.root_pos_w[:] = torch.tensor([-2.95, 0.40, 0.7])
+    env.official_plan = NS(hit_time=torch.tensor(0.516), delta_v=torch.tensor([8.0, 0.0, 7.3]))
+    env._park_ball = env._send = env._sample_incoming = env._sample_impulse = lambda ids: None
+    env._hold_duration = lambda ids: torch.full((len(ids),), 2.0)
+
+    NAMESPACE["_reveal_commands"](env)
+
+    torch.testing.assert_close(env.stand_target, torch.tensor([[-2.95, 0.40]]))
+    torch.testing.assert_close(env.strike_target[0, :2], torch.tensor([-2.55, 0.0]))
+    torch.testing.assert_close(env.initial_distance, torch.zeros(1))
 
 
 def test_official_serve_delivers_exact_first_packet_without_delay_or_noise():
@@ -593,6 +713,8 @@ def test_physics_contact_edges_count_once_and_flag_double_hit():
         NAMESPACE["_judge_ball"](env, zero, zero)
     assert env.contact_count.item() == 1
     assert env.hit_ready.item()
+    torch.testing.assert_close(env.hit_sweet_velocity, torch.tensor([[2., 0., 1.]]))
+    torch.testing.assert_close(env.hit_racket_normal, torch.tensor([[1., 0., 0.]]))
     assert not env.double_fault.item()
     env.racket_sensor.data.force_matrix_w.zero_()
     NAMESPACE["_judge_ball"](env, zero, zero)

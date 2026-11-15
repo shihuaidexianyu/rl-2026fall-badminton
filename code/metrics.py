@@ -92,7 +92,11 @@ def publish_episode_info(extras, episode_info):
 
 
 def aggregate_episode_info(infos):
-    """合并一个 rollout 的 reset 批次；计数求和，命令率由总分子/总分母重算。"""
+    """Merge reset batches using raw counts for command and Goal diagnostics.
+
+    Goal speeds and support fractions use movement/contact samples, while
+    distances and movement duration use their matching episode counts.
+    """
     keys = set().union(*(info.keys() for info in infos))
     combined = {}
     for key in sorted(keys):
@@ -147,4 +151,28 @@ def aggregate_episode_info(infos):
             combined[f"{prefix}/hit_success_rate"] = (
                 combined[f"{prefix}/count/successful_hits"] / combined[f"{prefix}/count/hits"].clamp_min(1)
             )
+    goal_rates = {
+        "initial_distance_m": ("initial_distance_sum", "issued_episodes"),
+        "final_distance_m": ("final_distance_sum", "issued_episodes"),
+        "arrived_before_deadline_rate": ("arrived_before_deadline", "issued_episodes"),
+        "deadline_stable_rate": ("deadline_stable", "issued_episodes"),
+        "grounded_foot_speed_m_s": ("grounded_speed_sum", "grounded_samples"),
+        "moving_root_speed_m_s": ("root_speed_sum", "moving_steps"),
+        "moving_grounded_foot_speed_m_s": ("moving_grounded_speed_sum", "moving_grounded_samples"),
+        "moving_single_support_fraction": ("single_support_steps", "moving_steps"),
+        "moving_double_support_fraction": ("double_support_steps", "moving_steps"),
+        "moving_duration_s": ("moving_duration_sum", "moving_episodes"),
+        "moving_steps": ("moving_steps", "moving_episodes"),
+        "moving_grounded_contact_samples": ("moving_grounded_samples", "moving_episodes"),
+    }
+    for metric, (numerator, denominator) in goal_rates.items():
+        num = combined.get(f"Goal/count/{numerator}")
+        den = combined.get(f"Goal/count/{denominator}")
+        if num is not None and den is not None:
+            combined[f"Goal/{metric}"] = num / den.clamp_min(1)
+    initial = combined.get("Goal/count/initial_distance_sum")
+    final = combined.get("Goal/count/final_distance_sum")
+    issued = combined.get("Goal/count/issued_episodes")
+    if initial is not None and final is not None and issued is not None:
+        combined["Goal/progress_m"] = (initial-final) / issued.clamp_min(1)
     return combined

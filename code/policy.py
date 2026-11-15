@@ -192,6 +192,12 @@ class PipelineRunner(OnPolicyRunner):
         self.alg.teacher = getattr(self.env.unwrapped, "teacher", None)
         if (self.alg.teacher is None) != (self.alg.teacher_optimizer is None):
             raise ValueError("env.footwork_teacher 与 agent.algorithm.teacher_learning_rate 要同时给出")
+        reference_features = getattr(self.env.unwrapped, "motion_prior_reference_features", None)
+        if reference_features is not None:
+            if not hasattr(self.alg, "attach_motion_prior"):
+                raise ValueError("新数据动作先验环境必须配合 MotionPriorPPO")
+            self.alg.motion_prior_env = self.env.unwrapped
+            self.alg.attach_motion_prior(reference_features)
 
     def save(self, path, infos=None):
         infos = dict(infos or {})
@@ -229,12 +235,16 @@ class PipelineRunner(OnPolicyRunner):
             else:
                 print("[INFO] 存档没有选课状态，从基础分布开始")
         algorithm_state = (infos or {}).get("algorithm_state")
+        if algorithm_state is not None:
+            # Auxiliary learned weights (e.g. the motion discriminator) belong to
+            # the checkpoint even when a new stage restarts its training schedule.
+            self.alg.load_training_state_dict(
+                algorithm_state, load_optimizer=load_optimizer and not reset_training_state,
+            )
         if reset_training_state:
             self.alg.reset_training_state()
             print("[INFO] 已显式开启新训练阶段：warmup 与 BC 日程从头开始")
-        elif algorithm_state is not None:
-            self.alg.load_training_state_dict(algorithm_state, load_optimizer=load_optimizer)
-        else:
+        elif algorithm_state is None:
             print("[INFO] 存档没有 warmup/BC 进度，按新训练阶段从第 0 次更新开始")
         training = (infos or {}).get("training_state", {})
         self.tot_timesteps = training.get("total_timesteps", 0)
