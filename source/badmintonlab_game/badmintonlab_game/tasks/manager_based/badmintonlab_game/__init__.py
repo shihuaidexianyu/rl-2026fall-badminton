@@ -15,3 +15,13 @@ gym.register(
         "env_cfg_entry_point": f"{__name__}.dual_agent_env_cfg:DualAgentBadmintonEnvCfg",
     },
 )
+
+gym.register(
+    id="BadmintonLab-Game-Play-Train",
+    entry_point=f"{__name__}.training_env:DualAgentBadmintonTrainEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.training_env:DualAgentBadmintonTrainEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_ppo_cfg:PPORunnerCfg",
+    },
+)
