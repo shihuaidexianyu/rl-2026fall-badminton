@@ -417,5 +417,5 @@ class PipelineEnv(GroundCommandEnv):
             self.recorder_manager.record_pre_reset(ids); self._reset_idx(ids); self.recorder_manager.record_post_reset(ids)
         if log: self.extras.setdefault('log',{}).update(log)
         self._reveal_commands(); self.command_manager.compute(dt=self.step_dt)
-        self.obs_buf=self.observation_manager.compute(update_history=True)
+        self.obs_buf=terms.compute_observations(self,update_history=True)
         return self.obs_buf,self.reward_buf,self.reset_terminated,self.reset_time_outs,self.extras

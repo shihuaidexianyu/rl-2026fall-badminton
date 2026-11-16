@@ -38,3 +38,10 @@ class PipelineCfg(GroundCommandEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.episode_length_s=300.
+        # Pipeline仅读取当前1ms足部力，不消费步法课的腾空时长/三帧力历史。
+        # history_length=0使Isaac按data访问懒更新；回报所用球拍接触历史保留。
+        self.scene.feet_contact.history_length=0
+        self.scene.feet_contact.track_air_time=False
+        # 已通过跨reset轨迹及完整PPO对照；其他任务仍沿用自己的执行器后端。
+        for actuator in self.scene.robot_0.actuators.values():
+            actuator.compute_backend='warp'
