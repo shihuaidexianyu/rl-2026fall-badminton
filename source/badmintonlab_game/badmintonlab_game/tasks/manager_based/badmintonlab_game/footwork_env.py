@@ -95,6 +95,11 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.arrive_event = torch.zeros(n, dtype=torch.bool, device=dev)
         self.arrive_distance = torch.zeros(n, device=dev)
         self.arrive_speed = torch.zeros(n, device=dev)
+        # 首次提前到位并减速：只给真正需要移动的目标，每球最多结算一次
+        self.early_arrive_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.early_arrive_eligible = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.early_arrive_fraction = torch.zeros(n, device=dev)
+        self.ball_flight = torch.zeros(n, device=dev)
         # 课程
         levels = cfg.curriculum_levels
         self.level_radius = torch.tensor([lv["radius"] for lv in levels], device=dev)
@@ -142,6 +147,7 @@ class FootworkEnv(ManagerBasedRLEnv):
             self.extras["amp_fallen"] = self.reset_terminated.clone()
         self.reward_buf = self.reward_manager.compute(dt=self.step_dt)
         self.arrive_event.zero_()
+        self.early_arrive_event.zero_()
         reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:
             self.recorder_manager.record_pre_reset(reset_ids)
@@ -175,10 +181,24 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.target_progress.copy_(torch.where(incoming, self.target_distance - distance, torch.zeros_like(distance)))
         self.target_distance.copy_(torch.where(incoming, distance, self.target_distance))
 
+        # 首次提前进入容差圈并减速才给早到奖励；高速穿过目标、原本就在圈内都不算。
+        speed = torch.linalg.norm(self._robot.data.root_lin_vel_w[:, :2], dim=-1)
+        early = (
+            incoming
+            & self.ball_valid
+            & self.early_arrive_eligible
+            & (self.ball_clock < self.cross_time)
+            & (distance < float(self.cfg.arrive_tolerance))
+            & (speed < float(self.cfg.early_arrive_speed))
+        )
+        self.early_arrive_event |= early
+        fraction = ((self.cross_time - self.ball_clock) / self.ball_flight.clamp_min(self.step_dt)).clamp(0.0, 1.0)
+        self.early_arrive_fraction.copy_(torch.where(early, fraction, self.early_arrive_fraction))
+        self.early_arrive_eligible &= ~early
+
         # 到计划时刻：结算这一球
         cross = incoming & (self.ball_clock >= self.cross_time)
         if bool(cross.any()):
-            speed = torch.linalg.norm(self._robot.data.root_lin_vel_w[:, :2], dim=-1)
             counted = cross & self.ball_valid
             self.arrive_event |= counted
             self.arrive_distance.copy_(torch.where(cross, distance, self.arrive_distance))
@@ -257,6 +277,8 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.stand_target[ids] = stand
         self.hit_point[ids] = hit
         self.cross_time[ids] = self.ball_clock[ids] + flight
+        self.ball_flight[ids] = flight
+        self.early_arrive_eligible[ids] = ok & (travel > float(cfg.arrive_tolerance))
         self.ball_valid[ids] = ok
         self.ball_state[ids] = self.INCOMING
         self.next_hitter[ids] = 0
@@ -310,6 +332,10 @@ class FootworkEnv(ManagerBasedRLEnv):
         self.next_hitter[ids] = 1
         self.last_hitter[ids] = -1
         self.arrive_event[ids] = False
+        self.early_arrive_event[ids] = False
+        self.early_arrive_eligible[ids] = False
+        self.early_arrive_fraction[ids] = 0.0
+        self.ball_flight[ids] = 0.0
         self.target_distance[ids] = 0.0
         self.target_progress[ids] = 0.0
         self.stat_arrivals[ids] = 0.0

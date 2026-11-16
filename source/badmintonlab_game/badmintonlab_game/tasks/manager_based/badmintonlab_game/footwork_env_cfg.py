@@ -112,6 +112,7 @@ class FootworkEventsCfg:
 class FootworkRewardsCfg:
     # 任务：按时到位（事件，每球一次），途中的进度，结算后回中，面朝网
     arrive = RewTerm(func=fw.arrive_reward, weight=5.0, params={"tolerance": 0.3, "sharpness": 4.0})
+    early_arrive = RewTerm(func=fw.early_arrive_reward, weight=4.0)
     arrive_settled = RewTerm(func=fw.arrive_settled_reward, weight=1.0, params={"tolerance": 0.3, "speed_sigma": 0.5})
     progress = RewTerm(func=fw.progress_reward, weight=1.0, params={"reference_speed": 1.5})
     recover = RewTerm(func=fw.recover_reward, weight=0.5, params={"asset_cfg": SceneEntityCfg("robot_0"), "sigma": 0.5})
@@ -126,6 +127,7 @@ class FootworkRewardsCfg:
             "sensor_cfg": SceneEntityCfg("feet_contact", body_names=_FEET),
             "asset_cfg": SceneEntityCfg("robot_0"),
             "threshold": 0.25,
+            "move_distance": 0.3,
         },
     )
     both_feet_air = RewTerm(
@@ -187,21 +189,24 @@ class FootworkEnvCfg(ManagerBasedRLEnvCfg):
     hit_offset = (player_cfg._SERVE_CONTACT_FORWARD, -player_cfg._SERVE_CONTACT_RIGHT)
     ready_point = (-0.5 * _COURT_CFG.half_length, 0.0)
     arrive_tolerance = 0.3
+    # 早到奖励要求先减速，避免高速穿过容差圈也得分
+    early_arrive_speed = 0.5
     stand_region = {"x": (-6.0, -1.0), "y": (-2.2, 2.2)}
     feeder_start = {"x": (3.5, 6.0), "y": (-2.2, 2.2), "z": (1.6, 2.4)}
     first_launch_delay = (0.8, 1.6)
     launch_gap = (0.6, 1.2)
-    # 飞行时间不短于“移动距离 / 1.6 m/s + 0.5 s 反应时间”，保证每个球都来得及
-    feasible_speed = 1.6
-    reaction_time = 0.5
+    # 提速续训：收紧时限，但保留原有目标导向步态奖励与课程机制。
+    # 可行性下限也同步收紧，否则远距离球会覆盖上面的飞行时间配置。
+    feasible_speed = 1.8
+    reaction_time = 0.3
 
-    # 课程：要站的位置离当前位置多远、球飞多久。第 0 级就是站稳看球，之后逐级放宽到大半个半场
+    # 飞行时间约为 fw_big 原课程的 80%；第 0 级仍保留站稳与短距离移动。
     curriculum_levels = [
-        {"radius": (0.0, 0.3), "flight_time": (1.8, 2.4)},
-        {"radius": (0.3, 0.8), "flight_time": (1.6, 2.2)},
-        {"radius": (0.5, 1.5), "flight_time": (1.4, 2.0)},
-        {"radius": (1.0, 2.5), "flight_time": (1.3, 1.9)},
-        {"radius": (1.5, 3.5), "flight_time": (1.2, 1.8)},
+        {"radius": (0.0, 0.3), "flight_time": (1.44, 1.92)},
+        {"radius": (0.3, 0.8), "flight_time": (1.28, 1.76)},
+        {"radius": (0.5, 1.5), "flight_time": (1.12, 1.60)},
+        {"radius": (1.0, 2.5), "flight_time": (1.04, 1.52)},
+        {"radius": (1.5, 3.5), "flight_time": (0.96, 1.44)},
     ]
     curriculum_start_level = 0
     curriculum_window = 8

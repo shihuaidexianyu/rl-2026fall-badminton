@@ -48,6 +48,11 @@ def arrive_reward(env: ManagerBasedRLEnv, tolerance: float = 0.3, sharpness: flo
     return env.arrive_event.float() * torch.exp(-sharpness * outside) * _event_scale(env)
 
 
+def early_arrive_reward(env: ManagerBasedRLEnv) -> torch.Tensor:
+    """首次提前到位并减速时，按剩余飞行时间比例给分；每球最多一次。"""
+    return env.early_arrive_event.float() * env.early_arrive_fraction * _event_scale(env)
+
+
 def arrive_settled_reward(env: ManagerBasedRLEnv, tolerance: float = 0.3, speed_sigma: float = 0.5) -> torch.Tensor:
     """到点结算时人已经站进容差圈、身体也基本停住，再加一笔：击球要求脚下稳。"""
     inside = (env.arrive_distance <= tolerance).float()
