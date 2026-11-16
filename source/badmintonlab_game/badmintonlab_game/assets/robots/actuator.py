@@ -9,6 +9,8 @@ from isaaclab.actuators import DelayedPDActuator, DelayedPDActuatorCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.types import ArticulationActions
 
+from .delay_buffer import ActuatorCircularBuffer
+
 
 class BoosterDelayedPDActuator(DelayedPDActuator):
     """Delayed PD actuator with speed-dependent torque clipping.
@@ -20,6 +22,11 @@ class BoosterDelayedPDActuator(DelayedPDActuator):
 
     def __init__(self, cfg: "BoosterDelayedPDActuatorCfg", *args, **kwargs):
         super().__init__(cfg, *args, **kwargs)
+        if cfg.use_fast_delay_buffer:
+            for buffer in (self.positions_delay_buffer, self.velocities_delay_buffer, self.efforts_delay_buffer):
+                buffer._circular_buffer = ActuatorCircularBuffer(cfg.max_delay + 1, self._num_envs, self._device)
+        if cfg.compute_backend not in ('torch', 'warp'):
+            raise ValueError(f'Unknown actuator compute backend: {cfg.compute_backend}')
         self.knee_point_velocity = self._parse_joint_parameter(cfg.knee_point_velocity, self.velocity_limit)
         self.knee_point_velocity = torch.clamp(self.knee_point_velocity, min=0.0)
         self.knee_point_velocity = torch.minimum(self.knee_point_velocity, self.velocity_limit)
@@ -31,6 +38,21 @@ class BoosterDelayedPDActuator(DelayedPDActuator):
     def compute(
         self, control_action: ArticulationActions, joint_pos: torch.Tensor, joint_vel: torch.Tensor
     ) -> ArticulationActions:
+        if self.cfg.compute_backend == 'warp' and joint_pos.is_cuda:
+            from .fused_pd import FusedPD
+
+            target_q = self.positions_delay_buffer.compute(control_action.joint_positions)
+            target_dq = self.velocities_delay_buffer.compute(control_action.joint_velocities)
+            feedforward = self.efforts_delay_buffer.compute(control_action.joint_efforts)
+            if (not hasattr(self, '_fused_pd') or self._fused_pd.computed is not self.computed_effort
+                    or self._fused_pd.applied is not self.applied_effort):
+                self._fused_pd = FusedPD(self.stiffness, self.damping, self.velocity_limit,
+                    self.effort_limit, self._denom, self.computed_effort, self.applied_effort)
+            self._fused_pd(target_q, target_dq, feedforward, joint_pos, joint_vel)
+            control_action.joint_efforts = self.applied_effort
+            control_action.joint_positions = None
+            control_action.joint_velocities = None
+            return control_action
         self._joint_vel[:] = joint_vel
         return super().compute(control_action, joint_pos, joint_vel)
 
@@ -86,6 +108,12 @@ class BoosterDelayedActuatorCfg(DelayedPDActuatorCfg):
     """Configuration for :class:`BoosterDelayedPDActuator`."""
 
     class_type: type = MISSING
+
+    use_fast_delay_buffer: bool = True
+    """CPU状态登记取代延迟缓冲的逐物理步标量同步。"""
+
+    compute_backend: str = 'torch'
+    """torch为参考实现；warp融合PD和限矩，仅用于经过对照的GPU运行。"""
 
     knee_point_velocity: dict[str, float] | float | None = None
     """Knee speed for the torque-speed curve.
