@@ -86,6 +86,8 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         agent_cfg.device = env_cfg.sim.device
         agent_cfg.seed += app_launcher.local_rank
     env_cfg.seed = agent_cfg.seed
+    # Potential shaping and the value function must use the same discount.
+    env_cfg.reward_gamma = agent_cfg.algorithm.gamma
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     resume_path = None

@@ -60,9 +60,12 @@ python scripts/rsl_rl/evaluate.py <run 名>@轮数 zero --a-config <导出的 *_
 ```
 
 - 训练存档在 `logs/rsl_rl/badmintonlab_game_play_train/<时间>_<run 名>/`，`params/` 里保存本次的环境和算法配置、观测列表以及训练时的 `command_player_cfg.py`；导出器使用这份副本，不读工作区里之后改过的文件。
-- 命令模式用 `env.command_mode=impulse|racket` 选择。续训时命令模式、观测维数和列、观测项顺序、网络结构，或 `command_player_cfg.py` 与存档副本不一致，都会直接报错；其他配置变化会逐项打印。命令文件决定观测每一列的含义（规划器、列顺序、缩放），所以改了它就应另开新训练；确需沿用旧权重时加 `--allow_command_change`。
+- 默认命令模式为 `racket`，仍可用 `env.command_mode=impulse|racket` 选择。续训时命令模式、观测维数和列、观测项顺序、网络结构，或 `command_player_cfg.py` 与存档副本不一致，都会直接报错；其他配置变化会逐项打印。命令文件决定观测每一列的含义（规划器、列顺序、缩放），所以改了它就应另开新训练；确需沿用旧权重时加 `--allow_command_change`。
 - 检查：`python -m pytest tests` 在 CPU 上运行（续训拒绝规则、超时回合的价值引导、日志聚合、学习率同步）。`python tests/isaac/check_terminal_step.py truncation|rules|components|plans` 需要模拟器和 GPU：`truncation`、`rules` 检查终止步奖励和截断回合的最终观测；`components` 检查每步奖励等于各分量之和、各分量与规则和接触一致（含终止步、含人为布置的得分步），以及记录下来的奖励在之后的步骤里没有被覆盖（环境每步原地清零缓冲区，日志必须拷贝）；`plans` 检查规划器对喂球库的判定。全部检查跑完且通过才返回 0，失败或异常返回 1。
-- TensorBoard 日志（每次迭代按样本平均，`Count/<键>` 是样本数）：`Reward/<touch|quality|approach|win|loss|action_rate|tilt>` 是各奖励分量，`Reward/total` 是环境实际奖励，`Reward/residual_abs` 是两者之差，应为 0；`Bootstrap/value_per_timeout` 是超时回合加到奖励上的 γ·V(终止观测)，与奖励分开记录；`Rally/{serve,feed}_*` 把开球和接球分开统计（是否击球、结束原因、回合击球数、落点误差）；`Plan/{serve,feed}_*` 是规划器的判定（可行、够不着、出界、无合法回球）和走位余量（时间减去走到击球点所需时间，负值表示来不及）；`Cmd/*` 是命令的执行误差。
+- TensorBoard 日志（每次迭代按样本平均，`Count/<键>` 是样本数）：`Reward/<touch|quality|net|progress|win|loss|action_rate|stability>` 是各奖励分量，`Reward/total` 是环境实际奖励，`Reward/residual_abs` 是两者之差，应为 0；`Bootstrap/value_per_timeout` 是超时回合加到奖励上的 γ·V(终止观测)，与奖励分开记录；`Rally/{serve,feed}_*` 把开球和接球分开统计（是否击球、结束原因、回合击球数、落点误差）；`Plan/{serve,feed}_*` 是规划器的判定（可行、够不着、出界、无合法回球）和走位余量（时间减去走到击球点所需时间，负值表示来不及）；`Cmd/*` 是命令的执行误差。
+- 奖励修订：触球 +1、质量 0–1、每拍首次合法过网 +1、胜负 ±10；去掉驻留奖励，`progress` 使用 `0.5 × (γΦ_next − Φ_now)`，训练入口从 PPO 同步 γ。`stability` 只惩罚超过倾角/根高度容许范围，动作变化权重为 0.001。新增代码在 `code/training_env.py`、`code/reward_math.py`，保留原任务注册名。
+- 命令的击球位置现在是拍面中心，规划器内部保留球心目标，两者相差 3 cm；列数仍为 103，但含义已变化，应从新运行开始。旧存档导出仍使用自己的命令副本，续训检查会识别命令文件变化。
+- 新奖励的 CPU 检查：`python -m pytest -q tests code/test_reward_math.py code/test_racket_dynamics.py`；实际接触与终止边界检查：`python code/check_training_rewards.py`。完整方案与实现范围见 `doc/25-racket接口分阶段训练方案.md` 第 14 节。
 - 对照实验要保证同一初始化：启动时打印 `Policy initialization digest` 和 `feed bank digest`，两次运行同 seed 同观测维数时两者应相同。训练环境把 PhysX 的接触片缓冲上限调到 2^19，默认值在 4096 个球场时会溢出。
 - 与 `zero` 的胜率不是验收指标；看接球样本的合法回球率、每回合击球数、过网并落在对方场内的比例。
 

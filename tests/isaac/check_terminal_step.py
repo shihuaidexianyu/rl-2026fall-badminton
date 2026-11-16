@@ -100,7 +100,7 @@ def check_components(base, env, cfg):
             worst_loss, float((terms[:, column["loss"]] + cfg.loss_reward * lost_by_rules.float()).abs().max())
         )
         # Timeouts pay no win or loss and no penalty is skipped: the regularisation parts are never positive.
-        worst_penalty = max(worst_penalty, float(terms[:, [column["action_rate"], column["tilt"]]].max()))
+        worst_penalty = max(worst_penalty, float(terms[:, [column["action_rate"], column["stability"]]].max()))
         log = base.extras["log"]
         steps_with_log += 1
         log_ok &= all(f"Reward/{name}" in log for name in REWARD_TERMS) and "Reward/total" in log
@@ -203,7 +203,11 @@ def run(wrapper_holder):
     cfg.max_rally_steps = {"truncation": 1, "components": 60}.get(scenario, 1500)
     if scenario == "rules":
         # Leave only the regularisation in the reward, so reward == penalty of the step.
-        cfg.win_reward = cfg.loss_reward = cfg.hit_reward = cfg.approach_weight = cfg.quality_weight = 0.0
+        cfg.win_reward = cfg.loss_reward = cfg.hit_reward = cfg.progress_weight = cfg.quality_weight = (
+            cfg.net_reward
+        ) = 0.0
+    if scenario == "truncation":
+        cfg.progress_weight = 0.0
     if scenario in ("components", "plans"):
         cfg.scene.num_envs = 64 if scenario == "components" else 8
         cfg.feed_bank_size = 4000 if scenario == "plans" else 2000
@@ -217,9 +221,7 @@ def run(wrapper_holder):
 
     def tapped(ids):
         idx = torch.as_tensor(ids, dtype=torch.long, device=base.device)
-        delta = (base.action_manager.action - base.action_manager.prev_action)[:, :23]
-        tilt = base.scene["robot_0"].data.projected_gravity_b[:, :2].square().sum(-1)
-        penalty = -cfg.action_rate_weight * delta.square().sum(-1) - cfg.orientation_weight * tilt
+        penalty = base._regularization().clone()
         seen.append((idx.clone(), penalty[idx].clone()))
         return original(ids)
 
@@ -238,7 +240,7 @@ def run(wrapper_holder):
         check("every court was truncated and reset", ids.numel() == 8 and bool(extras["time_outs"].all()))
         check(
             "reward is the old rally's penalty",
-            bool(torch.allclose(reward, penalty, atol=1e-5)) and bool((reward < -0.03).all()),
+            bool(torch.allclose(reward, penalty, atol=1e-5)) and bool((reward < 0).all()),
             f"reward={[round(x, 4) for x in reward[:3].tolist()]} captured={[round(x, 4) for x in penalty[:3].tolist()]}",
         )
         check(

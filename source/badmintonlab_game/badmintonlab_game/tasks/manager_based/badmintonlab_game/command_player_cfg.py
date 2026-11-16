@@ -2,7 +2,10 @@
 
 The 11-D command, relative to the robot and rotated into its heading frame:
 
-    [stand_delta_xy(2), strike_delta_xyz(3), time_left(1), direction(3), magnitude(1), require_hit(1)]
+    [stand_delta_xy(2), racket_center_delta_xyz(3), time_left(1), direction(3), magnitude(1), require_hit(1)]
+
+The internal ``strike`` is the desired shuttle center. The policy receives the
+racket box center, 3 cm behind it along the target normal (ball radius + half thickness).
 
 A planner inside the command term turns the shuttle's flight into this command when the ball becomes this
 player's to hit (the opponent has just hit it, or this player serves). The network only carries the command out.
@@ -38,7 +41,7 @@ from isaaclab.utils.math import quat_apply
 
 from badmintonlab_game.assets.court import BadmintonCourtCfg
 
-COMMAND_MODE = "impulse"  # "impulse" or "racket"; see the module docstring.
+COMMAND_MODE = "racket"  # "impulse" or "racket"; see the module docstring.
 
 # Why a shuttle got no hit command (``plan_reason``); the training log reports the shares.
 PLAN_NONE, PLAN_OK, PLAN_UNREACHABLE, PLAN_LEAVES, PLAN_NO_LEGAL = -1, 0, 1, 2, 3
@@ -337,6 +340,12 @@ class CommandObservation(ManagerTermBase):
         result[:, :2] *= self.sign
         return result
 
+    @property
+    def racket_target(self):
+        """Desired collision-box center; ``strike`` stays the ball-center flight target."""
+        normal = self.delta_v / self.delta_v.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        return self.strike - 0.03 * normal
+
     def _begin_all(self, env, fresh_ids):
         """Fresh courts forget the previous rally and hold where they stand."""
         if not len(fresh_ids):
@@ -466,7 +475,7 @@ class CommandObservation(ManagerTermBase):
         command = torch.cat(
             (
                 _heading_vector(forward, stand - root)[:, :2],
-                torch.where(live, _heading_vector(forward, self.strike - root), torch.zeros_like(root)),
+                torch.where(live, _heading_vector(forward, self.racket_target - root), torch.zeros_like(root)),
                 ((self.deadline - self.clock).clamp(-1.0, 3.0) * (self.deadline > 0))[:, None],
                 torch.where(live, _heading_vector(forward, self.direction), torch.zeros_like(root)),
                 self.magnitude * live,

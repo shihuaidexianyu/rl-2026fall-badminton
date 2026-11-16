@@ -6,7 +6,13 @@
 """Gymnasium registration: ``BadmintonLab-Game-Play`` (evaluation, two players) and ``BadmintonLab-Game-Play-Train``
 (one learner, the opponent stands still)."""
 
+from pathlib import Path
+
 import gymnasium as gym
+
+# Training implementation lives in the repository's flat code/ directory.
+# Keep the registered task/import names while the existing evaluation assets stay here.
+__path__.insert(0, str(Path(__file__).resolve().parents[6] / "code"))
 
 gym.register(
     id="BadmintonLab-Game-Play",

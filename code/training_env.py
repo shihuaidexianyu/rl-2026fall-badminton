@@ -8,7 +8,7 @@
   toward the learner as if the opponent had just hit it).
 
 Player 0 does not see the shuttle. Its observation is ``command_player_cfg``: own state, racket state and a command
-(stand position, strike point, time left, velocity change for the shuttle, require_hit) that a planner derives from
+(stand position, racket-center target, time left, face normal, normal speed, require_hit) that a planner derives from
 the shuttle's flight. On top of the rules this environment rewards carrying the command out, adds per-rally statistics
 with the cause of each end, and a safety timeout.
 """
@@ -18,16 +18,23 @@ from __future__ import annotations
 import hashlib
 
 import torch
+from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_apply_inverse
-
-from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 
 from . import command_player_cfg
 from .command_player_cfg import PLAN_LEAVES, PLAN_NO_LEGAL, PLAN_NONE, PLAN_OK, PLAN_UNREACHABLE
 from .dual_agent_env import DualAgentBadmintonEnv
 from .dual_agent_env_cfg import DualAgentBadmintonEnvCfg
 from .feeding import build_feed_bank
+from .reward_math import (
+    command_potential,
+    outgoing_net_crossing,
+    potential_progress,
+    racket_reference,
+    stability_cost,
+    velocity_change_score,
+)
 
 # How a rally ended, seen from the learner. ``miss``: landed on the learner's half and the learner never hit it.
 # ``landed_own``: landed on the learner's half after the learner hit it. ``landed_other``: landed on the other half.
@@ -36,7 +43,7 @@ SERVE_HIGH, DOUBLE_HIT, NET, OUT, MISS, LANDED_OWN, LANDED_OTHER, TIMEOUT = rang
 LEARNER, OPPONENT = 0, 1
 MEASURE_STEPS = 10  # physics steps after a contact begins at which the outgoing shuttle velocity is read
 # The parts the reward is paid in. Every payment goes through ``_pay``, so the parts always add up to the reward.
-REWARD_TERMS = ("touch", "quality", "approach", "win", "loss", "action_rate", "tilt")
+REWARD_TERMS = ("touch", "quality", "net", "progress", "win", "loss", "action_rate", "stability")
 # Verdicts of the planner for a rally (see ``command_player_cfg.plan_return``).
 PLAN_REASONS = (
     ("plan_ok", PLAN_OK),
@@ -54,21 +61,25 @@ class DualAgentBadmintonTrainEnvCfg(DualAgentBadmintonEnvCfg):
     loss_reward: float = 10.0
     hit_reward: float = 1.0
     """Paid for every valid learner hit (right turn, not a fault)."""
-    action_rate_weight: float = 0.01
-    orientation_weight: float = 1.0
+    net_reward: float = 1.0
+    """Paid once per valid learner shot that crosses to the opponent above the net."""
+    action_rate_weight: float = 0.001
+    stability_weight: float = 0.5
+    stability_angle_deg: float = 20.0
+    stability_min_height: float = 0.45
     max_rally_steps: int = 1500
     """Safety timeout in control steps (30 s). The play rules have none; a timed-out rally is truncated."""
 
-    command_mode: str = "impulse"
+    command_mode: str = "racket"
     """``impulse``: the command carries the velocity change dv. ``racket``: it carries the racket face normal and speed."""
-    approach_weight: float = 1.0
-    """Racket sweet spot closing in on the commanded strike point while a hit command is live (v4's shaping)."""
-    quality_weight: float = 5.0
-    """Paid once per planned hit: how well the measured velocity change and the hit time match the command."""
+    progress_weight: float = 0.5
+    reward_gamma: float = 0.995
+    """Set from PPO's gamma by the training entry point; used in potential shaping."""
+    reference_swing_s: float = 0.2
+    quality_weight: float = 1.0
+    """Paid once per planned valid hit, based on the measured velocity change."""
     quality_dv_scale: float = 0.5
     """Relative dv error (|measured - commanded| / max(|commanded|, 1 m/s)) at which the dv score drops to 1/e."""
-    quality_time_scale: float = 0.1
-    """Hit time error in seconds at which the timing score drops to 1/e."""
 
     feed_probability: float = 0.5
     """Fraction of episodes that start with a feed; the rest are serves."""
@@ -133,20 +144,21 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.end_plan_slack = torch.full((n,), float("nan"), device=device)
         self._resolved_before = torch.zeros(n, dtype=torch.bool, device=device)
         # A rally is reset inside the step that ends it, which clears the action history and the pose. The penalty of
-        # that last step is read just before the reset and kept here (see ``_reset_idx``): (action rate, tilt).
+        # that last step is read just before the reset and kept here: (action rate, stability).
         self.reset_in_step = torch.zeros(n, dtype=torch.bool, device=device)
         self.reset_step_penalty = torch.zeros((n, 2), device=device)
 
         # Command execution. The command term (command_player_cfg) is created with the observation manager.
         self.sweet_id = self.scene["robot_0"].find_bodies("racket_sweet_spot")[0][0]
-        self.prev_active = torch.zeros(n, dtype=torch.bool, device=device)
-        self.prev_distance = torch.zeros(n, device=device)
-        self.prev_substep_velocity = torch.zeros((n, 3), device=device)
+        self.net_pending = torch.zeros(n, dtype=torch.bool, device=device)
+        self.velocity_before_physics = torch.zeros((n, 3), device=device)
+        self.applied_acceleration = torch.zeros((n, 3), device=device)
         self.measure_left = torch.zeros(n, dtype=torch.long, device=device)
         self.measure_before = torch.zeros((n, 3), device=device)
         self.measure_target = torch.zeros((n, 3), device=device)
         self.measure_planned = torch.zeros(n, dtype=torch.bool, device=device)
         self.measure_time_error = torch.zeros(n, device=device)
+        self.measure_external_dv = torch.zeros((n, 3), device=device)
         self._measured: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     @property
@@ -156,6 +168,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
     def step(self, action: torch.Tensor):
         """``action`` is the learner's (n, 23) command; the opponent gets zeros."""
         action = torch.cat((action, torch.zeros_like(action)), dim=-1)
+        potential_before = self._command_potential()
         self._release_held()
         self.reward_buf.zero_()
         self.reward_terms.zero_()
@@ -166,7 +179,18 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.extras.pop("final_obs", None)
         obs, extras = super().step(action)
 
-        self._pay("approach", self._approach_reward(extras["rally_resolved"]))
+        # Natural terminal states have zero potential; timeouts keep the true final potential.
+        potential_after = self._command_potential()
+        self._pay(
+            "progress",
+            potential_progress(
+                potential_before,
+                potential_after,
+                extras["rally_resolved"],
+                self.cfg.reward_gamma,
+                self.cfg.progress_weight,
+            ),
+        )
         timeout = (self.rally_steps >= self.cfg.max_rally_steps) & ~extras["rally_resolved"]
         extras["time_out"] = timeout
         ids = timeout.nonzero(as_tuple=False).flatten()
@@ -183,7 +207,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         # A rally reset in this step (ended by the rules or by the timeout) is charged what it did before the reset.
         penalty = torch.where(self.reset_in_step[:, None], self.reset_step_penalty, self._regularization_parts())
         self._pay("action_rate", penalty[:, 0])
-        self._pay("tilt", penalty[:, 1])
+        self._pay("stability", penalty[:, 1])
         self.extras["log"].update(self._reward_log())
         self.extras["log"].update(self._rally_log())
         return obs, extras
@@ -225,42 +249,62 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self._shuttle.permanent_wrench_composer.set_forces_and_torques(
             forces=force_b.unsqueeze(1), torques=torch.zeros_like(force_b).unsqueeze(1), is_global=False
         )
+        # Capture the exact pre-solve velocity and acceleration used by this substep.
+        self.velocity_before_physics.copy_(velocity)
+        self.applied_acceleration.copy_(force / self._mass)
+        waiting = self.measure_left > 0
+        self.measure_external_dv[waiting] += self.applied_acceleration[waiting] * self.physics_dt
 
     def _regularization_parts(self) -> torch.Tensor:
-        """(n, 2): the action-rate and the tilt penalty of the current state, both <= 0."""
+        """(n, 2): action change and stability costs, both <= 0."""
         cfg = self.cfg
         delta = (self.action_manager.action - self.action_manager.prev_action)[:, : self.single_agent_action_dim]
-        tilt = self.scene["robot_0"].data.projected_gravity_b[:, :2].square().sum(-1)
-        return torch.stack((-cfg.action_rate_weight * delta.square().sum(-1), -cfg.orientation_weight * tilt), dim=-1)
+        robot = self.scene["robot_0"].data
+        height = robot.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        cost = stability_cost(robot.projected_gravity_b, height, cfg.stability_angle_deg, cfg.stability_min_height)
+        return torch.stack(
+            (
+                -cfg.action_rate_weight * delta.square().sum(-1),
+                -cfg.stability_weight * self.step_dt * cost,
+            ),
+            dim=-1,
+        )
 
     def _regularization(self) -> torch.Tensor:
         return self._regularization_parts().sum(-1)
 
-    def _approach_reward(self, resolved: torch.Tensor) -> torch.Tensor:
-        """Racket sweet spot towards the strike point while a hit command is live (v4's approach shaping)."""
+    def _command_potential(self) -> torch.Tensor:
+        """Current observable command, with no hidden reference after a hit."""
         command = self.command
-        sweet = self.scene["robot_0"].data.body_pos_w[:, self.sweet_id] - self.scene.env_origins
-        distance = (sweet - command.strike).norm(dim=-1)
-        active = command.active
-        valid = active & self.prev_active & ~resolved
-        reward = 4 * (self.prev_distance - distance) + 2 * self.step_dt / (1 + (distance / 0.4).square())
-        # A rally that just ended was reset inside the step; its state now belongs to the next rally.
-        self.prev_active.copy_(active)
-        self.prev_distance.copy_(distance)
-        return self.cfg.approach_weight * reward * valid
+        robot = self.scene["robot_0"].data
+        sweet = robot.body_pos_w[:, self.sweet_id] - self.scene.env_origins
+        root = robot.root_pos_w - self.scene.env_origins
+        # In impulse mode the same planner target can still define a racket reference.
+        normal, speed = command_player_cfg.command_vector(command.delta_v, command.incoming, "racket")
+        time_left = command.deadline - command.clock
+        reference, _ = racket_reference(
+            command.strike,
+            normal,
+            speed[:, 0],
+            time_left,
+            self.cfg.reference_swing_s,
+        )
+        active = command.active & (time_left >= -0.10)
+        return command_potential(root[:, :2], command.stand, sweet, reference, normal, active)
 
     def _update_hits(self):
         self._resolved_before.copy_(self.rally_resolved)
         # just_hit stays True for the rest of the control step once set, so count only new hits.
         before = self.just_hit.clone()
-        velocity_before_contact = self.prev_substep_velocity.clone()
         super()._update_hits()
         new_hits = self.just_hit & ~before
         self.hits_by += new_hits.long()
         self._pay("touch", self.cfg.hit_reward * new_hits[:, LEARNER].float())
-        self._start_measure(new_hits[:, LEARNER], velocity_before_contact)
+        # An opponent touch ends our outgoing shot; a new learner touch opens a new one.
+        self.net_pending[new_hits[:, OPPONENT]] = False
+        self.net_pending[new_hits[:, LEARNER]] = True
+        self._start_measure(new_hits[:, LEARNER], self.velocity_before_physics)
         self._finish_measure()
-        self.prev_substep_velocity.copy_(self._shuttle.data.root_lin_vel_w)
 
     def _start_measure(self, hit: torch.Tensor, velocity_before: torch.Tensor):
         """A learner contact began: remember the command it was answering and read the outgoing velocity later."""
@@ -275,6 +319,8 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.measure_target[ids] = command.delta_v[ids]
         self.measure_planned[ids] = command.active[ids]
         self.measure_time_error[ids] = command.clock[ids] + elapsed - command.deadline[ids]
+        # Include the impact substep; subsequent steps are accumulated before each solve.
+        self.measure_external_dv[ids] = self.applied_acceleration[ids] * self.physics_dt
 
     def _finish_measure(self):
         waiting = self.measure_left > 0
@@ -284,28 +330,44 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         ids = (waiting & (self.measure_left == 0)).nonzero(as_tuple=False).flatten()
         if ids.numel() == 0:
             return
+        self._settle_measure(ids)
+
+    def _settle_measure(self, ids):
+        """Settle a completed window or a shorter terminal window, before reset."""
+        ids = ids[self.measure_planned[ids]]
+        if not ids.numel():
+            return
         after = self._shuttle.data.root_lin_vel_w[ids]
-        accel = -self._drag_k / self._mass * after.norm(dim=-1, keepdim=True) * after + self._g_vec
-        # Remove what drag and gravity did during the wait; the rest is the contact's velocity change.
-        measured = after - accel * (MEASURE_STEPS * self.physics_dt) - self.measure_before[ids]
+        measured = after - self.measure_external_dv[ids] - self.measure_before[ids]
         target = self.measure_target[ids]
-        error = (measured - target).norm(dim=-1) / target.norm(dim=-1).clamp_min(1.0)
         time_error = self.measure_time_error[ids]
         cfg = self.cfg
-        dv_score = torch.exp(-(error / cfg.quality_dv_scale).square())
-        time_score = torch.exp(-(time_error / cfg.quality_time_scale).square())
-        planned = self.measure_planned[ids]
-        self._pay("quality", cfg.quality_weight * planned * dv_score * (0.5 + 0.5 * time_score), ids)
-        self._measured.append((error[planned], time_error[planned]))
+        dv_score, error = velocity_change_score(measured, target, cfg.quality_dv_scale)
+        self._pay("quality", cfg.quality_weight * dv_score, ids)
+        self._measured.append((error, time_error))
+        self.measure_planned[ids] = False
+        self.measure_left[ids] = 0
 
     def _update_rally_result(self):
         super()._update_rally_result()
-        newly = self.rally_resolved & ~self._resolved_before
-        if not bool(newly.any()):
-            return
         cfg = self.cfg
         local = self.curr_shuttle_pos_w - self.scene.env_origins
         prev_local = self.prev_shuttle_pos_w - self.scene.env_origins
+        court = cfg.court
+        crossed = outgoing_net_crossing(
+            prev_local,
+            local,
+            court.net_x,
+            court.net_center_height,
+            court.net_edge_height,
+            court.doubles_half_width,
+        )
+        paid = crossed & self.net_pending & (self.last_hitter == LEARNER) & ~self.rally_resolved
+        self._pay("net", cfg.net_reward * paid.float())
+        self.net_pending[paid] = False
+        newly = self.rally_resolved & ~self._resolved_before
+        if not bool(newly.any()):
+            return
         net = is_net_fault(prev_local, local, cfg.court)
         out = is_out_of_bounds(local, cfg.court) & (self.last_hitter >= 0)
         learner_side = (local[:, 0] >= cfg.court.net_x).long() == LEARNER  # landed on the learner's half
@@ -317,6 +379,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         cause = torch.where(self.double_hit_fault, DOUBLE_HIT, cause)
         cause = torch.where(self.serve_height_fault, SERVE_HIGH, cause)
         ids = newly.nonzero(as_tuple=False).flatten()
+        self._settle_measure(ids[self.measure_left[ids] > 0])
         won = self.rally_winner == LEARNER
         self._snapshot_end(ids, cause[ids], won[ids])
         # How far the simulated landing is from the one predicted when the feed was launched (untouched feeds only).
@@ -343,6 +406,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
 
     def _reset_idx(self, env_ids):
         ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
+        self._settle_measure(ids[self.measure_left[ids] > 0])
         # Before the reset wipes the action history and the pose: this is still the state of the step that ended it.
         self.reset_step_penalty[ids] = self._regularization_parts()[ids]
         self.reset_in_step[ids] = True
@@ -350,7 +414,9 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.hits_by[ids] = 0
         self.rally_steps[ids] = 0
         self.measure_left[ids] = 0
-        self.prev_active[ids] = False
+        self.measure_planned[ids] = False
+        self.measure_external_dv[ids] = 0
+        self.net_pending[ids] = False
 
         feed = torch.rand(len(ids), device=self.device) < self.cfg.feed_probability
         pick = torch.randint(0, self.feed_position.shape[0], (len(ids),), device=self.device)

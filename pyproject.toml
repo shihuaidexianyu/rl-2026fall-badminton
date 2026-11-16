@@ -70,4 +70,4 @@ select = ["E4", "E7", "E9", "F", "I"]
 [tool.pytest.ini_options]
 # CPU checks only. The simulator checks in tests/isaac are run by hand (see the README).
 testpaths = ["tests"]
-pythonpath = ["scripts/rsl_rl"]
+pythonpath = ["scripts/rsl_rl", "code"]
