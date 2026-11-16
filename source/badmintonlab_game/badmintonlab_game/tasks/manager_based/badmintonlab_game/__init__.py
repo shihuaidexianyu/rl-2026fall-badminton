@@ -8,6 +8,16 @@
 import gymnasium as gym
 
 gym.register(
+    id="BadmintonLab-Pipeline-v4-StrictHold",
+    entry_point=f"{__name__}.strict_hold_env:StrictHoldEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.strict_hold_cfg:StrictHoldCfg",
+        "rsl_rl_cfg_entry_point": f"{__name__}.agents.rsl_rl_ground_cfg:PipelinePPORunnerCfg",
+    },
+)
+
+gym.register(
     id="BadmintonLab-Pipeline-v4-S0c-Recovery",
     entry_point=f"{__name__}.recovery_env:RecoveryEnv",
     disable_env_checker=True,

@@ -14,6 +14,7 @@ from pathlib import Path
 from isaaclab.app import AppLauncher
 
 import cli_args
+from performance import add_performance_args, configure_actuators, configure_launcher
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--task", default="BadmintonLab-Game", help="Registered badminton task.")
@@ -39,11 +40,13 @@ parser.add_argument(
     help="续训换了奖励时，前这么多轮冻结策略网络（含探索噪声）、只训练价值网络，学习率不自适应；算在 max_iterations 里。",
 )
 cli_args.add_rsl_rl_args(parser)
+add_performance_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 if args_cli.video:
     args_cli.enable_cameras = True
 sys.argv = [sys.argv[0]] + hydra_args
+performance_settings = configure_launcher(args_cli)
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
@@ -148,8 +151,10 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         agent_cfg.device = env_cfg.sim.device
         agent_cfg.seed += app_launcher.local_rank
     env_cfg.seed = agent_cfg.seed
+    performance_settings['actuators'] = configure_actuators(env_cfg, args_cli.actuator_backend)
+    print(f'[INFO] 底层性能设置：{performance_settings}')
     ground_guard = None
-    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4", "BadmintonLab-Pipeline-v4-S0c-Recovery"):
+    if args_cli.task in ("BadmintonLab-Ground-Command-v2", "BadmintonLab-Ground-Persistent-v3", "BadmintonLab-Pipeline-v4", "BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
         import carb.settings
         from ground_command_run import EngineLogGuard
 
@@ -211,7 +216,7 @@ def main(env_cfg: ManagerBasedRLEnvCfg, agent_cfg: RslRlOnPolicyRunnerCfg):
         if resume_path:
             print(f"[INFO] Resuming from: {resume_path}")
             runner.load(resume_path)
-            if args_cli.task == "BadmintonLab-Pipeline-v4-S0c-Recovery":
+            if args_cli.task in ("BadmintonLab-Pipeline-v4-S0c-Recovery", "BadmintonLab-Pipeline-v4-StrictHold"):
                 rates = {float(group['lr']) for group in runner.alg.optimizer.param_groups}
                 if len(rates) != 1:
                     raise RuntimeError('S0c父优化器学习率不唯一，拒绝静默选择')

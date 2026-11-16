@@ -285,6 +285,11 @@ def block_cost(measurements):
 
 
 class RecoveryQueue(S1ContinuationQueue):
+    plan_path = PLAN
+    review_scopes = ("preflight_only", "s0c_training")
+    training_task = SPEC.TASK
+    summary_title = "S0c恢复课"
+
     def _validate_review_and_parent(self):
         r = self.review
         expected = dict(
@@ -301,8 +306,8 @@ class RecoveryQueue(S1ContinuationQueue):
             or r.get("source_sha256") != self.hashes
             or r.get("launcher_sha256") != self.launcher_hash
             or r.get("parent") != expected
-            or r.get("plan_sha256") != sha256(PLAN)
-            or r.get("approval_scope") not in ("preflight_only", "s0c_training")
+            or r.get("plan_sha256") != sha256(self.plan_path)
+            or r.get("approval_scope") not in self.review_scopes
         ):
             raise RuntimeError("独立审查未绑定S0c范围、当前源码/方案/父账本/子队列")
         p = self.parent_state
@@ -607,7 +612,7 @@ class RecoveryQueue(S1ContinuationQueue):
         with (self.work / "events.jsonl").open("a") as f:
             f.write(json.dumps(dict(time=self.state["updated_cst"], phase=phase, **data), ensure_ascii=False) + "\n")
         summary = (
-            f"S0c恢复课：{phase}；累计环境步{self.state['environment_steps']:,}/{self.state['max_steps']:,}；"
+            f"{self.summary_title}：{phase}；累计环境步{self.state['environment_steps']:,}/{self.state['max_steps']:,}；"
             f"safe={self.state['safe_checkpoint']}；最新考试={self.state.get('latest_exam')}。\n"
             f"父账本只读：{self.parent}；绝对截止{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(self.state['started'] + self.state['max_hours'] * 3600))} CST。"
         )
@@ -714,7 +719,7 @@ class RecoveryQueue(S1ContinuationQueue):
             str(LAUNCHER),
             run_name,
             "--task",
-            SPEC.TASK,
+            self.training_task,
             "--num_envs",
             str(count),
             "--max_iterations",
@@ -850,7 +855,14 @@ class RecoveryQueue(S1ContinuationQueue):
                 raise RuntimeError("成本报告没有对应operation")
             # 恢复时重新核对输出hash、运行成功、来源和实际步数，不相信preflight passed标签。
             actual = self._execute(op)
-            if actual != data:
+            canonical = dict(data)
+            if "queue_gate_reasons" in canonical:
+                # _exam只增加队列独立重算的门禁理由；它不是原始文件字段。
+                # 两边必须完全一致，其余任何原始报告差异仍拒绝。
+                reasons = canonical.pop("queue_gate_reasons")
+                if reasons != actual.get("gate_reasons"):
+                    raise RuntimeError("队列独立门禁理由与实际考试报告不符")
+            if actual != canonical:
                 raise RuntimeError("成本报告与已结算产物不符")
             entries[key] = dict(wall_s=measured_operation_wall(op, data), report=data)
             if key == "profile":
@@ -871,8 +883,8 @@ class RecoveryQueue(S1ContinuationQueue):
             raise RuntimeError("16k资源实测operation不符")
         return resources
 
-    def _profile(self):
-        label = self._preflight_label("preflight_profile_16384")
+    def _profile(self, label=None):
+        label = self._preflight_label("preflight_profile_16384") if label is None else label
         checkpoint = self.state["parent"]["checkpoint"]
         out = self.work / (label + ".train.json")
         run_name = f"v4_{self.work.name}_{label}"
@@ -882,7 +894,7 @@ class RecoveryQueue(S1ContinuationQueue):
             str(LAUNCHER),
             run_name,
             "--task",
-            SPEC.TASK,
+            self.training_task,
             "--num_envs",
             str(NUM_ENVS),
             "--max_iterations",
@@ -1300,7 +1312,13 @@ def main():
     else:
         if not all((args.work, args.parent, args.review)):
             parser.error("队列要求work、parent和review")
-        RecoveryQueue(args).run()
+        review = json.loads(args.review.read_text())
+        if review.get("target") == "strict_hold_warmup_v1":
+            from queue_strict_hold_warmup import StrictHoldWarmupQueue
+
+            StrictHoldWarmupQueue(args).run()
+        else:
+            RecoveryQueue(args).run()
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ from isaaclab.app import AppLauncher
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--out', type=Path, required=True)
-p.add_argument('--mode', choices=('functional', 'compat', 'compat_parent', 'freeze', 'baseline', 'exam', 'video', 'rewards'), required=True)
+p.add_argument('--mode', choices=('functional', 'compat', 'compat_parent', 'freeze', 'baseline', 'exam', 'video', 'rewards', 'contact'), required=True)
 p.add_argument('--checkpoint', type=Path, required=True)
 p.add_argument('--num_envs', type=int, default=192)
 p.add_argument('--window', type=int, choices=(20, 120), default=20)
@@ -16,6 +16,7 @@ p.add_argument('--operation_id', required=True)
 p.add_argument('--manifest', type=Path)
 p.add_argument('--parent_snapshot', type=Path)
 p.add_argument('--no_push', action='store_true')
+p.add_argument('--strict_hold', action='store_true')
 p.add_argument('--video', type=Path)
 p.add_argument('--fixture_indices', default='0')
 AppLauncher.add_app_launcher_args(p)
@@ -46,7 +47,9 @@ from tensordict import TensorDict
 from isaaclab.managers import ObservationManager
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_cfg import RecoveryCfg
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_env import RecoveryEnv
-from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_spec import fixture, digest, summarize
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_spec import (
+    fixture, digest, summarize, validate_manifest, frozen_reference_indices,
+)
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_state import WAIT, RECOVER
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.pipeline_cfg import PipelineCfg
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.pipeline_env import PipelineEnv
@@ -312,6 +315,56 @@ def functional(env, policy, obs, guard):
     return checks,api
 
 
+
+def select_fixture_manifest(manifest, mode, count, video_indices=None):
+    """纯选择逻辑：192只读冻结成员，video保留完整考题row id。"""
+    validate_manifest(manifest)
+    if manifest['events'] != 1:
+        raise ValueError('运行选择仅开放S0c单事件')
+    if type(count) is not int or not 1 <= count <= 960:
+        raise ValueError('运行环境数非法')
+    if mode in ('exam', 'freeze'):
+        if count != 960:
+            raise ValueError('完整考试/冻结必须960题')
+        return copy.deepcopy(manifest)
+    if mode == 'video':
+        indices = video_indices
+        if (not isinstance(indices, list) or len(indices) != count
+            or any(type(i) is not int or not 0 <= i < 960 for i in indices)
+            or len(set(indices)) != len(indices)):
+            raise ValueError('video必须指定唯一有效的完整考题row id')
+    elif mode == 'baseline':
+        indices = reference_indices(manifest, count)
+    else:
+        raise ValueError('未开放的fixture选择模式')
+    selected = copy.deepcopy(manifest)
+    if indices == list(range(960)):
+        return selected
+    selected['rows'] = [dict(selected['rows'][i], source_fixture_id=i, env_id=j,
+                            id=i if mode == 'video' else j)
+                        for j, i in enumerate(indices)]
+    selected['rows_sha256'] = digest(selected['rows'])
+    selected['selection'] = dict(mode=mode, source_rows_sha256=manifest['rows_sha256'],
+        source_reference_sha256=manifest['reference_subset']['sha256'],
+        source_fixture_ids=list(indices))
+    return selected
+
+
+def bind_fixture_result_ids(captured, manifest, mode):
+    """PhysX使用紧凑env id；报告另保留原始row id，video的id就是原始id。"""
+    if manifest is None:
+        return
+    for env_id, row in captured.items():
+        if type(env_id) is not int or not 0 <= env_id < len(manifest['rows']):
+            raise ValueError('结果环境id越界')
+        planned = manifest['rows'][env_id]
+        source_id = planned.get('source_fixture_id', planned['id'])
+        row['env_id'] = env_id
+        row['source_fixture_id'] = source_id
+        if mode == 'video':
+            row['id'] = source_id
+
+
 def frozen_manifest(env, policy):
     from badmintonlab_game.tasks.manager_based.badmintonlab_game.recovery_spec import validate_manifest
     if a.mode=='exam' and (a.num_envs!=960 or not a.manifest or a.no_push):
@@ -321,13 +374,38 @@ def frozen_manifest(env, policy):
     if manifest.get('rows_sha256')!=digest(manifest['rows']):raise ValueError('fixture哈希不符')
     if a.mode in ('exam','baseline','video') and (not a.manifest or any('initial_state' not in r for r in manifest['rows'])):
         raise ValueError('参考/考试/录像必须重放冻结的身体与延迟样本')
-    if a.mode not in ('exam','freeze'):
-        indices=([int(v) for v in a.fixture_indices.split(',')] if a.mode=='video' else reference_indices(manifest,a.num_envs))
-        manifest=copy.deepcopy(manifest)
-        manifest['rows']=[dict(manifest['rows'][i],source_fixture_id=i,id=j) for j,i in enumerate(indices)]
-        manifest['rows_sha256']=digest(manifest['rows'])
+    video_indices = [int(v) for v in a.fixture_indices.split(',')] if a.mode == 'video' else None
+    manifest = select_fixture_manifest(manifest, a.mode, a.num_envs, video_indices)
     if manifest['seed']!=a.seed or manifest['window_s']!=a.window:raise ValueError('manifest与运行命令不符')
     env.install_recovery_exam(manifest);manifest=copy.deepcopy(manifest)
+    # 写入冻结初态后先刷新运动学；不执行physics step，不推进历史/指令/时钟。
+    # 保存刷新前后原始观测以审计首动作是否曾可能读到旧的子连杆位姿。
+    before_obs={key:value.clone() for key,value in env.observation_manager.compute().items()}
+    before_racket=env.robot.data.body_state_w[:,env.sweet_id,:7].clone()
+    unchanged={key:getattr(env,key).clone() for key in ('clock','physics_ticks','q_history','a_history')}
+    control_steps=env.control_steps_executed
+    physics_counter=env._sim_step_counter
+    env.scene.write_data_to_sim();env.sim.forward();env.scene.update(dt=env.physics_dt)
+    after_obs=env.observation_manager.compute()
+    after_racket=env.robot.data.body_state_w[:,env.sweet_id,:7].clone()
+    for key,value in unchanged.items():torch.testing.assert_close(getattr(env,key),value,atol=0,rtol=0)
+    assert env.control_steps_executed==control_steps and env._sim_step_counter==physics_counter
+    raw=a.out.with_suffix('.initialization.npz')
+    arrays={**{f'before_{key}':value.cpu().numpy() for key,value in before_obs.items()},
+        **{f'after_{key}':value.cpu().numpy() for key,value in after_obs.items()},
+        'before_racket':before_racket.cpu().numpy(),'after_racket':after_racket.cpu().numpy()}
+    assert all(np.isfinite(value).all() for value in arrays.values())
+    np.savez_compressed(raw,**arrays)
+    observation_changes={}
+    for key,before in before_obs.items():
+        difference=(after_obs[key]-before).abs()
+        observation_changes[key]=dict(max_abs=float(difference.max()),
+            changed_channels=(difference.amax(0)>1e-7).nonzero().flatten().cpu().tolist(),
+            per_environment_max=difference.amax(-1).cpu().tolist())
+    manifest['initialization_refresh']=dict(applied=True,physics_steps=0,
+        clocks_counters_histories_unchanged=True,observation_changes=observation_changes,
+        racket_pose_max_abs=float((after_racket-before_racket).abs().max()),
+        raw_path=str(raw),raw_sha256=hashlib.sha256(raw.read_bytes()).hexdigest())
     local=env.robot.data.root_state_w.clone();local[:,:3]-=env.scene.env_origins
     delays={name:act.positions_delay_buffer.time_lags.cpu().tolist() for name,act in env.robot.actuators.items()}
     for i,row in enumerate(manifest['rows']):
@@ -367,7 +445,11 @@ CAMERA=dict(resolution=[1280,720],eye=[-6.,-7.,3.5],lookat=[-3.3,0.,1.],env_inde
 
 def main():
     torch.set_num_threads(4);probe.mark('startup')
-    if a.mode=='compat':report=compatibility()
+    if a.strict_hold:
+        from strict_hold_checks import run
+        report=run(a, probe, ROOT, dict(policy_for=policy_for, schema=schema, frozen_manifest=frozen_manifest,
+            clone_initial=clone_initial, CAMERA=CAMERA))
+    elif a.mode=='compat':report=compatibility()
     elif a.mode=='compat_parent':report=export_parent_compatibility()
     else:
         cfg=RecoveryCfg();cfg.scene.num_envs=a.num_envs;cfg.seed=a.seed
@@ -423,9 +505,11 @@ def main():
                             if captured or (end_tick>=0 and t>=end_tick*.02+5) or (pulse_end>=0 and t>=pulse_end*.02+10):break
                         elif len(captured)==env.num_envs:break
             guard.check();checks['finite_engine_clean']=True;probe.mark('simulation')
+            bind_fixture_result_ids(captured, manifest, a.mode)
             report=dict(runtime_passed=all(checks.values()),checks=checks,rows=list(captured.values()),samples=samples,api=api,
                 manifest_sha256=hashlib.sha256(a.out.with_suffix('.manifest.json').read_bytes()).hexdigest() if manifest else None,
                 input_manifest_sha256=hashlib.sha256(a.manifest.read_bytes()).hexdigest() if a.manifest else None,
+                initialization_refresh=manifest.get('initialization_refresh') if manifest else None,
                 recovery_report=env.recovery_report(),physics=physics_signature(env),environment_steps=env.control_steps_executed*env.num_envs,
                 schema=schema(env,policy),curriculum_passed=False)
             if a.mode=='exam':report['metrics']=summarize(report['rows'],manifest);report['curriculum_passed']=report['metrics']['curriculum_passed']
@@ -487,14 +571,8 @@ def main():
 
 
 def reference_indices(manifest,count):
-    """192题父参考：每格5或6题的不可变分层子集。"""
-    if count==960:return list(range(960))
-    if count!=192:raise ValueError('父参考固定192题；正式考试960题')
-    result=[]
-    for cell in range(36):
-        ids=[r['id'] for r in manifest['rows'] if r['cell']==cell]
-        result.extend(ids[:6 if cell<12 else 5])
-    return result
+    """严格读取fixture冻结marker；禁止旧manifest或前N题回退。"""
+    return frozen_reference_indices(manifest, count)
 
 
 try:

@@ -44,6 +44,8 @@ class RecoveryEnv(PipelineEnv):
         self.reward_records = []
         self.wrench_audit = []
         self.diagnostic_push_scale = None
+        self._strict_mask_history = torch.zeros((12, n), device=self.device, dtype=torch.long)
+        self._strict_history_count = torch.zeros(n, device=self.device, dtype=torch.long)
         self._recovery_ready = True
         self._reset_idx(torch.arange(n, device=self.device))
 
@@ -64,6 +66,8 @@ class RecoveryEnv(PipelineEnv):
         super()._reset_idx(ids)
         if not self._recovery_ready:
             return
+        self._strict_mask_history[:, ids] = 0
+        self._strict_history_count[ids] = 0
         root = self.robot.data.root_pos_w[ids]-self.scene.env_origins[ids]
         self.z_reset[ids] = root[:, 2]
         self.z_pre_push[ids] = root[:, 2]
@@ -199,10 +203,22 @@ class RecoveryEnv(PipelineEnv):
         vertical = self.robot.data.root_lin_vel_w[:, 2].abs()
         angular = self.robot.data.root_ang_vel_w.norm(dim=-1)
         tilt = torch.acos((-self.robot.data.projected_gravity_b[:, 2]).clamp(-1, 1))
-        feet = self.scene.sensors['feet_contact'].data.net_forces_w.norm(dim=-1)>3
-        racket = self.scene.sensors['racket_ground_contact_0'].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1)>3
-        stable = ((drift <= .2) & (height <= .1) & (speed <= .1) & (vertical <= .1)
-            & (angular <= .2) & (tilt <= math.pi/36) & feet.all(-1) & ~racket & ~base.fallen(self))
+        feet_force = self.scene.sensors['feet_contact'].data.net_forces_w.norm(dim=-1)
+        racket_force = self.scene.sensors['racket_ground_contact_0'].data.force_matrix_w.norm(dim=-1).flatten(1).amax(-1)
+        feet = feet_force > 3
+        racket = racket_force > 3
+        conditions = dict(drift=drift <= .2, height=height <= .1, horizontal_speed=speed <= .1,
+            vertical_speed=vertical <= .1, angular_speed=angular <= .2, tilt=tilt <= math.pi/36,
+            both_feet=feet.all(-1), racket_clear=~racket, not_fallen=~base.fallen(self))
+        stable = torch.stack(list(conditions.values()), -1).all(-1)
+        # 仅诊断缓存；终态行在reset之前读取，与判定共用同一次原值/布尔条件。
+        if self.cfg.evaluation or getattr(self.cfg, 'recovery_diagnostics', False):
+            self._strict_diagnostic = dict(values=dict(drift_m=drift,
+                reset_height_error_m=reset_height,
+                pre_push_height_error_m=(root[:, 2]-self.z_pre_push).abs(),
+                gated_height_error_m=height, horizontal_speed_m_s=speed, vertical_speed_m_s=vertical,
+                angular_speed_rad_s=angular, tilt_rad=tilt, feet_force_n=feet_force,
+                racket_force_n=racket_force), conditions=conditions, stable=stable)
         pieces = [(1-v/limit).clamp(0, 1) for v, limit in
                   [(drift, .2), (height, .1), (speed, .1), (vertical, .1), (angular, .2), (tilt, math.pi/36)]]
         quality = (sum(pieces)+feet.float().mean(-1)+(~racket).float())/8
@@ -212,6 +228,12 @@ class RecoveryEnv(PipelineEnv):
         # 父Critic的stable_time/hold_good_steps等仍由父原判据更新。
         success, fell, d, speed, tilt = super()._update_task()
         stable, quality, drift, height, angular, racket = self._strict_state()
+        if self.cfg.evaluation or getattr(self.cfg, 'recovery_diagnostics', False):
+            masks = torch.zeros(self.num_envs, device=self.device, dtype=torch.long)
+            for bit, condition in enumerate(self._strict_diagnostic['conditions'].values()):
+                masks |= (~condition).long() << bit
+            self._strict_mask_history.copy_(torch.cat((self._strict_mask_history[1:], masks[None]), 0))
+            self._strict_history_count.add_(1).clamp_max_(12)
         old = self.recovery.phase.clone()
         feedback, done, complete = self.recovery.advance(stable, quality, fell, drift, height)
         active = self.recovery_lesson == 2
@@ -345,9 +367,21 @@ class RecoveryEnv(PipelineEnv):
                         inertia_world=self.push_inertia[i].tolist(), body_link_quat=self.push_quat[i].tolist(),
                         root_body=self.robot.body_names[0], z_reset=float(self.z_reset[i]),
                         z_pre_push=float(self.z_pre_push[i]))
+                    diagnostic = self._strict_diagnostic
+                    row['terminal_strict_state'] = dict(
+                        control_tick=int(self.recovery.tick[i]),
+                        old_phase=int(self.last_recovery_phase[i]), new_phase=int(self.recovery.phase[i]),
+                        stable=bool(diagnostic['stable'][i]),
+                        values={key: value[i].detach().cpu().tolist()
+                                for key, value in diagnostic['values'].items()},
+                        conditions={key: bool(value[i]) for key, value in diagnostic['conditions'].items()},
+                        condition_bit_order=list(diagnostic['conditions']),
+                        last_condition_failure_masks=self._strict_mask_history[
+                            -int(self._strict_history_count[i]):, i].cpu().tolist(),
+                        first_history_tick=int(self.recovery.tick[i]-self._strict_history_count[i]+1))
                     self.recovery_rows.append(row)
             self.recorder_manager.record_pre_reset(ids); self._reset_idx(ids); self.recorder_manager.record_post_reset(ids)
         if log: self.extras.setdefault('log',{}).update(log)
         self._reveal_commands(); self.command_manager.compute(dt=self.step_dt)
-        self.obs_buf=self.observation_manager.compute(update_history=True)
+        self.obs_buf=pipeline_terms.compute_observations(self,update_history=True)
         return self.obs_buf,self.reward_buf,self.reset_terminated,self.reset_time_outs,self.extras

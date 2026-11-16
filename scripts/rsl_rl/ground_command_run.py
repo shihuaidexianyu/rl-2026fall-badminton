@@ -88,6 +88,10 @@ def runtime_provenance(expected_root=None):
             name = 'badmintonlab_game.tasks.manager_based.badmintonlab_game.' + short
             if name in sys.modules:
                 modules[short] = sys.modules[name]
+    for short in ('strict_hold_cfg', 'strict_hold_env', 'strict_hold_state'):
+        name = 'badmintonlab_game.tasks.manager_based.badmintonlab_game.' + short
+        if name in sys.modules:
+            modules[short] = sys.modules[name]
     paths = {name: str(Path(module.__file__).resolve()) for name, module in modules.items()
              if module is not None and getattr(module, '__file__', None)}
     if expected_root is not None:
@@ -221,7 +225,7 @@ def attach_progress(runner, env, log_dir, resume_path=None, completion_file=None
         original_log = runner.log
         def log_with_local_milestone(locs, *args, **kwargs):
             original_log(locs, *args, **kwargs)
-            if completed_updates in (24, 48, 72, 95) and str(completed_updates) not in local_checkpoints:
+            if completed_updates in (24, 48, 72, 95, 300) and str(completed_updates) not in local_checkpoints:
                 path = str(Path(log_dir) / f'model_{runner.current_learning_iteration}.pt')
                 local_checkpoints[str(completed_updates)] = path
                 runner.save(path)
