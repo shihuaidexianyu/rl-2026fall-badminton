@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Gymnasium registration for two-player badminton self-play."""
+"""Gymnasium registration: ``BadmintonLab-Game-Play`` (evaluation, two players) and ``BadmintonLab-Game-Play-Train``
+(one learner, the opponent stands still)."""
 
 import gymnasium as gym
 

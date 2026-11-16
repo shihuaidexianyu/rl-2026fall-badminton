@@ -3,6 +3,6 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""BadmintonLab-Game self-play environments for Isaac Lab."""
+"""BadmintonLab-Game environments for Isaac Lab: the play (evaluation) environment and its single-learner training variant."""
 
 from . import tasks  # noqa: F401

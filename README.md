@@ -21,6 +21,8 @@
 python -m pip install -e source/badmintonlab_game
 ```
 
+本机环境由 uv 管理：`uv.lock` 锁定了 Isaac Sim 5.1.0、Isaac Lab 2.3.2、RSL-RL 3.1.2、PyTorch 2.7.0+cu128 等全部依赖（Linux x86_64、Python 3.11），按锁重建用 `uv sync --locked`，改依赖用 `uv add`，不要裸 `pip install`。`uv lock --check` 通过即说明锁与 `pyproject.toml` 一致。
+
 ## 提交要求
 
 每位同学需提交以下两个文件：
@@ -44,6 +46,25 @@ python scripts/rsl_rl/play.py \
 
 模型接口为 `forward(observations) -> actions`：输入形状为 `(N, observation_dim)`，输出为 `(N, action_dim)`，其中 `N` 为球场数。当前默认配置每方观测为 120 维、动作为 23 维；双方模型分别接收自身观测并独立推理。模型须支持不同批量大小，输出有限浮点数，并在模型内部包含训练时使用的固定观测归一化及必要的输入预处理。
 
+
+## 训练（单学习者）
+
+本分支另带一个按 play 评测规则训练的环境 `BadmintonLab-Game-Play-Train`：只有 player 0 学习，player 1 站立不动；每个回合由开球或对侧喂球开始，规则、物理和计分沿用 play 环境，训练另加击球、命令执行等奖励和 30 秒安全超时。策略看不到球和对手，观测为 103 维：自身状态 83、球拍状态 9、命令 11。命令由 `command_player_cfg.py` 里的规划器根据球的飞行生成，评测时提交的 `player_cfg.py` 就是这个文件。
+
+```bash
+source /path/to/activate.sh
+python scripts/rsl_rl/train.py --headless --num_envs 2048 --run_name my_run
+python scripts/rsl_rl/train.py --headless --resume --load_run '.*my_run$' --run_name my_run_2   # 续训；--load_run 是对目录名的正则，目录名以时间戳开头
+python scripts/rsl_rl/export_policy.py <run 名>[@轮数]                                         # 导出 TorchScript 和对应 player_cfg.py
+python scripts/rsl_rl/evaluate.py <run 名>@轮数 zero --a-config <导出的 *_player_cfg.py> --no_swap
+```
+
+- 训练存档在 `logs/rsl_rl/badmintonlab_game_play_train/<时间>_<run 名>/`，`params/` 里保存本次的环境和算法配置、观测列表以及训练时的 `command_player_cfg.py`；导出器使用这份副本，不读工作区里之后改过的文件。
+- 命令模式用 `env.command_mode=impulse|racket` 选择。续训时命令模式、观测维数和列、观测项顺序、网络结构，或 `command_player_cfg.py` 与存档副本不一致，都会直接报错；其他配置变化会逐项打印。命令文件决定观测每一列的含义（规划器、列顺序、缩放），所以改了它就应另开新训练；确需沿用旧权重时加 `--allow_command_change`。
+- 检查：`python -m pytest tests` 在 CPU 上运行（续训拒绝规则、超时回合的价值引导、日志聚合、学习率同步）。`python tests/isaac/check_terminal_step.py truncation|rules|components|plans` 需要模拟器和 GPU：`truncation`、`rules` 检查终止步奖励和截断回合的最终观测；`components` 检查每步奖励等于各分量之和、各分量与规则和接触一致（含终止步、含人为布置的得分步），以及记录下来的奖励在之后的步骤里没有被覆盖（环境每步原地清零缓冲区，日志必须拷贝）；`plans` 检查规划器对喂球库的判定。全部检查跑完且通过才返回 0，失败或异常返回 1。
+- TensorBoard 日志（每次迭代按样本平均，`Count/<键>` 是样本数）：`Reward/<touch|quality|approach|win|loss|action_rate|tilt>` 是各奖励分量，`Reward/total` 是环境实际奖励，`Reward/residual_abs` 是两者之差，应为 0；`Bootstrap/value_per_timeout` 是超时回合加到奖励上的 γ·V(终止观测)，与奖励分开记录；`Rally/{serve,feed}_*` 把开球和接球分开统计（是否击球、结束原因、回合击球数、落点误差）；`Plan/{serve,feed}_*` 是规划器的判定（可行、够不着、出界、无合法回球）和走位余量（时间减去走到击球点所需时间，负值表示来不及）；`Cmd/*` 是命令的执行误差。
+- 对照实验要保证同一初始化：启动时打印 `Policy initialization digest` 和 `feed bank digest`，两次运行同 seed 同观测维数时两者应相同。训练环境把 PhysX 的接触片缓冲上限调到 2^19，默认值在 4096 个球场时会溢出。
+- 与 `zero` 的胜率不是验收指标；看接球样本的合法回球率、每回合击球数、过网并落在对方场内的比例。
 
 ## 导出对战视频
 
