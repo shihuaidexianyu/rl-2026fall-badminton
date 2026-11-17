@@ -3,6 +3,8 @@
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
 
+from badmintonlab_game.skill.network import POLICY_KWARGS
+
 
 @configclass
 class SkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
@@ -12,15 +14,7 @@ class SkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = "t1_skill"
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     clip_actions = None  # the env applies the soft-limit contract; PPO must keep a_raw
-    policy = RslRlPpoActorCriticCfg(
-        init_noise_std=0.3,  # action units are ~1-1.6 rad of target; 1.0 would fling the robot
-        noise_std_type="log",
-        actor_obs_normalization=True,
-        critic_obs_normalization=True,
-        actor_hidden_dims=[512, 256, 128],
-        critic_hidden_dims=[512, 256, 128],
-        activation="elu",
-    )
+    policy = RslRlPpoActorCriticCfg(**POLICY_KWARGS)
     algorithm = RslRlPpoAlgorithmCfg(
         class_name="TerminalBootstrapPPO",
         value_loss_coef=1.0,

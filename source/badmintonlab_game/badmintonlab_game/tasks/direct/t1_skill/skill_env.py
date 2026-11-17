@@ -258,6 +258,7 @@ class T1SkillEnv(DirectRLEnv):
 
         # 2. twenty 1 ms substeps; actuator delay queues advance once per substep
         ball_on = bool(self.ball_active.any())
+        self.contact_new.zero_()  # one-shot flag: valid only for the step that latched it
         # racket snapshots per substep are only needed when a shuttle can reach a racket this step
         racket_on = ball_on and self._ball_near_racket()
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
@@ -728,15 +729,14 @@ class T1SkillEnv(DirectRLEnv):
 
         # gait shaping, active only while motion is commanded (zero when standing still)
         gait = ((v_ref.norm(dim=-1) > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)).float() * foot
-        air_time = self.feet_contact.data.current_air_time[:, self.feet_sensor_order]
-        contact_time = self.feet_contact.data.current_contact_time[:, self.feet_sensor_order]
-        in_contact = contact_time > 0.0
-        in_mode = torch.where(in_contact, contact_time, air_time)
-        single = (in_contact.sum(-1) == 1).unsqueeze(-1)
-        stance = torch.where(single, in_mode, torch.zeros_like(in_mode)).amin(-1)
-        terms["feet_air_time"] = (
-            cfg.feet_air_time * gait * stance.clamp(max=cfg.air_time_target[1]) / cfg.air_time_target[1]
-        )
+        # one event per touchdown, scored by that foot's air time (TODO target 0.25-0.35 s):
+        # < 0.05 s is jitter (0), ramps to 1 at 0.25 s, flat to 0.35 s, then decays
+        touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
+        air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
+        low_t, high_t = cfg.air_time_target
+        score = (air / low_t).clamp(0, 1) - ((air - high_t) / high_t).clamp(0, 1)
+        score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
+        air_event = gait * (touchdown.float() * score).sum(-1)
         support = self._foot_support()
         foot_pos = data.body_link_pos_w[:, self.foot_ids]
         foot_vel = data.body_com_lin_vel_w[:, self.foot_ids]
@@ -779,7 +779,10 @@ class T1SkillEnv(DirectRLEnv):
         terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().mean(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
 
-        events = {"arrive_event": cfg.arrive_event * self.arrived_event.float()}
+        events = {
+            "arrive_event": cfg.arrive_event * self.arrived_event.float(),
+            "feet_air_time": cfg.feet_air_time * air_event,
+        }
         if bool(serve.any()):
             serve_terms, serve_events = self._serve_rewards(serve, balance)
             terms.update(serve_terms)
@@ -844,7 +847,8 @@ class T1SkillEnv(DirectRLEnv):
         )
         events["serve_contact"] = contact * legal_new.float()
         target_dv = self.v_target - self.pre_ball_vel_w
-        cos = (self.face_sign * self.pre_racket_normal_w * target_dv).sum(-1) / target_dv.norm(dim=-1).clamp_min(1e-6)
+        # either face may strike: the struck face's outward normal is the one along the impulse
+        cos = (self.pre_racket_normal_w * target_dv).sum(-1).abs() / target_dv.norm(dim=-1).clamp_min(1e-6)
         events["serve_face"] = sr.face_align * cos.clamp(0, 1) * legal_new.float()
         out_due = serve & (self.contact_step >= 0) & (self.episode_length_buf == self.contact_step + 1)
         self.v_out = torch.where(out_due.unsqueeze(-1), self.shuttle.data.root_lin_vel_w, self.v_out)

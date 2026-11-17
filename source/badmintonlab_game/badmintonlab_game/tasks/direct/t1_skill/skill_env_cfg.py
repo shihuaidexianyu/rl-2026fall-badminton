@@ -166,7 +166,10 @@ class RewardCfg:
     root_height_nominal: float = 0.63
     """Measured standing root height with the default pose (Stage 0 probe: 0.629 m)."""
     feet_air_time: float = 1.0
+    """Per-touchdown event weight (not dt-integrated)."""
     air_time_target: tuple[float, float] = (0.25, 0.35)
+    air_time_min: float = 0.05
+    """Air time below this is contact jitter, not a step."""
     foot_clearance: float = -0.5
     """Penalty on swing-foot height outside the band (drags the foot)."""
     clearance_band: tuple[float, float] = (0.06, 0.10)
@@ -209,8 +212,8 @@ class ServeCfg:
 
     phase: int = 1
     reference_path: str = SERVE_REFERENCE
-    release_local: tuple[float, float, float] = (-0.5 * 13.40 + 0.8, 0.0, 2.2)
-    """Official player-0 static release point (court-local)."""
+    release_local: tuple[float, float, float] = (-0.5 * BadmintonCourtCfg().half_length + 0.8, 0.0, 2.2)
+    """Official player-0 static release point (court-local), same expression as the play env (-2.55, 0, 2.2)."""
     v_target: tuple[float, float, float] = (6.3687, 0.0, 4.8415)
     episode_length_s: tuple[float, float] = (1.5, 2.5)
     """Phase 1 / phase 2 episode length."""

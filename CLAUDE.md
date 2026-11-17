@@ -37,9 +37,33 @@ ruff format --check .
 
 Logs and checkpoints go to `logs/rsl_rl/badmintonlab_game/<timestamp>[_run_name]/`, with resolved configs in `params/env.yaml` and `params/agent.yaml`. Playback videos go to `<checkpoint_dir>/videos/play/`.
 
-pytest is configured with `testpaths = ["tests"]`, but no `tests/` directory exists right now. Nothing here can be exercised without Isaac Sim.
+In `train.py`/`play.py`, `AppLauncher` must be constructed before any `isaaclab`/`rsl_rl`/`badmintonlab_game` import. That is why those files (and `scripts/skill/*.py`) are exempt from E402/I001.
 
-In `train.py`/`play.py`, `AppLauncher` must be constructed before any `isaaclab`/`rsl_rl`/`badmintonlab_game` import. That is why those files are exempt from E402/I001.
+### Machine-specific environment (this workstation)
+
+Python with Isaac Lab lives in the uv venv of the sibling repo. Its editable `badmintonlab_game` install points at **that** repo, so always put this checkout first on the path:
+
+```bash
+source /personal_fast_storage/badminton/activate.sh
+export PYTHONPATH=$PWD/source/badmintonlab_game
+```
+
+The official evaluation code (`play` branch, `player_cfg.py` + TorchScript submission, 120-dim reference obs) is checked out at `/personal_fast_storage/badminton/eval-play`. `assets/robots/booster.py` and `assets/court.py` here are copied from it, so the delay bounds (10-40 x 1 ms) and the net-collider filtering match the evaluator.
+
+### T1 skill pipeline (TODO.md)
+
+`TODO.md` is the training spec: train everything from scratch on the official 1 ms x 20 clock. `doc/skill_pipeline.md` maps every TODO section to code, lists commands, and records deviations from the TODO's starting weights.
+
+```bash
+python -m pytest -q tests                            # pure-torch tests of skill/*, no Isaac Sim
+python scripts/skill/stage0_checks.py --headless     # Stage 0 gate; writes logs/stage0/stage0_report.json
+python scripts/skill/train.py --task T1-Skill-Move-v0 --headless --run_name NAME [--init_checkpoint X]
+python scripts/skill/eval_s1b.py --headless --checkpoint X       # frozen S1b footwork gate
+python scripts/skill/eval_serve.py --headless --phase 2 --checkpoint X
+python scripts/skill/export_policy.py --checkpoint X             # TorchScript + numeric checks
+```
+
+Long runs are started in tmux sessions named `bl-game-*` with the console log in `logs/console/`. Do not stop `train-*` sessions: those belong to the sibling project.
 
 ## Architecture
 
@@ -59,7 +83,7 @@ The court is centered at each env origin. x runs baseline to baseline, the net i
 
 `DualAgentBadmintonEnv.step()` overrides the base loop. Several reward and termination functions depend on this ordering:
 
-1. On every physics substep (decimation 4, sim dt 0.005, so 50 Hz control): `_apply_shuttle_forces()` applies quadratic drag plus gravity as an external force (the shuttle rigid body has `disable_gravity=True`), then `_detect_landing()` runs.
+1. On every physics substep (decimation 20, sim dt 0.001, so 50 Hz control, the official play clock): `_apply_shuttle_forces()` applies quadratic drag plus gravity as an external force (the shuttle rigid body has `disable_gravity=True`), then `_detect_landing()` runs.
 2. After the substeps, the env updates its own state in this order: `_update_hits` → `_update_rally_result` → `_update_approach_state` → `_update_return_history`.
 3. Only then are terminations, both reward managers, resets, and observations computed.
 
@@ -89,3 +113,13 @@ Game rules as implemented:
 ### RSL-RL version compatibility
 
 `scripts/rsl_rl/common.py` enforces `rsl-rl-lib>=3.0.1`. It migrates the runner cfg through `isaaclab_rl`'s `handle_deprecated_rsl_rl_cfg` when available, and `load_weights` adapts to the two `runner.load` signatures (`load_cfg=` vs `load_optimizer=`). Route any new runner or checkpoint API use through these helpers.
+
+### Single-robot skill env (`tasks/direct/t1_skill`, `skill/`)
+
+- **Separate from self-play.** `T1SkillEnv` is a `DirectRLEnv` with one robot on the canonical player-0 half (x < 0) and one shuttle. Task IDs: `T1-Skill-Move-v0` (velocity tracking plus automatic curriculum), `-MoveStop-v0` (cruise-stop and the S1b schedule), `-S1b-v0` (frozen evaluation scene), `-Serve-v0`/`-ServeP2-v0` (Stage 1B phases), `-Debug-v0`. The per-env task id (`TASK_*` in `skill_env_cfg.py`) selects commands, rewards and reset.
+- **`skill/` is pure torch by design.** It imports no Isaac modules so `tests/` can run without the simulator: `contract.py` (clock, H frame, a_raw → q_target → a_sent), `obs_layout.py` (fixed 203/222 layout; widths are asserted), `s1b.py` (verbatim port of the original evaluator; do not change its numbers), `swing_reference.py` plus `data/serve_reference_z095.json` (FK-solved keyframes, reward-side only), `ballistics.py` (official drag model), `kinematics.py` (URDF FK), `ppo.py` (`TerminalBootstrapPPO`, `SkillVecEnv`), `network.py`.
+- **Action separation.** The env receives `a_raw` and clips internally. `SkillPPORunnerCfg.clip_actions` must stay `None` so PPO ratios use `a_raw`. Observations and history store `a_sent`.
+- **Substep latching.** The step runs 20 x 1 ms substeps. When a shuttle is near a racket, it records per-substep racket/ball snapshots, and `_latch_ball_events` freezes the state of the substep *before* the first racket contact (one-shot per `shot_id`). Time-outs carry `extras["terminal_obs"]` (pre-reset obs) and `TerminalBootstrapPPO` bootstraps from it.
+- **Rewards.** Rewards are additive. Continuous terms are multiplied by `step_dt`; one-shot events (`events` dict) are not. Stage 0's AST check rejects any product of two `gauss`/`exp` kernels in `skill_env.py`.
+- **Per-step overhead.** Each policy step costs about 0.25 s of fixed per-substep overhead (actuator delay buffers sync on `.item()`). Throughput therefore comes from env count: about 15k steps/s at 4096 envs.
+
