@@ -69,14 +69,22 @@ def load(checkpoint: Path):
     policy_cfg = dict(yaml.safe_load((params / "agent.yaml").read_text())["policy"])
     policy_cfg.pop("class_name", None)
     num_obs = state["actor.0.weight"].shape[1]
+    critic_obs = state["critic.0.weight"].shape[1]
     num_actions = state[[k for k in state if k.startswith("actor.") and k.endswith(".weight")][-1]].shape[0]
     if num_obs != len(layout["columns"]):
         raise SystemExit(
             f"checkpoint takes {num_obs} columns, layout lists {len(layout['columns'])} of {layout['full_dim']}"
         )
-    dummy = TensorDict({"policy": torch.zeros(1, num_obs), "critic": torch.zeros(1, num_obs)}, batch_size=[1])
+    if critic_obs == num_obs:
+        dummy = TensorDict({"policy": torch.zeros(1, num_obs)}, batch_size=[1])
+        groups = {"policy": ["policy"], "critic": ["policy"]}
+    elif critic_obs == num_obs + 6:
+        dummy = TensorDict({"policy": torch.zeros(1, num_obs), "privileged": torch.zeros(1, 6)}, batch_size=[1])
+        groups = {"policy": ["policy"], "critic": ["policy", "privileged"]}
+    else:
+        raise SystemExit(f"unsupported actor/critic observation dimensions {num_obs}/{critic_obs}")
     with contextlib.redirect_stdout(io.StringIO()):
-        policy = ActorCritic(dummy, {"policy": ["policy"], "critic": ["policy"]}, num_actions, **policy_cfg)
+        policy = ActorCritic(dummy, groups, num_actions, **policy_cfg)
     policy.load_state_dict(state, strict=True)
     return policy.eval(), layout, saved.get("iter")
 
@@ -89,6 +97,27 @@ def build(policy, layout) -> ColumnSelectPolicy:
     else:
         mean, std, eps = torch.zeros(len(columns)), torch.ones(len(columns)), 0.0
     return ColumnSelectPolicy(columns, mean, std, eps, policy.actor).eval()
+
+
+def generate_indexed_action_noise(sample_count: int, step_count: int, action_dim: int, seed: int):
+    """Fixed [sample, step, joint] Gaussian noise without touching global or simulator RNG state."""
+    generator = torch.Generator(device="cpu").manual_seed(seed)
+    return torch.randn((sample_count, step_count, action_dim), generator=generator, dtype=torch.float32)
+
+
+def gaussian_kl_reference_to_current(reference_mean, reference_std, current_mean, current_std):
+    """KL(N_reference || N_current), summed over independent action dimensions.
+
+    This compares two checkpoints on the same observations. It is not the KL
+    between a deterministic mean action and a sample from one unchanged policy.
+    """
+    reference_var = reference_std.square()
+    current_var = current_std.square()
+    return (
+        torch.log(current_std / reference_std)
+        + (reference_var + (reference_mean - current_mean).square()) / (2.0 * current_var)
+        - 0.5
+    ).sum(dim=-1)
 
 
 def reference_inputs(policy, layout):

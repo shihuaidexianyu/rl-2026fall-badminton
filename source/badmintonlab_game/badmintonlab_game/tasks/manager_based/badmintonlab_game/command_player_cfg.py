@@ -17,8 +17,8 @@ and magnitude entries are 0 and the stand target is the position where the robot
 * ``impulse``: the velocity change dv the contact should give the shuttle. direction = dv / |dv|, magnitude = |dv|
   (m/s); the impulse is mass * dv.
 * ``racket``: the racket face at contact. direction = the face normal n, magnitude = the face speed along n (m/s,
-  may be negative). For a frictionless impact on a heavy racket with restitution e, ``dv = -(1 + e) ((v - u) . n) n``,
-  so ``n = dv / |dv|`` and ``u . n = v . n + |dv| / (1 + e)``.
+  may be negative). The initial finite-mass approximation uses a measured normal gain of 1.66:
+  ``n = dv / |dv|`` and ``u . n = v . n + |dv| / 1.66``.
 
 Training and evaluation use this one file, so the planner is the same in both. A submission copies it as
 ``player_cfg.py``; ``export_policy.py`` does that and fixes the command mode.
@@ -44,32 +44,36 @@ from badmintonlab_game.assets.court import BadmintonCourtCfg
 COMMAND_MODE = "racket"  # "impulse" or "racket"; see the module docstring.
 
 # Why a shuttle got no hit command (``plan_reason``); the training log reports the shares.
-PLAN_NONE, PLAN_OK, PLAN_UNREACHABLE, PLAN_LEAVES, PLAN_NO_LEGAL = -1, 0, 1, 2, 3
+PLAN_NONE, PLAN_OK, PLAN_UNREACHABLE, PLAN_LEAVES, PLAN_NO_LEGAL, PLAN_SPEED = -1, 0, 1, 2, 3, 4
 
 _COURT = BadmintonCourtCfg()
 _CONTROL_DT = 0.02
 _FORECAST_DT = 0.02
 _FORECAST_STEPS = 150  # 3 s of free flight
-_CANDIDATE_DT = 0.04  # candidate returns are checked on a coarser grid; RK4 at 40 ms is accurate to millimetres
+_CANDIDATE_DT = 0.04  # coarse search over the fixed 24 candidates
 _CANDIDATE_STEPS = 75
+_FINAL_DT = 0.005  # the selected return is checked again on a 5 ms flight grid
+_FINAL_STEPS = 600
 _STAND_BOUNDS = (-6.55, -1.25, -2.44, 2.44)  # x_min, x_max, y_min, y_max of a stand position
 _STRIKE_X = (-6.55, -0.4)  # strike points must be on our half and not at the net
 _STRIKE_Z = (0.7, 1.65)
 _READY = (-0.5 * _COURT.half_length, 0.0)  # where to wait between shots
 _RETURN_MIN_DISTANCE = 0.2  # closer than this to the ready point: no return command
-# The serve stand: the strike point of the official drop (x = -2.55, z = 1.0) is 0.4 m ahead of and 0.4 m to the right of
-# it, so spawning here makes the serve an in-place swing.
+# The serve stand: the planned ball-center strike point (x = -2.55, z = 0.90) is 0.4 m ahead of and 0.4 m to the
+# right of it, so spawning here makes the serve an in-place swing. The official ball still starts at its original height.
 _SPAWN = (-0.5 * _COURT.half_length + 0.8 - 0.4, 0.4)
 _OUT_LIMITS = (_COURT.half_length, _COURT.singles_half_width)  # the evaluation's singles bounds
-_OUT_MARGIN = 0.1  # a shuttle that will leave the court by less than this is still worth a try
-_RESTITUTION = 0.75  # racket-face restitution measured in the simulator
+_OUT_MARGIN = 0.15  # do not plan a shot whose free flight leaves the official court by more than this
+_NORMAL_GAIN = 1.66  # finite-mass normal impact approximation; not a constant calibrated for full-body swings
+_MIN_RACKET_SPEED = 1.0
+_MAX_RACKET_SPEED = 4.0
 _PLAN_CHUNK = 1024  # environments planned at once (the candidate rollout is 24 shuttles per environment)
 _TARGET_LANDING = (3.5, 0.0)  # prefer returns that land here
 _DV_WEIGHT = 0.5  # metres of landing error one m/s of dv is worth: the gentlest legal return wins
 _OUT_SPEEDS = (6.0, 8.0, 10.0, 12.0, 16.0, 20.0)  # candidate outgoing speeds (m/s)
 _OUT_ELEVATIONS = (0.2, 0.4, 0.65, 0.9)  # candidate outgoing elevations (rad)
-_NET_MARGIN = 0.04  # a return must clear the net by this much
-_COURT_MARGIN = (6.65, 2.54)  # a return must land inside these |x|, |y| (the singles court minus 5 cm)
+_NET_MARGIN = 0.20  # required clearance above the actual net profile
+_COURT_MARGIN = (_COURT.half_length - 0.15, _COURT.singles_half_width - 0.15)
 
 OWN_DIM = (
     83  # heading 2, position 3, base lin vel 3, base ang vel 3, gravity 3, joint pos 23, joint vel 23, last action 23
@@ -141,9 +145,9 @@ def _descending_crossing(positions, velocities, level):
 def _strike_point(positions, velocities, robot_xy, serve):
     """Where and when to meet the incoming shuttle.
 
-    A serve is struck when the drop reaches 1.0 m (the serve fault is above 1.15 m). A returned shuttle is met while
+    A serve is struck when the drop reaches 0.90 m (the serve fault is above 1.15 m). A returned shuttle is met while
     it descends through 0.75-1.45 m on our half, at least 0.35 s ahead; among those points the one with the most time
-    left after the walk to its stand position wins. Without such a point the 1.0 m crossing is used.
+    left after the walk to its stand position wins. Without such a point the 0.90 m crossing is used.
 
     Also returns the slack of the chosen point: time until the strike minus the reference time of the walk to its
     stand position (negative: the walk is expected to take longer than the shuttle's flight). Diagnostics only.
@@ -153,7 +157,7 @@ def _strike_point(positions, velocities, robot_xy, serve):
     steps = torch.arange(last + 1, device=z.device)[:, None]
     times = steps * _FORECAST_DT
     columns = torch.arange(z.shape[1], device=z.device)
-    fallback = _descending_crossing(positions, velocities, 1.0)
+    fallback = _descending_crossing(positions, velocities, 0.90)
     if serve:
         return (*fallback, fallback[1] - _motion_reference((_stand_for(fallback[0]) - robot_xy).norm(dim=-1)))
     eligible = (
@@ -183,19 +187,54 @@ def _leaves_court(positions):
     return (flying & beyond).any(dim=0)
 
 
-def _return_velocity(strike, incoming, drag_per_mass, gravity_z):
-    """Pick the outgoing shuttle velocity from a small grid; returns ``(dv, legal)`` with dv = outgoing - incoming.
+def _return_metrics(strike, outgoing, drag_per_mass, gravity_z, dt, steps):
+    """Check actual free-flight events for ``(env, candidate)`` outgoing velocities."""
+    n, count = outgoing.shape[:2]
+    device = strike.device
+    positions, _ = _rollout(
+        strike[:, None].expand(-1, count, -1).reshape(-1, 3),
+        outgoing.reshape(-1, 3),
+        dt,
+        steps,
+        drag_per_mass,
+        gravity_z,
+    )
+    total = positions.shape[0]
+    positions = positions.reshape(total, n, count, 3)
+    x, y, z = positions[..., 0], positions[..., 1], positions[..., 2]
+    sample = torch.arange(total, device=device)[:, None, None]
+    segment = sample[:-1]
 
-    A candidate is legal if it clears the net, stays inside the singles court and lands on the opponent's half. Among
-    the legal ones the score is the distance of the landing point to ``_TARGET_LANDING`` plus ``_DV_WEIGHT`` per m/s of
-    dv, so deep returns win ties but a gentle one is preferred to a hard one that lands a little deeper.
-    """
+    def point_at(index, fraction):
+        gather = lambda i: positions.gather(0, i[None, :, :, None].expand(1, -1, -1, 3))[0]  # noqa: E731
+        first, second = gather(index), gather((index + 1).clamp_max(total - 1))
+        return first + fraction[..., None] * (second - first)
+
+    ground = torch.where(z <= 0.03, sample, total).amin(dim=0)
+    landed = ground < total
+    before = (ground - 1).clamp(0, total - 2)
+    z0, z1 = z.gather(0, before[None])[0], z.gather(0, (before + 1)[None])[0]
+    land = point_at(before, ((z0 - 0.03) / (z0 - z1).clamp_min(1e-6)).clamp(0, 1))[..., :2]
+    cross = (segment < ground[None]) & (x[:-1] < _COURT.net_x) & (x[1:] >= _COURT.net_x)
+    first_cross = torch.where(cross, segment, total).amin(dim=0)
+    crossed = first_cross < total - 1
+    at_index = first_cross.clamp(0, total - 2)
+    x0, x1 = x.gather(0, at_index[None])[0], x.gather(0, (at_index + 1)[None])[0]
+    at = point_at(at_index, ((_COURT.net_x - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1))
+    net_slope = (_COURT.net_edge_height - _COURT.net_center_height) / _COURT.doubles_half_width
+    clears = at[..., 2] >= _COURT.net_center_height + net_slope * at[..., 1].abs() + _NET_MARGIN
+    outside = ((x.abs() > _COURT_MARGIN[0]) | (y.abs() > _COURT_MARGIN[1])) & (sample <= ground[None])
+    legal = landed & crossed & clears & ~outside.any(dim=0) & (land[..., 0] > _COURT.net_x)
+    return legal, land
+
+
+def _return_velocity(strike, incoming, drag_per_mass, gravity_z):
+    """Select from the fixed 24 candidates, then verify only the winner on the 5 ms grid."""
     n, device = strike.shape[0], strike.device
     speed, elevation = torch.meshgrid(
         torch.tensor(_OUT_SPEEDS, device=device), torch.tensor(_OUT_ELEVATIONS, device=device), indexing="ij"
     )
     speed, elevation = speed.flatten(), elevation.flatten()
-    count = speed.numel()
     azimuth = torch.atan2(_TARGET_LANDING[1] - strike[:, 1], _TARGET_LANDING[0] - strike[:, 0])
     azimuth = azimuth.clamp(-math.radians(35), math.radians(35))
     direction = torch.stack(
@@ -207,49 +246,27 @@ def _return_velocity(strike, incoming, drag_per_mass, gravity_z):
         dim=-1,
     )
     outgoing = speed[None, :, None] * direction
-    positions, _ = _rollout(
-        strike[:, None].expand(-1, count, -1).reshape(-1, 3),
-        outgoing.reshape(-1, 3),
-        _CANDIDATE_DT,
-        _CANDIDATE_STEPS,
-        drag_per_mass,
-        gravity_z,
+    legal, land = _return_metrics(
+        strike, outgoing, drag_per_mass, gravity_z, _CANDIDATE_DT, _CANDIDATE_STEPS
     )
-    total = positions.shape[0]
-    positions = positions.reshape(total, n, count, 3)
-    x, y, z = positions[..., 0], positions[..., 1], positions[..., 2]
-    sample = torch.arange(total, device=device)[:, None, None]
-    segment = sample[:-1]
-
-    def point_at(index, fraction):
-        """Linear interpolation between samples ``index`` and ``index + 1`` (index: (n, count))."""
-        gather = lambda i: positions.gather(0, i[None, :, :, None].expand(1, -1, -1, 3))[0]  # noqa: E731
-        first, second = gather(index), gather((index + 1).clamp_max(total - 1))
-        return first + fraction[..., None] * (second - first)
-
-    # First sample on the ground, and the landing point interpolated to the landing height.
-    ground = torch.where(z <= 0.03, sample, total).amin(dim=0)
-    landed = ground < total
-    before = (ground - 1).clamp(0, total - 2)
-    z0, z1 = z.gather(0, before[None])[0], z.gather(0, (before + 1)[None])[0]
-    land = point_at(before, ((z0 - 0.03) / (z0 - z1).clamp_min(1e-6)).clamp(0, 1))[..., :2]
-    # The net: first crossing of its plane before landing, and the height there.
-    cross = (segment < ground[None]) & (x[:-1] < _COURT.net_x) & (x[1:] >= _COURT.net_x)
-    first_cross = torch.where(cross, segment, total).amin(dim=0)
-    crossed = first_cross < total - 1
-    at_index = first_cross.clamp(0, total - 2)
-    x0, x1 = x.gather(0, at_index[None])[0], x.gather(0, (at_index + 1)[None])[0]
-    at = point_at(at_index, ((_COURT.net_x - x0) / (x1 - x0).clamp_min(1e-9)).clamp(0, 1))
-    net_slope = (_COURT.net_edge_height - _COURT.net_center_height) / _COURT.doubles_half_width
-    clears = at[..., 2] >= _COURT.net_center_height + net_slope * at[..., 1].abs() + _NET_MARGIN
-    outside = ((x.abs() > _COURT_MARGIN[0]) | (y.abs() > _COURT_MARGIN[1])) & (sample <= ground[None])
-    legal = landed & crossed & clears & ~outside.any(dim=0) & (land[..., 0] > _COURT.net_x)
-
     target = torch.tensor(_TARGET_LANDING, device=device)
-    score = (land - target).norm(dim=-1) + _DV_WEIGHT * (outgoing - incoming[:, None]).norm(dim=-1)
-    chosen = torch.where(legal, score, torch.full_like(score, torch.inf)).argmin(dim=1)
-    selected = outgoing[torch.arange(n, device=device), chosen]
-    return selected - incoming, legal.any(dim=1)
+    delta_v = outgoing - incoming[:, None]
+    normal = delta_v / delta_v.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    racket_speed = (incoming[:, None] * normal).sum(-1) + delta_v.norm(dim=-1) / _NORMAL_GAIN
+    in_course = (racket_speed >= _MIN_RACKET_SPEED) & (racket_speed <= _MAX_RACKET_SPEED)
+    preferred = legal & in_course
+    # Prefer an executable candidate before optimizing landing distance. If no
+    # such candidate exists, retain the best legal trajectory for diagnostics,
+    # but report it as outside the course rather than clipping its speed.
+    has_preferred = preferred.any(dim=1)
+    selectable = torch.where(has_preferred[:, None], preferred, legal)
+    score = (land - target).norm(dim=-1) + _DV_WEIGHT * delta_v.norm(dim=-1)
+    chosen = torch.where(selectable, score, torch.full_like(score, torch.inf)).argmin(dim=1)
+    rows = torch.arange(n, device=device)
+    selected = outgoing[rows, chosen]
+    fine_legal, _ = _return_metrics(strike, selected[:, None], drag_per_mass, gravity_z, _FINAL_DT, _FINAL_STEPS)
+    trajectory_legal = legal.any(dim=1) & fine_legal[:, 0]
+    return selected - incoming, trajectory_legal & in_course[rows, chosen], trajectory_legal
 
 
 def plan_return(position, velocity, robot_xy, drag_per_mass, gravity_z, serve):
@@ -270,9 +287,10 @@ def plan_return(position, velocity, robot_xy, drag_per_mass, gravity_z, serve):
         & (strike[:, 2] <= _STRIKE_Z[1])
     )
     leaves = torch.zeros_like(reachable) if serve else _leaves_court(positions)
-    dv, legal = _return_velocity(strike, incoming, drag_per_mass, gravity_z)
+    dv, executable, trajectory_legal = _return_velocity(strike, incoming, drag_per_mass, gravity_z)
     reason = torch.full(reachable.shape, PLAN_OK, dtype=torch.long, device=reachable.device)
-    reason = torch.where(~legal, PLAN_NO_LEGAL, reason)
+    reason = torch.where(~trajectory_legal, PLAN_NO_LEGAL, reason)
+    reason = torch.where(trajectory_legal & ~executable, PLAN_SPEED, reason)
     reason = torch.where(leaves, PLAN_LEAVES, reason)
     reason = torch.where(~reachable, PLAN_UNREACHABLE, reason)
     return reason == PLAN_OK, strike, flight_time.clamp_min(_CONTROL_DT), incoming, dv, slack, reason
@@ -285,7 +303,7 @@ def command_vector(dv, incoming, mode):
     if mode == "impulse":
         return direction, size
     if mode == "racket":
-        return direction, (incoming * direction).sum(-1, keepdim=True) + size / (1.0 + _RESTITUTION)
+        return direction, (incoming * direction).sum(-1, keepdim=True) + size / _NORMAL_GAIN
     raise ValueError(f"unknown command mode {mode!r}")
 
 
@@ -409,12 +427,19 @@ class CommandObservation(ManagerTermBase):
                 ok, strike, flight, incoming, dv, slack, reason = plan_return(
                     position[part], velocity[part], robot_xy[part], drag, gravity, is_serve
                 )
+                direction, magnitude = command_vector(dv, incoming, self.mode)
+                if self.mode == "racket":
+                    executable = (magnitude[:, 0] >= _MIN_RACKET_SPEED) & (
+                        magnitude[:, 0] <= _MAX_RACKET_SPEED
+                    )
+                    reason = torch.where((reason == PLAN_OK) & ~executable, PLAN_SPEED, reason)
+                    ok = ok & executable
                 self.plan_slack[rows] = slack
                 self.plan_reason[rows] = reason
                 rows, strike, flight, incoming, dv = rows[ok], strike[ok], flight[ok], incoming[ok], dv[ok]
+                direction, magnitude = direction[ok], magnitude[ok]
                 if not len(rows):
                     continue
-                direction, magnitude = command_vector(dv, incoming, self.mode)
                 self.strike[rows] = strike
                 self.direction[rows] = direction
                 self.magnitude[rows] = magnitude

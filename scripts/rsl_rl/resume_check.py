@@ -63,11 +63,12 @@ def load_params(path):
         return dict(_flatten(yaml.load(handle, Loader=_TolerantLoader)))
 
 
-def check_resume(parent_dir, log_dir, layout, allow_command_change=False):
+def check_resume(parent_dir, log_dir, layout, allow_command_change=False, allow_task_variant_change=False):
     """Raise ``RuntimeError`` if the checkpoint in ``parent_dir`` does not fit the run in ``log_dir``.
 
     Refused: another observation size, column list, term order or command mode; another network; another
     ``command_player_cfg.py`` (unless ``allow_command_change``). Every other configuration change is printed.
+    Actor-only migration may explicitly change task variant/episode length; full resume may not use that exception.
     Returns the printed lines.
     """
     notes = []
@@ -78,8 +79,22 @@ def check_resume(parent_dir, log_dir, layout, allow_command_change=False):
     else:
         with open(os.path.join(parent, "obs_layout.json")) as handle:
             saved = json.load(handle)
-        for key in ("full_dim", "columns", "kept_terms", "command_mode"):
+        for key in (
+            "full_dim",
+            "columns",
+            "kept_terms",
+            "command_mode",
+            "reward_design",
+            "task_variant",
+            "aux_episode_steps",
+            "privileged_dim",
+            "critic_dim",
+            "critic_semantics",
+        ):
             if key in saved and saved[key] != layout.get(key):
+                if allow_task_variant_change and key in ("reward_design", "task_variant", "aux_episode_steps"):
+                    notes.append(f"[MIGRATION] actor-only task change {key}: {saved[key]!r} -> {layout.get(key)!r}")
+                    continue
                 raise RuntimeError(
                     f"The checkpoint was trained with {key}={saved.get(key)!r}, this run has {layout.get(key)!r}. "
                     "The weights would load but mean something else; start a new run instead."

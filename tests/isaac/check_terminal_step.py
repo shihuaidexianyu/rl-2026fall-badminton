@@ -66,7 +66,7 @@ def check_components(base, env, cfg):
     gen = torch.Generator(device=base.device).manual_seed(5)
     seen = {name: 0 for name in REWARD_TERMS}
     worst_sum = worst_loss = worst_win = worst_touch = worst_penalty = 0.0
-    ends = timeouts = steps_with_log = 0
+    ends = timeouts = steps_with_log = falls = 0
     log_ok = True
     history = []  # (reward, parts, the log of that step), kept to the end like the runner keeps them for a rollout
     for step_index in range(400):
@@ -82,12 +82,13 @@ def check_components(base, env, cfg):
         resolved, timeout = extras["rally_resolved"], extras["time_out"]
         ends += int(resolved.sum())
         timeouts += int(timeout.sum())
+        falls += int((resolved & base.end_fall).sum())
         # Hits of the learner in this step: the counter was cleared by the reset on courts that ended.
         hits = torch.where(base.end_mask, base.end_hits[:, 0], base.hits_by[:, 0])
         worst_touch = max(
             worst_touch, float((terms[:, column["touch"]] - cfg.hit_reward * (hits - before_hits)).abs().max())
         )
-        # Loss: the opponent won the rally. Win: the learner won it and had hit the shuttle.
+        # Loss: the opponent won by the rules, or a severe fall terminated the rally. Win: a scored learner shot.
         learner_won = base.end_won & resolved
         learner_hit = base.end_hits[:, 0] > 0
         lost = resolved & ~base.end_won
@@ -95,9 +96,10 @@ def check_components(base, env, cfg):
         if staged["ids"] and step_index >= 200:
             staged["paid"] += int((terms[staged["ids"], column["win"]] == cfg.win_reward).sum())
         worst_win = max(worst_win, float((terms[:, column["win"]] - want_win).abs().max()))
-        lost_by_rules = lost & (extras["rally_winner"] == 1)
+        lost_with_failure_penalty = lost & ((extras["rally_winner"] == 1) | base.end_fall)
         worst_loss = max(
-            worst_loss, float((terms[:, column["loss"]] + cfg.loss_reward * lost_by_rules.float()).abs().max())
+            worst_loss,
+            float((terms[:, column["loss"]] + cfg.loss_reward * lost_with_failure_penalty.float()).abs().max()),
         )
         # Timeouts pay no win or loss and no penalty is skipped: the regularisation parts are never positive.
         worst_penalty = max(worst_penalty, float(terms[:, [column["action_rate"], column["stability"]]].max()))
@@ -136,7 +138,12 @@ def check_components(base, env, cfg):
     check("the log carries every part, the total and a zero residual", log_ok and steps_with_log == 400)
     check("touch part == hit_reward x new learner hits", worst_touch < 1e-5, f"max difference {worst_touch:.2e}")
     check("win part is paid exactly when the learner hit and won", worst_win < 1e-5, f"{worst_win:.2e}")
-    check("loss part is paid exactly when the opponent won by the rules", worst_loss < 1e-5, f"{worst_loss:.2e}")
+    check(
+        "loss part is paid exactly once for a rule loss or a severe fall",
+        worst_loss < 1e-5,
+        f"{worst_loss:.2e}",
+    )
+    check("severe-fall endings were inspected", falls > 0, f"{falls} falls")
     check("regularisation parts are never positive", worst_penalty <= 0.0, f"{worst_penalty:.2e}")
     check(
         "rule endings and timeouts both occurred", ends > 0 and timeouts > 0, f"{ends} rule ends, {timeouts} timeouts"
@@ -166,14 +173,15 @@ def check_plans(base):
             ("unreachable", planner.PLAN_UNREACHABLE),
             ("leaves_court", planner.PLAN_LEAVES),
             ("no_legal_return", planner.PLAN_NO_LEGAL),
+            ("speed_outside_course", planner.PLAN_SPEED),
         )
     }
-    check("reason is one of the four verdicts for every feed", sum(codes.values()) == count, str(codes))
+    check("reason is one of the five verdicts for every feed", sum(codes.values()) == count, str(codes))
     check("ok <=> reason == PLAN_OK", bool(((reason == planner.PLAN_OK) == ok).all()))
     check("slack is finite wherever there is a plan", bool(torch.isfinite(slack[ok]).all()))
     negative = float((slack[ok] < 0).float().mean()) if bool(ok.any()) else float("nan")
     print(f"PLANS from the spawn point: {codes}, plans with negative slack: {negative:.1%}", flush=True)
-    serve_ok, _, _, _, _, serve_slack, serve_reason = planner.plan_return(
+    serve_ok, _, _, serve_incoming, serve_dv, serve_slack, serve_reason = planner.plan_return(
         base._serve_position.expand(count, -1) * 1.0,
         torch.zeros(count, 3, device=base.device),
         spawn,
@@ -181,10 +189,16 @@ def check_plans(base):
         float(base.cfg.gravity_z),
         True,
     )
+    _, serve_speed = planner.command_vector(serve_dv, serve_incoming, "racket")
     check(
         "the official serve drop is plannable from the spawn point",
         bool(serve_ok.all()),
         f"slack {float(serve_slack[0]):.2f} s",
+    )
+    check(
+        "every official serve plan has an executable racket speed",
+        bool(((serve_speed >= 1.0) & (serve_speed <= 4.0)).all()),
+        f"w={float(serve_speed[0, 0]):.6f} m/s",
     )
 
 
@@ -249,8 +263,15 @@ def run(wrapper_holder):
             f"{base._regularization()[:3].tolist()}",
         )
         final = extras["final_obs"]["policy"]
-        check("final_obs has shape (8, 103)", tuple(final.shape) == (8, 103), str(tuple(final.shape)))
-        check("final_obs is finite", bool(torch.isfinite(final).all()))
+        privileged = extras["final_obs"]["privileged"]
+        check("final actor obs has shape (8, 103)", tuple(final.shape) == (8, 103), str(tuple(final.shape)))
+        check("final critic suffix has shape (8, 6)", tuple(privileged.shape) == (8, 6), str(tuple(privileged.shape)))
+        check(
+            "full critic final obs has shape (8, 109)",
+            tuple(torch.cat((final, privileged), dim=-1).shape) == (8, 109),
+        )
+        check("final actor and critic obs are finite", bool(torch.isfinite(final).all() and torch.isfinite(privileged).all()))
+        check("the real final ball suffix is not the ball-free zero suffix", bool(privileged.abs().sum() > 0))
         # Observation layout: own 83 = 2+3+3+3+3+23+23+23, so the last 23 own columns are the last action.
         last_action = slice(60, 83)
         old_action = float(final[:, last_action].abs().max())

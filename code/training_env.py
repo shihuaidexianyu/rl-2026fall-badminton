@@ -16,19 +16,21 @@ with the cause of each end, and a safety timeout.
 from __future__ import annotations
 
 import hashlib
+import math
 
 import torch
 from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
 from isaaclab.utils import configclass
-from isaaclab.utils.math import quat_apply_inverse
+from isaaclab.utils.math import quat_apply, quat_apply_inverse
 
 from . import command_player_cfg
-from .command_player_cfg import PLAN_LEAVES, PLAN_NO_LEGAL, PLAN_NONE, PLAN_OK, PLAN_UNREACHABLE
+from .command_player_cfg import PLAN_LEAVES, PLAN_NO_LEGAL, PLAN_NONE, PLAN_OK, PLAN_SPEED, PLAN_UNREACHABLE
 from .dual_agent_env import DualAgentBadmintonEnv
 from .dual_agent_env_cfg import DualAgentBadmintonEnvCfg
 from .feeding import build_feed_bank
 from .reward_math import (
     command_potential,
+    command_tracking_scores,
     outgoing_net_crossing,
     potential_progress,
     racket_reference,
@@ -36,10 +38,19 @@ from .reward_math import (
     velocity_change_score,
 )
 
+CONTACT_ERROR_NAMES = (
+    "normal_position_m",
+    "tangent_y_position_m",
+    "tangent_z_position_m",
+    "plane_angle_deg",
+    "normal_velocity_mps",
+    "tangent_velocity_mps",
+)
+
 # How a rally ended, seen from the learner. ``miss``: landed on the learner's half and the learner never hit it.
 # ``landed_own``: landed on the learner's half after the learner hit it. ``landed_other``: landed on the other half.
-CAUSES = ("serve_high", "double_hit", "net", "out", "miss", "landed_own", "landed_other", "timeout")
-SERVE_HIGH, DOUBLE_HIT, NET, OUT, MISS, LANDED_OWN, LANDED_OTHER, TIMEOUT = range(len(CAUSES))
+CAUSES = ("serve_high", "double_hit", "net", "out", "miss", "landed_own", "landed_other", "timeout", "fall")
+SERVE_HIGH, DOUBLE_HIT, NET, OUT, MISS, LANDED_OWN, LANDED_OTHER, TIMEOUT, FALL = range(len(CAUSES))
 LEARNER, OPPONENT = 0, 1
 MEASURE_STEPS = 10  # physics steps after a contact begins at which the outgoing shuttle velocity is read
 # The parts the reward is paid in. Every payment goes through ``_pay``, so the parts always add up to the reward.
@@ -50,6 +61,7 @@ PLAN_REASONS = (
     ("plan_unreachable", PLAN_UNREACHABLE),
     ("plan_leaves_court", PLAN_LEAVES),
     ("plan_no_legal_return", PLAN_NO_LEGAL),
+    ("plan_speed_outside_course", PLAN_SPEED),
     ("plan_never", PLAN_NONE),
 )
 
@@ -76,6 +88,10 @@ class DualAgentBadmintonTrainEnvCfg(DualAgentBadmintonEnvCfg):
     reward_gamma: float = 0.995
     """Set from PPO's gamma by the training entry point; used in potential shaping."""
     reference_swing_s: float = 0.2
+    stage: str = "serve"
+    fall_height_m: float = 0.35
+    fall_angle_deg: float = 60.0
+    fall_steps: int = 5
     quality_weight: float = 1.0
     """Paid once per planned valid hit, based on the measured velocity change."""
     quality_dv_scale: float = 0.5
@@ -147,6 +163,15 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         # that last step is read just before the reset and kept here: (action rate, stability).
         self.reset_in_step = torch.zeros(n, dtype=torch.bool, device=device)
         self.reset_step_penalty = torch.zeros((n, 2), device=device)
+        self.fall_count = torch.zeros(n, dtype=torch.long, device=device)
+        self.end_fall = torch.zeros(n, dtype=torch.bool, device=device)
+        self.ever_net_crossed = torch.zeros(n, dtype=torch.bool, device=device)
+        self.end_net_crossed = torch.zeros(n, dtype=torch.bool, device=device)
+        self.end_ball_position = torch.full((n, 3), float("nan"), device=device)
+        self.fixed_samples = None
+        self.record_evaluation = False
+        self.eval_episodes = []
+        self.eval_contacts = []
 
         # Command execution. The command term (command_player_cfg) is created with the observation manager.
         self.sweet_id = self.scene["robot_0"].find_bodies("racket_sweet_spot")[0][0]
@@ -159,11 +184,39 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.measure_planned = torch.zeros(n, dtype=torch.bool, device=device)
         self.measure_time_error = torch.zeros(n, device=device)
         self.measure_external_dv = torch.zeros((n, 3), device=device)
+        self.measure_contact_position = torch.zeros((n, 3), device=device)
+        self.measure_racket_position = torch.zeros((n, 3), device=device)
+        self.measure_face_normal = torch.zeros((n, 3), device=device)
+        self.measure_command_normal = torch.zeros((n, 3), device=device)
+        self.measure_command_speed = torch.zeros(n, device=device)
+        self.measure_actual_normal_speed = torch.zeros(n, device=device)
+        self.measure_actual_tangent_speed = torch.zeros(n, device=device)
+        self.measure_errors = {
+            name: torch.full((n,), float("nan"), device=device) for name in CONTACT_ERROR_NAMES
+        }
         self._measured: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     @property
     def command(self):
         return self.command_terms[LEARNER]
+
+    def learner_ball_obs(self):
+        """Six privileged values: relative ball position and world velocity in the yaw heading frame."""
+        robot = self.scene["robot_0"].data
+        forward = quat_apply(
+            robot.root_quat_w,
+            torch.tensor((1.0, 0.0, 0.0), device=self.device).expand(self.num_envs, -1),
+        )[:, :2]
+        forward = forward / forward.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        relative = self._shuttle.data.root_pos_w - robot.root_pos_w
+        velocity = self._shuttle.data.root_lin_vel_w
+        return torch.cat(
+            (
+                command_player_cfg._heading_vector(forward, relative),
+                command_player_cfg._heading_vector(forward, velocity),
+            ),
+            -1,
+        )
 
     def step(self, action: torch.Tensor):
         """``action`` is the learner's (n, 23) command; the opponent gets zeros."""
@@ -177,9 +230,36 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.rally_steps += 1
         self.extras["log"] = {}
         self.extras.pop("final_obs", None)
+        self.extras.pop("final_privileged", None)
         obs, extras = super().step(action)
 
-        # Natural terminal states have zero potential; timeouts keep the true final potential.
+        # Rule-terminated courts were already reset by the play step. For all
+        # others, detect a sustained severe fall before considering a timeout.
+        active = ~self.reset_in_step
+        severe = self._severe_now()
+        self.fall_count = torch.where(
+            active & severe,
+            self.fall_count + 1,
+            torch.where(active, torch.zeros_like(self.fall_count), self.fall_count),
+        )
+        fall = active & (self.fall_count >= self.cfg.fall_steps)
+        fall_ids = fall.nonzero(as_tuple=False).flatten()
+        if len(fall_ids):
+            self._pay(
+                "loss", -self.cfg.loss_reward * torch.ones(len(fall_ids), device=self.device), fall_ids
+            )
+            self._snapshot_end(
+                fall_ids, FALL, won=torch.zeros(len(fall_ids), dtype=torch.bool, device=self.device)
+            )
+            self.end_fall[fall_ids] = True
+            extras["rally_resolved"] = extras["rally_resolved"] | fall
+            self._reset_idx(fall_ids)
+            self.scene.write_data_to_sim()
+            self.sim.forward()
+            obs = self.obs_buf = self.observation_manager.compute(update_history=True)
+
+        # Natural terminal states (including falls) have zero potential;
+        # timeouts keep the true final potential.
         potential_after = self._command_potential()
         self._pay(
             "progress",
@@ -198,13 +278,14 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
             # A truncated rally is not reset by the play environment, so ``obs`` is still its true final observation.
             # The adapter bootstraps the value of this state; the observation returned below is the next rally's.
             extras["final_obs"] = obs["player_0"].clone()
+            extras["final_privileged"] = self.learner_ball_obs().clone()
             self._snapshot_end(ids, TIMEOUT, won=torch.zeros(ids.numel(), dtype=torch.bool, device=self.device))
             self._reset_idx(ids)
             self.scene.write_data_to_sim()
             self.sim.forward()
             obs = self.obs_buf = self.observation_manager.compute(update_history=True)
 
-        # A rally reset in this step (ended by the rules or by the timeout) is charged what it did before the reset.
+        # A rally reset in this step (ended by the rules, a fall or the timeout) is charged what it did before the reset.
         penalty = torch.where(self.reset_in_step[:, None], self.reset_step_penalty, self._regularization_parts())
         self._pay("action_rate", penalty[:, 0])
         self._pay("stability", penalty[:, 1])
@@ -273,6 +354,12 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
     def _regularization(self) -> torch.Tensor:
         return self._regularization_parts().sum(-1)
 
+    def _severe_now(self):
+        robot = self.scene["robot_0"].data
+        height = robot.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        angle = torch.acos((-robot.projected_gravity_b[:, 2]).clamp(-1, 1))
+        return (height < self.cfg.fall_height_m) | (angle > math.radians(self.cfg.fall_angle_deg))
+
     def _command_potential(self) -> torch.Tensor:
         """Current observable command, with no hidden reference after a hit."""
         command = self.command
@@ -321,6 +408,32 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.measure_time_error[ids] = command.clock[ids] + elapsed - command.deadline[ids]
         # Include the impact substep; subsequent steps are accumulated before each solve.
         self.measure_external_dv[ids] = self.applied_acceleration[ids] * self.physics_dt
+        robot = self.scene["robot_0"].data
+        normal, speed = command_player_cfg.command_vector(command.delta_v[ids], command.incoming[ids], "racket")
+        axis = torch.tensor((1.0, 0.0, 0.0), device=self.device).expand(len(ids), -1)
+        face = quat_apply(robot.body_quat_w[ids, self.sweet_id], axis)
+        racket_position = robot.body_pos_w[ids, self.sweet_id] - self.scene.env_origins[ids]
+        racket_velocity = robot.body_lin_vel_w[ids, self.sweet_id]
+        actual_normal_speed = (racket_velocity * normal).sum(-1)
+        actual_tangent_speed = (racket_velocity - actual_normal_speed[:, None] * normal).norm(dim=-1)
+        _, errors = command_tracking_scores(
+            racket_position,
+            racket_velocity,
+            face,
+            command.racket_target[ids],
+            speed * normal,
+            normal,
+            speed[:, 0],
+        )
+        self.measure_contact_position[ids] = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
+        self.measure_racket_position[ids] = racket_position
+        self.measure_face_normal[ids] = face
+        self.measure_command_normal[ids] = normal
+        self.measure_command_speed[ids] = speed[:, 0]
+        self.measure_actual_normal_speed[ids] = actual_normal_speed
+        self.measure_actual_tangent_speed[ids] = actual_tangent_speed
+        for name in CONTACT_ERROR_NAMES:
+            self.measure_errors[name][ids] = errors[name]
 
     def _finish_measure(self):
         waiting = self.measure_left > 0
@@ -345,6 +458,23 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         dv_score, error = velocity_change_score(measured, target, cfg.quality_dv_scale)
         self._pay("quality", cfg.quality_weight * dv_score, ids)
         self._measured.append((error, time_error))
+        if self.record_evaluation:
+            record = {
+                "env_ids": ids.clone(),
+                "dv_relative_error": error.clone(),
+                "contact_time_error_s": time_error.clone(),
+                "measured_dv": measured.clone(),
+                "target_dv": target.clone(),
+                "contact_position": self.measure_contact_position[ids].clone(),
+                "racket_position": self.measure_racket_position[ids].clone(),
+                "face_normal": self.measure_face_normal[ids].clone(),
+                "command_normal": self.measure_command_normal[ids].clone(),
+                "command_normal_speed": self.measure_command_speed[ids].clone(),
+                "actual_normal_speed": self.measure_actual_normal_speed[ids].clone(),
+                "actual_tangent_speed": self.measure_actual_tangent_speed[ids].clone(),
+            }
+            record.update({name: self.measure_errors[name][ids].clone() for name in CONTACT_ERROR_NAMES})
+            self.eval_contacts.append(record)
         self.measure_planned[ids] = False
         self.measure_left[ids] = 0
 
@@ -364,6 +494,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         )
         paid = crossed & self.net_pending & (self.last_hitter == LEARNER) & ~self.rally_resolved
         self._pay("net", cfg.net_reward * paid.float())
+        self.ever_net_crossed[paid] = True
         self.net_pending[paid] = False
         newly = self.rally_resolved & ~self._resolved_before
         if not bool(newly.any()):
@@ -396,6 +527,9 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.end_planned[ids] = self.command.plan_made[ids]
         self.end_plan_reason[ids] = self.command.plan_reason[ids]
         self.end_plan_slack[ids] = self.command.plan_slack[ids]
+        self.end_net_crossed[ids] = self.ever_net_crossed[ids]
+        self.end_fall[ids] = False
+        self.end_ball_position[ids] = self._shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
         self.end_mask[ids] = True
         self.end_cause[ids] = cause
         self.end_hits[ids] = self.hits_by[ids]
@@ -403,6 +537,37 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.end_feed[ids] = self.is_feed[ids]
         self.end_won[ids] = won
         self.end_land_error[ids] = float("nan")
+        if self.record_evaluation:
+            legal_touch = (self.end_hits[ids, LEARNER] > 0) & ~torch.isin(
+                self.end_cause[ids], torch.tensor((SERVE_HIGH, DOUBLE_HIT), device=self.device)
+            )
+            opponent_touched = self.end_hits[ids, OPPONENT] > 0
+            legal_return = (
+                legal_touch
+                & self.end_net_crossed[ids]
+                & (self.end_cause[ids] == LANDED_OTHER)
+                & ~opponent_touched
+            )
+            self.eval_episodes.append(
+                {
+                    "env_ids": ids.clone(),
+                    "is_feed": self.end_feed[ids].clone(),
+                    "cause": self.end_cause[ids].clone(),
+                    "won": self.end_won[ids].clone(),
+                    "learner_hits": self.end_hits[ids, LEARNER].clone(),
+                    "opponent_hits": self.end_hits[ids, OPPONENT].clone(),
+                    "legal_touch": legal_touch.clone(),
+                    "net_crossed": self.end_net_crossed[ids].clone(),
+                    "opponent_touched": opponent_touched.clone(),
+                    "legal_return": legal_return.clone(),
+                    "severe_fall": (self.end_cause[ids] == FALL).clone(),
+                    "steps": self.end_steps[ids].clone(),
+                    "planned": self.end_planned[ids].clone(),
+                    "plan_reason": self.end_plan_reason[ids].clone(),
+                    "plan_slack_s": self.end_plan_slack[ids].clone(),
+                    "ball_position": self.end_ball_position[ids].clone(),
+                }
+            )
 
     def _reset_idx(self, env_ids):
         ids = torch.as_tensor(env_ids, dtype=torch.long, device=self.device)
@@ -417,6 +582,8 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.measure_planned[ids] = False
         self.measure_external_dv[ids] = 0
         self.net_pending[ids] = False
+        self.ever_net_crossed[ids] = False
+        self.fall_count[ids] = 0
 
         feed = torch.rand(len(ids), device=self.device) < self.cfg.feed_probability
         pick = torch.randint(0, self.feed_position.shape[0], (len(ids),), device=self.device)
@@ -442,6 +609,69 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
         self.feed_landing_pred[ids] = torch.where(
             feed[:, None], self.feed_landing[pick], torch.zeros_like(position[:, :2])
         )
+        if self.fixed_samples is not None:
+            fixed = self.fixed_samples
+            state = fixed["shuttle_root"][ids].clone()
+            state[:, :3] += self.scene.env_origins[ids]
+            self._shuttle.write_root_state_to_sim(state, env_ids=ids)
+            self.prev_shuttle_pos_w[ids] = state[:, :3]
+            self.curr_shuttle_pos_w[ids] = state[:, :3]
+            self.is_feed[ids] = fixed["is_feed"][ids]
+            self.idle_left[ids] = fixed["idle_left"][ids]
+            self.held_velocity[ids] = fixed["held_velocity"][ids]
+            self.feed_landing_pred[ids] = fixed["feed_landing_pred"][ids]
+            self.next_hitter[ids] = fixed["next_hitter"][ids]
+            self.last_hitter[ids] = fixed["last_hitter"][ids]
+            self._apply_fixed_robot_state(ids)
+
+    def _apply_fixed_robot_state(self, ids):
+        for side in (0, 1):
+            robot = self.scene[f"robot_{side}"]
+            root = self.fixed_samples[f"robot_{side}_root"][ids].clone()
+            root[:, :3] += self.scene.env_origins[ids]
+            robot.write_root_state_to_sim(root, env_ids=ids)
+            position = self.fixed_samples[f"robot_{side}_joint_pos"][ids]
+            velocity = self.fixed_samples[f"robot_{side}_joint_vel"][ids]
+            robot.write_joint_state_to_sim(position, velocity, env_ids=ids)
+            robot.set_joint_position_target(position, env_ids=ids)
+            robot.set_joint_velocity_target(torch.zeros_like(velocity), env_ids=ids)
+
+    def set_eval_samples(self, samples):
+        self.fixed_samples = {
+            key: value.to(self.device) if isinstance(value, torch.Tensor) else value for key, value in samples.items()
+        }
+        self.record_evaluation = True
+        self.eval_episodes.clear()
+        self.eval_contacts.clear()
+
+    def capture_eval_samples(self):
+        root = self._shuttle.data.root_state_w.clone()
+        root[:, :3] -= self.scene.env_origins
+        sample = {
+            "shuttle_root": root,
+            "is_feed": self.is_feed.clone(),
+            "idle_left": self.idle_left.clone(),
+            "held_velocity": self.held_velocity.clone(),
+            "feed_landing_pred": self.feed_landing_pred.clone(),
+            "next_hitter": self.next_hitter.clone(),
+            "last_hitter": self.last_hitter.clone(),
+        }
+        for side in (0, 1):
+            robot = self.scene[f"robot_{side}"]
+            root = robot.data.root_state_w.clone()
+            root[:, :3] -= self.scene.env_origins
+            sample[f"robot_{side}_root"] = root
+            sample[f"robot_{side}_joint_pos"] = robot.data.joint_pos.clone()
+            sample[f"robot_{side}_joint_vel"] = robot.data.joint_vel.clone()
+        return sample
+
+    def pop_eval_episodes(self):
+        result, self.eval_episodes = self.eval_episodes, []
+        return result
+
+    def pop_eval_contacts(self):
+        result, self.eval_contacts = self.eval_contacts, []
+        return result
 
     def _reward_log(self) -> dict[str, torch.Tensor]:
         """Per court and control step: each reward part, their sum and the difference to the reward handed out.
@@ -472,6 +702,7 @@ class DualAgentBadmintonTrainEnv(DualAgentBadmintonEnv):
             log[f"Rally/{kind}_hit"] = (self.end_hits[selected, LEARNER] >= 1).float()
             log[f"Rally/{kind}_hits"] = self.end_hits[selected, LEARNER].float()
             log[f"Rally/{kind}_won"] = self.end_won[selected].float()
+            log[f"Rally/{kind}_fall"] = self.end_fall[selected].float()
             for index, name in enumerate(CAUSES):
                 log[f"Rally/{kind}_end_{name}"] = (self.end_cause[selected] == index).float()
         error = self.end_land_error[mask]

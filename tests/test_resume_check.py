@@ -14,6 +14,12 @@ LAYOUT = {
         {"name": "command", "start": 92, "dim": 11},
     ],
     "command_mode": "impulse",
+    "reward_design": "legacy",
+    "task_variant": "complete200",
+    "aux_episode_steps": [200, 200],
+    "privileged_dim": 6,
+    "critic_dim": 109,
+    "critic_semantics": "ball position and world velocity in heading frame",
 }
 AGENT = (
     "policy:\n  actor_hidden_dims: [512, 256, 128]\n  activation: elu\nalgorithm:\n  learning_rate: 0.001\nseed: 1\n"
@@ -34,10 +40,10 @@ def write_run(root, name, layout=LAYOUT, agent=AGENT, env=ENV, planner=PLANNER):
     return str(root / name)
 
 
-def resume(tmp_path, saved=None, new=None, allow=False, layout=LAYOUT):
+def resume(tmp_path, saved=None, new=None, allow=False, layout=LAYOUT, allow_task_change=False):
     parent = write_run(tmp_path, "parent", **(saved or {}))
     here = write_run(tmp_path, "here", **(new or {}))
-    return check_resume(parent, here, layout, allow)
+    return check_resume(parent, here, layout, allow, allow_task_variant_change=allow_task_change)
 
 
 def test_identical_run_resumes_silently(tmp_path):
@@ -62,10 +68,53 @@ def test_planner_change_is_allowed_when_asked_for(tmp_path):
     assert any("--allow_command_change" in note for note in notes)
 
 
-@pytest.mark.parametrize("key,value", [("full_dim", 120), ("command_mode", "racket"), ("columns", list(range(102)))])
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("full_dim", 120),
+        ("command_mode", "racket"),
+        ("reward_design", "r32_v1"),
+        ("task_variant", "legacy"),
+        ("aux_episode_steps", [150, 150]),
+        ("columns", list(range(102))),
+        ("privileged_dim", 0),
+        ("critic_dim", 103),
+        ("critic_semantics", "wrong suffix"),
+    ],
+)
 def test_other_observation_changes_are_refused(tmp_path, key, value):
     with pytest.raises(RuntimeError, match=key):
         resume(tmp_path, saved={"layout": dict(LAYOUT, **{key: value})})
+
+
+def test_actor_migration_explicitly_allows_task_variant_metadata_changes(tmp_path):
+    saved = dict(LAYOUT, task_variant="legacy", aux_episode_steps=[150, 150])
+    notes = resume(tmp_path, saved={"layout": saved}, allow_task_change=True)
+    assert sum(note.startswith("[MIGRATION]") for note in notes) == 2
+
+
+def test_actor_migration_explicitly_allows_reward_design_change(tmp_path):
+    saved = dict(LAYOUT, reward_design="legacy", task_variant="movement300")
+    notes = resume(
+        tmp_path,
+        saved={"layout": saved},
+        new={"layout": dict(LAYOUT, reward_design="r32_v1", task_variant="r32_move300")},
+        layout=dict(LAYOUT, reward_design="r32_v1", task_variant="r32_move300"),
+        allow_task_change=True,
+    )
+    assert any("reward_design" in note and note.startswith("[MIGRATION]") for note in notes)
+    assert any("task_variant" in note and note.startswith("[MIGRATION]") for note in notes)
+
+
+def test_actor_migration_task_exception_does_not_allow_changed_command_semantics(tmp_path):
+    saved = dict(LAYOUT, task_variant="legacy", aux_episode_steps=[150, 150])
+    with pytest.raises(RuntimeError, match="command_player_cfg.py"):
+        resume(
+            tmp_path,
+            saved={"layout": saved},
+            new={"planner": "def plan():\n    return (1, 3, 2)\n"},
+            allow_task_change=True,
+        )
 
 
 def test_network_change_is_refused(tmp_path):
