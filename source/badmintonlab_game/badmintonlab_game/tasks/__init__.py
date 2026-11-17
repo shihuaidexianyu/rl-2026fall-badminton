@@ -3,6 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Register the shared-policy badminton task with Gymnasium."""
+"""Register the badminton tasks with Gymnasium."""
 
+from .direct import t1_skill  # noqa: F401
 from .manager_based import badmintonlab_game  # noqa: F401
