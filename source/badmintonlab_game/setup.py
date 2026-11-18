@@ -14,13 +14,16 @@ EXTENSION_PATH = Path(__file__).resolve().parent
 METADATA = toml.load(EXTENSION_PATH / "config" / "extension.toml")["package"]
 
 setup(
-    name="badmintonlab_game_play",
+    name="badmintonlab_game",
     version=METADATA["version"],
     description=METADATA["description"],
     keywords=METADATA["keywords"],
     packages=find_packages(exclude=["tests", "tests.*"]),
     python_requires=">=3.10",
-    install_requires=["gymnasium", "torch"],
-    extras_require={"dev": ["build<1.4", "ruff"], "video": ["imageio>=2.31,<3", "imageio-ffmpeg>=0.4"]},
+    install_requires=["gymnasium", "packaging", "rsl-rl-lib>=3.0.1", "tensordict"],
+    extras_require={
+        "video": ["moviepy", "imageio[ffmpeg]"],
+        "dev": ["build", "pytest", "ruff"],
+    },
     zip_safe=False,
 )

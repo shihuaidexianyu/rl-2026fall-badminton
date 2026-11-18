@@ -12,8 +12,7 @@ class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 50000
     save_interval = 500
-    experiment_name = "badmintonlab_game_play_train"
-    obs_groups = {"policy": ["policy"], "critic": ["policy"]}
+    experiment_name = "badmintonlab_game"
     policy = RslRlPpoActorCriticCfg(
         init_noise_std=1.0,
         noise_std_type="log",

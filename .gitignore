@@ -16,11 +16,3 @@ tmp/
 .idea/
 .vscode/
 .DS_Store
-
-# 兼容链接：outputs -> ../runs/_hydra/repo（Hydra 参数快照），runs -> /personal_fast_storage/badminton/runs（训练存档与 TensorBoard）
-outputs
-runs
-
-.claude
-.openidea
-.python-version
