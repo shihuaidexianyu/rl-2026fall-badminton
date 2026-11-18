@@ -37,6 +37,16 @@ MAX_SERVE_HEIGHT = 1.15
 """Official serve rule: shuttle centre height at racket contact must not exceed this."""
 
 
+def serve_height_fault(contact_z: torch.Tensor, is_serve: torch.Tensor) -> torch.Tensor:
+    """Official high-serve fault, for the serve only.
+
+    The play env (eval-play ``dual_agent_env.py``) applies the limit to the rally's first stroke only:
+    ``hit & (last_hitter < 0) & (height > max_serve_height)``.  Returns of a fed shuttle are never
+    high-serve faults, however high the contact.
+    """
+    return is_serve & (contact_z > MAX_SERVE_HEIGHT)
+
+
 def delay_steps(physics_dt: float, delay_s: tuple[float, float] = ACTUATOR_DELAY_S) -> tuple[int, int]:
     """Delay bounds in physics steps that preserve ``delay_s`` seconds."""
     low, high = (int(round(value / physics_dt)) for value in delay_s)

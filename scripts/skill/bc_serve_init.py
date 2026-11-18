@@ -10,6 +10,7 @@ The result is a normal checkpoint for ``train.py --init_checkpoint``.
 
 import argparse
 import os
+import sys
 
 from isaaclab.app import AppLauncher
 
@@ -32,7 +33,7 @@ from rsl_rl.runners import OnPolicyRunner
 from tensordict import TensorDict
 
 import badmintonlab_game.tasks  # noqa: F401
-from badmintonlab_game.skill.ppo import SkillVecEnv, install_ppo_classes
+from badmintonlab_game.skill.ppo import OBS_CLIP, SkillVecEnv, install_ppo_classes, save_checkpoint
 from badmintonlab_game.tasks.direct.t1_skill.agents import SkillPPORunnerCfg
 from badmintonlab_game.tasks.direct.t1_skill.skill_env_cfg import T1ServeEnvCfg
 
@@ -84,7 +85,7 @@ def main():
     opt = torch.optim.Adam(policy.actor.parameters(), lr=args.lr)
     for step in range(args.bc_steps):
         idx = torch.randint(0, X.shape[0], (args.batch,), device=X.device)
-        pred = policy.actor(policy.actor_obs_normalizer(X[idx]))
+        pred = policy.actor(policy.actor_obs_normalizer(X[idx]).clamp(-OBS_CLIP, OBS_CLIP))
         loss = (pred - Y[idx]).square().mean()
         opt.zero_grad()
         loss.backward()
@@ -92,8 +93,12 @@ def main():
         if step % 50 == 0 or step == args.bc_steps - 1:
             print(f"[bc] step {step:4d} mse {loss.item():.5f}", flush=True)
 
+    save_checkpoint(runner, args.output, infos={"bc_serve_init": True, "bc_steps": args.bc_steps})
+    print(f"[bc] saved {args.output}", flush=True)
+
     # -------- closed-loop check of the cloned actor (deterministic)
-    obs, _ = env.reset()
+    with torch.inference_mode():
+        obs, _ = env.reset()
     closed_logs = {}
     for _ in range(int(base.max_episode_length) * 2):
         with torch.inference_mode():
@@ -101,14 +106,16 @@ def main():
         collect(closed_logs, extras)
     print(f"[bc] reference rollout serve stats: {summary(rollout_logs)}")
     print(f"[bc] cloned-actor closed loop:     {summary(closed_logs)}")
-    os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
-    runner.save(args.output, infos={"bc_serve_init": True, "bc_steps": args.bc_steps})
-    print(f"[bc] saved {args.output}")
     env.close()
 
 
 if __name__ == "__main__":
     try:
         main()
-    finally:
-        app.close()
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)  # SimulationApp.close() can hang after an exception
+    app.close()

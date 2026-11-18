@@ -71,6 +71,8 @@ def time_budget(distance: torch.Tensor, category: torch.Tensor, fraction: torch.
 
 
 def hold_duration(count: int, device) -> torch.Tensor:
+    if count == 0:
+        return torch.zeros(0, device=device)
     group = torch.multinomial(torch.tensor(HOLD_WINDOW_WEIGHTS, device=device), count, True)
     bounds = torch.tensor(HOLD_BOUNDS, device=device)[group]
     duration = bounds[:, 0] + torch.rand(count, device=device) * (bounds[:, 1] - bounds[:, 0])

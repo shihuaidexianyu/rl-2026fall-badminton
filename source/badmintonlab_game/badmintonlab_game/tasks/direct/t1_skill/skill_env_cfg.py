@@ -84,7 +84,9 @@ TASK_S1B = 2
 """Phase 1A-2 / evaluation: the frozen S1b standstill-to-target schedule."""
 TASK_SERVE = 3
 """Stage 1B: official static 2.2 m release, legal serve from the fixed stance."""
-TASK_NAMES = ("vel", "cruise_stop", "s1b", "serve")
+TASK_RECEIVE = 4
+"""Stage 2: fed shuttle, move to the predicted intercept and return it legally."""
+TASK_NAMES = ("vel", "cruise_stop", "s1b", "serve", "receive")
 SERVE_REFERENCE = str(Path(__file__).resolve().parents[3] / "skill" / "data" / "serve_reference_z095.json")
 
 
@@ -189,6 +191,11 @@ class RewardCfg:
     stop_speed_sigma: float = 0.15
     stop_heading: float = 1.0
     stop_heading_sigma: float = 0.2
+    stop_ang_vel: float = 0.0
+    """Opt-in additive 'quiet at the goal' term: weight * near * exp(-|w|^2 / sigma^2).  The S1b stability
+    test needs |w| <= 0.5 rad/s, but nothing else rewards it densely (A/B, enable with
+    env.rewards.stop_ang_vel=1.0)."""
+    stop_ang_sigma: float = 0.5
     stop_radius: float = 0.25
     arrive_hold_s: float = 0.5
     arrive_event: float = 2.0
@@ -254,6 +261,21 @@ class ServeRewardCfg:
 
 
 @configclass
+class ReceiveCfg:
+    """TODO Stage 2 receive curriculum (2a / 2b / 2c), fed by ``skill.feeder``."""
+
+    level: str = "2a"
+    hit_height: tuple[float, float] = (0.9, 1.3)
+    episode_length_s: float = 3.5
+    terminal_speed_2c: tuple[float, float] = (0.1, 0.2)
+    """2c: non-zero terminal velocity command (m/s) toward the intercept."""
+    feed_delay_s: tuple[float, float] = (0.3, 0.8)
+    """Feed time after reset, so the robot starts from a settled stance."""
+    return_target_x: float = 3.5
+    """Outgoing shots are scored against a landing near the opponent's mid court."""
+
+
+@configclass
 class TerminationCfg:
     min_root_height: float = 0.40
     max_tilt_rad: float = 1.0
@@ -280,14 +302,15 @@ class T1SkillEnvCfg(DirectRLEnvCfg):
     observation_space = ACTOR_DIM
     state_space = CRITIC_DIM
 
-    # task mixture: weights indexed by TASK_*
-    task_weights: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 0.0)
+    # task mixture: weights indexed by TASK_* (shorter tuples are zero-padded)
+    task_weights: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 0.0)
     velocity: VelocityCommandCfg = VelocityCommandCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
     cruise_stop: CruiseStopCfg = CruiseStopCfg()
     rewards: RewardCfg = RewardCfg()
     serve: ServeCfg = ServeCfg()
     serve_rewards: ServeRewardCfg = ServeRewardCfg()
+    receive: ReceiveCfg = ReceiveCfg()
     termination: TerminationCfg = TerminationCfg()
     delay_s: tuple[float, float] = ACTUATOR_DELAY_S
 
@@ -323,7 +346,7 @@ class T1SkillEnvCfg(DirectRLEnvCfg):
 class T1MoveStopEnvCfg(T1SkillEnvCfg):
     """Phase 1A-2: same network continues; cruise-stop and S1b-schedule goto plus velocity replay."""
 
-    task_weights: tuple[float, float, float, float] = (0.15, 0.35, 0.50, 0.0)
+    task_weights: tuple[float, ...] = (0.15, 0.35, 0.50, 0.0, 0.0)
 
     def __post_init__(self):
         super().__post_init__()
@@ -334,7 +357,7 @@ class T1MoveStopEnvCfg(T1SkillEnvCfg):
 class T1S1bEvalEnvCfg(T1SkillEnvCfg):
     """Frozen S1b evaluation scene (seed/denominators live in ``skill.s1b``)."""
 
-    task_weights: tuple[float, float, float, float] = (0.0, 0.0, 1.0, 0.0)
+    task_weights: tuple[float, ...] = (0.0, 0.0, 1.0, 0.0, 0.0)
     episode_length_s = 300.0
 
     def __post_init__(self):
@@ -348,7 +371,7 @@ class T1S1bEvalEnvCfg(T1SkillEnvCfg):
 class T1ServeEnvCfg(T1SkillEnvCfg):
     """Stage 1B phase 1: break-through (fixed 10 ms delay, 1.5 s, prior on, fall -2)."""
 
-    task_weights: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0)
+    task_weights: tuple[float, ...] = (0.0, 0.0, 0.0, 1.0, 0.0)
 
     def __post_init__(self):
         super().__post_init__()
@@ -363,6 +386,34 @@ class T1ServePhase2EnvCfg(T1ServeEnvCfg):
     def __post_init__(self):
         self.serve.phase = 2
         super().__post_init__()
+
+
+@configclass
+class T1MixedEnvCfg(T1SkillEnvCfg):
+    """Stage 2 Step 2: 30 % footwork/stop, 30 % serve, 40 % receive (TODO), lr 1e-4 in the runner."""
+
+    task_weights: tuple[float, ...] = (0.10, 0.10, 0.10, 0.30, 0.40)
+
+    def __post_init__(self):
+        self.serve.phase = 2
+        self.serve.prior_anneal_steps = (0, 1)  # no keyframe prior after Stage 1B
+        super().__post_init__()
+        self.curriculum.enabled = False  # full omni commands, random 10-40 ms delay
+        self.episode_length_s = 20.0
+
+
+@configclass
+class T1ReceiveEvalEnvCfg(T1SkillEnvCfg):
+    """Receive-only evaluation scene (``eval_receive.py``): the Stage 2 physics, receive tasks only."""
+
+    task_weights: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 1.0)
+
+    def __post_init__(self):
+        self.serve.phase = 2
+        self.serve.prior_anneal_steps = (0, 1)
+        super().__post_init__()
+        self.curriculum.enabled = False  # random 10-40 ms delay
+        self.episode_length_s = 20.0
 
 
 @configclass

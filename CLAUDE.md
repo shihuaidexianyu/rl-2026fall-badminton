@@ -63,7 +63,7 @@ python scripts/skill/eval_serve.py --headless --phase 2 --checkpoint X
 python scripts/skill/export_policy.py --checkpoint X             # TorchScript + numeric checks
 ```
 
-Long runs are started in tmux sessions named `bl-game-*` with the console log in `logs/console/`. Do not stop `train-*` sessions: those belong to the sibling project.
+Autonomous work follows `doc/goal.md` (milestones with machine-checkable gates, per-wake procedure, what may and may not be changed) and appends to `doc/progress.md`. `python scripts/skill/status.py` prints the state of all runs. Long runs are started with `scripts/skill/launch_tmux.sh <name> <train.py args>` in tmux sessions named `bl-game-*`, console log in `logs/console/`. Do not stop `train-*` sessions: those belong to the sibling project.
 
 ## Architecture
 

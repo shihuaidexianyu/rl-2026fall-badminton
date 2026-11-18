@@ -13,6 +13,7 @@ import gymnasium as gym
 import torch
 from rsl_rl.algorithms import PPO
 from rsl_rl.env import VecEnv
+from rsl_rl.modules import ActorCritic
 from tensordict import TensorDict
 
 
@@ -34,11 +35,39 @@ class TerminalBootstrapPPO(PPO):
         super().process_env_step(obs, rewards, dones, extras)
 
 
+OBS_CLIP = 5.0
+"""Normalised observations are clipped to +-5 (T1 plan §3: 归一化后的连续量初始限幅到 ±5)."""
+
+
+class ClippedActorCritic(ActorCritic):
+    """ActorCritic whose normalised actor/critic inputs are clipped to ``+-OBS_CLIP``.
+
+    A field that was constant during one stage (e.g. the goto time-left during velocity-only
+    training) has a near-zero running std; without the clip its new values in the next stage
+    normalise to +-hundreds and saturate the network.
+    """
+
+    def act(self, obs, **kwargs):
+        x = self.actor_obs_normalizer(self.get_actor_obs(obs)).clamp(-OBS_CLIP, OBS_CLIP)
+        self._update_distribution(x)
+        return self.distribution.sample()
+
+    def act_inference(self, obs):
+        x = self.actor_obs_normalizer(self.get_actor_obs(obs)).clamp(-OBS_CLIP, OBS_CLIP)
+        out = self.actor(x)
+        return out[..., 0, :] if self.state_dependent_std else out
+
+    def evaluate(self, obs, **kwargs):
+        x = self.critic_obs_normalizer(self.get_critic_obs(obs)).clamp(-OBS_CLIP, OBS_CLIP)
+        return self.critic(x)
+
+
 def install_ppo_classes() -> None:
     """Expose custom classes to ``OnPolicyRunner``'s ``eval(class_name)``."""
     import rsl_rl.runners.on_policy_runner as runner_module
 
     runner_module.TerminalBootstrapPPO = TerminalBootstrapPPO
+    runner_module.ClippedActorCritic = ClippedActorCritic
 
 
 class SkillVecEnv(VecEnv):
@@ -91,3 +120,19 @@ class SkillVecEnv(VecEnv):
 
     def close(self):
         return self.env.close()
+
+
+def save_checkpoint(runner, path: str, infos: dict | None = None) -> None:
+    """``OnPolicyRunner.save`` without the logger (it fails for runners built with ``log_dir=None``)."""
+    import os
+
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    torch.save(
+        {
+            "model_state_dict": runner.alg.policy.state_dict(),
+            "optimizer_state_dict": runner.alg.optimizer.state_dict(),
+            "iter": 0,
+            "infos": infos,
+        },
+        path,
+    )

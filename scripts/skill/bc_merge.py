@@ -84,7 +84,7 @@ def collect():
 
 
 def fit():
-    from rsl_rl.modules import ActorCritic
+    from badmintonlab_game.skill.ppo import ClippedActorCritic
     from tensordict import TensorDict
 
     from badmintonlab_game.skill.network import POLICY_KWARGS
@@ -97,7 +97,7 @@ def fit():
     print(f"[merge] dataset move={len(move['obs'])} serve={len(serve['obs'])}")
     policy_cfg = dict(POLICY_KWARGS)
     sample = TensorDict({"policy": X[:2], "critic": torch.zeros(2, CRITIC_DIM, device=device)}, batch_size=[2])
-    student = ActorCritic(sample, {"policy": ["policy"], "critic": ["critic"]}, 23, **policy_cfg).to(device)
+    student = ClippedActorCritic(sample, {"policy": ["policy"], "critic": ["critic"]}, 23, **policy_cfg).to(device)
     assert X.shape[1] == ACTOR_DIM
     student.actor_obs_normalizer.update(X)  # fixed normaliser from the merged data
     opt = torch.optim.Adam(student.actor.parameters(), lr=args.lr)
@@ -106,14 +106,14 @@ def fit():
     xs, ys = serve["obs"][:8192].to(device), serve["a_sent"][:8192].to(device)
     for step in range(steps):
         idx = torch.randint(0, len(X), (args.batch,), device=device)
-        loss = (student.actor(student.actor_obs_normalizer(X[idx])) - Y[idx]).square().mean()
+        loss = (student.actor(student.actor_obs_normalizer(X[idx]).clamp(-5.0, 5.0)) - Y[idx]).square().mean()
         opt.zero_grad()
         loss.backward()
         opt.step()
         if step % 200 == 0 or step == steps - 1:
             with torch.no_grad():
-                lm = (student.actor(student.actor_obs_normalizer(xm)) - ym).square().mean()
-                ls = (student.actor(student.actor_obs_normalizer(xs)) - ys).square().mean()
+                lm = (student.actor(student.actor_obs_normalizer(xm).clamp(-5.0, 5.0)) - ym).square().mean()
+                ls = (student.actor(student.actor_obs_normalizer(xs).clamp(-5.0, 5.0)) - ys).square().mean()
             print(f"[merge] step {step:5d} mse {loss.item():.5f} (move {lm:.5f}, serve {ls:.5f})", flush=True)
     output = args.output or os.path.join(args.data_dir, "model_0.pt")
     os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
@@ -132,6 +132,11 @@ def fit():
 if __name__ == "__main__":
     try:
         collect() if args.mode == "collect" else fit()
-    finally:
-        if app is not None:
-            app.close()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        os._exit(1)  # SimulationApp.close() can hang after an exception
+    if app is not None:
+        app.close()

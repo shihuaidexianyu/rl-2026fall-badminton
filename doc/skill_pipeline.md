@@ -15,7 +15,8 @@
 | Stage 0 | `scripts/skill/stage0_checks.py`（64 个环境，5 项检查加一项站立探针）。 |
 | Stage 1A | 任务 `T1-Skill-Move-v0`（1A-1 速度跟踪，自动课程）、`T1-Skill-MoveStop-v0`（1A-2 巡航急停 + S1b 日程）。验收用 `scripts/skill/eval_s1b.py`。 |
 | Stage 1B | `skill/swing_reference.py` 由 4 个关键帧经 FK 求解，冻结到 `skill/data/serve_reference_z095.json`。`scripts/skill/bc_serve_init.py` 做轻量 BC 热启动。任务 `T1-Skill-Serve-v0`（Phase 1）、`T1-Skill-ServeP2-v0`（Phase 2）。验收用 `scripts/skill/eval_serve.py`。 |
-| Stage 3 导出 | `scripts/skill/export_policy.py`：TorchScript，内含归一化与软限位裁剪，输出官方 23 维 `a_sent`，并检查 1000 组随机输入的 max diff、batch 无关性和延迟。 |
+| Stage 2 接球 | 任务 `T1-Skill-Mixed-v0`（30/30/40 混合，`env.receive.level=2a|2b|2c`）、`T1-Skill-ReceiveEval-v0`（只有接球）。`scripts/skill/eval_receive.py --level L` 输出全样本合法回球率（漏球、犯规、摔倒都计入分母）。`scripts/skill/gate_receive.py` 读取 S1b、发球、接球三份报告，按 `skill/receive_gate.py` 判定是否晋级。 |
+| Stage 3 导出 | `scripts/skill/export_policy.py`：TorchScript，内含归一化与软限位裁剪，输出官方 23 维 `a_sent`。离线检查：1000 组随机输入 max diff、batch 无关性、5 s 混合场景闭环（导出网驱动、逐步对比训练路径动作，以及同种子轨迹与训练路径一致），以及网络本身的 CPU 延迟，全部通过时 `export_checks_passed=true`。官方 play 入口与前处理耗时未验证，所以报告里 `deployment_verified` 恒为 false。 |
 | §6 诊断 | S1b：停稳前速度、到位率、截止稳定率、跌倒率、力矩/裁剪饱和率，以及按方向和距离的分组。发球：合法触球、甜区、`pre_u_contact_x`、`v_out` 三维、过网、落界、高球违例、跌倒。 |
 
 ## 固定 S1b
@@ -51,8 +52,15 @@ python scripts/skill/export_policy.py --checkpoint <model.pt>
 - **速度跟踪加宽核**：只用 TODO 的 0.25 m/s 窄核时，第一次 1A-1 训练停在站立不动的局部最优（跟踪核均值 0.38，恰好等于站立基线 0.387）。为此加了纯加法的宽核伴随项（线速度 1.5·exp(-e²/0.6²)，偏航 0.5·exp(-e²/1.0²)），对应 Stage 0 第 3 条允许的"宽核 + 保底"写法。
 - **根高度目标**：取 0.63 m，即 Stage 0 探针测得的默认姿态站立高度（低 PD 增益下比运动学高度 0.68 m 低约 5 cm）。
 - **初始探索 std**：0.3（动作单位）。腿部动作尺度约 1.5 rad/单位，std 1.0 会把机器人直接甩倒。
+- **接球晋级门槛**：TODO 只规定晋级时 S1b 必须全部达标、发球合法率下降 ≤5 个百分点，没有给接球本身的门槛。这里取全样本合法回球率 ≥ 60%（`receive_gate.DEFAULT_MIN_RETURN_RATE`，可用 `--min-return-rate` 改），与 S1b 的到位/稳定门槛一致。
 
 ## 尚未实现（依赖 Stage 1 通过后的模型）
 
-- **Stage 2 喂球接球任务**（40% 配比，2a/2b/2c 三阶课程）：需要新增 `TASK_RECEIVE`。由喂球机从对侧发出满足落点/飞行时间分布的来球，命令给出预测拦截点与 `tau_hit`，奖励沿用发球的合法回球事件。`scripts/skill/bc_merge.py`（collect/fit）已可用于 Step 1 合体；回归复跑 `eval_s1b.py` 与 `eval_serve.py`。
-- **Stage 3 多拍与部署**：击后切 `recover` 模式并生成第二颗球（递增 `shot_id`、清空锁存，env 已具备 `launch_ball`/`_clear_shot`）；轻量域随机化。官方 play 的 `player_cfg.py` 适配：需要一个有状态的 ObsTerm 在评测环境内重建 203 维观测（含 20/40 ms 历史、拍心、命令规划器）。`export_policy.py` 已完成 TorchScript 导出与数值一致性检查。
+- **Stage 2 喂球接球**：任务、喂球机（`skill/feeder.py`）、接球评测和晋级判定都已有代码，但**只有冒烟验证，还没训练过**。
+  - 规则：发球高度违例（触球高度 >1.15 m）只对发球判定，与官方 play 只限制回合第一拍一致；接球只判二次击球。
+  - 观测：接球同时给出移动命令（站位目标、朝向、剩余时间、2c 末端速度）和击球命令（拦截点、出球方向、`tau_hit`），模式 one-hot 为 strike。
+  - 课程：每个等级单独训练（`env.receive.level`，用 `--init_checkpoint` 续训）。在该等级的检查点上跑 `eval_s1b.py`、`eval_serve.py --phase 2`、`eval_receive.py --level L`，再用 `gate_receive.py` 判定，通过才进入下一级。`scripts/skill/bc_merge.py`（collect/fit）用于 Step 1 合体。
+- **Stage 3 多拍与部署**：击后切 `recover` 模式并生成第二颗球（递增 `shot_id`、清空锁存，env 已具备 `launch_ball`/`_clear_shot`）；轻量域随机化。官方 play 的 `player_cfg.py` 适配：需要一个有状态的 ObsTerm 在评测环境内重建 203 维观测（含 20/40 ms 历史、拍心、命令规划器），**尚未实现**。`export_policy.py` 只覆盖离线检查（数值、闭环、网络延迟），通过不代表部署通过。
+- **到点后关闭步态奖励**：goto 任务中，机器人进入 0.25 m 停稳半径后，`feet_air_time`、`foot_clearance`、`both_feet_air` 都置零。原实现里 P 引导速度要到离目标 5 cm 以内才低于 0.1 m/s，导致机器人在目标处原地踏步：横滚角速度约 2 rad/s，93% 的时间不满足 S1b 稳定判据的 0.5 rad/s 条件，到位率为 0。TODO 原文也要求"零速站立时自动置零防原地踏步"。
+- **观测限幅 ±5**：按 T1 方案 §3.1 加入 `ClippedActorCritic`。1A-1 期间常数字段的 std≈0，S1b 的 goto 字段归一化后达到 ±250，导致 M_1a1 在 S1b 上摔倒 91%；加限幅后摔倒 0.4%。
+

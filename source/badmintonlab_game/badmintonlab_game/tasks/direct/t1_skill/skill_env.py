@@ -16,6 +16,7 @@ from collections.abc import Sequence
 
 import isaaclab.utils.string as string_utils
 import torch
+import warp as wp
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sensors import ContactSensor
@@ -23,12 +24,12 @@ from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse
 
 from badmintonlab_game.assets.court import net_height_at_y
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
-from badmintonlab_game.skill import s1b
+from badmintonlab_game.skill import feeder, s1b
 from badmintonlab_game.skill.ballistics import predict_flight
 from badmintonlab_game.skill.contract import (
-    MAX_SERVE_HEIGHT,
     SOLE_OFFSET,
     ActionContract,
+    serve_height_fault,
     world_to_heading,
     wrap_to_pi,
     yaw_from_quat,
@@ -41,10 +42,19 @@ from badmintonlab_game.skill.obs_layout import (
     command_fields,
     pack_actor,
     pack_critic,
+    subcommand_masks,
 )
 from badmintonlab_game.skill.swing_reference import load_reference
 
-from .skill_env_cfg import TASK_CRUISE_STOP, TASK_NAMES, TASK_S1B, TASK_SERVE, TASK_VEL, T1SkillEnvCfg
+from .skill_env_cfg import (
+    TASK_CRUISE_STOP,
+    TASK_NAMES,
+    TASK_RECEIVE,
+    TASK_S1B,
+    TASK_SERVE,
+    TASK_VEL,
+    T1SkillEnvCfg,
+)
 
 LEG_WAIST_REGEX = (".*_Hip_.*", ".*_Knee_.*", ".*_Ankle_.*", "Waist")
 ARM_REGEX = (".*_Shoulder_.*", ".*_Elbow_.*")
@@ -108,9 +118,14 @@ class T1SkillEnv(DirectRLEnv):
         self.clock = torch.zeros(n, device=dev)
         self.task = torch.zeros(n, dtype=torch.long, device=dev)
         self.mode = torch.full((n,), MODE_MOVE, dtype=torch.long, device=dev)
-        self.task_weights = torch.tensor(self.cfg.task_weights, device=dev, dtype=torch.float)
-        if self.task_weights.numel() != len(TASK_NAMES) or self.task_weights.sum() <= 0:
-            raise ValueError(f"task_weights must have {len(TASK_NAMES)} non-negative entries")
+        weights = list(self.cfg.task_weights) + [0.0] * (len(TASK_NAMES) - len(self.cfg.task_weights))
+        self.task_weights = torch.tensor(weights, device=dev, dtype=torch.float)
+        if (
+            self.task_weights.numel() != len(TASK_NAMES)
+            or self.task_weights.sum() <= 0
+            or (self.task_weights < 0).any()
+        ):
+            raise ValueError(f"task_weights must have at most {len(TASK_NAMES)} non-negative entries")
 
         # velocity task / cruise
         self.vel_cmd_h = torch.zeros((n, 2), device=dev)
@@ -198,7 +213,16 @@ class T1SkillEnv(DirectRLEnv):
         self.v_target = torch.tensor(scfg.v_target, device=dev)
         offset = torch.tensor(self.serve_ref.stance_offset_xy, device=dev, dtype=torch.float)
         self.serve_stance = self.release_local[:2] + offset
-        self.intercept_local = torch.cat((self.release_local[:2], torch.tensor([self.serve_ref.z_hit], device=dev)))
+        self.serve_intercept = torch.cat((self.release_local[:2], torch.tensor([self.serve_ref.z_hit], device=dev)))
+        # per-env strike command (serve: fixed values; receive: from the feeder)
+        self.strike_point = self.serve_intercept.expand(n, 3).clone()
+        self.strike_time = torch.full((n,), self.serve_ref.t_hit, device=dev)
+        self.strike_vel = self.v_target.expand(n, 3).clone()
+        # receive (Stage 2): pending feed per env
+        self.feed_time = torch.full((n,), math.inf, device=dev)
+        self.feed_start = torch.zeros((n, 3), device=dev)
+        self.feed_vel = torch.zeros((n, 3), device=dev)
+        self.fed = torch.zeros(n, dtype=torch.bool, device=dev)
         self.face_sign = float(self.serve_ref.impact.face_sign)
         self.spawn_xy = torch.zeros((n, 2), device=dev)
         self.contact_open = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -314,8 +338,14 @@ class T1SkillEnv(DirectRLEnv):
         force = -self.cfg.shuttle_drag_k * vel.norm(dim=-1, keepdim=True) * vel + self.cfg.shuttle_mass * self._g_vec
         force = force * self.ball_active.unsqueeze(-1)
         force_b = quat_apply_inverse(self.shuttle.data.root_quat_w, force)
-        self.shuttle.set_external_force_and_torque(
-            force_b.unsqueeze(1), torch.zeros_like(force_b).unsqueeze(1), is_global=False
+        # Same as RigidObject.set_external_force_and_torque, minus its per-call deprecation warning:
+        # at 1 kHz that warning wrote ~20 lines per policy step and filled the 20 GB root disk.
+        self.shuttle._permanent_wrench_composer.set_forces_and_torques(
+            forces=wp.from_torch(force_b.unsqueeze(1).contiguous(), dtype=wp.vec3f),
+            torques=wp.from_torch(torch.zeros_like(force_b).unsqueeze(1).contiguous(), dtype=wp.vec3f),
+            body_ids=self.shuttle._ALL_BODY_INDICES_WP,
+            env_ids=self.shuttle._ALL_INDICES_WP,
+            is_global=False,
         )
 
     def _ball_near_racket(self) -> bool:
@@ -382,7 +412,8 @@ class T1SkillEnv(DirectRLEnv):
             self.contact_substep[ids] = k
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
             self.has_contact[ids] = True
-            self.high_serve_fault[ids] = self.contact_z_w[ids] > MAX_SERVE_HEIGHT
+            # high-serve rule: serve only (official play: first stroke of the rally); never on a receive
+            self.high_serve_fault[ids] = serve_height_fault(self.contact_z_w[ids], self.task[ids] == TASK_SERVE)
 
         # net crossing and first landing from the substep ball trajectory (latched per shot)
         court = self.cfg.court
@@ -416,6 +447,8 @@ class T1SkillEnv(DirectRLEnv):
         state[:, 3] = 1.0
         self.shuttle.write_root_state_to_sim(state, env_ids=env_ids)
         self.ball_active[env_ids] = False
+        self.feed_time[env_ids] = math.inf
+        self.fed[env_ids] = False
         self._clear_shot(env_ids)
 
     def _clear_shot(self, env_ids: torch.Tensor):
@@ -473,6 +506,11 @@ class T1SkillEnv(DirectRLEnv):
         due = self.cruising & (self.clock >= self.cruise_end - eps)
         if due.any():
             self._issue_stop(due.nonzero(as_tuple=False).squeeze(-1))
+        due = (self.task == TASK_RECEIVE) & ~self.fed & (self.clock >= self.feed_time - eps)
+        if due.any():
+            ids = due.nonzero(as_tuple=False).squeeze(-1)
+            self.launch_ball(ids, self.feed_start[ids], self.feed_vel[ids])
+            self.fed[ids] = True
 
         # original S1b ``update_task`` stability bookkeeping
         distance = (root[:, :2] - self.stand_target).norm(dim=-1)
@@ -510,10 +548,12 @@ class T1SkillEnv(DirectRLEnv):
             ids = scored.nonzero(as_tuple=False).squeeze(-1)
             self._score_commands(ids)
             self.command_scored[ids] = True
-            last = self.issued_commands[ids] >= self.planned_commands[ids]
-            nxt = self.clock[ids] + s1b.hold_duration(len(ids), self.device)
-            self.next_command_time[ids] = torch.where(last, torch.full_like(nxt, math.inf), nxt)
-            self.window_end[ids] = torch.where(last, nxt, torch.full_like(nxt, math.inf))
+            ids = ids[self.task[ids] != TASK_RECEIVE]  # receive episodes end at their own window_end
+            if len(ids):
+                last = self.issued_commands[ids] >= self.planned_commands[ids]
+                nxt = self.clock[ids] + s1b.hold_duration(len(ids), self.device)
+                self.next_command_time[ids] = torch.where(last, torch.full_like(nxt, math.inf), nxt)
+                self.window_end[ids] = torch.where(last, nxt, torch.full_like(nxt, math.inf))
         self._reveal_commands()
         self.task_done = self.clock >= self.window_end - eps
 
@@ -622,19 +662,20 @@ class T1SkillEnv(DirectRLEnv):
         goto_yaw = wrap_to_pi(self.target_yaw - yaw)
         time_left = torch.where(self.command_scored, torch.zeros_like(yaw), (self.deadline - self.clock).clamp_min(0))
         like = velocity_like.unsqueeze(-1)
-        serve = self.task == TASK_SERVE
-        out_dir = (self.v_target / self.v_target.norm()).expand(self.num_envs, 3)
+        # the receive keeps its stand target (and 2c terminal velocity) visible next to the strike fields
+        move_active, strike_active = subcommand_masks(self.mode, self.task != TASK_SERVE)
+        out_dir = self.strike_vel / self.strike_vel.norm(dim=-1, keepdim=True).clamp_min(1e-6)
         return command_fields(
             target_pos_h=torch.where(like, vel_h * look, goto_pos),
             heading_err=torch.where(velocity_like, carrot_yaw, goto_yaw),
             vel_h=torch.where(like, vel_h, world_to_heading(self.terminal_vel_w, yaw)),
             time_left=torch.where(velocity_like, torch.full_like(time_left, look), time_left),
-            intercept_h=world_to_heading(self.intercept_local - root, yaw),
+            intercept_h=world_to_heading(self.strike_point - root, yaw),
             out_dir_h=world_to_heading(out_dir, yaw),
-            tau_hit=self.serve_ref.t_hit - self.clock,
+            tau_hit=self.strike_time - self.clock,
             mode=self.mode,
-            move_active=~serve,
-            strike_active=serve,
+            move_active=move_active,
+            strike_active=strike_active,
         )
 
     def _compute_obs(self) -> dict:
@@ -711,6 +752,7 @@ class T1SkillEnv(DirectRLEnv):
         )
 
         serve = self.task == TASK_SERVE
+        receive = self.task == TASK_RECEIVE
         foot = (~serve).float()
         balance, upright_scale = self._serve_balance_scales(serve)
         terms: dict[str, torch.Tensor] = {}
@@ -728,7 +770,11 @@ class T1SkillEnv(DirectRLEnv):
         terms["root_height"] = cfg.root_height * upright_scale * (root[:, 2] - cfg.root_height_nominal).square()
 
         # gait shaping, active only while motion is commanded (zero when standing still)
-        gait = ((v_ref.norm(dim=-1) > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)).float() * foot
+        # goto: no stepping reward once inside the stop radius (TODO: zero-speed command -> gait terms off;
+        # the P-guide only falls below gait_cmd_speed within 5 cm, which rewarded stepping in place)
+        at_goal = ~velocity_like & (dist < cfg.stop_radius)
+        moving_cmd = (v_ref.norm(dim=-1) > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
+        gait = (moving_cmd & ~at_goal).float() * foot
         # one event per touchdown, scored by that foot's air time (TODO target 0.25-0.35 s):
         # < 0.05 s is jitter (0), ramps to 1 at 0.25 s, flat to 0.35 s, then decays
         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
@@ -759,6 +805,8 @@ class T1SkillEnv(DirectRLEnv):
         near = (dist < cfg.stop_radius).float()
         terms["goto_pos"] = cfg.goto_pos * gate * gauss(dist.square(), cfg.goto_pos_sigma)
         terms["stop_speed"] = cfg.stop_speed * gate * near * gauss(v_h.square().sum(-1), cfg.stop_speed_sigma)
+        ang_sq = data.root_ang_vel_w.square().sum(-1)
+        terms["stop_ang_vel"] = cfg.stop_ang_vel * gate * near * gauss(ang_sq, cfg.stop_ang_sigma)
         terms["stop_heading"] = (
             cfg.stop_heading * gate * near * gauss((1 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
@@ -783,8 +831,9 @@ class T1SkillEnv(DirectRLEnv):
             "arrive_event": cfg.arrive_event * self.arrived_event.float(),
             "feet_air_time": cfg.feet_air_time * air_event,
         }
-        if bool(serve.any()):
-            serve_terms, serve_events = self._serve_rewards(serve, balance)
+        strike = serve | receive
+        if bool(strike.any()):
+            serve_terms, serve_events = self._serve_rewards(strike, balance, serve)
             terms.update(serve_terms)
             events.update(serve_events)
         sr = self.cfg.serve_rewards
@@ -815,9 +864,13 @@ class T1SkillEnv(DirectRLEnv):
         start, end = self.cfg.serve.prior_anneal_steps
         return float(min(max(1.0 - (self.common_step_counter - start) / max(end - start, 1), 0.0), 1.0))
 
-    def _serve_rewards(self, serve: torch.Tensor, balance: torch.Tensor):
+    def _serve_rewards(self, strike: torch.Tensor, balance: torch.Tensor, prior_mask: torch.Tensor):
+        """Strike events for every striking env (``strike`` = serve or receive); keyframe prior and stance
+        terms only where ``prior_mask`` (the serve).  The high-serve fault is set for serves only (see
+        ``_latch_ball_events``); the double-hit fault applies to every stroke."""
         sr, scfg, data = self.cfg.serve_rewards, self.cfg.serve, self.robot.data
-        m = serve.float()
+        m = strike.float()
+        mp = prior_mask.float()
         root = self._root_local()
         terms, events = {}, {}
 
@@ -826,17 +879,17 @@ class T1SkillEnv(DirectRLEnv):
         err_up = (data.joint_pos[:, self.prior_upper_ids] - q_ref[:, self.prior_upper_ids]).square().mean(-1)
         err_leg = (data.joint_pos[:, self.prior_leg_ids] - q_ref[:, self.prior_leg_ids]).square().mean(-1)
         prior = self._prior_scale()
-        terms["prior_arm"] = sr.prior_arm * prior * m * gauss(err_up, sr.prior_arm_sigma)
-        terms["prior_leg"] = sr.prior_leg * prior * m * gauss(err_leg, sr.prior_leg_sigma)
+        terms["prior_arm"] = sr.prior_arm * prior * mp * gauss(err_up, sr.prior_arm_sigma)
+        terms["prior_leg"] = sr.prior_leg * prior * mp * gauss(err_leg, sr.prior_leg_sigma)
         # 2. stay on the stance (masked during the swing window)
-        terms["root_offset"] = sr.root_offset * m * balance * (root[:, :2] - self.spawn_xy).square().sum(-1)
-        recover = serve & (self.clock > self.serve_ref.t_hit + scfg.swing_extra_s) & (scfg.phase == 2)
+        terms["root_offset"] = sr.root_offset * mp * balance * (root[:, :2] - self.spawn_xy).square().sum(-1)
+        recover = prior_mask & (self.clock > self.serve_ref.t_hit + scfg.swing_extra_s) & (scfg.phase == 2)
         terms["recover_planar_vel"] = (
             sr.recover_planar_vel * recover.float() * data.root_lin_vel_w[:, :2].square().sum(-1)
         )
 
         # 3-6. one-shot contact/outgoing/rule events (never scaled by dt)
-        new = self.contact_new & serve
+        new = self.contact_new & strike
         legal_new = new & ~self.high_serve_fault
         yz = self.contact_local_yz
         sweet = ((yz[:, 0] / scfg.sweet_half_y).square() + (yz[:, 1] / scfg.sweet_half_z).square()) <= 1.0
@@ -846,23 +899,23 @@ class T1SkillEnv(DirectRLEnv):
             sr.contact_base + sr.contact_speed * (u_x / sr.contact_speed_scale).clamp(0, sr.contact_speed_clip)
         )
         events["serve_contact"] = contact * legal_new.float()
-        target_dv = self.v_target - self.pre_ball_vel_w
+        target_dv = self.strike_vel - self.pre_ball_vel_w
         # either face may strike: the struck face's outward normal is the one along the impulse
         cos = (self.pre_racket_normal_w * target_dv).sum(-1).abs() / target_dv.norm(dim=-1).clamp_min(1e-6)
         events["serve_face"] = sr.face_align * cos.clamp(0, 1) * legal_new.float()
-        out_due = serve & (self.contact_step >= 0) & (self.episode_length_buf == self.contact_step + 1)
+        out_due = strike & (self.contact_step >= 0) & (self.episode_length_buf == self.contact_step + 1)
         self.v_out = torch.where(out_due.unsqueeze(-1), self.shuttle.data.root_lin_vel_w, self.v_out)
         legal_shot = self.has_contact & ~self.high_serve_fault
-        out_err = (self.shuttle.data.root_lin_vel_w - self.v_target).square().sum(-1)
+        out_err = (self.shuttle.data.root_lin_vel_w - self.strike_vel).square().sum(-1)
         events["serve_out_vel"] = sr.out_vel * gauss(out_err, sr.out_vel_sigma) * (out_due & legal_shot).float()
-        double = serve & (self.contact_count >= 2)
-        self.fault |= serve & (self.high_serve_fault | double)
-        net_new = serve & self.has_crossed_net & ~self.net_paid & legal_shot & ~self.fault
+        double = strike & (self.contact_count >= 2)
+        self.fault |= strike & (self.high_serve_fault | double)
+        net_new = strike & self.has_crossed_net & ~self.net_paid & legal_shot & ~self.fault
         self.net_paid |= net_new
         events["serve_net"] = sr.net_cross * net_new.float()
         # landing: real landing, or the drag-model landing of a still-flying legal shot at the time-out
-        ending = serve & (self.episode_length_buf >= self.max_episode_length - 1)
-        land_now = serve & self.has_landed_in & ~self.land_paid & legal_shot & ~self.fault
+        ending = strike & (self.episode_length_buf >= self.max_episode_length - 1)
+        land_now = strike & self.has_landed_in & ~self.land_paid & legal_shot & ~self.fault
         pending = ending & legal_shot & ~self.fault & ~self.has_landed & ~self.land_paid
         if bool(pending.any()):
             pos = self.shuttle.data.root_pos_w - self.scene.env_origins
@@ -1008,6 +1061,11 @@ class T1SkillEnv(DirectRLEnv):
             )
             self.planned_commands[ids] = 2
 
+        # receive: feed planned now, launched after a short settle; goto the intercept, then strike
+        is_receive = task == TASK_RECEIVE
+        if is_receive.any():
+            self._plan_feed(env_ids[is_receive])
+
         # serve: official static release at t = 0
         is_serve = task == TASK_SERVE
         if is_serve.any():
@@ -1015,6 +1073,48 @@ class T1SkillEnv(DirectRLEnv):
             m = len(ids)
             self.launch_ball(ids, self.release_local.expand(m, 3), torch.zeros((m, 3), device=dev))
             self.window_end[ids] = math.inf
+            self.strike_point[ids] = self.serve_intercept
+            self.strike_time[ids] = self.serve_ref.t_hit
+            self.strike_vel[ids] = self.v_target
+
+    def _plan_feed(self, ids: torch.Tensor):
+        rcfg, dev, m = self.cfg.receive, self.device, len(ids)
+        root = self._root_local()[ids, :2]
+        feed = feeder.sample_feed(root, rcfg.level, rcfg.hit_height)
+        lo, hi = rcfg.feed_delay_s
+        launch_at = lo + torch.rand(m, device=dev) * (hi - lo)
+        # launches happen on the policy-step grid; snap so strike_time matches the real flight
+        launch_at = torch.ceil(launch_at / self.step_dt - 1e-6) * self.step_dt
+        self.feed_time[ids] = launch_at
+        self.feed_start[ids] = feed["start"]
+        self.feed_vel[ids] = feed["velocity"]
+        self.fed[ids] = False
+        self.mode[ids] = MODE_STRIKE
+        self.strike_point[ids] = feed["target"]
+        self.strike_time[ids] = launch_at + feed["flight_time"]
+        # outgoing: back over the net toward the opponent's mid court (serve-target elevation)
+        aim = torch.stack(
+            (torch.full((m,), rcfg.return_target_x, device=dev) - feed["target"][:, 0], -feed["target"][:, 1]), -1
+        )
+        aim = aim / aim.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        horiz = self.v_target[:2].norm()
+        self.strike_vel[ids] = torch.cat((aim * horiz, self.v_target[2].expand(m, 1)), -1)
+        # stand offset from the intercept like the serve reference (robot behind/right of the ball)
+        offset = torch.tensor(self.serve_ref.stance_offset_xy, device=dev, dtype=torch.float)
+        target = feed["target"][:, :2] + offset
+        lo_b = torch.tensor((s1b.BOUNDS[0], s1b.BOUNDS[2]), device=dev)
+        hi_b = torch.tensor((s1b.BOUNDS[1], s1b.BOUNDS[3]), device=dev)
+        target = torch.maximum(torch.minimum(target, hi_b), lo_b)
+        self._issue_command(ids, target, qualify=0.0, slack=0.0)
+        self.deadline[ids] = self.strike_time[ids] - 0.1
+        self.target_yaw[ids] = 0.0
+        if rcfg.level == "2c":
+            lo_v, hi_v = rcfg.terminal_speed_2c
+            speed = lo_v + torch.rand(m, device=dev) * (hi_v - lo_v)
+            direction = target - self._root_local()[ids, :2]
+            direction = direction / direction.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            self.terminal_vel_w[ids] = direction * speed.unsqueeze(-1)
+        self.window_end[ids] = self.strike_time[ids] + rcfg.episode_length_s
 
     # ================================================================== logging and curriculum
     def _log_episodes(self, env_ids: torch.Tensor):
@@ -1031,6 +1131,14 @@ class T1SkillEnv(DirectRLEnv):
             mask = self.task[env_ids] == task_id
             if mask.any():
                 log[f"Task/{name}/fall_rate"] = fell[mask].mean()
+        received = env_ids[(self.task[env_ids] == TASK_RECEIVE) & self.fed[env_ids]]
+        if len(received):
+            legal = self.has_contact[received] & ~self.fault[received]
+            log["Receive/legal_contact_rate"] = legal.float().mean()
+            log["Receive/legal_return_rate"] = self.landed_in_final[received].float().mean()
+            log["Receive/net_cross_rate"] = self.net_paid[received].float().mean()
+            log["Receive/fall_rate"] = self.fallen[received].float().mean()
+            log["Receive/goto_ready_rate"] = self.ready_seen[received].float().mean()
         served = env_ids[self.task[env_ids] == TASK_SERVE]
         if len(served):
             legal = self.has_contact[served] & ~self.fault[served]
@@ -1061,7 +1169,7 @@ class T1SkillEnv(DirectRLEnv):
         log["Curriculum/ema_fall"] = torch.tensor(self.ema_fall)
 
     def _record_episodes(self, env_ids: torch.Tensor):
-        """Per-episode serve outcome rows for evaluators (episodes that actually ran only)."""
+        """Per-episode strike outcome rows for evaluators (episodes that actually ran only)."""
         ran = env_ids[self.episode_length_buf[env_ids] > 0]
         if len(ran) == 0:
             return
@@ -1069,6 +1177,8 @@ class T1SkillEnv(DirectRLEnv):
             {
                 "task": self.task[ran].cpu(),
                 "length": self.episode_length_buf[ran].cpu(),
+                "fed": self.fed[ran].cpu(),
+                "goto_ready": self.ready_seen[ran].cpu(),
                 "contact": self.has_contact[ran].cpu(),
                 "fault": self.fault[ran].cpu(),
                 "high_fault": self.high_serve_fault[ran].cpu(),

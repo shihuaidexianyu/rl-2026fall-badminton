@@ -14,7 +14,7 @@ class SkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     experiment_name = "t1_skill"
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     clip_actions = None  # the env applies the soft-limit contract; PPO must keep a_raw
-    policy = RslRlPpoActorCriticCfg(**POLICY_KWARGS)
+    policy = RslRlPpoActorCriticCfg(class_name="ClippedActorCritic", **POLICY_KWARGS)
     algorithm = RslRlPpoAlgorithmCfg(
         class_name="TerminalBootstrapPPO",
         value_loss_coef=1.0,

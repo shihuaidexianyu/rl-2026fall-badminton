@@ -66,3 +66,19 @@ def test_grounded_height_puts_soles_on_the_ground():
     height = grounded_root_height(fk, joints, names, torch.eye(3).unsqueeze(0))
     sole = fk.standing_height({n: torch.tensor([v], dtype=torch.float64) for n, v in q.items()})
     assert float(height) == pytest.approx(float(sole) + 0.001, abs=2e-3)
+
+
+def test_feeder_hits_intercept_point_on_time():
+    from badmintonlab_game.skill import feeder
+
+    gen = torch.Generator().manual_seed(3)
+    robot = torch.tensor([[-4.0, 0.5], [-3.0, -1.0], [-5.5, 2.0], [-2.0, 0.0]])
+    for level in ("2a", "2b"):
+        feed = feeder.sample_feed(robot, level, generator=gen)
+        assert feed["residual"].max() < 0.01, (level, feed["residual"])
+        pos = feeder.flight_position(feed["start"], feed["velocity"], feed["flight_time"])
+        assert torch.allclose(pos, feed["target"], atol=0.01)
+        # the feed must clear the net on its way in: mirror the incoming flight so it travels +x
+        mirror = torch.tensor([-1.0, -1.0, 1.0])
+        flight = B.predict_flight(feed["start"] * mirror, feed["velocity"] * mirror)
+        assert (flight["net_z"] > 1.55).all(), flight["net_z"]

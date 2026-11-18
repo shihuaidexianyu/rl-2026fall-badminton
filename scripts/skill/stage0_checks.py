@@ -17,6 +17,7 @@ Checks
 import argparse
 import json
 import os
+import sys
 
 from isaaclab.app import AppLauncher
 
@@ -362,5 +363,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    finally:
-        app.close()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)  # SimulationApp.close() can hang after an exception; never leave a zombie run
+    app.close()

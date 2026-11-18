@@ -112,6 +112,17 @@ def pack_critic(actor_obs: torch.Tensor, extra: dict[str, torch.Tensor]) -> torc
     return torch.cat((actor_obs, pack(CRITIC_EXTRA_FIELDS, extra)), dim=-1)
 
 
+def subcommand_masks(mode: torch.Tensor, has_stand_target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Which command groups are live (TODO §3.1: zero a group only when there is no such task).
+
+    The move group is live whenever the task has a stand target or velocity command: footwork tasks,
+    and the receive, which moves to its stance while preparing the stroke.  Only the serve, a fixed
+    stance, has none.  The strike group is live in strike mode (serve and receive).  ``cmd_mode`` stays
+    a one-hot of ``mode``.
+    """
+    return has_stand_target, mode == MODE_STRIKE
+
+
 def command_fields(
     target_pos_h: torch.Tensor,
     heading_err: torch.Tensor,

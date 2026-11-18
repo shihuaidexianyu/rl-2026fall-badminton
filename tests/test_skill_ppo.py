@@ -32,3 +32,18 @@ def test_timeout_bootstrap_uses_terminal_obs():
     stored = alg.storage.rewards[0].squeeze(-1)
     # env 1 timed out: r + gamma * V(terminal) = 1 + 0.9 * 6; the terminated env 2 gets no bootstrap
     assert stored.tolist() == pytest.approx([1.0, 1.0 + 0.9 * 6.0, 1.0, 1.0])
+
+
+def test_clipped_actor_critic_bounds_normalised_inputs():
+    from badmintonlab_game.skill.network import POLICY_KWARGS
+    from badmintonlab_game.skill.ppo import OBS_CLIP, ClippedActorCritic
+
+    obs = TensorDict({"policy": torch.zeros(4, 5), "critic": torch.zeros(4, 6)}, batch_size=[4])
+    policy = ClippedActorCritic(obs, {"policy": ["policy"], "critic": ["critic"]}, 2, **POLICY_KWARGS)
+    policy.actor_obs_normalizer.update(torch.zeros(64, 5))  # constant field -> std ~ 0
+    seen = []
+    policy.actor.register_forward_hook(lambda m, i, o: seen.append(i[0].abs().max().item()))
+    far = TensorDict({"policy": torch.full((4, 5), 1e3), "critic": torch.zeros(4, 6)}, batch_size=[4])
+    policy.act_inference(far)
+    policy.act(far)
+    assert max(seen) <= OBS_CLIP + 1e-6

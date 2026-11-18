@@ -109,6 +109,43 @@ def test_command_fields_zero_inactive_and_clamp_tau():
     assert torch.equal(fields["cmd_mode"].argmax(-1), torch.tensor([0, 1, 2]))
 
 
+def test_serve_height_fault_applies_to_the_serve_only():
+    z = torch.tensor([1.10, 1.20, 1.20, 1.29])
+    is_serve = torch.tensor([True, True, False, False])
+    fault = C.serve_height_fault(z, is_serve)
+    # official play: only the rally's first stroke is height-limited; a high return is legal
+    assert fault.tolist() == [False, True, False, False]
+
+
+def test_receive_keeps_move_and_strike_commands():
+    # rows: footwork (move), serve (strike, fixed stance), receive (strike while moving to the stance)
+    mode = torch.tensor([L.MODE_MOVE, L.MODE_STRIKE, L.MODE_STRIKE])
+    has_target = torch.tensor([True, False, True])
+    move, strike = L.subcommand_masks(mode, has_target)
+    assert move.tolist() == [True, False, True]
+    assert strike.tolist() == [False, True, True]
+    n = 3
+    fields = L.command_fields(
+        target_pos_h=torch.full((n, 2), 0.8),
+        heading_err=torch.full((n,), 0.3),
+        vel_h=torch.full((n, 2), 0.15),
+        time_left=torch.full((n,), 1.2),
+        intercept_h=torch.full((n, 3), 0.4),
+        out_dir_h=torch.full((n, 3), 0.5),
+        tau_hit=torch.full((n,), 1.3),
+        mode=mode,
+        move_active=move,
+        strike_active=strike,
+    )
+    receive = {k: v[2] for k, v in fields.items()}
+    for name in ("cmd_target_pos_h", "cmd_vel_h", "cmd_time_left", "cmd_intercept_h", "cmd_out_dir_h", "cmd_tau_hit"):
+        assert torch.all(receive[name] != 0), name
+    assert receive["cmd_mode"].argmax().item() == L.MODE_STRIKE
+    # the serve still sees no move fields; footwork still sees no strike fields
+    assert torch.all(fields["cmd_target_pos_h"][1] == 0) and torch.all(fields["cmd_time_left"][1] == 0)
+    assert torch.all(fields["cmd_intercept_h"][0] == 0) and torch.all(fields["cmd_tau_hit"][0] == 0)
+
+
 def test_history_reset_fill_and_order():
     h = L.ProprioHistory(2, "cpu")
     q0 = torch.full((2, 23), 0.1)
