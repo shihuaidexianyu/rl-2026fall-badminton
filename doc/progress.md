@@ -136,3 +136,18 @@
   2. 接球观测同时保留移动命令和击球命令（`obs_layout.subcommand_masks`），2c 的末端速度现在能被策略看到。发球和步法任务的观测不变。
   3. 接球课程：新增 `eval_receive.py`（全样本合法回球率）、`skill/receive_gate.py` 与 `gate_receive.py`，用验收结果决定 2a→2b→2c。接球门槛 60% 是我选的，TODO 没有给数值，已记入偏差。`export_policy.py` 新增 5 s 混合场景闭环检查，`passed` 改名为 `export_checks_passed`，并新增 `deployment_verified=false` 与 `not_covered`。`goal.md` 的 M5/M6 判据同步改了。
   - 单元测试 29 项通过，ruff 通过。Isaac 冒烟测试运行中。
+
+## 2026-11-18 11:30  修复验证完成；M2 改为 B 组 + 低 entropy 组
+- 修复验证（Isaac 冒烟测试）：
+  - 观测：Mixed 场景 256 个环境 × 150 步。接球的移动字段和击球字段 100% 非零，发球的移动字段 0%（与修复前一致）。
+  - 高度规则：把阈值临时改成 0 m，让每次触球都算"高"，再把球射向拍面。发球 71/71 次被判违例，接球 0/57 次，单次触球的接球没有被判犯规。
+  - `eval_receive.py` 端到端跑通（2 轮的冒烟检查点：漏球、摔倒 100%，符合预期）。Mixed 训练 64 个环境 × 2 轮正常。
+  - `export_policy.py`：先修了一个已有的 bug（TorchScript 不能闭包引用模块级 `OBS_CLIP`，原脚本在 `torch.jit.script` 处就会报错，所以 export 以前从未真正跑通过）。修好后离线检查全部通过：max diff 0、闭环 250 步 × 16 个环境（五类任务都覆盖）动作差 0、导出与训练路径轨迹差 0（仿真本身重复两次差也是 0）、网络延迟 0.48 ms。报告里 `deployment_verified=false`。注意闭环里有 0 次触球（冒烟检查点不会打球），所以触球后的闭环一致性还没测到。
+- M2 诊断：两组训练的策略噪声 std 都在涨（0.39→0.50/0.57，entropy 一直上升），`arrive_event` 从未发放。训练日志到位率为 0，而确定性评测有 24–34%：采样噪声让"连续 0.3 s 角速度 ≤0.5"在训练里几乎不可能成立，"停稳"的奖励信号因此很弱。
+- 动作：
+  - 停掉 A 组 `p1a2_nogait`（同一版评测中各项都不如 B，检查点保留到 model_800）。
+  - 新开 C 组 `p1a2_lowent`：从 `p1a2_still/model_600` 续训，只改 `entropy_coef` 0.003→0.001，`stop_ang_vel=1.0` 不变。
+  - B 组继续。正在后台评测 `p1a2_still/model_600` 的 S1b，作为 C 组的起点基线。
+  - 发球补测 `eval_serve_robust.py` 在后台跑（M_serve_pass，10 个场景 × 512 次）。
+- 预期：C 组的 noise std 停止上涨，200–400 轮内训练日志的到位率离开 0，S1b 的截止稳定率比 B 组同期高。若 400 轮后两组都没超过 40%，下一处改动是"目标附近双脚支撑"的纯加法引导项。
+- 下次检查：B600 的 S1b 结果、发球补测结果、C 组 noise std 和 ready_rate，约 25 分钟后。
