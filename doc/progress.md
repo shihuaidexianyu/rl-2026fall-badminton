@@ -293,3 +293,11 @@
 - 新开关 `env.rewards.hold_tilt`（默认 0.0，不改现有行为）：`weight * gate * near * exp(-(tilt/0.12)^2)`，只在到达后这一阶段生效，不碰行走；与 `gravity_xy` 分开以保持单变量。依据：`gravity_xy` 在 0.20 rad 处每步只收 0.08，而同阶段任务权重是 2.0–2.5，最后几度不决定成败。
 - 验证：`ruff check .`、`ruff format --check .` 通过，50 项 pytest 通过，`T1-Skill-S1b-v0` 32 环境 × 2 轮冒烟 exit 0 且 `Episode_Reward/hold_tilt` 出现非零值（确认接入）。尚无任何训练后效果，三组 M2 与 `static_return` 均未停止、未改运行中配置。
 - 待用户决定：1) 是否用 `hold_tilt` 起新 A/B 组（建议从 `p1a2_rf/model_200` 这个 tilt 还没退化的点起步，与 rf400 同起点对照）；2) `static_return` 的新速度区间与宽核仍需重启才生效。
+
+## 2026-11-19 09:35  M2 只剩旅行速度：启动 guide14 A/B；定点挥拍以新配置重启
+- 起组前复核发现前提已变：rf/rf400 训到 1400–1800 轮后到位与截止稳定均已过门槛。`p1a2_rf400/model_1800`：到位 68.62%、截止稳定 71.22%、跌倒 0.58%、旅行速度 0.456（FAIL，门槛 0.55）；`p1a2_rf/model_1800`：67.19% / 68.67% / 2.95% / 0.469；`p1a2_stand/model_1200`：69.29% / 73.61% / 2.50% / 0.469。三组的“进了但不稳”主因中 tilt 均为 0%，00:40–01:45 记录的 tilt 恶化是 400–1000 轮的阶段性现象（rf800 逐条款唯一阻塞 upright=117）。hold_tilt 不再是当前瓶颈，故未用于训练。
+- 旅行速度按距离：rf400/1600 为 0–0.5 m 0.201、0.5–1 m 0.435、1–3 m 0.650，三方向几乎相同，说明不是方向问题，而是平均速度被短距离拉低。理想跟踪原 P-guide（上限 1.0 m/s）在 S1b 距离分布下也只有 0.546，参考本身贴着门槛。
+- 用户选择：起 `p1a2_guide14`，自 `p1a2_rf400/model_1800`，参数与 rf400 完全相同，只加 `env.rewards.guide_max_speed=1.4` 与 `env.cruise_stop.start_progress=1.0`（与 rf400 当前课程进度 1.0 一致）。对照为 rf400 自己 2000 轮。按 实际/理想 比外推约 0.59，仅为估算。冒烟 64 环境 ×2 轮 exit 0，`params/env.yaml` 确认两项生效；正式组已到第 16 轮，课程 1.0，无 Traceback。
+- 用户批准停止旧 `static_return`（837 轮，终点拍态成功率 200–800 轮均 0%，轨迹 cost 400 轮起停在 1.21），旧检查点 model_200–800 保留。以新配置从 `logs/frozen/M_serve_pass.pt` 重启为 `static_band`；冒烟 exit 0，`terminal_speed_range=(6,10)` 与新 σ 生效，正式组已到第 10 轮。
+- watcher 重启为 rf / rf400 / stand / guide14 + static_band。此前 watcher 进程环境里没有 SendKey，`watch_runs.log` 中有 20 次“未发送”，这些检查点的推送丢失（评测 JSON 仍在）。现在 SendKey 只通过 tmux 会话环境传入，启动脚本与日志不含密钥文本；启动通知已发送成功（code=0）。
+- 当前 5 组训练并行，GPU 97%。下一观察点：guide14 第 200 轮对比 rf400 第 2000 轮的 S1b 旅行速度，同时看到位/稳定是否被拖下；static_band 第 200 轮看终点拍态与拍速误差是否开始下降。均无训练后结论。
