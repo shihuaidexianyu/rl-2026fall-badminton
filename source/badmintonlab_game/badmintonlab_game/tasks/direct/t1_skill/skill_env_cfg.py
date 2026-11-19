@@ -86,7 +86,9 @@ TASK_SERVE = 3
 """Stage 1B: official static 2.2 m release, legal serve from the fixed stance."""
 TASK_RECEIVE = 4
 """Stage 2: fed shuttle, move to the predicted intercept and return it legally."""
-TASK_NAMES = ("vel", "cruise_stop", "s1b", "serve", "receive")
+TASK_STATIC_RETURN = 5
+"""Stationary return: match a precomputed racket position/velocity/face state at a known time."""
+TASK_NAMES = ("vel", "cruise_stop", "s1b", "serve", "receive", "static_return")
 SERVE_REFERENCE = str(Path(__file__).resolve().parents[3] / "skill" / "data" / "serve_reference_z095.json")
 
 
@@ -196,9 +198,40 @@ class RewardCfg:
     test needs |w| <= 0.5 rad/s, but nothing else rewards it densely (A/B, enable with
     env.rewards.stop_ang_vel=1.0)."""
     stop_ang_sigma: float = 0.5
+    stand_ang_vel: float = 0.0
+    """Opt-in low-angular-velocity reward for explicit standing practice only: zero velocity/yaw commands and
+    the hold before/between goto commands.  Uses ``stop_ang_sigma`` and the same foot-only support condition;
+    no extra standing samples, no effect on strike tasks (review §1.1 / modification order 2)."""
     stop_radius: float = 0.25
+    stop_require_feet: bool = False
+    """Opt-in: the near-goal stillness terms (stop_speed / stop_ang_vel / stop_heading) pay only while the
+    robot stands on its feet alone (no hand, arm, knee or racket ground contact), as the S1b stability
+    rule requires.  ``p1a2_still`` learnt to lower |w| by planting the racket (47 % of near-goal steps)."""
+    hold_tilt: float = 0.0
+    """Opt-in tilt-hold reward for *after* arrival only: weight * near * exp(-(tilt/sigma)^2).
+
+    The deadline diagnostic (`scripts/skill/diagnose_s1b_stages.py`) attributes the M2 regression to exactly
+    this clause.  Split by clause over 256 matched commands, the sole blocker is ``still_yaw`` at a constant
+    26/27/27 at 200/400/600 iterations, while ``upright`` goes 0 -> 73 -> 69; total failures go 65 -> 147 ->
+    153.  Deadline tilt medians rise 0.118 -> 0.198 -> 0.175 rad against the pi/12 = 0.2618 limit, and the
+    failed commands' median tilt margin is -0.027/-0.030 rad, i.e. some are already over.
+    ``upright`` is the S1b clause itself, not a proxy, and it is the most weakly rewarded of the six:
+    ``gravity_xy`` charges -2.0 * sin^2(tilt) = only 0.08 per step at 0.20 rad, against local task weights of
+    2.0-2.5, so it does not make the last few degrees before failure decisive.  This term swings ~0.94 per
+    step between 0 and 0.20 rad instead.  Kept separate from ``gravity_xy`` so the change stays single-variable."""
+    hold_tilt_sigma: float = 0.12
+    """Tilt scale of ``hold_tilt`` in rad.  0.12 keeps the kernel near 1 at the 0.10-0.13 rad tilt the
+    stable commands reach and decays to 0.03 by the 0.26 rad limit, so it rewards holding the pose rather
+    than merely being upright."""
     arrive_hold_s: float = 0.5
     arrive_event: float = 2.0
+    racket_fail_rule: bool = True
+    """Footwork tasks (vel, cruise_stop, s1b): racket-ground contact (``_racket_on_ground``, the S1b
+    detector and threshold) fails the current command, masking its goto / stillness / arrive rewards until
+    the next command (``skill.footwork``).  Not a termination and not a fall; serve and receive are exempt.
+    ``False`` restores the pre-rule rewards (A/B)."""
+    racket_fail: float = -2.0
+    """One-shot penalty per failed footwork command (same magnitude as ``fall`` and ``arrive_event``)."""
     # §5 common physical penalties
     torque: float = -0.02
     action_rate_legs: float = -0.01
@@ -276,6 +309,80 @@ class ReceiveCfg:
 
 
 @configclass
+class StaticReturnCfg:
+    """Fixed-stance, ball-free racket trajectory and terminal-velocity tracking.
+
+    ``fixed_stance_xy=None`` reuses the serve stance.  No shuttle is launched and no contact/collision or
+    landing code runs in this training task; physical hitting can be evaluated separately later.
+    """
+
+    fixed_stance_xy: tuple[float, float] | None = None
+    hit_height: tuple[float, float] = (0.9, 1.1)
+    xy_jitter: float = 0.10
+    hit_time_s: tuple[float, float] = (1.0, 1.8)
+    terminal_speed_range: tuple[float, float] = (6.0, 10.0)
+    """Prescribed sweet-spot speed is drawn from this band instead of being a single fixed value.
+
+    The legal band is derived only from flight mechanics: with the official drag model and the measured
+    contact gain ``g_n = 1.662``, a racket speed at the serve stance (x = -2.55 m, z = 1.00 m) clears the
+    net by >= 0.10 m and lands inside the opponent singles court for every speed in [5.0, 24.3] m/s.
+    12 m/s was therefore one point of a wide interval.  Doubles-side and deep contacts shift the floor
+    up (5.25 m/s at x = -2.55 to 15.5 m/s at the baseline x = -6.4), which this band sits above while
+    staying far from the ceiling.
+
+    Cost scales directly with the prescribed speed: with the standard 0.45 m backswing and 0.20 s swing
+    the planned sweet spot peaks at 52 m/s^2 at 6 m/s and 172 m/s^2 at 12 m/s.  A band keeps the motion
+    inside a reasonable swing envelope rather than demanding a near-maximal one.
+    """
+    racket_speed_obs_scale: float = 15.0
+    """Reuses cmd_out_dir_h as the scaled specified racket-velocity vector."""
+    episode_post_hit_s: float = 0.55
+
+
+@configclass
+class StaticReturnRewardCfg:
+    """Additive one-shot kernels evaluated once at the designated hit step (not dt-scaled).
+
+    The terminal kernels must stay informative at the errors a fresh policy actually produces.  At the
+    measured ``static_return/model_200`` errors (position 0.379 m, velocity 11.56 m/s) the old 0.08 m and
+    3.0 m/s sigmas evaluated to 1.9e-10 and 3.6e-7 -- zero reward and zero gradient, so the terminal
+    position and speed could not be learnt from.  These sigmas keep the same shape while covering the
+    distance a policy has to travel, and tighten as the error falls.
+    """
+
+    position: float = 4.0
+    position_sigma: float = 0.30
+    """Covers the observed 0.379 m terminal error; still ~0.17 at the 0.08 m tolerance."""
+    velocity: float = 4.0
+    velocity_sigma: float = 6.0
+    """Covers the speed band (6-10 m/s) plus the observed ~2.8 m/s actual speed."""
+    face: float = 2.0
+    face_sigma: float = 0.25
+    root_offset: float = -1.0
+    # Full-sample diagnostic tolerances, deliberately not an acceptance/promotion gate.
+    position_tol: float = 0.08
+    velocity_tol: float = 2.0
+    face_tol_deg: float = 15.0
+
+
+@configclass
+class RacketTrajectoryCfg:
+    """Dense full-swing feedback shared by serve and stationary return."""
+
+    enabled_for_serve: bool = False
+    """Opt-in for new serve runs; frozen serve results used the old keyframe-prior reward."""
+    position: float = 3.0
+    position_sigma: float = 0.40
+    """Widened from 0.15: the observed dense position error is ~0.49 m, where 0.15 gave 2.9e-5."""
+    velocity: float = 1.5
+    velocity_sigma: float = 5.0
+    face: float = 1.0
+    face_sigma: float = 0.70
+    """Widened from 0.35: the observed dense face error is ~39.6 deg = 0.69 rad (0.020 before)."""
+    recovery_s: float = 0.55
+
+
+@configclass
 class TerminationCfg:
     min_root_height: float = 0.40
     max_tilt_rad: float = 1.0
@@ -311,6 +418,9 @@ class T1SkillEnvCfg(DirectRLEnvCfg):
     serve: ServeCfg = ServeCfg()
     serve_rewards: ServeRewardCfg = ServeRewardCfg()
     receive: ReceiveCfg = ReceiveCfg()
+    static_return: StaticReturnCfg = StaticReturnCfg()
+    static_return_rewards: StaticReturnRewardCfg = StaticReturnRewardCfg()
+    racket_trajectory: RacketTrajectoryCfg = RacketTrajectoryCfg()
     termination: TerminationCfg = TerminationCfg()
     delay_s: tuple[float, float] = ACTUATOR_DELAY_S
 
@@ -414,6 +524,25 @@ class T1ReceiveEvalEnvCfg(T1SkillEnvCfg):
         super().__post_init__()
         self.curriculum.enabled = False  # random 10-40 ms delay
         self.episode_length_s = 20.0
+
+
+@configclass
+class T1StaticReturnEnvCfg(T1SkillEnvCfg):
+    """Stationary terminal racket-state tracking; initialized from the trained serve policy."""
+
+    task_weights: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+
+    def __post_init__(self):
+        self.serve.phase = 2
+        self.serve.prior_anneal_steps = (0, 1)  # no keyframe prior; the terminal state is the target
+        super().__post_init__()
+        self.curriculum.enabled = False  # official 10-40 ms delay from the first iteration
+        self.episode_length_s = 20.0
+
+
+@configclass
+class T1StaticReturnEvalEnvCfg(T1StaticReturnEnvCfg):
+    """Same ball-free trajectory distribution, with per-episode diagnostics enabled."""
 
 
 @configclass

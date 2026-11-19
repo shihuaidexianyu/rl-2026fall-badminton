@@ -24,7 +24,9 @@ from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse
 
 from badmintonlab_game.assets.court import net_height_at_y
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
-from badmintonlab_game.skill import feeder, s1b
+from badmintonlab_game.skill import feeder, racket_trajectory, s1b
+from badmintonlab_game.skill import footwork as footwork_rules
+from badmintonlab_game.skill import racket_state as racket_state_rules
 from badmintonlab_game.skill.ballistics import predict_flight
 from badmintonlab_game.skill.contract import (
     SOLE_OFFSET,
@@ -52,6 +54,7 @@ from .skill_env_cfg import (
     TASK_RECEIVE,
     TASK_S1B,
     TASK_SERVE,
+    TASK_STATIC_RETURN,
     TASK_VEL,
     T1SkillEnvCfg,
 )
@@ -161,6 +164,10 @@ class T1SkillEnv(DirectRLEnv):
         self.arrive_hold = torch.zeros(n, device=dev)
         self.arrive_paid = torch.ones(n, dtype=torch.bool, device=dev)
         self.arrived_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        # footwork racket-ground failure (skill.footwork): per command, its one-shot event, per episode
+        self.command_racket_failed = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.racket_fail_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.episode_racket_fail = torch.zeros(n, dtype=torch.bool, device=dev)
 
         # ball / racket latch state (TODO §2)
         self.ball_active = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -213,11 +220,39 @@ class T1SkillEnv(DirectRLEnv):
         self.v_target = torch.tensor(scfg.v_target, device=dev)
         offset = torch.tensor(self.serve_ref.stance_offset_xy, device=dev, dtype=torch.float)
         self.serve_stance = self.release_local[:2] + offset
+        scfg_static = self.cfg.static_return
+        self.static_stance = (
+            self.serve_stance.clone()
+            if scfg_static.fixed_stance_xy is None
+            else torch.tensor(scfg_static.fixed_stance_xy, device=dev)
+        )
         self.serve_intercept = torch.cat((self.release_local[:2], torch.tensor([self.serve_ref.z_hit], device=dev)))
         # per-env strike command (serve: fixed values; receive: from the feeder)
         self.strike_point = self.serve_intercept.expand(n, 3).clone()
         self.strike_time = torch.full((n,), self.serve_ref.t_hit, device=dev)
         self.strike_vel = self.v_target.expand(n, 3).clone()
+        # stationary return: known terminal racket state, independent of learned ball-contact timing
+        self.target_racket_vel_w = torch.zeros((n, 3), device=dev)
+        self.target_racket_pos_w = torch.zeros((n, 3), device=dev)
+        self.target_racket_normal_w = torch.zeros((n, 3), device=dev)
+        self.racket_state_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.racket_state_success = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.racket_pos_error = torch.zeros(n, device=dev)
+        self.racket_vel_error = torch.zeros(n, device=dev)
+        self.racket_angle_error = torch.zeros(n, device=dev)
+        self.racket_state_actual_vel = torch.zeros((n, 3), device=dev)
+        # full trajectory: ready -> backswing -> constrained contact -> follow-through -> ready
+        self.traj_start_pos_w = torch.zeros((n, 3), device=dev)
+        self.traj_start_normal_w = torch.zeros((n, 3), device=dev)
+        self.traj_swing_duration = torch.full((n,), 0.20, device=dev)
+        self.traj_backswing_distance = torch.full((n,), 0.45, device=dev)
+        self.traj_follow_duration = torch.full((n,), 0.20, device=dev)
+        self.traj_follow_distance = torch.full((n,), 0.30, device=dev)
+        self.racket_trajectory_cost = torch.zeros(n, device=dev)
+        self.traj_pos_error_sum = torch.zeros(n, device=dev)
+        self.traj_vel_error_sum = torch.zeros(n, device=dev)
+        self.traj_angle_error_sum = torch.zeros(n, device=dev)
+        self.traj_error_count = torch.zeros(n, device=dev)
         # receive (Stage 2): pending feed per env
         self.feed_time = torch.full((n,), math.inf, device=dev)
         self.feed_start = torch.zeros((n, 3), device=dev)
@@ -514,14 +549,22 @@ class T1SkillEnv(DirectRLEnv):
 
         # original S1b ``update_task`` stability bookkeeping
         distance = (root[:, :2] - self.stand_target).norm(dim=-1)
+        racket_down = self._racket_on_ground()
         stable = s1b.stable_now(
             distance,
             speed,
             self.robot.data.root_ang_vel_w.norm(dim=-1),
             self.robot.data.projected_gravity_b[:, 2],
             self._foot_support().any(dim=-1),
-            self._racket_on_ground(),
+            racket_down,
         )
+        # footwork racket-ground failure: tracked always (logs), applied to rewards when racket_fail_rule
+        footwork = (self.task == TASK_VEL) | (self.task == TASK_CRUISE_STOP) | (self.task == TASK_S1B)
+        self.racket_fail_event, self.command_racket_failed = footwork_rules.racket_failure(
+            racket_down, footwork, self.fallen, self.command_racket_failed
+        )
+        self.episode_racket_fail |= self.racket_fail_event
+        failed = self.command_racket_failed if self.cfg.rewards.racket_fail_rule else None
         zero = torch.zeros_like(self.stable_time)
         self.stable_time = torch.where(stable, self.stable_time + self.step_dt, zero)
         moving = ~self.command_scored
@@ -531,12 +574,15 @@ class T1SkillEnv(DirectRLEnv):
 
         # TODO 1A-2: one-shot +2 for holding at the goal 0.5 s, once qualified
         self.arrive_hold = torch.where(stable & moving, self.arrive_hold + self.step_dt, zero)
-        self.arrived_event = (
-            moving
-            & ~self.arrive_paid
-            & (self.arrive_hold >= self.cfg.rewards.arrive_hold_s - 1e-6)
-            & (self.max_speed >= self.qualify_speed)
-            & ~self.fallen
+        self.arrived_event = footwork_rules.arrive_event(
+            moving,
+            self.arrive_paid,
+            self.arrive_hold,
+            self.cfg.rewards.arrive_hold_s,
+            self.max_speed,
+            self.qualify_speed,
+            self.fallen,
+            failed,
         )
         self.arrive_paid |= self.arrived_event
 
@@ -571,6 +617,7 @@ class T1SkillEnv(DirectRLEnv):
         self.vel_cmd_h[ids] = torch.stack((vx, vy), -1) * moving.unsqueeze(-1)
         self.yaw_rate_cmd[ids] = wz * moving
         self.next_resample[ids] = self.clock[ids] + uniform(cfg.resample_s)
+        self.command_racket_failed[ids] = False  # each velocity command can fail (and be penalised) once
 
     def _issue_stop(self, ids: torch.Tensor):
         """Phase 1A-2: stop target issued from the current moving state, no reset of anything."""
@@ -617,7 +664,14 @@ class T1SkillEnv(DirectRLEnv):
         self.command_budget[ids] = budget
         self.command_issue[ids] = self.clock[ids]
         self.deadline[ids] = self.clock[ids] + budget
-        for buf in (self.command_scored, self.deadline_scored, self.deadline_ready, self.ready_seen, self.arrive_paid):
+        for buf in (
+            self.command_scored,
+            self.deadline_scored,
+            self.deadline_ready,
+            self.ready_seen,
+            self.arrive_paid,
+            self.command_racket_failed,
+        ):
             buf[ids] = False
         for buf in (self.stable_time, self.arrive_hold, self.max_speed):
             buf[ids] = 0.0
@@ -636,6 +690,7 @@ class T1SkillEnv(DirectRLEnv):
         log["Task/goto/ready_rate"] = ready
         log["Task/goto/deadline_stable_rate"] = self.deadline_ready[real].float().mean()
         log["Task/goto/max_speed"] = self.max_speed[real].mean()
+        log["Task/goto/racket_fail_rate"] = self.command_racket_failed[real].float().mean()
         cruise = self.task[real] == TASK_CRUISE_STOP
         if cruise.any():
             alpha = 1 - (1 - self.cfg.curriculum.ema) ** max(int(cruise.sum()) / 64, 1)
@@ -662,9 +717,13 @@ class T1SkillEnv(DirectRLEnv):
         goto_yaw = wrap_to_pi(self.target_yaw - yaw)
         time_left = torch.where(self.command_scored, torch.zeros_like(yaw), (self.deadline - self.clock).clamp_min(0))
         like = velocity_like.unsqueeze(-1)
-        # the receive keeps its stand target (and 2c terminal velocity) visible next to the strike fields
-        move_active, strike_active = subcommand_masks(self.mode, self.task != TASK_SERVE)
+        # receive exposes its stand target; serve and stationary return have no move sub-command
+        has_stand = (self.task != TASK_SERVE) & (self.task != TASK_STATIC_RETURN)
+        move_active, strike_active = subcommand_masks(self.mode, has_stand)
         out_dir = self.strike_vel / self.strike_vel.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+        static = (self.task == TASK_STATIC_RETURN).unsqueeze(-1)
+        target_dir = self.target_racket_vel_w / self.cfg.static_return.racket_speed_obs_scale
+        out_dir = torch.where(static, target_dir, out_dir)
         return command_fields(
             target_pos_h=torch.where(like, vel_h * look, goto_pos),
             heading_err=torch.where(velocity_like, carrot_yaw, goto_yaw),
@@ -753,8 +812,9 @@ class T1SkillEnv(DirectRLEnv):
 
         serve = self.task == TASK_SERVE
         receive = self.task == TASK_RECEIVE
-        foot = (~serve).float()
-        balance, upright_scale = self._serve_balance_scales(serve)
+        static_return = self.task == TASK_STATIC_RETURN
+        foot = (~serve & ~static_return).float()
+        balance, upright_scale = self._serve_balance_scales(serve, static_return)
         terms: dict[str, torch.Tensor] = {}
         track = gauss((v_h - v_ref).square().sum(-1), cfg.lin_vel_sigma)
         terms["lin_vel_track"] = cfg.lin_vel_track * foot * track
@@ -798,18 +858,43 @@ class T1SkillEnv(DirectRLEnv):
         arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
         terms["arm_ready"] = cfg.arm_ready * foot * gauss(arm_err, cfg.arm_ready_sigma)
 
-        # goto (Phase 1A-2): unlocked once the command's speed qualification is met
-        unlocked = (~velocity_like & ~self.command_scored & (self.max_speed >= self.qualify_speed)).float()
-        holding = (~velocity_like & self.command_scored).float()  # between commands: stay put
-        gate = (unlocked + holding) * foot
+        # goto (Phase 1A-2): unlocked once the command's speed qualification is met, held between commands,
+        # closed for the rest of a command that failed by racket-ground contact
+        gate = footwork_rules.goto_gate(
+            velocity_like,
+            self.command_scored,
+            self.max_speed,
+            self.qualify_speed,
+            foot,
+            self.command_racket_failed if cfg.racket_fail_rule else None,
+        )
         near = (dist < cfg.stop_radius).float()
+        if cfg.stop_require_feet:
+            # S1b counts a stop only on the feet; without this the policy bought low |w| by leaning on the racket
+            near = near * (support.any(-1) & ~self.non_foot_support).float()
         terms["goto_pos"] = cfg.goto_pos * gate * gauss(dist.square(), cfg.goto_pos_sigma)
         terms["stop_speed"] = cfg.stop_speed * gate * near * gauss(v_h.square().sum(-1), cfg.stop_speed_sigma)
         ang_sq = data.root_ang_vel_w.square().sum(-1)
         terms["stop_ang_vel"] = cfg.stop_ang_vel * gate * near * gauss(ang_sq, cfg.stop_ang_sigma)
+        zero_vel_cmd = vel_task & (self.vel_cmd_h.norm(dim=-1) == 0) & (self.yaw_rate_cmd == 0)
+        footwork_task = vel_task | (self.task == TASK_CRUISE_STOP) | (self.task == TASK_S1B)
+        standing = footwork_rules.stand_still_mask(
+            footwork_task,
+            zero_vel_cmd,
+            velocity_like,
+            self.command_scored,
+            support.any(-1),
+            self.non_foot_support,
+            self.command_racket_failed if cfg.racket_fail_rule else None,
+        )
+        terms["stand_ang_vel"] = cfg.stand_ang_vel * standing.float() * gauss(ang_sq, cfg.stop_ang_sigma)
         terms["stop_heading"] = (
             cfg.stop_heading * gate * near * gauss((1 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
+        # Tilt hold after arrival (default off): the S1b ``upright`` clause has no dense reward of its own, and
+        # the deadline diagnostic shows it is the clause that actually decays (see ``hold_tilt`` in the cfg).
+        tilt_hold = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+        terms["hold_tilt"] = cfg.hold_tilt * gate * near * gauss(tilt_hold.square(), cfg.hold_tilt_sigma)
 
         # §5 common physical penalties
         terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
@@ -827,18 +912,25 @@ class T1SkillEnv(DirectRLEnv):
         terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().mean(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
 
+        racket_fail = cfg.racket_fail if cfg.racket_fail_rule else 0.0
         events = {
             "arrive_event": cfg.arrive_event * self.arrived_event.float(),
             "feet_air_time": cfg.feet_air_time * air_event,
+            "racket_fail": racket_fail * self.racket_fail_event.float(),
         }
         strike = serve | receive
         if bool(strike.any()):
             serve_terms, serve_events = self._serve_rewards(strike, balance, serve)
             terms.update(serve_terms)
             events.update(serve_events)
+        trajectory_task = static_return | (serve & self.cfg.racket_trajectory.enabled_for_serve)
+        if bool(trajectory_task.any()):
+            state_terms, state_events = self._racket_trajectory_rewards(trajectory_task, static_return)
+            terms.update(state_terms)
+            events.update(state_events)
         sr = self.cfg.serve_rewards
         fall_serve = sr.fall_phase1 if self.cfg.serve.phase == 1 else sr.fall_phase2
-        events["fall"] = torch.where(serve, fall_serve, cfg.fall) * self.fallen.float()
+        events["fall"] = torch.where(serve | static_return, fall_serve, cfg.fall) * self.fallen.float()
         scaled = {name: value * dt for name, value in terms.items()}  # continuous terms integrate over policy_dt
         reward = sum(scaled.values()) + sum(events.values())
         for name, value in {**scaled, **events}.items():
@@ -849,12 +941,15 @@ class T1SkillEnv(DirectRLEnv):
         return reward
 
     # ================================================================== serve (TODO Stage 1B)
-    def _serve_balance_scales(self, serve: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Balance-penalty scale (0.15 in the swing window) and phase-2 upright scale after it."""
+    def _serve_balance_scales(
+        self, serve: torch.Tensor, static_return: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Balance-penalty scale in each task's swing window and phase-2 upright scale after it."""
         scfg = self.cfg.serve
-        window = serve & (self.clock <= self.serve_ref.t_hit + scfg.swing_extra_s)
+        timed_swing = serve | static_return
+        window = timed_swing & (self.clock <= self.strike_time + scfg.swing_extra_s)
         balance = torch.where(window, scfg.balance_mask, 1.0)
-        recover = serve & ~window & (scfg.phase == 2)
+        recover = timed_swing & ~window & (scfg.phase == 2)
         upright = torch.where(recover, self.cfg.serve_rewards.recover_upright_scale, 1.0)
         return balance, upright
 
@@ -865,9 +960,11 @@ class T1SkillEnv(DirectRLEnv):
         return float(min(max(1.0 - (self.common_step_counter - start) / max(end - start, 1), 0.0), 1.0))
 
     def _serve_rewards(self, strike: torch.Tensor, balance: torch.Tensor, prior_mask: torch.Tensor):
-        """Strike events for every striking env (``strike`` = serve or receive); keyframe prior and stance
-        terms only where ``prior_mask`` (the serve).  The high-serve fault is set for serves only (see
-        ``_latch_ball_events``); the double-hit fault applies to every stroke."""
+        """Strike events for serve/receive; keyframe prior and stance terms only for serves.
+
+        The high-serve fault is set for serves only; the double-hit fault applies to every stroke.
+        The ball-free stationary trajectory task does not enter this function.
+        """
         sr, scfg, data = self.cfg.serve_rewards, self.cfg.serve, self.robot.data
         m = strike.float()
         mp = prior_mask.float()
@@ -937,6 +1034,79 @@ class T1SkillEnv(DirectRLEnv):
         events["serve_fault"] = sr.fault * fault_new.float() - self.shot_paid * fault_new.float()
         return terms, events
 
+    def _racket_trajectory_rewards(self, trajectory_task: torch.Tensor, static_return: torch.Tensor):
+        """Dense full-trajectory pose feedback plus a one-shot terminal-state check at ``t*``.
+
+        The specified terminal state is a trajectory boundary condition, not a timing-discovery problem.
+        This task has no shuttle, contact, net or landing outcome.
+        """
+        cfg = self.cfg.static_return_rewards
+        tcfg = self.cfg.racket_trajectory
+        data = self.robot.data
+        actual_pos = data.body_link_pos_w[:, self.sweet_id]
+        actual_vel = data.body_com_lin_vel_w[:, self.sweet_id]
+        normal = quat_apply(data.body_link_quat_w[:, self.racket_id], self._unit[0].expand(self.num_envs, 3))
+        hit_pos = self.target_racket_pos_w
+        target_pos, target_vel, target_normal = racket_trajectory.evaluate(
+            self.clock,
+            self.strike_time,
+            self.traj_start_pos_w,
+            self.traj_start_normal_w,
+            hit_pos,
+            self.target_racket_vel_w,
+            self.target_racket_normal_w,
+            self.traj_swing_duration,
+            self.traj_backswing_distance,
+            self.traj_follow_duration,
+            self.traj_follow_distance,
+            tcfg.recovery_s,
+        )
+        pos_err, vel_err, angle_err = racket_state_rules.racket_state_errors(
+            actual_pos, actual_vel, normal, target_pos, target_vel, target_normal
+        )
+        active = trajectory_task & (self.clock <= self.strike_time + tcfg.recovery_s)
+        m = active.float()
+        self.traj_pos_error_sum += pos_err * m
+        self.traj_vel_error_sum += vel_err * m
+        self.traj_angle_error_sum += angle_err * m
+        self.traj_error_count += m
+        root = self._root_local()
+        terms = {
+            "traj_position": tcfg.position * m * gauss(pos_err.square(), tcfg.position_sigma),
+            "traj_velocity": tcfg.velocity * m * gauss(vel_err.square(), tcfg.velocity_sigma),
+            "traj_face": tcfg.face * m * gauss(angle_err.square(), tcfg.face_sigma),
+            "return_root_offset": cfg.root_offset
+            * static_return.float()
+            * (root[:, :2] - self.spawn_xy).square().sum(-1),
+        }
+
+        eps = self.physics_dt * 0.1
+        due = trajectory_task & ~self.racket_state_paid & (self.clock >= self.strike_time - eps)
+        pos_err, vel_err, angle_err = racket_state_rules.racket_state_errors(
+            actual_pos,
+            actual_vel,
+            normal,
+            hit_pos,
+            self.target_racket_vel_w,
+            self.target_racket_normal_w,
+        )
+        self.racket_pos_error = torch.where(due, pos_err, self.racket_pos_error)
+        self.racket_vel_error = torch.where(due, vel_err, self.racket_vel_error)
+        self.racket_angle_error = torch.where(due, angle_err, self.racket_angle_error)
+        self.racket_state_actual_vel = torch.where(due.unsqueeze(-1), actual_vel, self.racket_state_actual_vel)
+        success = racket_state_rules.racket_state_success(
+            pos_err, vel_err, angle_err, cfg.position_tol, cfg.velocity_tol, cfg.face_tol_deg
+        )
+        self.racket_state_success |= due & success
+        self.racket_state_paid |= due
+        pay = due.float()
+        events = {
+            "return_position": cfg.position * gauss(pos_err.square(), cfg.position_sigma) * pay,
+            "return_velocity": cfg.velocity * gauss(vel_err.square(), cfg.velocity_sigma) * pay,
+            "return_face": cfg.face * gauss(angle_err.square(), cfg.face_sigma) * pay,
+        }
+        return terms, events
+
     # ================================================================== reset (TODO §2.4)
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None:
@@ -983,22 +1153,25 @@ class T1SkillEnv(DirectRLEnv):
         roll, pitch = ((torch.rand(n, device=dev) * 2 - 1) * 0.01 for _ in range(2))
         yaw = (torch.rand(n, device=dev) * 2 - 1) * s1b.YAW_RANGE
         position, _ = s1b.points(n, dev)
-        # serve: fixed stance under the official release, facing the net, ready pose (+-0.02 rad in phase 2)
+        # serve and stationary return: fixed stance, facing the net, ready pose (+-0.02 rad in phase 2)
         serve = self.task[env_ids] == TASK_SERVE
-        if bool(serve.any()):
+        static_return = self.task[env_ids] == TASK_STATIC_RETURN
+        fixed_stance = serve | static_return
+        if bool(fixed_stance.any()):
             noise = self.cfg.serve.joint_noise_phase2 if self.cfg.serve.phase == 2 else 0.0
             ready = self.robot.data.default_joint_pos[env_ids] + (torch.rand_like(joints) * 2 - 1) * noise
-            joints = torch.where(serve.unsqueeze(-1), ready.clamp(limits[..., 0], limits[..., 1]), joints)
+            joints = torch.where(fixed_stance.unsqueeze(-1), ready.clamp(limits[..., 0], limits[..., 1]), joints)
             zero = torch.zeros_like(yaw)
-            roll, pitch, yaw = (torch.where(serve, zero, v) for v in (roll, pitch, yaw))
+            roll, pitch, yaw = (torch.where(fixed_stance, zero, v) for v in (roll, pitch, yaw))
             position = torch.where(serve.unsqueeze(-1), self.serve_stance.expand(n, 2), position)
+            position = torch.where(static_return.unsqueeze(-1), self.static_stance.expand(n, 2), position)
         self.spawn_xy[env_ids] = position
         state = self.robot.data.default_root_state[env_ids].clone()
         state[:, :2] = position + self.scene.env_origins[env_ids, :2]
         state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
-        # feet on the ground as in the original S1b reset; the serve keeps the official default height
+        # feet on the ground for S1b; fixed-stance strike tasks keep the official default height
         grounded = grounded_root_height(self.fk, joints, self.joint_names, matrix_from_quat(state[:, 3:7]))
-        state[:, 2] = torch.where(serve, state[:, 2], grounded) + self.scene.env_origins[env_ids, 2]
+        state[:, 2] = torch.where(fixed_stance, state[:, 2], grounded) + self.scene.env_origins[env_ids, 2]
         state[:, 7:] = 0.0
         self.robot.write_root_state_to_sim(state, env_ids=env_ids)
         self.robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=env_ids)
@@ -1010,7 +1183,7 @@ class T1SkillEnv(DirectRLEnv):
     def _reset_task_state(self, env_ids: torch.Tensor):
         dev = self.device
         task = self.task[env_ids]
-        self.mode[env_ids] = torch.where(task == TASK_SERVE, MODE_STRIKE, MODE_MOVE)
+        self.mode[env_ids] = torch.where((task == TASK_SERVE) | (task == TASK_STATIC_RETURN), MODE_STRIKE, MODE_MOVE)
         self.clock[env_ids] = 0.0
         self.stand_target[env_ids] = self._root_local()[env_ids, :2]  # hold in place until commanded
         self.target_yaw[env_ids] = self._yaw()[env_ids]
@@ -1019,6 +1192,30 @@ class T1SkillEnv(DirectRLEnv):
             buf[env_ids] = True
         for buf in (self.ready_seen, self.recovery_command, self.task_done, self.cruising, self.arrived_event):
             buf[env_ids] = False
+        for buf in (self.command_racket_failed, self.racket_fail_event, self.episode_racket_fail):
+            buf[env_ids] = False
+        for buf in (self.racket_state_paid, self.racket_state_success):
+            buf[env_ids] = False
+        for buf in (
+            self.racket_pos_error,
+            self.racket_vel_error,
+            self.racket_angle_error,
+            self.racket_trajectory_cost,
+            self.traj_pos_error_sum,
+            self.traj_vel_error_sum,
+            self.traj_angle_error_sum,
+            self.traj_error_count,
+        ):
+            buf[env_ids] = 0.0
+        for buf in (
+            self.target_racket_vel_w,
+            self.target_racket_pos_w,
+            self.target_racket_normal_w,
+            self.racket_state_actual_vel,
+            self.traj_start_pos_w,
+            self.traj_start_normal_w,
+        ):
+            buf[env_ids] = 0.0
         for buf in (self.deadline, self.stable_time, self.arrive_hold, self.max_speed, self.qualify_speed):
             buf[env_ids] = 0.0
         for buf in (self.track_sum, self.track_count, self.cruise_max_speed):
@@ -1066,6 +1263,11 @@ class T1SkillEnv(DirectRLEnv):
         if is_receive.any():
             self._plan_feed(env_ids[is_receive])
 
+        # stationary return: known contact time and terminal racket state; no goto command is issued
+        is_static = task == TASK_STATIC_RETURN
+        if is_static.any():
+            self._plan_static_return(env_ids[is_static])
+
         # serve: official static release at t = 0
         is_serve = task == TASK_SERVE
         if is_serve.any():
@@ -1076,6 +1278,67 @@ class T1SkillEnv(DirectRLEnv):
             self.strike_point[ids] = self.serve_intercept
             self.strike_time[ids] = self.serve_ref.t_hit
             self.strike_vel[ids] = self.v_target
+            if self.cfg.racket_trajectory.enabled_for_serve:
+                normal = torch.tensor(self.serve_ref.impact.normal, device=dev).expand(m, 3)
+                self.target_racket_pos_w[ids] = self.serve_intercept + self.scene.env_origins[ids]
+                self.target_racket_normal_w[ids] = normal
+                speed = self.cfg.static_return.terminal_speed_range[0] + torch.rand(m, device=dev) * (
+                    self.cfg.static_return.terminal_speed_range[1] - self.cfg.static_return.terminal_speed_range[0]
+                )
+                self.target_racket_vel_w[ids] = speed.unsqueeze(-1) * normal
+                self._plan_racket_trajectory(ids)
+
+    def _plan_racket_trajectory(self, ids: torch.Tensor):
+        """Solve the contact-anchored posed-sweet-spot trajectory shared by serve and stationary return."""
+        data = self.robot.data
+        start_normal = quat_apply(data.body_link_quat_w[ids, self.racket_id], self._unit[0].expand(len(ids), 3))
+        params = racket_trajectory.optimize(
+            data.root_pos_w[ids],
+            self.strike_time[ids],
+            data.body_link_pos_w[ids, self.sweet_id],
+            start_normal,
+            self.target_racket_pos_w[ids],
+            self.target_racket_vel_w[ids],
+            self.target_racket_normal_w[ids],
+            self.cfg.racket_trajectory.recovery_s,
+        )
+        self.traj_start_pos_w[ids] = data.body_link_pos_w[ids, self.sweet_id]
+        self.traj_start_normal_w[ids] = start_normal
+        self.traj_swing_duration[ids] = params["swing_duration"]
+        self.traj_backswing_distance[ids] = params["backswing_distance"]
+        self.traj_follow_duration[ids] = params["follow_duration"]
+        self.traj_follow_distance[ids] = params["follow_distance"]
+        self.racket_trajectory_cost[ids] = params["cost"]
+
+    def _plan_static_return(self, ids: torch.Tensor):
+        """Specify a complete racket trajectory and terminal speed; no ball or collision is enabled."""
+        cfg, dev, m = self.cfg.static_return, self.device, len(ids)
+        root = self._root_local()[ids, :2]
+        offset = torch.tensor(self.serve_ref.stance_offset_xy, device=dev, dtype=torch.float)
+
+        def uniform(bounds):
+            return bounds[0] + torch.rand(m, device=dev) * (bounds[1] - bounds[0])
+
+        target = torch.empty((m, 3), device=dev)
+        target[:, :2] = root - offset + (torch.rand((m, 2), device=dev) * 2 - 1) * cfg.xy_jitter
+        target[:, 2] = uniform(cfg.hit_height)
+        hit_time = uniform(cfg.hit_time_s)
+        hit_time = torch.ceil(hit_time / self.step_dt - 1e-6) * self.step_dt
+        normal = torch.tensor(self.serve_ref.impact.normal, device=dev).expand(m, 3)
+        speed = cfg.terminal_speed_range[0] + torch.rand(m, device=dev) * (
+            cfg.terminal_speed_range[1] - cfg.terminal_speed_range[0]
+        )
+        velocity = speed.unsqueeze(-1) * normal
+        self.mode[ids] = MODE_STRIKE
+        self.strike_point[ids] = target
+        self.strike_time[ids] = hit_time
+        self.strike_vel[ids] = velocity
+        self.target_racket_pos_w[ids] = target + self.scene.env_origins[ids]
+        self.target_racket_vel_w[ids] = velocity
+        self.target_racket_normal_w[ids] = normal
+        self._plan_racket_trajectory(ids)
+        # No movement planner and no ball: command_scored stays true and ball_active stays false.
+        self.window_end[ids] = hit_time + cfg.episode_post_hit_s
 
     def _plan_feed(self, ids: torch.Tensor):
         rcfg, dev, m = self.cfg.receive, self.device, len(ids)
@@ -1131,6 +1394,9 @@ class T1SkillEnv(DirectRLEnv):
             mask = self.task[env_ids] == task_id
             if mask.any():
                 log[f"Task/{name}/fall_rate"] = fell[mask].mean()
+                if task_id in (TASK_VEL, TASK_CRUISE_STOP, TASK_S1B):
+                    # separate from fall_rate: share of episodes with >= 1 racket-ground command failure
+                    log[f"Task/{name}/racket_fail_rate"] = self.episode_racket_fail[env_ids][mask].float().mean()
         received = env_ids[(self.task[env_ids] == TASK_RECEIVE) & self.fed[env_ids]]
         if len(received):
             legal = self.has_contact[received] & ~self.fault[received]
@@ -1139,6 +1405,22 @@ class T1SkillEnv(DirectRLEnv):
             log["Receive/net_cross_rate"] = self.net_paid[received].float().mean()
             log["Receive/fall_rate"] = self.fallen[received].float().mean()
             log["Receive/goto_ready_rate"] = self.ready_seen[received].float().mean()
+        returned = env_ids[self.task[env_ids] == TASK_STATIC_RETURN]
+        if len(returned):
+            count = self.traj_error_count[returned].clamp_min(1)
+            log["StaticReturn/state_success_rate"] = self.racket_state_success[returned].float().mean()
+            log["StaticReturn/fall_rate"] = self.fallen[returned].float().mean()
+            log["StaticReturn/trajectory_cost"] = self.racket_trajectory_cost[returned].mean()
+            log["StaticReturn/traj_position_error"] = (self.traj_pos_error_sum[returned] / count).mean()
+            log["StaticReturn/traj_velocity_error"] = (self.traj_vel_error_sum[returned] / count).mean()
+            log["StaticReturn/traj_face_error_deg"] = (
+                (self.traj_angle_error_sum[returned] / count).mean() * 180 / math.pi
+            )
+            paid = returned[self.racket_state_paid[returned]]
+            if len(paid):
+                log["StaticReturn/position_error"] = self.racket_pos_error[paid].mean()
+                log["StaticReturn/velocity_error"] = self.racket_vel_error[paid].mean()
+                log["StaticReturn/face_error_deg"] = self.racket_angle_error[paid].mean() * 180 / math.pi
         served = env_ids[self.task[env_ids] == TASK_SERVE]
         if len(served):
             legal = self.has_contact[served] & ~self.fault[served]
@@ -1187,6 +1469,18 @@ class T1SkillEnv(DirectRLEnv):
                 "net": self.net_paid[ran].cpu(),
                 "land_in": self.landed_in_final[ran].cpu(),
                 "fell": self.fallen[ran].cpu(),
+                "racket_fail": self.episode_racket_fail[ran].cpu(),
+                "state_paid": self.racket_state_paid[ran].cpu(),
+                "state_success": self.racket_state_success[ran].cpu(),
+                "racket_pos_error": self.racket_pos_error[ran].cpu(),
+                "racket_vel_error": self.racket_vel_error[ran].cpu(),
+                "racket_angle_error": self.racket_angle_error[ran].cpu(),
+                "racket_actual_vel": self.racket_state_actual_vel[ran].cpu(),
+                "racket_target_vel": self.target_racket_vel_w[ran].cpu(),
+                "trajectory_cost": self.racket_trajectory_cost[ran].cpu(),
+                "traj_position_error": (self.traj_pos_error_sum[ran] / self.traj_error_count[ran].clamp_min(1)).cpu(),
+                "traj_velocity_error": (self.traj_vel_error_sum[ran] / self.traj_error_count[ran].clamp_min(1)).cpu(),
+                "traj_angle_error": (self.traj_angle_error_sum[ran] / self.traj_error_count[ran].clamp_min(1)).cpu(),
                 "pre_u_x": self.pre_u_contact_w[ran, 0].cpu(),
                 "contact_z": self.contact_z_w[ran].cpu(),
                 "v_out": self.v_out[ran].cpu(),

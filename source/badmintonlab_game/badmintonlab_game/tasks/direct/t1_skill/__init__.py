@@ -13,6 +13,8 @@ for task_id, cfg_name in (
     ("T1-Skill-ServeP2-v0", "T1ServePhase2EnvCfg"),
     ("T1-Skill-Mixed-v0", "T1MixedEnvCfg"),
     ("T1-Skill-ReceiveEval-v0", "T1ReceiveEvalEnvCfg"),
+    ("T1-Skill-StaticReturn-v0", "T1StaticReturnEnvCfg"),
+    ("T1-Skill-StaticReturnEval-v0", "T1StaticReturnEvalEnvCfg"),
     ("T1-Skill-Debug-v0", "T1SkillEnvCfg_PLAY"),
 ):
     gym.register(

@@ -42,6 +42,9 @@ install_ppo_classes()
 BLOCKERS = ("speed", "ang_vel", "tilt", "no_foot", "racket")
 """The s1b.stable_now conditions, in the order of the diagnostic columns 14-18."""
 COL_NEAR, COL_FAIL, COL_ANG, COL_ANG_XY, COL_ANG_Z, COL_MAX_STABLE, COL_NEAR_LAND = 13, 14, 19, 20, 21, 22, 23
+COL_RACKET = 24
+"""1 if the racket touched the ground (``_racket_on_ground``) between issue and deadline: the training-side
+footwork failure, reported apart from falls (column 8)."""
 
 
 def _median(x: torch.Tensor):
@@ -69,6 +72,8 @@ def failure_breakdown(x: torch.Tensor, step_dt: float) -> dict | None:
         "fell": float(fell.float().mean()),
         "never_near": float(never_near.float().mean()),
         "near_unstable": float(unstable.float().mean()),
+        "racket_touch": float((x[:, COL_RACKET] > 0.5).float().mean()),
+        "racket_touch_not_fell": float(((x[:, COL_RACKET] > 0.5) & ~(x[:, 8] > 0.5)).float().mean()),
         "never_near_min_distance_median": _median(nn[:, 1]),
         "unstable_top_blocker": {b: round(float((top == k).float().mean()), 3) for k, b in enumerate(BLOCKERS)}
         if len(u)
@@ -112,6 +117,7 @@ def main():
     near_steps, near_land, max_stable = zeros(), zeros(), zeros()
     near_fail = torch.zeros((n, len(BLOCKERS)), device=dev)
     near_ang, near_ang_xy, near_ang_z = zeros(), zeros(), zeros()
+    racket_cmd = zeros()
     rows = []
 
     def flush(ids):
@@ -139,6 +145,7 @@ def main():
                         near_ang_z[i].item(),
                         max_stable[i].item(),
                         near_land[i].item(),
+                        racket_cmd[i].item(),
                     )
                 )
 
@@ -172,7 +179,7 @@ def main():
         budget[new] = base.command_budget[new]
         for buf in (air_steps, landings, speed_sum, moving_steps, ready, fell, travel_speed_sum, travel_steps):
             buf[new] = 0
-        for buf in (near_steps, near_land, max_stable, near_fail, near_ang, near_ang_xy, near_ang_z):
+        for buf in (near_steps, near_land, max_stable, near_fail, near_ang, near_ang_xy, near_ang_z, racket_cmd):
             buf[new] = 0
         rel = base.stand_target - root
         fwd = quat_apply(base.robot.data.root_quat_w, torch.tensor([1.0, 0.0, 0.0], device=dev).expand(n, 3))[:, :2]
@@ -222,6 +229,7 @@ def main():
         near_ang_z += near * w[:, 2].abs()
         near_land += near * landed.float().sum(-1)
         max_stable = torch.where(moving, torch.maximum(max_stable, base.stable_time), max_stable)
+        racket_cmd = torch.where(moving, torch.maximum(racket_cmd, base._racket_on_ground().float()), racket_cmd)
     flush(torch.arange(n, device=dev))
     table = torch.tensor(rows)
     result = s1b.summarize(table)
@@ -288,6 +296,7 @@ def main():
     print(
         f"[S1b] failures: arrived {fb['arrived']:.1%}, fell {fb['fell']:.1%}, "
         f"never within {s1b.STABLE_RADIUS} m {fb['never_near']:.1%}, near but unstable {fb['near_unstable']:.1%}; "
+        f"racket touched ground in {fb['racket_touch']:.1%} of commands ({fb['racket_touch_not_fell']:.1%} without a fall); "
         f"top blocker among near-unstable {fb['unstable_top_blocker']}; "
         f"near |w| median {fb['near_ang_median']} (xy {fb['near_ang_xy_median']}, z {fb['near_ang_z_median']})"
     )
