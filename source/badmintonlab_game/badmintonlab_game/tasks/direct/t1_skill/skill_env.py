@@ -27,6 +27,7 @@ from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 from badmintonlab_game.skill import feeder, racket_trajectory, s1b
 from badmintonlab_game.skill import footwork as footwork_rules
 from badmintonlab_game.skill import racket_state as racket_state_rules
+from badmintonlab_game.skill import speed_curriculum as speed_rules
 from badmintonlab_game.skill.ballistics import predict_flight
 from badmintonlab_game.skill.contract import (
     SOLE_OFFSET,
@@ -202,6 +203,20 @@ class T1SkillEnv(DirectRLEnv):
         self.episode_sums: dict[str, torch.Tensor] = {}
         self.track_sum = torch.zeros(n, device=dev)
         self.track_count = torch.zeros(n, device=dev)
+        # speed probe (skill.speed_curriculum): per-command frontier scoring, per-sector caps and windows
+        self.probe_frontier = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.probe_sector = torch.zeros(n, dtype=torch.long, device=dev)
+        self.probe_cmd_time = torch.zeros(n, device=dev)
+        self.probe_err_sum = torch.zeros(n, device=dev)
+        self.probe_err_count = torch.zeros(n, device=dev)
+        self.probe_speed_sum = torch.zeros(n, device=dev)
+        pcfg = self.cfg.speed_probe
+        self.probe_caps = list(pcfg.start_caps)
+        self.probe_win_err = [0.0, 0.0, 0.0]
+        self.probe_win_fall = [0.0, 0.0, 0.0]
+        self.probe_win_count = [0.0, 0.0, 0.0]
+        self.probe_last = {}  # last closed window per sector: (mean_err, fall_rate, mean_speed)
+        self.probe_win_speed = [0.0, 0.0, 0.0]
 
         # curriculum (global): velocity level 0..max_level, stop-distance progress 0..1
         cur = self.cfg.curriculum
@@ -535,6 +550,8 @@ class T1SkillEnv(DirectRLEnv):
         due = (self.task == TASK_VEL) & (self.clock >= self.next_resample - eps)
         if due.any():
             self._resample_velocity(due.nonzero(as_tuple=False).squeeze(-1))
+        if self.cfg.speed_probe.enabled:
+            self._probe_update()
         self.cruise_max_speed = torch.where(
             self.cruising, torch.maximum(self.cruise_max_speed, speed), self.cruise_max_speed
         )
@@ -614,10 +631,109 @@ class T1SkillEnv(DirectRLEnv):
         else:
             vx, vy, wz = uniform(cfg.forward), uniform(cfg.lateral), uniform(cfg.yaw_rate)
         moving = (torch.rand(n, device=dev) >= cfg.standing_fraction).float()
+        resample = cfg.resample_s
+        pcfg = self.cfg.speed_probe
+        if pcfg.enabled:
+            # close the previous command's frontier score before overwriting it
+            self._probe_close(ids)
+            caps = torch.tensor(self.probe_caps, device=dev)
+            v, frontier, sector = speed_rules.sample_commands(n, caps, pcfg.frontier_fraction, pcfg.frontier_band, dev)
+            vx, vy = v[:, 0], v[:, 1]
+            wz = torch.where(frontier, torch.zeros_like(wz), wz)  # frontier commands are straight runs
+            moving = torch.where(frontier, torch.ones_like(moving), moving)
+            self.probe_frontier[ids] = frontier & (moving > 0)
+            self.probe_sector[ids] = sector
+            self.probe_cmd_time[ids] = self.clock[ids]
+            resample = pcfg.resample_s
         self.vel_cmd_h[ids] = torch.stack((vx, vy), -1) * moving.unsqueeze(-1)
         self.yaw_rate_cmd[ids] = wz * moving
-        self.next_resample[ids] = self.clock[ids] + uniform(cfg.resample_s)
+        self.next_resample[ids] = self.clock[ids] + uniform(resample)
         self.command_racket_failed[ids] = False  # each velocity command can fail (and be penalised) once
+
+    # ------------------------------------------------------------------ speed probe
+    def _probe_close(self, ids: torch.Tensor):
+        """Add finished frontier commands of ``ids`` to their sector windows (scored commands only)."""
+        scored = ids[self.probe_frontier[ids] & (self.probe_err_count[ids] > 0)]
+        if len(scored):
+            err = self.probe_err_sum[scored] / self.probe_err_count[scored]
+            speed = self.probe_speed_sum[scored] / self.probe_err_count[scored]
+            fell = self.fallen[scored].float()
+            sector = self.probe_sector[scored]
+            for s in range(3):
+                m = sector == s
+                if m.any():
+                    self.probe_win_err[s] += float(err[m].sum())
+                    self.probe_win_fall[s] += float(fell[m].sum())
+                    self.probe_win_speed[s] += float(speed[m].sum())
+                    self.probe_win_count[s] += float(m.sum())
+        # a fall inside the settle window still counts as a frontier fall (never scored otherwise)
+        early = ids[self.probe_frontier[ids] & (self.probe_err_count[ids] == 0) & self.fallen[ids]]
+        if len(early):
+            for s in range(3):
+                k = float((self.probe_sector[early] == s).sum())
+                self.probe_win_err[s] += k  # relative error 1.0: not tracked at all
+                self.probe_win_fall[s] += k
+                self.probe_win_count[s] += k
+        self.probe_frontier[ids] = False
+        self.probe_err_sum[ids] = 0.0
+        self.probe_err_count[ids] = 0.0
+        self.probe_speed_sum[ids] = 0.0
+        pcfg = self.cfg.speed_probe
+        counts = list(self.probe_win_count)
+        speeds = [self.probe_win_speed[s] / max(counts[s], 1.0) for s in range(3)]
+        closed = speed_rules.window_step(
+            self.probe_caps,
+            self.probe_win_err,
+            self.probe_win_fall,
+            self.probe_win_count,
+            pcfg.max_caps,
+            pcfg.step,
+            pcfg.max_rel_err,
+            pcfg.max_fall,
+            pcfg.min_commands,
+        )
+        for s, err, fall, promoted in closed:
+            self.probe_last[s] = (err, fall, speeds[s])
+            self.probe_win_speed[s] = 0.0
+            name = speed_rules.SECTORS[s]
+            note = f" -> cap {self.probe_caps[s]:.2f}" if promoted else ""
+            print(f"[speed_probe] {name}: window err={err:.3f} fall={fall:.3f} speed={speeds[s]:.2f}{note}", flush=True)
+
+    def _probe_update(self):
+        """Per step: redirect commands that would leave the safe box; accumulate frontier tracking error."""
+        pcfg = self.cfg.speed_probe
+        vel_task = self.task == TASK_VEL
+        yaw = self._yaw()
+        root = self._root_local()[:, :2]
+        cos, sin = yaw.cos(), yaw.sin()
+        c = self.vel_cmd_h
+        vel_w = torch.stack((cos * c[:, 0] - sin * c[:, 1], sin * c[:, 0] + cos * c[:, 1]), -1)
+        out = vel_task & speed_rules.outward(root, vel_w, pcfg.safe_box)
+        if out.any():
+            ids = out.nonzero(as_tuple=False).squeeze(-1)
+            x_min, x_max, _ = pcfg.safe_box
+            centre = torch.tensor((0.5 * (x_min + x_max), 0.0), device=self.device)
+            to_centre_h = world_to_heading(centre - root[ids], yaw[ids])
+            caps = torch.tensor(self.probe_caps, device=self.device)
+            new_v, sector = speed_rules.redirect(self.vel_cmd_h[ids], to_centre_h, caps)
+            # a redirected command is a new run: score the old leg, then restart the settle window
+            was_frontier = self.probe_frontier[ids].clone()
+            self._probe_close(ids)
+            self.vel_cmd_h[ids] = new_v
+            self.yaw_rate_cmd[ids] = 0.0
+            self.probe_frontier[ids] = was_frontier
+            self.probe_sector[ids] = sector
+            self.probe_cmd_time[ids] = self.clock[ids]
+        live = vel_task & self.probe_frontier & (self.clock - self.probe_cmd_time >= pcfg.settle_s - 1e-6)
+        if live.any():
+            v_h = world_to_heading(self.robot.data.root_lin_vel_w, yaw)[:, :2]
+            cmd = self.vel_cmd_h
+            rel = (v_h - cmd).norm(dim=-1) / cmd.norm(dim=-1).clamp_min(1e-6)
+            along = (v_h * cmd).sum(-1) / cmd.norm(dim=-1).clamp_min(1e-6)
+            m = live.float()
+            self.probe_err_sum += rel.clamp(max=1.0) * m
+            self.probe_speed_sum += along * m
+            self.probe_err_count += m
 
     def _issue_stop(self, ids: torch.Tensor):
         """Phase 1A-2: stop target issued from the current moving state, no reset of anything."""
@@ -1113,6 +1229,8 @@ class T1SkillEnv(DirectRLEnv):
             env_ids = self.robot._ALL_INDICES
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         self._log_episodes(env_ids)
+        if self.cfg.speed_probe.enabled:
+            self._probe_close(env_ids)  # before the task is re-drawn; ``fallen`` is still this step's
         super()._reset_idx(env_ids)  # scene.reset: actuator delay queues and sensors of env_ids only
         self.task[env_ids] = torch.multinomial(self.task_weights, len(env_ids), replacement=True)
         self._sample_delays(env_ids)
@@ -1449,6 +1567,14 @@ class T1SkillEnv(DirectRLEnv):
         log["Curriculum/stop_progress"] = torch.tensor(float(self.stop_progress))
         log["Curriculum/ema_track"] = torch.tensor(self.ema_track)
         log["Curriculum/ema_fall"] = torch.tensor(self.ema_fall)
+        if self.cfg.speed_probe.enabled:
+            for s, name in enumerate(speed_rules.SECTORS):
+                log[f"SpeedProbe/cap_{name}"] = torch.tensor(self.probe_caps[s])
+                if s in self.probe_last:
+                    err, fall, speed = self.probe_last[s]
+                    log[f"SpeedProbe/rel_err_{name}"] = torch.tensor(err)
+                    log[f"SpeedProbe/fall_{name}"] = torch.tensor(fall)
+                    log[f"SpeedProbe/speed_{name}"] = torch.tensor(speed)
 
     def _record_episodes(self, env_ids: torch.Tensor):
         """Per-episode strike outcome rows for evaluators (episodes that actually ran only)."""

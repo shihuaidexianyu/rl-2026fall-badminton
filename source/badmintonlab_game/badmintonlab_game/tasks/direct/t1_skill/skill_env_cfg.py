@@ -150,6 +150,38 @@ class CruiseStopCfg:
 
 
 @configclass
+class SpeedProbeCfg:
+    """Footwork speed-limit probe (user request 2026-11-19: "狠狠地加速").
+
+    Velocity-task commands up to per-sector caps (forward, lateral, backward; ellipse in between) that grow by
+    ``step`` while the frontier is tracked.  ``skill.speed_curriculum`` holds the rules.  Off by default; the
+    S1b judge, scene and gates do not read any of it.  The caps reached are the measurement, not a gate."""
+
+    enabled: bool = False
+    start_caps: tuple[float, float, float] = (1.0, 0.6, 0.5)
+    """Forward / lateral / backward cap (m/s); defaults are the 1A-1 command ranges."""
+    max_caps: tuple[float, float, float] = (4.0, 3.0, 3.0)
+    step: float = 0.25
+    frontier_fraction: float = 0.5
+    """Share of velocity commands drawn in the top band of the cap; only these are scored.  Frontier commands
+    have zero yaw rate, so they are straight runs."""
+    frontier_band: tuple[float, float] = (0.8, 1.0)
+    settle_s: float = 1.0
+    """Scoring starts this long after the command (acceleration time is not judged)."""
+    resample_s: tuple[float, float] = (2.5, 4.0)
+    max_rel_err: float = 0.25
+    """Promote when the window mean of |v - c| / |c| over frontier commands is at or below this..."""
+    max_fall: float = 0.05
+    """...and the window fall rate per frontier command is at or below this."""
+    min_commands: int = 1500
+    """Scored frontier commands per window (per sector)."""
+    safe_box: tuple[float, float, float] = (-10.0, -3.0, 4.0)
+    """(x_min, x_max, |y|_max) court-local.  Outside it, a command pointing further out is turned toward the box
+    centre with the same fraction of its cap.  x_max = -3 keeps a fast run's overshoot off the net collider at
+    x = 0; behind the baseline (x < -6.7) the floor is open."""
+
+
+@configclass
 class RewardCfg:
     """Additive reward weights (TODO §4 Stage 1A, §5).  Continuous terms are integrated by policy_dt."""
 
@@ -414,6 +446,7 @@ class T1SkillEnvCfg(DirectRLEnvCfg):
     velocity: VelocityCommandCfg = VelocityCommandCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
     cruise_stop: CruiseStopCfg = CruiseStopCfg()
+    speed_probe: SpeedProbeCfg = SpeedProbeCfg()
     rewards: RewardCfg = RewardCfg()
     serve: ServeCfg = ServeCfg()
     serve_rewards: ServeRewardCfg = ServeRewardCfg()
@@ -461,6 +494,21 @@ class T1MoveStopEnvCfg(T1SkillEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.curriculum.start_level = self.curriculum.max_level  # omnidirectional, random 10-40 ms delay
+
+
+@configclass
+class T1SpeedProbeEnvCfg(T1MoveStopEnvCfg):
+    """MoveStop mixture with the velocity share raised and growing per-direction speed caps.
+
+    Cruise-stop and the S1b schedule stay in the mix (35 %) so the stopping skill is not forgotten while the
+    caps rise; they keep their own command distributions."""
+
+    task_weights: tuple[float, ...] = (0.65, 0.15, 0.20, 0.0, 0.0)
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.speed_probe.enabled = True
+        self.velocity.standing_fraction = 0.05
 
 
 @configclass

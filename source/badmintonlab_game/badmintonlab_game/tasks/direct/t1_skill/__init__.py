@@ -8,6 +8,7 @@ _PPO = f"{__name__}.agents:SkillPPORunnerCfg"
 for task_id, cfg_name in (
     ("T1-Skill-Move-v0", "T1SkillEnvCfg"),
     ("T1-Skill-MoveStop-v0", "T1MoveStopEnvCfg"),
+    ("T1-Skill-SpeedProbe-v0", "T1SpeedProbeEnvCfg"),
     ("T1-Skill-S1b-v0", "T1S1bEvalEnvCfg"),
     ("T1-Skill-Serve-v0", "T1ServeEnvCfg"),
     ("T1-Skill-ServeP2-v0", "T1ServePhase2EnvCfg"),
