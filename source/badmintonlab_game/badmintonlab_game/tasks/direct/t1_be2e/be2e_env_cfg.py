@@ -20,6 +20,8 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.badminton_scene_cfg
 )
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.mdp.events import spawn_urdf_with_racket_material
 
+from .contact_sensor import Be2eContactSensor
+
 _OFFICIAL_SCENE = DualAgentSceneCfg(num_envs=1, env_spacing=15.0)
 _GROUND_PRIM = _racket_sensor(0, ground=True).filter_prim_paths_expr[0]
 _SHUTTLE_PRIM = "{ENV_REGEX_NS}/Shuttle"
@@ -31,6 +33,7 @@ SUPPORT_BODIES = ("AL.*", "AR.*", "left_hand_link", "right_hand_link", "racket_l
 
 def _bodies_sensor(bodies: tuple[str, ...], history: int, target: str, air_time: bool = False) -> ContactSensorCfg:
     return ContactSensorCfg(
+        class_type=Be2eContactSensor,
         prim_path=f"{_ROBOT_PRIM}/({'|'.join(bodies)})",
         history_length=history,
         track_air_time=air_time,
@@ -47,6 +50,7 @@ class T1Be2eSceneCfg(InteractiveSceneCfg):
     robot = BOOSTER_T1_CFG.replace(prim_path=_ROBOT_PRIM)
     shuttle = _OFFICIAL_SCENE.shuttle
     racket_contact = ContactSensorCfg(
+        class_type=Be2eContactSensor,
         prim_path=f"{_ROBOT_PRIM}/racket_link",
         history_length=DECIMATION,
         track_air_time=False,
@@ -247,6 +251,7 @@ class T1Be2eLocoFastEnvCfg(T1Be2eLocoEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        self.scene.num_envs = 49_152
         # Standard Isaac Lab humanoid locomotion solver (4 pos / 1 vel / no self-collision);
         # 1 ms polish, frozen S1b eval, and Stage 2 hitting retain exact official 8 / 4 / True.
         self.scene.robot.spawn = dataclasses.replace(
