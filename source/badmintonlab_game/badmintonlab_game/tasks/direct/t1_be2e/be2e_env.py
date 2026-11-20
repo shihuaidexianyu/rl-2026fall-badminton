@@ -605,11 +605,17 @@ class T1Be2eEnv(DirectRLEnv):
         valid_cmd = (~self.command_racket_failed).float()
         active_move = (~self.command_scored) & (~self.command_racket_failed)
 
+        # Upright gate: 1.0 for normal upright walking (tilt <= 10 deg), smoothly 0.0 when toppling (> 24 deg)
+        tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+        upright_gate = (
+            1.0 - (tilt - cfg.upright_tilt_full) / max(cfg.upright_tilt_zero - cfg.upright_tilt_full, 1e-4)
+        ).clamp(0.0, 1.0)
+
         terms: dict[str, torch.Tensor] = {}
         vel_rew, track_narrow = RW.adaptive_vel_track(
             v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin, subtract_zero_baseline=True
         )
-        terms["vel_track"] = vel_rew
+        terms["vel_track"] = upright_gate * vel_rew
 
         # Anti-standstill & anti-march-in-place gate strictly along target direction v_along
         at_goal = dist < cfg.stop_radius
@@ -622,18 +628,20 @@ class T1Be2eEnv(DirectRLEnv):
         terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
 
         yaw_err_sq = (w_z - w_ref).square()
-        terms["yaw_track"] = fwd_gate * (
-            cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
+        terms["yaw_track"] = (
+            upright_gate
+            * fwd_gate
+            * (cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0))
         )
 
-        # Gait shaping (off inside stop_radius; air_time strictly gated by forward velocity v_along!)
+        # Gait shaping (off inside stop_radius; air_time strictly gated by upright + forward velocity v_along!)
         gait = (moving_cmd & (~at_goal)).float()
         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
         air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
         low_t, high_t = cfg.air_time_target
         score = (air / low_t).clamp(0.0, 1.0) - ((air - high_t) / high_t).clamp(0.0, 1.0)
         score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
-        air_event = fwd_gate * gait * (touchdown.float() * score).sum(-1)
+        air_event = upright_gate * fwd_gate * gait * (touchdown.float() * score).sum(-1)
 
         support = self._foot_support()
         foot_pos = data.body_link_pos_w[:, self.foot_ids]
@@ -659,7 +667,6 @@ class T1Be2eEnv(DirectRLEnv):
         terms["stop_speed"] = cfg.stop_speed * still_gate * RW.gauss(v_h.square().sum(-1), cfg.stop_speed_sigma)
         ang_sq = data.root_ang_vel_w.square().sum(-1)
         terms["stop_ang_vel"] = cfg.stop_ang_vel * still_gate * RW.gauss(ang_sq, cfg.stop_ang_sigma)
-        tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
         terms["hold_tilt"] = cfg.hold_tilt * still_gate * RW.gauss(tilt.square(), cfg.hold_tilt_sigma)
         terms["stop_heading"] = (
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
@@ -690,10 +697,11 @@ class T1Be2eEnv(DirectRLEnv):
         terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().mean(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
 
-        # One-shot / event rewards (not scaled by dt)
+        # One-shot / event rewards (not scaled by dt; progress gated by upright_gate to block face-plant dives)
         prog_ev, self.min_dist_so_far = RW.best_distance_progress(
             dist, self.min_dist_so_far, active_move, weight_per_meter=cfg.progress_best
         )
+        prog_ev = upright_gate * prog_ev
         t_ref = s1b.motion_reference(self.initial_distance)
         t_elapsed = (self.clock - self.command_issue).clamp_min(0.2)
         arrive_ev = RW.early_arrival_bonus(
@@ -712,7 +720,7 @@ class T1Be2eEnv(DirectRLEnv):
         for name, val in {**scaled, **events}.items():
             self.episode_sums.setdefault(name, torch.zeros(self.num_envs, device=self.device))
             self.episode_sums[name] += val
-        self.track_sum += track_narrow * moving_cmd.float()
+        self.track_sum += upright_gate * track_narrow * moving_cmd.float()
         self.track_count += moving_cmd.float()
         return reward
 

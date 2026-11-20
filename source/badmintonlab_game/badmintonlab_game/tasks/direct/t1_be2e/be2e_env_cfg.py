@@ -94,11 +94,11 @@ class Be2eLocoCurriculumCfg:
     start_level: int = 0
     max_level: int = 2
     speed_caps: tuple[tuple[float, float, float], ...] = (
-        (1.2, 0.7, 0.5),
+        (0.85, 0.55, 0.45),
         (2.0, 1.5, 1.3),
         (2.8, 2.2, 2.0),
     )
-    fall_penalties: tuple[float, ...] = (-4.0, -5.0, -6.0)
+    fall_penalties: tuple[float, ...] = (-10.0, -8.0, -8.0)
     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
     fixed_delay_s: float = 0.010
@@ -140,7 +140,9 @@ class Be2eLocoRewardCfg:
     vel_track_narrow: float = 2.5
     vel_track_wide: float = 1.0
     vel_track_lin: float = 2.0
-    fwd_gate_speed: float = 0.45
+    fwd_gate_speed: float = 0.35
+    upright_tilt_full: float = 0.18
+    upright_tilt_zero: float = 0.42
     stall_penalty: float = -0.4
     stall_speed_thresh: float = 0.25
     progress_best: float = 2.5

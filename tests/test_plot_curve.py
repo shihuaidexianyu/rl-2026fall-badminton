@@ -65,8 +65,10 @@ def test_parse_braille_html_and_png(tmp_path: Path):
 
     panels = plot_curve.default_panels(parsed)
     assert len(panels) == 6
-    lines = plot_curve.render_braille_box(parsed.series["Mean reward"], "Mean Reward")
-    assert len(lines) >= 8
+    lines_col = plot_curve.render_braille_box(parsed.series["Mean reward"], "平均总回报", color=True)
+    assert len(lines_col) >= 8 and "\033[" in lines_col[1]
+    lines_plain = plot_curve.render_braille_box(parsed.series["Mean reward"], "平均总回报", color=False)
+    assert "\033[" not in "".join(lines_plain)
 
     html_out = tmp_path / "curve.html"
     plot_curve.save_html(parsed, panels, str(html_out))

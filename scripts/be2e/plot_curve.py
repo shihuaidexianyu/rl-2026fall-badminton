@@ -21,11 +21,15 @@ from __future__ import annotations
 
 import argparse
 import glob
+import io
 import math
 import os
 import re
+import select
 import sys
+import termios
 import time
+from contextlib import redirect_stdout
 from dataclasses import dataclass, field
 
 # Unicode Braille 2x4 sub-pixel bit layout:
@@ -42,6 +46,36 @@ _ITER_RE = re.compile(r"Learning iteration\s+(\d+)/(\d+)")
 _COMP_RE = re.compile(r"Computation:\s+([\d.]+)\s+steps/s")
 _KV_RE = re.compile(r"^\s*([A-Za-z0-9_./ -]+?):\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*$")
 _STR_KV_RE = re.compile(r"^\s*(Time elapsed|ETA|Iteration time):\s+(.+?)\s*$")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# ANSI 256-color palette matching the dark PNG theme
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[38;5;242m"
+_BORDER = "\033[38;5;60m"
+_WHITE = "\033[1;97m"
+_GREEN = "\033[38;5;114m"
+_RED = "\033[38;5;203m"
+_YELLOW = "\033[38;5;221m"
+_CYAN = "\033[38;5;81m"
+_PANEL_COLORS = (
+    "\033[38;5;81m",  # 亮青（总回报）
+    "\033[38;5;114m",  # 翠绿（进度）
+    "\033[38;5;215m",  # 琥珀橙（速度跟踪）
+    "\033[38;5;203m",  # 珊瑚红（跌倒率）
+    "\033[38;5;177m",  # 丁香紫（抬脚腾空）
+    "\033[38;5;80m",  # 青绿（存活步数）
+)
+_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall")
+
+
+def _paint(text: str, code: str, color: bool) -> str:
+    return f"{code}{text}{_RESET}" if color else text
+
+
+def _vis_width(text: str) -> int:
+    clean = _ANSI_RE.sub("", text)
+    return sum(2 if ord(ch) > 0x2E80 and not (0x2800 <= ord(ch) <= 0x28FF) else 1 for ch in clean)
 
 
 @dataclass
@@ -229,12 +263,15 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         air = log.latest("Episode_Reward/feet_air_time") or 0.0
         prog = log.latest("Episode_Reward/progress_best") or 0.0
         fall = log.latest("Episode_Termination/fall")
+        ep_len = log.latest("Mean episode length")
         track = log.latest("Loco/track_kernel") or 0.0
         ready = log.latest("Loco/ready_rate") or 0.0
         if it >= 100 and air < 1e-4 and prog < 0.02:
             notes.append("🚨 警告：检测到疑似「死站不动」局部最优（feet_air_time≈0, progress_best≈0）")
         elif it >= 80 and air > 0.05 and prog < 0.06 and track < 0.03:
             notes.append("🚨 警告：检测到疑似「原地踏步」刷分（feet_air_time高，但前进进度与速度跟踪极低）")
+        elif it >= 60 and (fall or 0.0) > 0.85 and track > 0.12 and (ep_len or 400.0) < 120.0:
+            notes.append("🚨 警告：检测到疑似「向前鱼跃扑倒」刷速度分（高跌倒率 + 短存活步数 + 高跟踪度）")
         elif prog > 0.05 or air > 0.002:
             notes.append(f"🏃 已开始迈步移动（progress_best={prog:.3f}, feet_air_time={air:.4f}, track={track:.3f}）")
         else:
@@ -256,11 +293,19 @@ def _fmt(v: float) -> str:
 
 
 def render_braille_box(
-    pts: list[tuple[int, float]], title: str, width: int = 38, height: int = 7, smooth: float = 0.0
+    pts: list[tuple[int, float]],
+    title: str,
+    width: int = 38,
+    height: int = 7,
+    smooth: float = 0.0,
+    *,
+    color: bool = True,
+    line_color: str = _CYAN,
+    lower_is_better: bool = False,
 ) -> list[str]:
-    """Render a compact high-resolution Unicode Braille line plot as a list of fixed-width lines."""
+    """Render a compact high-resolution Unicode Braille line plot (optionally ANSI 256-colored)."""
     if not pts:
-        return [f" {title}: (无数据)"]
+        return [f" {_paint(title, _WHITE, color)}: {_paint('(暂无数据)', _DIM, color)}"]
     xs = [p[0] for p in pts]
     ys_raw = [p[1] for p in pts]
     ys = ema_smooth(ys_raw, smooth) if smooth > 0.0 else ys_raw
@@ -303,45 +348,87 @@ def render_braille_box(
     cur_v = ys_raw[-1]
     delta = ys_raw[-1] - ys_raw[0]
     sign = "+" if delta >= 0 else ""
-    header = f" {title}  最新={_fmt(cur_v)} ({sign}{_fmt(delta)})"
-    y_hi = f"{_fmt(y_max):>8}"
-    y_mid = f"{_fmt(0.5 * (y_min + y_max)):>8}"
-    y_lo = f"{_fmt(y_min):>8}"
+    improved = (delta <= 0) if lower_is_better else (delta >= 0)
+    delta_col = _GREEN if improved else _RED
+    dot = _paint("●", line_color, color)
+    header = (
+        f" {dot} {_paint(title, _WHITE, color)}  "
+        f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
+        f"{_paint(f'({sign}{_fmt(delta)})', delta_col, color)}"
+    )
+    y_hi = _paint(f"{_fmt(y_max):>8} ┐", _DIM, color)
+    y_mid = _paint(f"{_fmt(0.5 * (y_min + y_max)):>8} │", _DIM, color)
+    y_bar = _paint(f"{' ' * 8} │", _DIM, color)
+    y_lo = _paint(f"{_fmt(y_min):>8} └", _DIM, color)
     blank_y = " " * 8
 
+    def row_str(row_cells: list[int]) -> str:
+        return _paint("".join(chr(0x2800 + c) for c in row_cells), line_color, color)
+
     lines = [header]
-    lines.append(f"{y_hi} ┐" + "".join(chr(0x2800 + c) for c in grid[0]))
+    lines.append(y_hi + row_str(grid[0]))
     mid_row = height // 2
     for r in range(1, height - 1):
-        lbl = y_mid if r == mid_row else blank_y
-        lines.append(f"{lbl} │" + "".join(chr(0x2800 + c) for c in grid[r]))
+        lines.append((y_mid if r == mid_row else y_bar) + row_str(grid[r]))
     if height > 1:
-        lines.append(f"{y_lo} └" + "".join(chr(0x2800 + c) for c in grid[-1]))
+        lines.append(y_lo + row_str(grid[-1]))
     x_axis = f"{x_min}" + " " * max(1, width - len(str(x_min)) - len(str(x_max))) + f"{x_max}"
-    lines.append(f"{blank_y}  {x_axis}")
+    lines.append(_paint(f"{blank_y}  {x_axis}", _DIM, color))
     return lines
 
 
-def print_terminal_dashboard(log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0) -> None:
-    """Print summary banner, 2-column Braille plots, and milestone snapshot table."""
+def print_terminal_dashboard(
+    log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0, *, color: bool = True
+) -> None:
+    """Print colored summary banner, progress bar, 2-column Braille plots, and milestone table."""
     cur_it = log.iters[-1] if log.iters else 0
     pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
-    print("=" * 104)
+    bar_w = 18
+    filled = int(round(bar_w * min(max(pct / 100.0, 0.0), 1.0)))
+    bar = _paint("█" * filled, _CYAN, color) + _paint("░" * (bar_w - filled), _DIM, color)
+    stage_label = "阶段二 · 击球与发球" if log.is_stage2() else "阶段一 · 敏捷移动"
+
+    rule = _paint("━" * 104, _BORDER, color)
+    print(rule)
     print(
-        f" 📊 {os.path.basename(log.path)}  |  iter {cur_it}/{log.max_iters} ({pct:.1f}%)  |  "
-        f"{log.latest_sps:,.0f} steps/s  |  iter={log.iter_time}  |  已跑 {log.elapsed}  |  ETA {log.eta}"
+        f" {_paint('📊 ' + stage_label, _WHITE, color)}  "
+        f"[{bar}] {_paint(f'{cur_it}/{log.max_iters} ({pct:.1f}%)', _BOLD + _CYAN, color)}  "
+        f"{_paint('|', _DIM, color)}  {_paint(f'{log.latest_sps:,.0f} 步/秒', _GREEN, color)}  "
+        f"{_paint('|', _DIM, color)}  单轮 {log.iter_time}  "
+        f"{_paint('|', _DIM, color)}  已跑 {log.elapsed}  "
+        f"{_paint('|', _DIM, color)}  剩余 {log.eta}"
     )
     for note in diagnose_health(log):
-        print(f" {note}")
-    print("=" * 104)
+        if note.startswith("🚨"):
+            c = _BOLD + _RED
+        elif note.startswith("⚠️"):
+            c = _BOLD + _YELLOW
+        elif note.startswith(("🏃", "🏸")):
+            c = _GREEN
+        else:
+            c = _CYAN
+        print(f" {_paint(note, c, color)}")
+    print(rule)
 
     if not log.iters:
         return
 
     # 2-column Braille plot grid
     box_w, box_h = 38, 7
-    col_w = 50
-    rendered = [render_braille_box(log.series.get(k, []), title, box_w, box_h, smooth) for k, title in panels]
+    col_w = 52
+    rendered = [
+        render_braille_box(
+            log.series.get(k, []),
+            title,
+            box_w,
+            box_h,
+            smooth,
+            color=color,
+            line_color=_PANEL_COLORS[i % len(_PANEL_COLORS)],
+            lower_is_better=any(tok in k.lower() for tok in _LOWER_IS_BETTER),
+        )
+        for i, (k, title) in enumerate(panels)
+    ]
     for i in range(0, len(rendered), 2):
         left = rendered[i]
         right = rendered[i + 1] if i + 1 < len(rendered) else [""] * len(left)
@@ -349,25 +436,36 @@ def print_terminal_dashboard(log: ParsedLog, panels: list[tuple[str, str]], smoo
         for r in range(n_rows):
             l_txt = left[r] if r < len(left) else ""
             r_txt = right[r] if r < len(right) else ""
-            # Pad left column cleanly (accounting for wide CJK chars in header line)
-            vis_len = sum(2 if ord(ch) > 0x2E80 and not (0x2800 <= ord(ch) <= 0x28FF) else 1 for ch in l_txt)
-            pad = max(2, col_w - vis_len)
+            pad = max(2, col_w - _vis_width(l_txt))
             print(f"{l_txt}{' ' * pad}{r_txt}")
         print()
 
-    # Compact milestone table (up to 6 evenly spaced iterations)
+    # Compact Chinese milestone table (up to 6 evenly spaced iterations)
     n_it = len(log.iters)
     idxs = sorted({int(round(j * (n_it - 1) / min(5, n_it - 1))) for j in range(min(6, n_it))}) if n_it > 1 else [0]
     pick_iters = [log.iters[i] for i in idxs]
     lookup = {k: dict(log.series.get(k, [])) for k, _ in panels}
-    hdr = f"{'Metric':<30}" + "".join(f"{f'it {it}':>11}" for it in pick_iters)
+
+    def rpad(text: str, width: int) -> str:
+        return " " * max(1, width - _vis_width(text)) + text
+
+    name_w = 22
+    col_w_tbl = 11
+    hdr_lbl = "指标"
+    hdr = _paint(hdr_lbl + " " * (name_w - _vis_width(hdr_lbl)), _BOLD + _CYAN, color)
+    for j, it in enumerate(pick_iters):
+        col = rpad(f"第{it}轮", col_w_tbl)
+        hdr += _paint(col, _BOLD + (_WHITE if j == len(pick_iters) - 1 else _CYAN), color)
     print(hdr)
-    print("-" * len(hdr))
-    for k, _ in panels:
-        row = f"{k:<30}"
-        for it in pick_iters:
+    print(_paint("─" * (name_w + col_w_tbl * len(pick_iters)), _BORDER, color))
+    for i, (k, title) in enumerate(panels):
+        c = _PANEL_COLORS[i % len(_PANEL_COLORS)]
+        lbl = f"● {title}"
+        row = _paint("● ", c, color) + _paint(title, _WHITE, color) + " " * max(1, name_w - _vis_width(lbl))
+        for j, it in enumerate(pick_iters):
             v = lookup[k].get(it)
-            row += f"{(_fmt(v) if v is not None else '-'):>11}"
+            cell = rpad(_fmt(v) if v is not None else "-", col_w_tbl)
+            row += _paint(cell, _BOLD + c, color) if j == len(pick_iters) - 1 else cell
         print(row)
 
 
@@ -539,7 +637,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--html", nargs="?", const="AUTO", default=None, help="Save standalone SVG HTML (optional path)."
     )
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI 256-color terminal styling.")
     args = parser.parse_args(argv)
+    use_color = (not args.no_color) and (os.environ.get("NO_COLOR") is None)
 
     log_path = args.log or find_latest_log()
 
@@ -548,14 +648,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.list:
             print(f"Available metrics in {log_path} ({len(log.series)} keys):")
             for k in sorted(log.series):
-                print(f"  {k:<36} latest={_fmt(log.series[k][-1][1])}")
+                print(f"  {k:<36} ({cn_title(k)})  latest={_fmt(log.series[k][-1][1])}")
             return log
         if args.metrics:
             keys = [m.strip() for m in args.metrics.split(",") if m.strip()]
             panels = [(k, cn_title(k)) for k in keys]
         else:
             panels = default_panels(log)
-        print_terminal_dashboard(log, panels, smooth=args.term_smooth)
+        print_terminal_dashboard(log, panels, smooth=args.term_smooth, color=use_color)
         stem = os.path.splitext(log_path)[0]
         if args.png is not None:
             p_out = f"{stem}.png" if args.png == "AUTO" else args.png
@@ -568,15 +668,56 @@ def main(argv: list[str] | None = None) -> int:
         return log
 
     if args.watch > 0:
+        # Alternate screen + hidden cursor + SGR mouse capture + cbreak no-echo:
+        # swallows all scroll gestures & stray keys; only q / Q / Ctrl-C exits immediately.
+        is_tty = sys.stdin.isatty()
+        fd = sys.stdin.fileno() if is_tty else -1
+        old_termios = None
+        if is_tty:
+            old_termios = termios.tcgetattr(fd)
+            attrs = termios.tcgetattr(fd)
+            attrs[3] &= ~(termios.ECHO | termios.ICANON)  # no echo, char-by-char; keep ISIG for Ctrl-C
+            attrs[6][termios.VMIN] = 0
+            attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(fd, termios.TCSADRAIN, attrs)
+        sys.stdout.write("\033[?1049h\033[?25l\033[?1000h\033[?1006h")
+        sys.stdout.flush()
         try:
             while True:
-                sys.stdout.write("\033[2J\033[H")
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    run_once()
+                    ts = time.strftime("%H:%M:%S")
+                    footer = f"上次刷新 {ts}  ·  每 {args.watch} 秒原位刷新  ·  按 q 或 Ctrl-C 退出"
+                    print(f"\n {_paint(footer, _DIM, use_color)}")
+                frame = "\033[H" + "\033[K\n".join(buf.getvalue().splitlines()) + "\033[K\033[J"
+                sys.stdout.write(frame)
                 sys.stdout.flush()
-                run_once()
-                print(f"\n(每 {args.watch} 秒自动刷新，按 Ctrl-C 退出)")
-                time.sleep(args.watch)
+
+                deadline = time.monotonic() + args.watch
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    if not is_tty:
+                        time.sleep(min(rem, 0.2))
+                        continue
+                    ready, _, _ = select.select([fd], [], [], min(rem, 0.2))
+                    if ready:
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            return 0
+                        # Strip ANSI CSI/mouse escape sequences (arrows, wheel scroll, etc.) before checking exit keys
+                        cleaned = re.sub(rb"\x1b\[[0-9;?<>]*[ -/]*[@-~]", b"", chunk)
+                        if any(b in cleaned for b in (b"q", b"Q", b"\x03")):
+                            return 0
         except KeyboardInterrupt:
             return 0
+        finally:
+            sys.stdout.write("\033[?1006l\033[?1000l\033[?25h\033[?1049l")
+            sys.stdout.flush()
+            if old_termios is not None:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old_termios)
     else:
         run_once()
     return 0
