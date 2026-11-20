@@ -16,9 +16,11 @@ TRAIN_ACTION_SCALE: float = 0.5
 """Uniform physical radian increment per action unit during training."""
 
 # Per-joint-group exploration stds in training action units (multiply by 0.5 for rad).
-# Legs / waist / ankles: 0.26 (= 0.13 rad ~ 7.5 deg), cap 0.45 (= 0.225 rad).
-# Shoulders / elbows:    0.28 (= 0.14 rad ~ 8 deg), cap 0.55 (= 0.275 rad).
-# Head:                  0.10 (= 0.05 rad ~ 3 deg), cap 0.20 (= 0.10 rad).
+# Matched to the working Booster T1 physical exploration envelope (~0.25-0.45 rad on hips/knees):
+# Hip / Knee / Waist:    0.55 (= 0.275 rad ~ 16 deg), cap 0.90 (= 0.45 rad ~ 26 deg).
+# Ankles:                0.35 (= 0.175 rad ~ 10 deg), cap 0.65 (= 0.325 rad ~ 19 deg).
+# Shoulders / Elbows:    0.35 (= 0.175 rad ~ 10 deg), cap 0.80 (= 0.40 rad ~ 23 deg).
+# Head:                  0.12 (= 0.06 rad ~ 3.4 deg), cap 0.25 (= 0.125 rad ~ 7 deg).
 STD_MIN: float = 0.03
 
 
@@ -29,14 +31,17 @@ def per_joint_std_bounds(joint_names: Sequence[str]) -> tuple[list[float], list[
     max_std: list[float] = []
     for name in joint_names:
         if "Shoulder" in name or "Elbow" in name:
-            init_std.append(0.28)
-            max_std.append(0.55)
+            init_std.append(0.35)
+            max_std.append(0.80)
         elif "Head" in name:
-            init_std.append(0.10)
-            max_std.append(0.20)
+            init_std.append(0.12)
+            max_std.append(0.25)
+        elif "Ankle" in name:
+            init_std.append(0.35)
+            max_std.append(0.65)
         else:
-            init_std.append(0.26)
-            max_std.append(0.45)
+            init_std.append(0.55)
+            max_std.append(0.90)
         min_std.append(STD_MIN)
     return init_std, min_std, max_std
 

@@ -102,7 +102,7 @@ class Be2eLocoCurriculumCfg:
         (2.0, 1.5, 1.3),
         (2.8, 2.2, 2.0),
     )
-    fall_penalties: tuple[float, ...] = (-10.0, -8.0, -8.0)
+    fall_penalties: tuple[float, ...] = (-2.5, -5.0, -8.0)
     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
     fixed_delay_s: float = 0.010
@@ -139,30 +139,32 @@ class Be2eLocoTaskCfg:
 class Be2eLocoRewardCfg:
     """Stage 1 pure-additive reward weights (plan_ac.md §4.2)."""
 
-    a_brake: float = 2.5
-    r_dead: float = 0.08
-    vel_track_narrow: float = 2.5
-    vel_track_wide: float = 1.0
+    a_brake: float = 3.8
+    r_dead: float = 0.05
+    vel_track_narrow: float = 4.5
+    vel_track_wide: float = 1.5
     vel_track_lin: float = 2.0
+    subtract_zero_baseline: bool = False
     fwd_gate_speed: float = 0.35
+    air_time_floor: float = 0.40
     upright_tilt_full: float = 0.18
     upright_tilt_zero: float = 0.42
-    stall_penalty: float = -0.4
+    stall_penalty: float = 0.0
     stall_speed_thresh: float = 0.25
     progress_best: float = 2.5
     yaw_track_narrow: float = 1.0
     yaw_track_wide: float = 0.3
-    feet_air_time: float = 1.0
-    air_time_target: tuple[float, float] = (0.25, 0.35)
+    feet_air_time: float = 1.5
+    air_time_target: tuple[float, float] = (0.20, 0.35)
     air_time_min: float = 0.05
     foot_clearance: float = -0.4
-    clearance_band: tuple[float, float] = (0.06, 0.10)
-    both_feet_air: float = -0.4
+    clearance_band: tuple[float, float] = (0.06, 0.18)
+    both_feet_air: float = -0.05
     gait_cmd_speed: float = 0.1
     gait_cmd_yaw: float = 0.2
     goto_pos: float = 1.5
     goto_pos_sigma: float = 0.35
-    stop_radius: float = 0.25
+    stop_radius: float = 0.19
     stop_speed: float = 2.0
     stop_speed_sigma: float = 0.18
     stop_ang_vel: float = 1.5
@@ -173,17 +175,17 @@ class Be2eLocoRewardCfg:
     stop_heading_sigma: float = 0.25
     arrive_hold_s: float = 0.30
     arrive_base: float = 2.0
-    arrive_speed_bonus: float = 2.0
+    arrive_speed_bonus: float = 6.0
     arm_ready: float = 0.2
     arm_ready_sigma: float = 0.30
     action_oob: float = -2.0
     racket_fail: float = -2.0
     gravity_xy: float = -2.0
-    root_height: float = -1.0
+    root_height: float = -0.5
     root_height_nominal: float = 0.63
     torque: float = -0.02
     action_rate_legs: float = -0.01
-    action_rate_legs_scale: float = 5.0
+    action_rate_legs_scale: float = 8.5
     action_rate_arms: float = -0.002
     action_rate_arms_scale: float = 15.0
     foot_slip: float = -0.05
@@ -334,8 +336,9 @@ class Be2eHitRewardCfg:
     """Stage 2 pure-physical outcome + 40 ms RK4 placement + anti-suicide reward weights (plan_ac.md §5.2)."""
 
     # Exploration bridges (2A initial -> linearly annealed to 0 in 2B)
-    interval_approach: float = 3.0
-    interval_approach_sigma: float = 0.45
+    interval_approach: float = 6.0
+    interval_approach_sigma: float = 0.30
+    interval_approach_sigma_wide: float = 0.95
     out_progress: float = 2.5
     # Anti-turtle miss penalty
     miss: float = -3.0
@@ -365,9 +368,9 @@ class Be2eHitRewardCfg:
     clawback_c_2b: float = 1.0
     clawback_window_s: float = 1.5
     clawback_cap: float = 10.0
-    # Incoming ball anchor chase (outside 0.70 m radius only)
+    # Incoming ball anchor chase (outside floor radius only)
     chase_progress_per_m: float = 1.5
-    chase_radius_floor: float = 0.70
+    chase_radius_floor: float = 0.35
     # Causal gravity_xy scaling around swing
     swing_pre_window_s: float = 0.30
     swing_post_low_s: float = 0.15
@@ -412,6 +415,22 @@ class T1Be2eHitEnvCfg(T1Be2eLocoEnvCfg):
         self.curriculum.start_level = self.curriculum.max_level
         self.loco.subtask_weights = (0.65, 0.35, 0.0)
         self.loco.recoil_env_fraction = 0.0
+        # Balance 20% anti-forgetting locomotion episode return (~18-22) to 1:1 parity with a legal shot
+        # so HIT_LOCO variance never drowns out hitting gradients under global advantage normalization.
+        self.rewards.vel_track_narrow = 1.0
+        self.rewards.vel_track_wide = 0.4
+        self.rewards.vel_track_lin = 0.4
+        self.rewards.yaw_track_narrow = 0.3
+        self.rewards.yaw_track_wide = 0.1
+        self.rewards.feet_air_time = 0.4
+        self.rewards.progress_best = 0.8
+        self.rewards.goto_pos = 0.5
+        self.rewards.stop_speed = 0.6
+        self.rewards.stop_ang_vel = 0.4
+        self.rewards.hold_tilt = 0.3
+        self.rewards.stop_heading = 0.15
+        self.rewards.arrive_base = 0.8
+        self.rewards.arrive_speed_bonus = 1.2
 
 
 @configclass

@@ -708,7 +708,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         valid_cmd = (~(self.command_racket_failed & is_loco)).float()
 
         terms: dict[str, torch.Tensor] = {}
-        vel_rew, track_narrow = RW.adaptive_vel_track(v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide)
+        vel_rew, track_narrow = RW.adaptive_vel_track(
+            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin
+        )
         terms["vel_track"] = not_inc * vel_rew
         yaw_err_sq = (w_z - w_ref).square()
         terms["yaw_track"] = not_inc * (
@@ -815,10 +817,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
 
         # ---- 4. Stage 2 Physical Shot Events (plan_ac.md §5.2)
-        # (a) One-shot interval_approach bridge (settled on contact_new or miss_event)
+        # (a) One-shot dual-kernel interval_approach bridge (settled on contact_new or miss_event)
         settle_app = (self.contact_new | self.miss_event) & (~self.approach_paid) & (~is_loco)
         app_ev = self.bridge_scale * RW.interval_approach_event(
-            settle_app, self.min_racket_ball_dist, hrcfg.interval_approach, hrcfg.interval_approach_sigma
+            settle_app,
+            self.min_racket_ball_dist,
+            hrcfg.interval_approach,
+            hrcfg.interval_approach_sigma,
+            hrcfg.interval_approach_sigma_wide,
         )
         self.approach_paid |= settle_app
 

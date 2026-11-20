@@ -25,6 +25,11 @@ parser.add_argument(
     default=None,
     help="Load Actor weights (fresh Critic & optimizer) for stage transfer (e.g., Stage 1 -> Stage 2).",
 )
+parser.add_argument(
+    "--zero_stage2_obs_weights",
+    action="store_true",
+    help="Zero Actor first-layer columns for Stage 2-only ball/target obs (prevents untrained-weight shock).",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=4, help="Keep only the newest N model_*.pt checkpoints.")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -37,6 +42,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
@@ -110,6 +116,15 @@ def main(env_cfg, agent_cfg):
             ]
             actor_sd = {k: v for k, v in sd.items() if k.startswith("actor.") or k == "log_std"}
             runner.alg.policy.load_state_dict(actor_sd, strict=False)
+            if args_cli.zero_stage2_obs_weights:
+                with torch.no_grad():
+                    w0 = runner.alg.policy.actor[0].weight
+                    zeroed = 0
+                    for fname in STAGE2_NEW_ACTOR_FIELDS:
+                        sl = ACTOR_SLICES[fname]
+                        w0[:, sl].zero_()
+                        zeroed += sl.stop - sl.start
+                print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
             runner.alg.policy.clamp_log_std_()
             runner.current_learning_iteration = 0
 

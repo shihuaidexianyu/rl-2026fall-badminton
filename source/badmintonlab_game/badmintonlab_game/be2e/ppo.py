@@ -236,9 +236,10 @@ class Be2ePPO(TerminalBootstrapPPO):
         ) in generator:
             total_batches += 1
 
-            # --- 1. Critic update (always runs, even during warmup or after Actor KL early stop) ---
+            # --- 1. Critic update (always runs; disable value clipping while Actor is frozen so a fresh Critic
+            # can move freely onto the new stage's return scale instead of stalling at +-clip_param per iter!) ---
             value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_state=hidden_states_batch[1])
-            if self.use_clipped_value_loss:
+            if self.use_clipped_value_loss and actor_active:
                 value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
                     -self.clip_param, self.clip_param
                 )
@@ -272,17 +273,23 @@ class Be2ePPO(TerminalBootstrapPPO):
                 kl_val = float(Be2eActorCritic.gaussian_kl(old_mu_batch, old_sigma_batch, mu_batch, sigma_batch).item())
             mean_kl += kl_val
 
-            # Actor-only adaptive KL learning rate (inactive during linear warmup; Critic LR stays fixed).
+            # Actor-only adaptive KL learning rate (during linear warmup, still allow emergency KL backoff!).
             in_warmup = self.actor_warmup_iterations > 0 and meta["unfrozen_iters"] < self.actor_warmup_iterations
-            if self.desired_kl is not None and self.schedule == "adaptive" and not in_warmup:
+            if self.desired_kl is not None and self.schedule == "adaptive":
                 if kl_val > self.desired_kl * 2.0:
                     cur_actor_lr = max(self.min_actor_lr, cur_actor_lr / 1.5)
-                elif 0.0 < kl_val < self.desired_kl / 2.0:
+                    if in_warmup:
+                        self.actor_target_lr = max(self.min_actor_lr, self.actor_target_lr / 1.5)
+                    meta["actor_lr"] = cur_actor_lr
+                    for pg in self.actor_optimizer.param_groups:
+                        pg["lr"] = cur_actor_lr
+                    self.learning_rate = cur_actor_lr
+                elif (not in_warmup) and 0.0 < kl_val < self.desired_kl / 2.0:
                     cur_actor_lr = min(self.max_actor_lr, cur_actor_lr * 1.5)
-                meta["actor_lr"] = cur_actor_lr
-                for pg in self.actor_optimizer.param_groups:
-                    pg["lr"] = cur_actor_lr
-                self.learning_rate = cur_actor_lr
+                    meta["actor_lr"] = cur_actor_lr
+                    for pg in self.actor_optimizer.param_groups:
+                        pg["lr"] = cur_actor_lr
+                    self.learning_rate = cur_actor_lr
 
             if self.max_kl > 0.0 and kl_val > self.max_kl:
                 early_stopped = True

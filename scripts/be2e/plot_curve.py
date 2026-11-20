@@ -94,7 +94,10 @@ class ParsedLog:
         return pts[-1][1] if pts else None
 
     def is_stage2(self) -> bool:
-        return any(k.startswith("Hit/") or k.startswith("HitCur/") for k in self.series)
+        if any(k.startswith("Hit/") or k.startswith("HitCur/") for k in self.series):
+            return True
+        base = os.path.basename(self.path).lower()
+        return ("s2" in base) or ("hit" in base)
 
 
 def parse_console_log(path: str) -> ParsedLog:
@@ -165,6 +168,7 @@ _CN_TITLES: dict[str, str] = {
     "Mean reward": "平均总回报",
     "Mean episode length": "平均存活步数",
     "Episode_Reward/progress_best": "前进进度奖励",
+    "Episode_Reward/early_arrive": "早到急停奖励",
     "Episode_Reward/vel_track": "速度跟踪奖励",
     "Episode_Reward/yaw_track": "朝向跟踪奖励",
     "Episode_Reward/feet_air_time": "抬脚腾空奖励",
@@ -174,11 +178,14 @@ _CN_TITLES: dict[str, str] = {
     "Episode_Reward/action_oob": "动作超限拉回罚",
     "Episode_Termination/fall": "回合跌倒率",
     "Loco/track_kernel": "速度跟踪精度",
-    "Loco/ready_rate": "到点稳定率",
+    "Loco/ready_rate": "到点刹停达标率",
     "Loco/deadline_stable_rate": "截止稳定率",
-    "Loco/racket_fail_rate": "球拍触地率",
+    "Loco/racket_fail_rate": "球拍触地违例率",
     "Diag/action_clip_rate": "动作裁剪率",
     "Curriculum/level": "当前课程等级",
+    "Curriculum/ema_track": "速度跟踪 (升级EMA)",
+    "Curriculum/ema_ready": "到点刹停 (升级EMA)",
+    "Curriculum/ema_fall": "跌倒率 (升级EMA)",
     "Mean mean_kl loss": "策略 KL 散度",
     "Mean critic_ev loss": "价值函数拟合度 (EV)",
     "Mean actor_lr loss": "策略学习率",
@@ -204,38 +211,85 @@ def cn_title(key: str) -> str:
     return _CN_TITLES.get(key, key)
 
 
+def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
+    """Return ``(target_value, short_label, lower_is_better)`` for curriculum upgrade/acceptance gates."""
+    if log.is_stage2():
+        in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
+        if key == "Hit/legal_return_rate":
+            return (0.72, "扩距≥0.72", False) if in_2b else (0.70, "2A→2B≥0.70", False)
+        if key == "Hit/serve_legal_rate":
+            return (0.92, "2A→2B≥0.92", False)
+        if key == "Hit/fall_rate":
+            return (0.05, "升级≤0.05", True)
+        if key == "Hit/serve_high_fault":
+            return (0.01, "违例≤0.01", True)
+        if key == "Hit/land_err_m":
+            return (0.80, "目标≤0.80", True)
+        return None
+
+    lvl = int(round(log.latest("Curriculum/level") or 0.0))
+    if key in ("Curriculum/ema_ready", "Loco/ready_rate"):
+        return (0.90, "毕业≥0.90", False) if lvl >= 2 else (0.50, "L1→L2≥0.50", False)
+    if key in ("Curriculum/ema_fall", "Episode_Termination/fall"):
+        if lvl == 0:
+            return (0.12, "L0→L1≤0.12", True)
+        if lvl == 1:
+            return (0.06, "L1→L2≤0.06", True)
+        return (0.03, "毕业≤0.03", True)
+    if key in ("Curriculum/ema_track", "Loco/track_kernel"):
+        return (0.50, "L0→L1≥0.50", False)
+    if key == "Loco/racket_fail_rate":
+        return (0.01, "验收≤0.01", True)
+    return None
+
+
 def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
-    """Select the 6 most informative (metric_key, Chinese display title) panels for the detected stage."""
+    """Select the 6 panels centered on active curriculum promotion & acceptance criteria."""
     if log.is_stage2():
         keys = [
-            "Mean reward",
             "Hit/legal_return_rate",
-            "Hit/contact_rate",
             "Hit/serve_legal_rate",
             "Hit/fall_rate",
+            "Hit/serve_high_fault",
             "Hit/land_err_m",
+            "Mean reward",
+            "Hit/contact_rate",
             "HitCur/receive_dist",
-            "Mean critic_ev loss",
-            "Mean mean_kl loss",
         ]
     else:
-        keys = [
-            "Mean reward",
-            "Episode_Reward/progress_best",
-            "Loco/track_kernel",
-            "Episode_Termination/fall",
-            "Episode_Reward/feet_air_time",
-            "Mean episode length",
-            "Loco/ready_rate",
-            "Diag/action_clip_rate",
-            "Mean mean_kl loss",
-        ]
+        lvl = int(round(log.latest("Curriculum/level") or 0.0))
+        ready_k = "Curriculum/ema_ready" if "Curriculum/ema_ready" in log.series else "Loco/ready_rate"
+        fall_k = "Curriculum/ema_fall" if "Curriculum/ema_fall" in log.series else "Episode_Termination/fall"
+        track_k = "Curriculum/ema_track" if "Curriculum/ema_track" in log.series else "Loco/track_kernel"
+        if lvl == 0:
+            # Row 1: active L0->L1 upgrade gates; Row 2: next-level gate & gait; Row 3: overall health
+            keys = [
+                track_k,
+                fall_k,
+                ready_k,
+                "Episode_Reward/feet_air_time",
+                "Mean reward",
+                "Episode_Reward/progress_best",
+                "Mean episode length",
+            ]
+        else:
+            # Row 1: active L1->L2 / L2 graduation gates; Row 2: L0 track & racket gate; Row 3: overall health
+            keys = [
+                ready_k,
+                fall_k,
+                track_k,
+                "Loco/racket_fail_rate",
+                "Mean reward",
+                "Episode_Reward/feet_air_time",
+                "Episode_Reward/progress_best",
+                "Mean episode length",
+            ]
     panels = [(k, cn_title(k)) for k in keys if k in log.series]
     return panels[:6] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
 
 
 def diagnose_health(log: ParsedLog) -> list[str]:
-    """Produce concise plain-Chinese diagnostic bullets from the latest metrics."""
+    """Produce concise plain-Chinese diagnostic bullets + active upgrade gate checklist."""
     notes: list[str] = []
     if not log.iters:
         return ["⏳ 日志中尚未出现完整 iteration 输出（环境正在初始化）"]
@@ -254,10 +308,24 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         ev = log.latest("Mean critic_ev loss")
         if lr is not None and lr == 0.0:
             notes.append(f"🧊 Critic 预热阶段（Actor 冻结中，当前 critic_ev={ev or 0.0:.2f}，目标 ≥0.85）")
-        ret = log.latest("Hit/legal_return_rate")
-        cont = log.latest("Hit/contact_rate")
-        if cont is not None and ret is not None:
-            notes.append(f"🏸 当前触球率 {cont:.1%}，合法回球率 {ret:.1%}")
+        ret = log.latest("Hit/legal_return_rate") or 0.0
+        srv = log.latest("Hit/serve_legal_rate") or 0.0
+        hf = log.latest("Hit/serve_high_fault") or 0.0
+        fl = log.latest("Hit/fall_rate") or 0.0
+        in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
+        if not in_2b:
+            notes.append(
+                f"🎯 升级标准 2A→2B：回球 {ret:.1%}/70% {'✅' if ret >= 0.70 else '⏳'} · "
+                f"开球 {srv:.1%}/92% {'✅' if srv >= 0.92 else '⏳'} · "
+                f"超高 {hf:.1%}≤1% {'✅' if hf <= 0.01 else '⏳'} · "
+                f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}"
+            )
+        else:
+            dist = log.latest("HitCur/receive_dist") or 0.80
+            notes.append(
+                f"🎯 扩距标准 2B（当前 {dist:.2f}m）：回球 {ret:.1%}/72% {'✅' if ret >= 0.72 else '⏳'} · "
+                f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}"
+            )
     else:
         lvl = log.latest("Curriculum/level")
         air = log.latest("Episode_Reward/feet_air_time") or 0.0
@@ -265,19 +333,45 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         fall = log.latest("Episode_Termination/fall")
         ep_len = log.latest("Mean episode length")
         track = log.latest("Loco/track_kernel") or 0.0
-        ready = log.latest("Loco/ready_rate") or 0.0
+        ema_track = log.latest("Curriculum/ema_track")
+        ema_ready = log.latest("Curriculum/ema_ready")
+        ema_fall = log.latest("Curriculum/ema_fall")
+        racket = log.latest("Loco/racket_fail_rate") or 0.0
         if it >= 100 and air < 1e-4 and prog < 0.02:
             notes.append("🚨 警告：检测到疑似「死站不动」局部最优（feet_air_time≈0, progress_best≈0）")
+        elif it >= 150 and air < 0.005 and track < 0.02:
+            notes.append(
+                f"🚨 警告：检测到疑似「双脚贴地慢蹭」局部最优（feet_air_time={air:.4f}, progress={prog:.3f}, track={track:.3f}）"
+            )
         elif it >= 80 and air > 0.05 and prog < 0.06 and track < 0.03:
             notes.append("🚨 警告：检测到疑似「原地踏步」刷分（feet_air_time高，但前进进度与速度跟踪极低）")
         elif it >= 60 and (fall or 0.0) > 0.85 and track > 0.12 and (ep_len or 400.0) < 120.0:
             notes.append("🚨 警告：检测到疑似「向前鱼跃扑倒」刷速度分（高跌倒率 + 短存活步数 + 高跟踪度）")
         elif prog > 0.05 or air > 0.002:
-            notes.append(f"🏃 已开始迈步移动（progress_best={prog:.3f}, feet_air_time={air:.4f}, track={track:.3f}）")
+            notes.append(f"🏃 步态健康（feet_air_time={air:.3f}, progress_best={prog:.3f}, track={track:.3f}）")
         else:
             notes.append(f"🌱 冷启动探索中（iter={it}, track={track:.3f}, fall={(fall or 0.0):.1%}）")
         if lvl is not None:
-            notes.append(f"📈 当前课程等级 L{int(round(lvl))}（ready_rate={ready:.1%}, fall={(fall or 0.0):.1%}）")
+            li = int(round(lvl))
+            t_v = ema_track if ema_track is not None else track
+            r_v = ema_ready if ema_ready is not None else (log.latest("Loco/ready_rate") or 0.0)
+            f_v = ema_fall if ema_fall is not None else (fall or 0.0)
+            if li == 0:
+                notes.append(
+                    f"🎯 升级标准 L0→L1：速度跟踪 {t_v:.3f}/0.50 {'✅' if t_v >= 0.50 else '⏳'} · "
+                    f"跌倒率 {f_v:.1%}≤12% {'✅' if f_v <= 0.12 else '⏳'}"
+                )
+            elif li == 1:
+                notes.append(
+                    f"🎯 升级标准 L1→L2：到点刹停 {r_v:.1%}/50.0% {'✅' if r_v >= 0.50 else '⏳'} · "
+                    f"跌倒率 {f_v:.1%}≤6.0% {'✅' if f_v <= 0.06 else '⏳'}"
+                )
+            else:
+                notes.append(
+                    f"🏆 最高级 L2 毕业标准：刹停 {r_v:.1%}/90% {'✅' if r_v >= 0.90 else '⏳'} · "
+                    f"跌倒 {f_v:.1%}≤3% {'✅' if f_v <= 0.03 else '⏳'} · "
+                    f"球拍触地 {racket:.1%}≤1% {'✅' if racket <= 0.01 else '⏳'}"
+                )
     return notes
 
 
@@ -302,8 +396,9 @@ def render_braille_box(
     color: bool = True,
     line_color: str = _CYAN,
     lower_is_better: bool = False,
+    threshold: tuple[float, str, bool] | None = None,
 ) -> list[str]:
-    """Render a compact high-resolution Unicode Braille line plot (optionally ANSI 256-colored)."""
+    """Render a compact high-resolution Unicode Braille line plot with optional dashed upgrade line."""
     if not pts:
         return [f" {_paint(title, _WHITE, color)}: {_paint('(暂无数据)', _DIM, color)}"]
     xs = [p[0] for p in pts]
@@ -312,6 +407,15 @@ def render_braille_box(
 
     x_min, x_max = min(xs), max(xs)
     y_min, y_max = min(ys), max(ys)
+    if threshold is not None:
+        t_val = threshold[0]
+        y_min = min(y_min, t_val)
+        y_max = max(y_max, t_val)
+        span = max(y_max - y_min, abs(t_val) * 0.2, 0.05)
+        if t_val >= y_max - 1e-9:
+            y_max = t_val + 0.08 * span
+        if t_val <= y_min + 1e-9 and y_min > 0.0:
+            y_min = max(0.0, t_val - 0.08 * span)
     if abs(y_max - y_min) < 1e-9:
         pad = max(abs(y_max) * 0.1, 0.1)
         y_min -= pad
@@ -345,33 +449,77 @@ def render_braille_box(
             plot_px(px, py)
         prev_px, prev_py = px, py
 
+    t_row: int | None = None
+    t_bits = 0
+    if threshold is not None:
+        t_val, t_lbl, t_low = threshold
+        t_py = max(0, min(ph - 1, int(round((1.0 - (t_val - y_min) / (y_max - y_min)) * (ph - 1)))))
+        t_row, t_suby = divmod(t_py, 4)
+        t_bits = _BRAILLE_BITS[t_suby][0] | _BRAILLE_BITS[t_suby][1]
+
     cur_v = ys_raw[-1]
-    delta = ys_raw[-1] - ys_raw[0]
-    sign = "+" if delta >= 0 else ""
-    improved = (delta <= 0) if lower_is_better else (delta >= 0)
-    delta_col = _GREEN if improved else _RED
     dot = _paint("●", line_color, color)
-    header = (
-        f" {dot} {_paint(title, _WHITE, color)}  "
-        f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
-        f"{_paint(f'({sign}{_fmt(delta)})', delta_col, color)}"
-    )
+    if threshold is not None:
+        t_val, t_lbl, t_low = threshold
+        met = (cur_v <= t_val) if t_low else (cur_v >= t_val)
+        tag = f"[{t_lbl}{' ✓' if met else ''}]"
+        tag_col = _GREEN if met else _YELLOW
+        header = (
+            f" {dot} {_paint(title, _WHITE, color)} "
+            f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
+            f"{_paint(tag, tag_col, color)}"
+        )
+    else:
+        delta = ys_raw[-1] - ys_raw[0]
+        sign = "+" if delta >= 0 else ""
+        improved = (delta <= 0) if lower_is_better else (delta >= 0)
+        delta_col = _GREEN if improved else _RED
+        header = (
+            f" {dot} {_paint(title, _WHITE, color)}  "
+            f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
+            f"{_paint(f'({sign}{_fmt(delta)})', delta_col, color)}"
+        )
+
     y_hi = _paint(f"{_fmt(y_max):>8} ┐", _DIM, color)
     y_mid = _paint(f"{_fmt(0.5 * (y_min + y_max)):>8} │", _DIM, color)
     y_bar = _paint(f"{' ' * 8} │", _DIM, color)
     y_lo = _paint(f"{_fmt(y_min):>8} └", _DIM, color)
+    y_thr = _paint(f"{_fmt(threshold[0]):>8} ▸", _YELLOW, color) if threshold is not None else y_bar
     blank_y = " " * 8
+    t_ch = chr(0x2800 + t_bits)
 
-    def row_str(row_cells: list[int]) -> str:
-        return _paint("".join(chr(0x2800 + c) for c in row_cells), line_color, color)
+    def row_str(r: int) -> str:
+        row_cells = grid[r]
+        if r != t_row:
+            return _paint("".join(chr(0x2800 + c) for c in row_cells), line_color, color)
+        # Render gold dashed horizontal upgrade line on empty cells at exact Braille subpixel height
+        out: list[str] = []
+        for idx, c in enumerate(row_cells):
+            if c != 0:
+                out.append(_paint(chr(0x2800 + c), line_color, color))
+            elif idx % 2 == 0:
+                out.append(_paint(t_ch, _YELLOW, color))
+            else:
+                out.append("\u2800")
+        return "".join(out)
 
     lines = [header]
-    lines.append(y_hi + row_str(grid[0]))
+    lines.append(
+        (y_thr if t_row == 0 and threshold is not None and abs(threshold[0] - y_max) > 1e-6 else y_hi) + row_str(0)
+    )
     mid_row = height // 2
     for r in range(1, height - 1):
-        lines.append((y_mid if r == mid_row else y_bar) + row_str(grid[r]))
+        if r == t_row:
+            gutter = y_thr
+        elif r == mid_row:
+            gutter = y_mid
+        else:
+            gutter = y_bar
+        lines.append(gutter + row_str(r))
     if height > 1:
-        lines.append(y_lo + row_str(grid[-1]))
+        last_r = height - 1
+        gutter = y_thr if t_row == last_r and threshold is not None and abs(threshold[0] - y_min) > 1e-6 else y_lo
+        lines.append(gutter + row_str(last_r))
     x_axis = f"{x_min}" + " " * max(1, width - len(str(x_min)) - len(str(x_max))) + f"{x_max}"
     lines.append(_paint(f"{blank_y}  {x_axis}", _DIM, color))
     return lines
@@ -415,7 +563,7 @@ def print_terminal_dashboard(
 
     # 2-column Braille plot grid
     box_w, box_h = 38, 7
-    col_w = 52
+    col_w = 54
     rendered = [
         render_braille_box(
             log.series.get(k, []),
@@ -426,6 +574,7 @@ def print_terminal_dashboard(
             color=color,
             line_color=_PANEL_COLORS[i % len(_PANEL_COLORS)],
             lower_is_better=any(tok in k.lower() for tok in _LOWER_IS_BETTER),
+            threshold=panel_threshold(log, k),
         )
         for i, (k, title) in enumerate(panels)
     ]
@@ -490,6 +639,7 @@ def save_png(log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smoot
         ax = axes[idx // cols][idx % cols]
         ax.set_facecolor("#161c26")
         pts = log.series.get(key, [])
+        thr = panel_threshold(log, key)
         if pts:
             xs = [p[0] for p in pts]
             ys = [p[1] for p in pts]
@@ -499,9 +649,13 @@ def save_png(log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smoot
                 ax.plot(xs, ema_smooth(ys, smooth), color=c, linewidth=2.0, label="平滑曲线")
             else:
                 ax.plot(xs, ys, color=c, linewidth=2.0)
-            ax.set_title(f"{title}（最新：{_fmt(ys[-1])}）", fontsize=11, color="#e6edf3", pad=7)
+            t_note = f"  |  {thr[1]}" if thr is not None else ""
+            ax.set_title(f"{title}（最新：{_fmt(ys[-1])}{t_note}）", fontsize=11, color="#e6edf3", pad=7)
         else:
             ax.set_title(f"{title}（暂无数据）", fontsize=11, color="#8b949e")
+        if thr is not None:
+            ax.axhline(thr[0], color="#ffd54f", linestyle="--", linewidth=1.3, alpha=0.9, label=thr[1])
+            ax.legend(loc="upper left", fontsize=8, frameon=False)
         ax.set_xlabel("训练轮数", fontsize=8.5, color="#9da7b3")
         ax.grid(True, color="#2b3442", linestyle="--", linewidth=0.6)
         ax.tick_params(colors="#9da7b3", labelsize=8)
@@ -530,7 +684,13 @@ def save_png(log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smoot
     return out_path
 
 
-def _svg_panel(pts: list[tuple[int, float]], title: str, color: str, smooth: float = 0.6) -> str:
+def _svg_panel(
+    pts: list[tuple[int, float]],
+    title: str,
+    color: str,
+    smooth: float = 0.6,
+    threshold: tuple[float, str, bool] | None = None,
+) -> str:
     w, h = 540, 210
     pad_l, pad_r, pad_t, pad_b = 58, 18, 28, 28
     if not pts:
@@ -540,6 +700,9 @@ def _svg_panel(pts: list[tuple[int, float]], title: str, color: str, smooth: flo
     ys_s = ema_smooth(ys_raw, smooth) if smooth > 0.0 else ys_raw
     x_min, x_max = min(xs), max(xs)
     y_min, y_max = min(min(ys_raw), min(ys_s)), max(max(ys_raw), max(ys_s))
+    if threshold is not None:
+        y_min = min(y_min, threshold[0])
+        y_max = max(y_max, threshold[0])
     if abs(y_max - y_min) < 1e-9:
         y_min -= 0.1
         y_max += 0.1
@@ -562,11 +725,23 @@ def _svg_panel(pts: list[tuple[int, float]], title: str, color: str, smooth: flo
             f'<line x1="{pad_l}" y1="{yp:.1f}" x2="{w - pad_r}" y2="{yp:.1f}" stroke="#2b3442" stroke-dasharray="3,3"/>'
             f'<text x="{pad_l - 6}" y="{yp + 4:.1f}" text-anchor="end" fill="#9da7b3" font-size="11">{_fmt(yv)}</text>'
         )
+    thr_svg = ""
+    t_badge = ""
+    if threshold is not None:
+        ty = sy(threshold[0])
+        thr_svg = (
+            f'<line x1="{pad_l}" y1="{ty:.1f}" x2="{w - pad_r}" y2="{ty:.1f}" '
+            f'stroke="#ffd54f" stroke-width="1.5" stroke-dasharray="6,4"/>'
+            f'<text x="{w - pad_r - 4}" y="{max(pad_t + 10, ty - 4):.1f}" text-anchor="end" '
+            f'fill="#ffd54f" font-size="11">{threshold[1]}</text>'
+        )
+        t_badge = f" · {threshold[1]}"
     return (
         f'<div class="card">'
-        f'<h3>{title} <span class="val">最新 {_fmt(ys_raw[-1])}</span></h3>'
+        f'<h3>{title} <span class="val">最新 {_fmt(ys_raw[-1])}{t_badge}</span></h3>'
         f'<svg viewBox="0 0 {w} {h}" width="100%">'
         + "".join(grid_lines)
+        + thr_svg
         + f'<polyline fill="none" stroke="{color}" stroke-opacity="0.28" stroke-width="1.3" points="{raw_poly}"/>'
         + f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{sm_poly}"/>'
         + f'<text x="{pad_l}" y="{h - 6}" fill="#9da7b3" font-size="11">第 {x_min} 轮</text>'
@@ -581,7 +756,8 @@ def save_html(
     """Export a zero-dependency standalone HTML dashboard with crisp inline SVG curves."""
     colors = ("#4fc3f7", "#81c784", "#ffb74d", "#e57373", "#ba68c8", "#4dd0e1")
     cards = "\n".join(
-        _svg_panel(log.series.get(k, []), title, colors[i % len(colors)], smooth) for i, (k, title) in enumerate(panels)
+        _svg_panel(log.series.get(k, []), title, colors[i % len(colors)], smooth, threshold=panel_threshold(log, k))
+        for i, (k, title) in enumerate(panels)
     )
     notes = "".join(f"<li>{n}</li>" for n in diagnose_health(log))
     cur_it = log.iters[-1] if log.iters else 0

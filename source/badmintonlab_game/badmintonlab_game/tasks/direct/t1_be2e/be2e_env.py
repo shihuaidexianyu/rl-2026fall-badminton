@@ -672,16 +672,16 @@ class T1Be2eEnv(DirectRLEnv):
             1.0 - (tilt - cfg.upright_tilt_full) / max(cfg.upright_tilt_zero - cfg.upright_tilt_full, 1e-4)
         ).clamp(0.0, 1.0)
 
-        # Anti-sway stepped gate: 0 while net forward travel <= 0.15 m (torso sway radius), 1 by 0.50 m
+        # Stepping gate: floor=0.40 breaks the first-step Catch-22 (immediate liftoff credit),
+        # ramping smoothly to 1.0 once moving forward at fwd_gate_speed so walking strictly beats marching.
         at_goal = dist < cfg.stop_radius
         moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
         u_ref = v_ref / v_ref_mag.clamp_min(1e-6).unsqueeze(-1)
         v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
         move_far = (v_ref_mag > 0.20) & (~at_goal)
-        net_travel = (self.initial_distance - self.min_dist_so_far).clamp_min(0.0)
-        stepped_gate = torch.where(move_far, ((net_travel - 0.15) / 0.35).clamp(0.0, 1.0), torch.ones_like(net_travel))
-        fwd_gate = torch.where(
-            move_far, stepped_gate * (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0), torch.ones_like(v_along)
+        fwd_frac = (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0)
+        air_gate = torch.where(
+            move_far, cfg.air_time_floor + (1.0 - cfg.air_time_floor) * fwd_frac, torch.ones_like(fwd_frac)
         )
 
         terms: dict[str, torch.Tensor] = {}
@@ -691,8 +691,7 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.vel_track_narrow,
             cfg.vel_track_wide,
             cfg.vel_track_lin,
-            subtract_zero_baseline=True,
-            gauss_gate=stepped_gate,
+            subtract_zero_baseline=cfg.subtract_zero_baseline,
         )
         terms["vel_track"] = upright_gate * vel_rew
 
@@ -700,20 +699,18 @@ class T1Be2eEnv(DirectRLEnv):
         terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
 
         yaw_err_sq = (w_z - w_ref).square()
-        terms["yaw_track"] = (
-            upright_gate
-            * fwd_gate
-            * (cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0))
+        terms["yaw_track"] = upright_gate * (
+            cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
         )
 
-        # Gait shaping (off inside stop_radius; air_time strictly gated by upright + forward velocity v_along!)
+        # Gait shaping (off inside stop_radius; 40% floor on liftoff -> 100% when walking forward)
         gait = (moving_cmd & (~at_goal)).float()
         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
         air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
         low_t, high_t = cfg.air_time_target
         score = (air / low_t).clamp(0.0, 1.0) - ((air - high_t) / high_t).clamp(0.0, 1.0)
         score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
-        air_event = upright_gate * fwd_gate * gait * (touchdown.float() * score).sum(-1)
+        air_event = upright_gate * air_gate * gait * (touchdown.float() * score).sum(-1)
 
         support = self._foot_support()
         foot_pos = data.body_link_pos_w[:, self.foot_ids]
@@ -744,10 +741,10 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
 
-        # Gentle arm_ready ONLY on non-recoil envs and gated by forward progress during moving commands
+        # Gentle arm_ready ONLY on non-recoil envs (positive alive baseline, gated by upright)
         arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
         terms["arm_ready"] = (
-            cfg.arm_ready * fwd_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
+            cfg.arm_ready * upright_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
         )
 
         # Physical regularization + Option 1 OOB pullback

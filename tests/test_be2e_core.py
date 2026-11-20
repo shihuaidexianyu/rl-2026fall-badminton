@@ -207,23 +207,38 @@ def test_rewards_anti_hacking_properties():
     r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
     assert r_acc[0] > r_acc[1] > r_acc[2]
 
-    # 4. Signed velocity tracking cancels in-place forward/backward swaying identically to 0!
+    # 3b. Dual-kernel interval_approach gives clear gradient at 0.8 m and peaks at 0 m
+    d_rb = torch.tensor([0.0, 0.30, 0.80, 1.50])
+    r_app = RW.interval_approach_event(torch.ones(4, dtype=torch.bool), d_rb)
+    assert r_app[0] > r_app[1] > r_app[2] > r_app[3] and r_app[2].item() > 1.2
+
+    # 4. Positive alive baseline (default) + signed linear gradient + sway cancellation under subtracted mode
     v_ref = torch.tensor([[0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.0, 0.0]])
     v_h = torch.tensor([[0.0, 0.0], [0.0, 0.3], [-0.25, 0.0], [0.25, 0.0], [0.0, 0.0]])
-    stepped = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0])  # still inside 15 cm sway radius
+    vel_pos, k_pos = RW.adaptive_vel_track(v_h, v_ref)
+    assert vel_pos[0].item() > 0.15  # positive alive baseline at v=0 (prevents suicide diving)
+    assert vel_pos[3].item() > vel_pos[0].item() + 0.35  # strong positive forward slope right at v=0
+    assert vel_pos[2].item() < vel_pos[0].item()  # backward drift strictly penalized relative to v=0
+    assert k_pos[0].item() < 1e-3  # narrow track kernel still ~0 at standstill (no false L0 promotion)
+    stepped = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0])
     vel_r, k_n = RW.adaptive_vel_track(v_h, v_ref, subtract_zero_baseline=True, gauss_gate=stepped)
-    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0  # standstill
-    assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0  # pure sideways bobbing
+    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0
+    assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0
     assert math.isclose(vel_r[2].item() + vel_r[3].item(), 0.0, abs_tol=1e-5)  # +0.25 / -0.25 sway cancels to 0!
-    assert vel_r[3].item() > 0.5  # strong positive forward gradient on real forward step
-    assert vel_r[4].item() > 3.0  # standing still on v_ref=0 still pays full hold score
+    assert vel_r[4].item() > 4.0  # standing still on v_ref=0 pays full hold score
 
 
 def test_be2e_actor_critic_and_ppo_lifecycle():
     n, t = 16, 8
     obs = TensorDict({"policy": torch.randn(n, 216), "critic": torch.randn(n, 240)}, batch_size=[n])
-    joint_names = [f"Hip_{i}" for i in range(13)] + [f"Shoulder_{i}" for i in range(8)] + ["Head_0", "Head_1"]
+    joint_names = (
+        [f"Hip_{i}" for i in range(9)]
+        + [f"Ankle_{i}" for i in range(4)]
+        + [f"Shoulder_{i}" for i in range(8)]
+        + ["Head_0", "Head_1"]
+    )
     init_s, min_s, max_s = AC.per_joint_std_bounds(joint_names)
+    assert init_s[0] > init_s[9] > init_s[-1]  # Hip > Ankle > Head physical exploration envelope
     policy = Be2eActorCritic(
         obs=obs,
         obs_groups={"policy": ["policy"], "critic": ["critic"]},
@@ -264,7 +279,7 @@ def test_be2e_actor_critic_and_ppo_lifecycle():
         ppo.compute_returns(obs)
         return ppo.update()
 
-    # Iter 1: Actor frozen (warmup_iters=1 < 2), Critic updates
+    # Iter 1: Actor frozen (warmup_iters=1 < 2), Critic updates WITHOUT clipping stall on large returns
     m1 = fill_and_update()
     assert m1["actor_lr"] == 0.0
     assert torch.equal(policy.actor[0].weight, actor_w0)

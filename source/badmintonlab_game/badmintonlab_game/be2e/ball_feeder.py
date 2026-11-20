@@ -51,29 +51,36 @@ def solve_launch(
     start: torch.Tensor,
     target: torch.Tensor,
     time: torch.Tensor,
-    iters: int = 6,
+    iters: int = 4,
     eps: float = 1e-3,
-    dt: float = 0.01,
+    dt: float = 0.04,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Batched Newton inverse-ballistics solver: returns ``(vel (N, 3), residual_m (N,))``."""
+    """Batched Newton inverse-ballistics solver (single 4x-stacked Jacobian rollout per iter)."""
     n = start.shape[0]
     if n == 0:
         return torch.zeros_like(start), torch.zeros(0, device=start.device, dtype=start.dtype)
-    g = torch.tensor((0.0, 0.0, -9.81), device=start.device, dtype=start.dtype)
+    dev, dtype = start.device, start.dtype
+    g = torch.tensor((0.0, 0.0, -9.81), device=dev, dtype=dtype)
     t = time.unsqueeze(-1).clamp_min(0.15)
     # Initial guess: drag-free parabola scaled slightly upward to help Newton converge smoothly
     vel = (target - start - 0.5 * g * t * t) / t
     vel = vel * 1.15
+
+    # Pre-build 4x stacked start/time and basis perturbations so all 4 RK4 rollouts run in 1 batch
+    start4 = start.repeat(4, 1)
+    time4 = time.repeat(4)
+    delta = torch.zeros((4 * n, 3), device=dev, dtype=dtype)
+    delta[n : 2 * n, 0] = eps
+    delta[2 * n : 3 * n, 1] = eps
+    delta[3 * n : 4 * n, 2] = eps
+    eye = torch.eye(3, device=dev, dtype=dtype).unsqueeze(0)
+
     for _ in range(iters):
-        pos = flight_position(start, vel, time, dt=dt)
+        vel4 = vel.repeat(4, 1) + delta
+        pos4 = flight_position(start4, vel4, time4, dt=dt).view(4, n, 3)
+        pos = pos4[0]
         err = pos - target
-        jac = torch.empty((n, 3, 3), device=start.device, dtype=start.dtype)
-        for k in range(3):
-            dv = torch.zeros_like(vel)
-            dv[:, k] = eps
-            jac[:, :, k] = (flight_position(start, vel + dv, time, dt=dt) - pos) / eps
-        # Small Levenberg damping avoids singular Jacobians on degenerate inputs
-        eye = torch.eye(3, device=start.device, dtype=start.dtype).unsqueeze(0)
+        jac = ((pos4[1:] - pos.unsqueeze(0)) / eps).permute(1, 2, 0)  # (N, 3, 3)
         step = torch.linalg.solve(jac + 1e-6 * eye, err.unsqueeze(-1)).squeeze(-1)
         vel = vel - step.clamp(-25.0, 25.0)
     residual = (flight_position(start, vel, time, dt=dt) - target).norm(dim=-1)
@@ -81,7 +88,7 @@ def solve_launch(
 
 
 def _net_clear_incoming(
-    start: torch.Tensor, vel: torch.Tensor, dt: float = 0.02, steps: int = 100
+    start: torch.Tensor, vel: torch.Tensor, dt: float = 0.04, steps: int = 50
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Check whether incoming shots (+x -> -x) clear the net plane ``x = 0`` above ``h_net(y)``."""
     p = start.clone()

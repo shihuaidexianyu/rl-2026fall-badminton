@@ -52,33 +52,38 @@ def braking_vel_ref(
 def adaptive_vel_track(
     v_h: torch.Tensor,
     v_ref: torch.Tensor,
-    w_narrow: float = 2.5,
-    w_wide: float = 1.0,
-    w_lin: float = 2.5,
-    subtract_zero_baseline: bool = True,
+    w_narrow: float = 3.0,
+    w_wide: float = 1.5,
+    w_lin: float = 1.0,
+    subtract_zero_baseline: bool = False,
     moving_thresh: float = 0.15,
     gauss_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Narrow + wide Gaussian + SIGNED linear forward-projection velocity tracking.
 
-    When ``subtract_zero_baseline`` is enabled and ``|v_ref| > moving_thresh``:
-    * The linear projection ``w_lin * clip((v_h . u_ref) / |v_ref|, -1, 1)`` is SIGNED
-      so any zero-displacement forward/backward torso swaying cancels identically to 0.
-    * Optional ``gauss_gate`` (e.g. ``stepped_gate`` requiring >0.15 m net travel) blocks
-      in-place rocking from harvesting the asymmetric Gaussian tail.
+    * By default (``subtract_zero_baseline=False``), Gaussian tracking provides a positive
+      alive baseline (preventing suicide diving under gentle fall penalties) while the
+      signed linear projection ``w_lin * clip((v_h . u_ref) / |v_ref|, -1, 1)`` adds a
+      strong forward gradient at ``v = 0`` whose integral over zero-displacement torso sway is 0.
+    * When ``subtract_zero_baseline=True``, the zero-velocity Gaussian value is subtracted
+      and optional ``gauss_gate`` scales the Gaussian terms during moving commands.
     """
     ref_speed = v_ref.norm(dim=-1)
     err_sq = (v_h - v_ref).square().sum(dim=-1)
-    sig_n = (0.25 * ref_speed).clamp_min(0.25)
+    sig_n = (0.20 * ref_speed).clamp_min(0.22)
     sig_w = (0.50 * ref_speed).clamp_min(0.60)
     k_n = gauss(err_sq, sig_n)
     k_w = gauss(err_sq, sig_w)
+    moving = ref_speed > moving_thresh
+    u_ref = v_ref / ref_speed.clamp_min(1e-6).unsqueeze(-1)
+    v_along_signed = (v_h * u_ref).sum(dim=-1)
+    lin_term = (
+        w_lin * (v_along_signed / ref_speed.clamp_min(0.30)).clamp(-1.0, 1.0)
+        if w_lin != 0.0
+        else torch.zeros_like(ref_speed)
+    )
     if subtract_zero_baseline:
-        moving = ref_speed > moving_thresh
         ref_sq = ref_speed.square()
-        u_ref = v_ref / ref_speed.clamp_min(1e-6).unsqueeze(-1)
-        v_along_signed = (v_h * u_ref).sum(dim=-1)
-        lin_term = w_lin * (v_along_signed / ref_speed.clamp_min(0.30)).clamp(-1.0, 1.0)
         k_n_eff = torch.where(moving, (k_n - gauss(ref_sq, sig_n)).clamp_min(0.0), k_n)
         k_w_eff = torch.where(moving, (k_w - gauss(ref_sq, sig_w)).clamp_min(0.0), k_w)
         fwd_pos = (~moving) | (v_along_signed > 0.0)
@@ -90,7 +95,8 @@ def adaptive_vel_track(
             k_w_eff = k_w_eff * g
         rew = w_narrow * k_n_eff + w_wide * k_w_eff + torch.where(moving, lin_term, torch.zeros_like(lin_term))
         return rew, k_n_eff
-    return w_narrow * k_n + w_wide * k_w, k_n
+    rew = w_narrow * k_n + w_wide * k_w + torch.where(moving, lin_term, torch.zeros_like(lin_term))
+    return rew, k_n
 
 
 def best_distance_progress(
@@ -128,11 +134,17 @@ def early_arrival_bonus(
 def interval_approach_event(
     settle_mask: torch.Tensor,
     min_racket_ball_dist: torch.Tensor,
-    weight: float = 3.0,
-    sigma: float = 0.45,
+    weight: float = 6.0,
+    sigma: float = 0.30,
+    sigma_wide: float = 0.95,
 ) -> torch.Tensor:
-    """One-shot approach reward settled on contact or miss; zero penalty on backswing."""
-    return weight * gauss(min_racket_ball_dist.square(), sigma) * settle_mask.float()
+    """One-shot dual-kernel approach reward settled on contact or miss; zero penalty on backswing.
+
+    Wide kernel (``sigma_wide``) provides a clear arm-reach gradient at 0.7–1.2 m initial distances;
+    narrow kernel (``sigma``) sharpens final sweet-spot convergence below 0.35 m.
+    """
+    kern = 0.55 * gauss(min_racket_ball_dist.square(), sigma_wide) + 0.45 * gauss(min_racket_ball_dist.square(), sigma)
+    return weight * kern * settle_mask.float()
 
 
 def out_progress_reward(

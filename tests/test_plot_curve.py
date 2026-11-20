@@ -65,10 +65,17 @@ def test_parse_braille_html_and_png(tmp_path: Path):
 
     panels = plot_curve.default_panels(parsed)
     assert len(panels) == 6
-    lines_col = plot_curve.render_braille_box(parsed.series["Mean reward"], "平均总回报", color=True)
-    assert len(lines_col) >= 8 and "\033[" in lines_col[1]
-    lines_plain = plot_curve.render_braille_box(parsed.series["Mean reward"], "平均总回报", color=False)
-    assert "\033[" not in "".join(lines_plain)
+    assert panels[0][0] == "Loco/track_kernel"
+    thr = plot_curve.panel_threshold(parsed, "Loco/track_kernel")
+    assert thr is not None and thr[0] == 0.50
+    lines_col = plot_curve.render_braille_box(
+        parsed.series["Loco/track_kernel"], "速度跟踪精度", color=True, threshold=thr
+    )
+    assert len(lines_col) >= 8 and "\033[" in lines_col[1] and "L0→L1≥0.50" in lines_col[0]
+    lines_plain = plot_curve.render_braille_box(
+        parsed.series["Loco/track_kernel"], "速度跟踪精度", color=False, threshold=thr
+    )
+    assert "\033[" not in "".join(lines_plain) and "▸" in "".join(lines_plain)
 
     html_out = tmp_path / "curve.html"
     plot_curve.save_html(parsed, panels, str(html_out))

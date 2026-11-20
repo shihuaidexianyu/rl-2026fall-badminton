@@ -105,6 +105,26 @@ ACTOR_SLICES = _slices(ACTOR_FIELDS)
 CRITIC_SLICES = {**ACTOR_SLICES, **_slices(CRITIC_EXTRA_FIELDS, ACTOR_DIM)}
 HL_SLICES = _slices(HL_FIELDS)
 
+# Actor input fields that are identically 0 during Stage 1 locomotion; zeroing their
+# first-layer weights on Stage 1 -> Stage 2 transfer eliminates untrained-weight shock.
+STAGE2_NEW_ACTOR_FIELDS: tuple[str, ...] = (
+    "ball_pos_h",
+    "ball_vel_h",
+    "preview_p14_h",
+    "preview_t14",
+    "preview_p105_h",
+    "preview_t105",
+    "preview_v105_h",
+    "preview_p075_h",
+    "preview_t075",
+    "preview_land_xy_h",
+    "preview_t_land",
+    "target_landing_h",
+    "shot_arc",
+    "ball_incoming",
+    "is_serve",
+)
+
 
 def pack_clamped(fields: OrderedDict[str, int], parts: dict[str, torch.Tensor]) -> torch.Tensor:
     missing = set(fields) - set(parts)
