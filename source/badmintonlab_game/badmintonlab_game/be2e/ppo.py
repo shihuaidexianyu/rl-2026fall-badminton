@@ -1,0 +1,256 @@
+"""Be2ePPO: Separate Actor/Critic Adam, Critic-EV dynamic unfreeze, Actor LR warmup, per-mini-batch KL early stop."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from tensordict import TensorDict
+
+from badmintonlab_game.skill.ppo import TerminalBootstrapPPO
+
+from .network import Be2eActorCritic
+
+
+class SplitOptimizer:
+    """Wraps separate Actor and Critic Adam optimizers behind standard ``state_dict``/``load_state_dict``.
+
+    This allows stock ``rsl_rl.runners.OnPolicyRunner.save()`` and ``.load()`` to persist
+    both optimizers and warmup state transparently.
+    """
+
+    def __init__(self, actor_opt: optim.Optimizer, critic_opt: optim.Optimizer):
+        self.actor = actor_opt
+        self.critic = critic_opt
+        self.meta: dict[str, Any] = {
+            "unfrozen": True,
+            "ev_streak": 0,
+            "warmup_iters": 0,
+            "unfrozen_iters": 0,
+        }
+
+    @property
+    def param_groups(self) -> list[dict]:
+        return [*self.actor.param_groups, *self.critic.param_groups]
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "actor": self.actor.state_dict(),
+            "critic": self.critic.state_dict(),
+            "meta": dict(self.meta),
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        self.actor.load_state_dict(state_dict["actor"])
+        self.critic.load_state_dict(state_dict["critic"])
+        if "meta" in state_dict:
+            self.meta.update(state_dict["meta"])
+
+
+class Be2ePPO(TerminalBootstrapPPO):
+    """Hardened on-policy PPO for single-lineage progressive training (plan_ac.md §3.4)."""
+
+    def __init__(
+        self,
+        policy: Be2eActorCritic,
+        *args: Any,
+        critic_learning_rate: float = 3.0e-4,
+        max_kl: float = 0.03,
+        min_actor_lr: float = 1.0e-5,
+        max_actor_lr: float = 5.0e-4,
+        critic_unfreeze_ev: float = 0.85,
+        critic_warmup_max_iterations: int = 0,
+        critic_unfreeze_patience: int = 2,
+        actor_warmup_iterations: int = 0,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(policy, *args, **kwargs)
+        self.actor_target_lr = float(self.learning_rate)
+        self.min_actor_lr = float(min_actor_lr)
+        self.max_actor_lr = float(max_actor_lr)
+        self.critic_lr = float(critic_learning_rate)
+        self.max_kl = float(max_kl)
+        self.critic_unfreeze_ev = float(critic_unfreeze_ev)
+        self.critic_warmup_max_iterations = int(critic_warmup_max_iterations)
+        self.critic_unfreeze_patience = int(critic_unfreeze_patience)
+        self.actor_warmup_iterations = int(actor_warmup_iterations)
+
+        actor_params = (
+            policy.actor_parameters()
+            if hasattr(policy, "actor_parameters")
+            else list(policy.actor.parameters()) + [policy.log_std]
+        )
+        critic_params = (
+            policy.critic_parameters() if hasattr(policy, "critic_parameters") else list(policy.critic.parameters())
+        )
+        self.actor_params = actor_params
+        self.critic_params = critic_params
+
+        self.actor_optimizer = optim.Adam(actor_params, lr=self.actor_target_lr)
+        self.critic_optimizer = optim.Adam(critic_params, lr=self.critic_lr)
+        self.optimizer = SplitOptimizer(self.actor_optimizer, self.critic_optimizer)
+        self.optimizer.meta["unfrozen"] = self.critic_warmup_max_iterations <= 0
+        self.optimizer.meta["actor_lr"] = self.actor_target_lr
+        self.last_critic_ev: float = 0.0
+
+    def _current_actor_lr(self) -> float:
+        meta = self.optimizer.meta
+        if not meta["unfrozen"]:
+            return 0.0
+        base_lr = float(meta.get("actor_lr", self.actor_target_lr))
+        if self.actor_warmup_iterations > 0 and meta["unfrozen_iters"] < self.actor_warmup_iterations:
+            frac = min(1.0, float(meta["unfrozen_iters"] + 1) / float(self.actor_warmup_iterations))
+            return self.actor_target_lr * frac
+        return base_lr
+
+    def compute_returns(self, obs: TensorDict) -> None:
+        last_values = self.policy.evaluate(obs).detach()
+        # Strict global advantage normalization (never per-task normalization).
+        self.storage.compute_returns(last_values, self.gamma, self.lam, normalize_advantage=True)
+        with torch.no_grad():
+            y_true = self.storage.returns.reshape(-1)
+            y_pred = self.storage.values.reshape(-1)
+            var_y = y_true.var(unbiased=False)
+            ev = 1.0 - (y_true - y_pred).var(unbiased=False) / (var_y + 1e-8)
+            self.last_critic_ev = float(ev.clamp(-1.0, 1.0).item())
+
+        meta = self.optimizer.meta
+        if not meta["unfrozen"]:
+            meta["warmup_iters"] += 1
+            if self.last_critic_ev >= self.critic_unfreeze_ev:
+                meta["ev_streak"] += 1
+            else:
+                meta["ev_streak"] = 0
+            if (
+                meta["ev_streak"] >= self.critic_unfreeze_patience
+                or meta["warmup_iters"] >= self.critic_warmup_max_iterations
+            ):
+                meta["unfrozen"] = True
+                print(
+                    f"[Be2ePPO] Unfreezing Actor at warmup_iter={meta['warmup_iters']} "
+                    f"(critic_ev={self.last_critic_ev:.3f})",
+                    flush=True,
+                )
+
+    def update(self) -> dict[str, float]:
+        mean_value_loss = 0.0
+        mean_surrogate_loss = 0.0
+        mean_entropy = 0.0
+        mean_kl = 0.0
+        actor_steps = 0
+        total_batches = 0
+        early_stopped = False
+
+        meta = self.optimizer.meta
+        actor_active = bool(meta["unfrozen"])
+        cur_actor_lr = self._current_actor_lr()
+        for pg in self.actor_optimizer.param_groups:
+            pg["lr"] = cur_actor_lr
+        self.learning_rate = cur_actor_lr if actor_active else 0.0
+
+        generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
+        for (
+            obs_batch,
+            actions_batch,
+            target_values_batch,
+            advantages_batch,
+            returns_batch,
+            old_actions_log_prob_batch,
+            old_mu_batch,
+            old_sigma_batch,
+            hidden_states_batch,
+            masks_batch,
+        ) in generator:
+            total_batches += 1
+
+            # --- 1. Critic update (always runs, even during warmup or after Actor KL early stop) ---
+            value_batch = self.policy.evaluate(obs_batch, masks=masks_batch, hidden_state=hidden_states_batch[1])
+            if self.use_clipped_value_loss:
+                value_clipped = target_values_batch + (value_batch - target_values_batch).clamp(
+                    -self.clip_param, self.clip_param
+                )
+                value_losses = (value_batch - returns_batch).pow(2)
+                value_losses_clipped = (value_clipped - returns_batch).pow(2)
+                value_loss = torch.max(value_losses, value_losses_clipped).mean()
+            else:
+                value_loss = (returns_batch - value_batch).pow(2).mean()
+
+            self.critic_optimizer.zero_grad()
+            (self.value_loss_coef * value_loss).backward()
+            nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
+            self.critic_optimizer.step()
+            mean_value_loss += float(value_loss.item())
+
+            # --- 2. Actor update (only when unfrozen and not KL early-stopped) ---
+            if not actor_active or early_stopped:
+                continue
+
+            self.policy.act(obs_batch, masks=masks_batch, hidden_state=hidden_states_batch[0])
+            actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
+            mu_batch = self.policy.action_mean
+            sigma_batch = self.policy.action_std
+            entropy_batch = self.policy.entropy
+
+            with torch.inference_mode():
+                kl_val = float(Be2eActorCritic.gaussian_kl(old_mu_batch, old_sigma_batch, mu_batch, sigma_batch).item())
+            mean_kl += kl_val
+
+            # Actor-only adaptive KL learning rate (inactive during linear warmup; Critic LR stays fixed).
+            in_warmup = self.actor_warmup_iterations > 0 and meta["unfrozen_iters"] < self.actor_warmup_iterations
+            if self.desired_kl is not None and self.schedule == "adaptive" and not in_warmup:
+                if kl_val > self.desired_kl * 2.0:
+                    cur_actor_lr = max(self.min_actor_lr, cur_actor_lr / 1.5)
+                elif 0.0 < kl_val < self.desired_kl / 2.0:
+                    cur_actor_lr = min(self.max_actor_lr, cur_actor_lr * 1.5)
+                meta["actor_lr"] = cur_actor_lr
+                for pg in self.actor_optimizer.param_groups:
+                    pg["lr"] = cur_actor_lr
+                self.learning_rate = cur_actor_lr
+
+            if self.max_kl > 0.0 and kl_val > self.max_kl:
+                early_stopped = True
+                continue
+
+            ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
+            adv = torch.squeeze(advantages_batch)
+            surrogate = -adv * ratio
+            surrogate_clipped = -adv * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
+            surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
+            actor_loss = surrogate_loss - self.entropy_coef * entropy_batch.mean()
+
+            self.actor_optimizer.zero_grad()
+            actor_loss.backward()
+            nn.utils.clip_grad_norm_(self.actor_params, self.max_grad_norm)
+            self.actor_optimizer.step()
+            if hasattr(self.policy, "clamp_log_std_"):
+                self.policy.clamp_log_std_()
+
+            mean_surrogate_loss += float(surrogate_loss.item())
+            mean_entropy += float(entropy_batch.mean().item())
+            actor_steps += 1
+
+        if actor_active:
+            meta["unfrozen_iters"] += 1
+
+        self.storage.clear()
+        n_val = max(total_batches, 1)
+        n_act = max(actor_steps, 1)
+        return {
+            "value_function": mean_value_loss / n_val,
+            "surrogate": mean_surrogate_loss / n_act if actor_steps > 0 else 0.0,
+            "entropy": mean_entropy / n_act if actor_steps > 0 else 0.0,
+            "mean_kl": mean_kl / max(actor_steps + int(early_stopped), 1),
+            "critic_ev": self.last_critic_ev,
+            "kl_early_stop": 1.0 if early_stopped else 0.0,
+            "actor_lr": cur_actor_lr,
+        }
+
+
+def install_be2e_ppo_classes() -> None:
+    """Expose ``Be2eActorCritic`` and ``Be2ePPO`` to ``OnPolicyRunner``'s dynamic lookup."""
+    import rsl_rl.runners.on_policy_runner as runner_module
+
+    runner_module.Be2eActorCritic = Be2eActorCritic
+    runner_module.Be2ePPO = Be2ePPO

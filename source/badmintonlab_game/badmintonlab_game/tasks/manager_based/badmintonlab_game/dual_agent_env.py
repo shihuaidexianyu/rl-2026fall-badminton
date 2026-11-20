@@ -32,6 +32,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.rally_resolved = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.rally_just_resolved = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.rally_loser = torch.full((n,), -1, dtype=torch.long, device=self.device)
+        self._in_contact = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+        self.serve_height_fault = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.shuttle_landed = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.prev_shuttle_pos_w = torch.zeros((n, 3), device=self.device)
         self.curr_shuttle_pos_w = torch.zeros((n, 3), device=self.device)
@@ -75,8 +78,10 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 )
 
     def step(self, action: torch.Tensor):
-        """Advance physics, update event state, compute rewards, and handle resets."""
+        """Advance physics, update event state per 1 ms substep (matching eval-play), rewards, and resets."""
         self.action_manager.process_action(action.to(self.device))
+        self.just_hit.zero_()
+        self.rally_just_resolved.zero_()
         self.recorder_manager.record_pre_step()
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
         for _ in range(self.cfg.decimation):
@@ -90,11 +95,12 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.sim.render()
             self.scene.update(dt=self.physics_dt)
             self._detect_landing()
+            self._update_hits_substep()
+            self._update_rally_result_substep()
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
-        self._update_hits()
-        self._update_rally_result()
+        self._update_hits_post_step()
         self._update_approach_state()
         self._update_return_history()
         self.reset_buf = self.termination_manager.compute()
@@ -117,36 +123,52 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         return self.obs_buf, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
 
     def _apply_shuttle_forces(self):
-        """Apply aerodynamic drag and gravity to the shuttlecock."""
+        """Apply aerodynamic drag and gravity to the shuttlecock via public permanent_wrench_composer."""
         velocity = self._shuttle.data.root_lin_vel_w
         force = -self._drag_k * torch.linalg.norm(velocity, dim=-1, keepdim=True) * velocity + self._mass * self._g_vec
         force_b = quat_apply_inverse(self._shuttle.data.root_quat_w, force)
-        self._shuttle.set_external_force_and_torque(
-            force_b.unsqueeze(1), torch.zeros_like(force_b).unsqueeze(1), is_global=False
+        self._shuttle.permanent_wrench_composer.set_forces_and_torques(
+            forces=force_b.unsqueeze(1), torques=torch.zeros_like(force_b).unsqueeze(1), is_global=False
         )
 
     def _detect_landing(self):
-        """Update the instantaneous landed flag from the shuttlecock height."""
+        """Latch landed flag from the shuttlecock height inside each 1 ms substep."""
         local_z = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
-        self.shuttle_landed.copy_(local_z <= self.cfg.shuttle_landing_detection_height)
+        self.shuttle_landed |= local_z <= self.cfg.shuttle_landing_detection_height
 
-    def _update_hits(self):
-        """Detect valid alternating hits and advance the two-agent state machine."""
-        self.just_hit.zero_()
-        expected_hitter = self.next_hitter.clone()
-        for side, contact in enumerate(self._contacts):
-            contact_force = (
-                torch.linalg.norm(contact.data.force_matrix_w_history, dim=-1).amax(dim=1).amax(dim=-1).amax(dim=-1)
-            )
-            hit = (contact_force > self.cfg.hit_contact_threshold) & (expected_hitter == side) & (~self.rally_resolved)
-            self.just_hit[:, side] = hit
-            self.hit_count[:, side] += hit.long()
-            self.last_hitter[hit] = side
-            self.outgoing_eval_step[hit, side] = self.episode_length_buf[hit] + 1
-        hit_ids = self.just_hit.nonzero(as_tuple=False)
-        if hit_ids.numel() > 0:
-            self.next_hitter[hit_ids[:, 0]] = 1 - hit_ids[:, 1]
+    def _update_hits_substep(self):
+        """Official eval-play 1 ms edge-contact detection with double-hit and serve-height faults."""
+        contacts = torch.stack(
+            [
+                torch.linalg.norm(contact.data.force_matrix_w, dim=-1).flatten(1).amax(dim=1)
+                > self.cfg.hit_contact_threshold
+                for contact in self._contacts
+            ],
+            dim=1,
+        )
+        new_contacts = contacts & ~self._in_contact
+        self._in_contact.copy_(contacts)
+        height = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        max_serve_h = float(getattr(self.cfg, "max_serve_height", 1.15))
+        for side in range(2):
+            hit = new_contacts[:, side] & ~self.rally_resolved
+            wrong_turn = hit & (self.next_hitter != side)
+            high_serve = hit & (self.last_hitter < 0) & (height > max_serve_h)
+            fault = wrong_turn | high_serve
+            self.double_hit_fault |= wrong_turn
+            self.serve_height_fault |= high_serve
+            self.rally_loser = torch.where(fault, torch.full_like(self.rally_loser, side), self.rally_loser)
+            self.rally_just_resolved |= fault
+            self.rally_resolved |= fault
+            valid = hit & ~self.rally_resolved
+            self.just_hit[:, side] |= valid
+            self.hit_count[:, side] += valid.long()
+            self.last_hitter = torch.where(valid, torch.full_like(self.last_hitter, side), self.last_hitter)
+            self.next_hitter = torch.where(valid, torch.full_like(self.next_hitter, 1 - side), self.next_hitter)
+            self.outgoing_eval_step[valid, side] = self.episode_length_buf[valid] + 2
 
+    def _update_hits_post_step(self):
+        """Update agent states and return-history bookkeeping once per 50 Hz policy step."""
         self.agent_state[self.just_hit[:, 1], 0] = self.READY
         self.agent_state[self.just_hit[:, 0], 1] = self.READY
         self.agent_state[self.just_hit] = self.RECOVER
@@ -163,27 +185,23 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.return_opportunity_pending[ready_ids, side] = True
                 self.return_hit_pending[ready_ids, side] = False
 
-    def _update_rally_result(self):
-        """Resolve a rally exclusively from shuttlecock events.
-
-        A robot falling or tilting is deliberately not a scoring event.  The
-        rally continues until the shuttle lands, goes out, hits the net, or
-        the episode times out, so a policy cannot win merely by inducing an
-        opponent posture that makes the opponent fall.
-        """
-        self.rally_just_resolved.zero_()
+    def _update_rally_result_substep(self):
+        """Resolve a rally exclusively from shuttlecock events per 1 ms substep (matching eval-play)."""
         self.prev_shuttle_pos_w.copy_(self.curr_shuttle_pos_w)
         self.curr_shuttle_pos_w.copy_(self._shuttle.data.root_pos_w)
         local = self.curr_shuttle_pos_w - self.scene.env_origins
         prev_local = self.prev_shuttle_pos_w - self.scene.env_origins
-        self.net_fault = is_net_fault(prev_local, local, self.cfg.court) & ~self.rally_resolved
-        self.out_fault = is_out_of_bounds(local, self.cfg.court) & ~self.rally_resolved & (self.last_hitter >= 0)
-        self.rally_just_resolved = ~self.rally_resolved & (self.net_fault | self.out_fault | self.shuttle_landed)
-        fault_with_hitter = (self.net_fault | self.out_fault) & (self.last_hitter >= 0)
+        net_fault = is_net_fault(prev_local, local, self.cfg.court) & ~self.rally_resolved
+        out_fault = is_out_of_bounds(local, self.cfg.court) & ~self.rally_resolved & (self.last_hitter >= 0)
+        self.net_fault |= net_fault
+        self.out_fault |= out_fault
+        newly_resolved = ~self.rally_resolved & (net_fault | out_fault | self.shuttle_landed)
+        fault_with_hitter = (net_fault | out_fault) & (self.last_hitter >= 0)
         landing_loser = (local[:, 0] >= 0.0).long()
         loser = torch.where(fault_with_hitter, self.last_hitter, landing_loser)
-        self.rally_loser[self.rally_just_resolved] = loser[self.rally_just_resolved]
-        self.rally_resolved |= self.rally_just_resolved
+        self.rally_loser = torch.where(newly_resolved, loser, self.rally_loser)
+        self.rally_just_resolved |= newly_resolved
+        self.rally_resolved |= newly_resolved
 
     def _update_approach_state(self) -> None:
         """Track minimum racket distance while a READY agent receives the shuttlecock."""
@@ -285,6 +303,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.rally_resolved[env_ids] = False
         self.rally_just_resolved[env_ids] = False
         self.rally_loser[env_ids] = -1
+        self._in_contact[env_ids] = False
+        self.serve_height_fault[env_ids] = False
+        self.double_hit_fault[env_ids] = False
         self.shuttle_landed[env_ids] = False
         self.net_fault[env_ids] = False
         self.out_fault[env_ids] = False

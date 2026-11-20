@@ -2,24 +2,35 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import MISSING
 
 import torch
-from isaaclab.actuators import DelayedPDActuator, DelayedPDActuatorCfg
+from isaaclab.actuators import DelayedPDActuator, DelayedPDActuatorCfg, IdealPDActuator
 from isaaclab.utils import configclass
 from isaaclab.utils.types import ArticulationActions
 
+from badmintonlab_game.be2e.fast_delay_buffer import FastDelayBuffer
+
 
 class BoosterDelayedPDActuator(DelayedPDActuator):
-    """Delayed PD actuator with speed-dependent torque clipping.
+    """Delayed PD actuator with speed-dependent torque clipping and zero-sync GPU delay buffers.
 
     Commands are delayed before applying a piecewise-linear torque-speed limit.
+    When ``cfg.delay_vel_effort`` is ``False`` (position-only control such as Booster T1),
+    the redundant all-zero velocity and effort delay buffers are skipped.
     """
 
     cfg: BoosterDelayedPDActuatorCfg
 
     def __init__(self, cfg: "BoosterDelayedPDActuatorCfg", *args, **kwargs):
         super().__init__(cfg, *args, **kwargs)
+        # Replace stock DelayBuffers with zero-sync FastDelayBuffers (same attribute names for full compatibility)
+        self.positions_delay_buffer = FastDelayBuffer(cfg.max_delay, self._num_envs, device=self._device)
+        self.velocities_delay_buffer = FastDelayBuffer(cfg.max_delay, self._num_envs, device=self._device)
+        self.efforts_delay_buffer = FastDelayBuffer(cfg.max_delay, self._num_envs, device=self._device)
+        self._delay_vel_effort = bool(getattr(cfg, "delay_vel_effort", True))
+
         self.knee_point_velocity = self._parse_joint_parameter(cfg.knee_point_velocity, self.velocity_limit)
         self.knee_point_velocity = torch.clamp(self.knee_point_velocity, min=0.0)
         self.knee_point_velocity = torch.minimum(self.knee_point_velocity, self.velocity_limit)
@@ -28,11 +39,33 @@ class BoosterDelayedPDActuator(DelayedPDActuator):
         v_max = self.velocity_limit
         self._denom = (v_max - v_knee).clamp(min=1e-6)
 
+    def reset(self, env_ids: Sequence[int]):
+        IdealPDActuator.reset(self, env_ids)
+        num_envs = self._num_envs if (env_ids is None or env_ids == slice(None)) else len(env_ids)
+        time_lags = torch.randint(
+            low=self.cfg.min_delay,
+            high=self.cfg.max_delay + 1,
+            size=(num_envs,),
+            dtype=torch.long,
+            device=self._device,
+        )
+        self.positions_delay_buffer.set_time_lag(time_lags, env_ids)
+        self.positions_delay_buffer.reset(env_ids)
+        if self._delay_vel_effort:
+            self.velocities_delay_buffer.set_time_lag(time_lags, env_ids)
+            self.efforts_delay_buffer.set_time_lag(time_lags, env_ids)
+            self.velocities_delay_buffer.reset(env_ids)
+            self.efforts_delay_buffer.reset(env_ids)
+
     def compute(
         self, control_action: ArticulationActions, joint_pos: torch.Tensor, joint_vel: torch.Tensor
     ) -> ArticulationActions:
         self._joint_vel[:] = joint_vel
-        return super().compute(control_action, joint_pos, joint_vel)
+        control_action.joint_positions = self.positions_delay_buffer.compute(control_action.joint_positions)
+        if self._delay_vel_effort:
+            control_action.joint_velocities = self.velocities_delay_buffer.compute(control_action.joint_velocities)
+            control_action.joint_efforts = self.efforts_delay_buffer.compute(control_action.joint_efforts)
+        return IdealPDActuator.compute(self, control_action, joint_pos, joint_vel)
 
     def _clip_effort(self, effort: torch.Tensor) -> torch.Tensor:
         joint_vel_abs = self._joint_vel.abs()
@@ -92,6 +125,9 @@ class BoosterDelayedActuatorCfg(DelayedPDActuatorCfg):
 
     If None, defaults to :attr:`velocity_limit` (no speed-dependent reduction).
     """
+
+    delay_vel_effort: bool = True
+    """When ``False`` (position-only control), skip delaying all-zero velocity/effort setpoints."""
 
     stiffness: dict[str, float] | float | None = None
     damping: dict[str, float] | float | None = None

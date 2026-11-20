@@ -1,0 +1,162 @@
+"""Pure-torch reward primitives for Stage 1 locomotion and Stage 2 ball-intercept hitting (plan_ac.md §4–5).
+
+Every function is strictly additive (no kernel x kernel products) and simulator-free
+so all anti-hacking properties (monotonic progress, smooth boundaries, linear-decay
+clawback, backswing-invariant approach) are unit-tested directly.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from .ball_state import net_height_at_y
+
+
+def gauss(err_sq: torch.Tensor, sigma: float | torch.Tensor) -> torch.Tensor:
+    return torch.exp(-err_sq / (sigma * sigma))
+
+
+# ------------------------------------------------------------------ Stage 1 primitives
+def braking_vel_ref(
+    e_p: torch.Tensor,
+    cap_along: torch.Tensor,
+    a_brake: float = 2.5,
+    r_dead: float = 0.08,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Braking-envelope target velocity ``v_ref (N, 2)`` and its speed magnitude ``(N,)``.
+
+    ``v_mag(d) = min(cap_along, sqrt(2 * a_brake * max(d - r_dead, 0)))``.
+    """
+    dist = e_p.norm(dim=-1)
+    env_speed = torch.sqrt((2.0 * a_brake * (dist - r_dead).clamp_min(0.0)))
+    speed = torch.minimum(cap_along, env_speed)
+    direction = e_p / dist.clamp_min(1e-6).unsqueeze(-1)
+    return direction * speed.unsqueeze(-1), speed
+
+
+def adaptive_vel_track(
+    v_h: torch.Tensor,
+    v_ref: torch.Tensor,
+    w_narrow: float = 2.5,
+    w_wide: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Narrow + wide additive velocity tracking kernels with speed-adaptive sigmas."""
+    ref_speed = v_ref.norm(dim=-1)
+    err_sq = (v_h - v_ref).square().sum(dim=-1)
+    sig_n = (0.25 * ref_speed).clamp_min(0.25)
+    sig_w = (0.50 * ref_speed).clamp_min(0.60)
+    k_n = gauss(err_sq, sig_n)
+    k_w = gauss(err_sq, sig_w)
+    return w_narrow * k_n + w_wide * k_w, k_n
+
+
+def best_distance_progress(
+    dist: torch.Tensor,
+    min_dist_so_far: torch.Tensor,
+    active: torch.Tensor,
+    weight_per_meter: float = 2.0,
+    radius_floor: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Monotonic best-distance progress event reward (unhackable by oscillation).
+
+    Telescopes strictly to ``weight_per_meter * max(0, d_0 - max(d_final, radius_floor))``.
+    Returns ``(reward_event, updated_min_dist)``.
+    """
+    eff_dist = dist.clamp_min(radius_floor)
+    delta = (min_dist_so_far - eff_dist).clamp_min(0.0)
+    updated = torch.where(active, torch.minimum(min_dist_so_far, eff_dist), min_dist_so_far)
+    reward = weight_per_meter * delta * active.float()
+    return reward, updated
+
+
+def early_arrival_bonus(
+    just_arrived: torch.Tensor,
+    t_ref: torch.Tensor,
+    t_elapsed: torch.Tensor,
+    base_bonus: float = 2.0,
+    speed_bonus: float = 2.0,
+) -> torch.Tensor:
+    """One-shot reward on completing 0.30 s continuous stability; faster arrival pays more."""
+    ratio = (t_ref / t_elapsed.clamp_min(0.2)).clamp(0.0, 1.5)
+    return (base_bonus + speed_bonus * ratio) * just_arrived.float()
+
+
+# ------------------------------------------------------------------ Stage 2 primitives
+def interval_approach_event(
+    settle_mask: torch.Tensor,
+    min_racket_ball_dist: torch.Tensor,
+    weight: float = 3.0,
+    sigma: float = 0.45,
+) -> torch.Tensor:
+    """One-shot approach reward settled on contact or miss; zero penalty on backswing."""
+    return weight * gauss(min_racket_ball_dist.square(), sigma) * settle_mask.float()
+
+
+def out_progress_reward(
+    hit_x: torch.Tensor,
+    pred_land_x: torch.Tensor,
+    pred_net_y: torch.Tensor,
+    pred_net_z: torch.Tensor,
+    v_out_x: torch.Tensor,
+    crossed_out: torch.Tensor,
+    weight: float = 2.5,
+) -> torch.Tensor:
+    """40 ms post-contact physical bridge reward: forward progress + smooth net-clearance kernel."""
+    forward_prog = ((pred_land_x - hit_x) / 6.0).clamp(0.0, 1.0)
+    target_z = net_height_at_y(pred_net_y) + 0.15
+    deficit = (target_z - pred_net_z).clamp_min(0.0)
+    net_kern = gauss(deficit.square(), 0.80) * (crossed_out & (v_out_x > 1.0)).float()
+    return weight * (0.5 * forward_prog + 0.5 * net_kern)
+
+
+def landing_accuracy_reward(
+    pred_land_xy: torch.Tensor,
+    target_land_xy: torch.Tensor,
+    net_clear_pred: torch.Tensor,
+    w_exp: float = 6.0,
+    w_lin: float = 0.5,
+) -> torch.Tensor:
+    """40 ms placement reward for any predicted net-clearing shot (smooth pullback even if long/wide)."""
+    d = (pred_land_xy - target_land_xy).norm(dim=-1)
+    raw = w_exp * torch.exp(-d / 1.5) - w_lin * d.clamp(0.0, 5.0)
+    return raw * net_clear_pred.float()
+
+
+def arc_match_reward(
+    pred_net_z: torch.Tensor,
+    shot_arc: torch.Tensor,
+    legal_pred: torch.Tensor,
+    weight: float = 2.0,
+    sigma: float = 0.65,
+) -> torch.Tensor:
+    """40 ms net-clearance height match for ``shot_arc in [-1, 1]`` (1.65 m flat <-> 3.65 m high)."""
+    z_target = 2.65 + 1.0 * shot_arc
+    return weight * gauss((pred_net_z - z_target).square(), sigma) * legal_pred.float()
+
+
+def serve_height_warning_penalty(
+    contact_z: torch.Tensor,
+    is_serve_contact: torch.Tensor,
+    warn_z: float = 1.08,
+    limit_z: float = 1.15,
+    max_pen: float = 2.0,
+) -> torch.Tensor:
+    """Smooth warning penalty in ``(1.08, 1.15]`` before the hard 1.15 m fault."""
+    in_band = is_serve_contact & (contact_z > warn_z) & (contact_z <= limit_z)
+    frac = ((contact_z - warn_z) / (limit_z - warn_z)).clamp(0.0, 1.0)
+    return -max_pen * frac * in_band.float()
+
+
+def smooth_fall_clawback(
+    fell: torch.Tensor,
+    has_contact: torch.Tensor,
+    time_since_hit: torch.Tensor,
+    shot_paid: torch.Tensor,
+    c_max: float = 1.0,
+    window_s: float = 1.5,
+    cap_paid: float = 10.0,
+) -> torch.Tensor:
+    """Linearly decaying post-hit fall clawback (negative tensor), zero discontinuity at ``window_s``."""
+    decay = (1.0 - time_since_hit / window_s).clamp(0.0, 1.0)
+    active = fell & has_contact & (time_since_hit >= 0.0) & (time_since_hit < window_s)
+    return -c_max * decay * shot_paid.clamp(0.0, cap_paid) * active.float()

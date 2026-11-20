@@ -1,0 +1,299 @@
+"""Pure-PyTorch unit tests for the clean-sheet be2e core modules (no Isaac Sim required)."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from badmintonlab_game.be2e import action_contract as AC
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import obs_layout as OL
+from badmintonlab_game.be2e import rewards as RW
+from badmintonlab_game.be2e.network import Be2eActorCritic
+from badmintonlab_game.be2e.ppo import Be2ePPO
+from badmintonlab_game.skill import ballistics
+from tensordict import TensorDict
+
+
+def test_stateless_ball_flags_all_regimes():
+    # 5 canonical regimes:
+    # 0: own opening serve dropping at (-2.55, 0, 1.5) -> incoming=1, is_serve=1
+    # 1: own opening serve low at z=0.40 -> incoming=1, is_serve=1 (must stay True down to 0.30!)
+    # 2: just hit by me, still in my half x=-2.0, vx=+15 -> incoming=0, outgoing=1 (NO double-hit chase!)
+    # 3: opponent return flying toward me x=+3.0, vx=-12 -> incoming=1, is_serve=0
+    # 4: opponent opening drop at (+2.55, 0, 1.8) -> incoming=0, opp_is_serve=1
+    # 5: slow drop just over net x=-0.5, vx=-0.1, vz=-3.0 -> incoming=1, is_serve=0
+    pos = torch.tensor(
+        [
+            [-2.55, 0.0, 1.50],
+            [-2.55, 0.02, 0.40],
+            [-2.00, 0.10, 1.00],
+            [3.00, -0.50, 2.00],
+            [2.55, 0.00, 1.80],
+            [-0.50, 0.20, 1.20],
+        ]
+    )
+    vel = torch.tensor(
+        [
+            [0.0, 0.0, -3.5],
+            [0.0, 0.0, -5.0],
+            [15.0, 0.5, 4.0],
+            [-12.0, 1.0, 3.0],
+            [0.0, 0.0, -2.0],
+            [-0.1, 0.0, -3.0],
+        ]
+    )
+    inc, srv, opp_srv, out = BS.compute_ball_flags(pos, vel)
+    assert inc.tolist() == [True, True, False, True, False, True]
+    assert srv.tolist() == [True, True, False, False, False, False]
+    assert opp_srv.tolist() == [False, False, False, False, True, False]
+    assert out.tolist() == [False, False, True, False, False, False]
+
+
+def test_rk4_preview_accuracy_and_boundaries():
+    # Compare 3.0 s preview against fine dt=0.005 reference on a high defensive clear (>2.2 s flight)
+    pos = torch.tensor(
+        [
+            [4.5, 0.3, 0.9],  # rising high clear from opponent backcourt (starts below 1.05 rising!)
+            [-2.55, 0.0, 2.2],  # official vertical serve drop
+            [-2.0, 0.0, 0.6],  # already below 1.05 & 0.75, falling
+            [-2.5, 0.0, 0.9],  # outgoing drive toward opponent court
+        ]
+    )
+    vel = torch.tensor(
+        [
+            [-15.0, -0.5, 16.0],
+            [0.0, 0.0, 0.0],
+            [-1.0, 0.0, -4.0],
+            [18.0, 0.2, 8.0],
+        ]
+    )
+    prev = BS.preview_ball_trajectory(pos, vel)
+    ref_land, ref_t = ballistics.predict_landing(pos, vel, dt=0.005, horizon=3.0)
+    assert (prev["land_p"] - ref_land).norm(dim=-1).max().item() < 0.005
+    assert (prev["t_land"] - ref_t).abs().max().item() < 0.005
+
+    # Row 0 started at z=0.90 RISING: t105 MUST be > 1.0 s (future descending crossing), NOT 0!
+    assert prev["t105"][0].item() > 1.0
+    assert prev["t14"][0].item() > 0.8
+    assert prev["t_land"][0].item() > 1.5
+
+    # Row 1 vertical drop from 2.2 m: 1.05 m around ~0.50 s, 0.75 m around ~0.57 s, land ~0.72 s
+    assert 0.45 < prev["t105"][1].item() < 0.56
+    assert 0.52 < prev["t075"][1].item() < 0.63
+    assert 0.68 < prev["t_land"][1].item() < 0.76
+
+    # Row 2 already below 1.05 and falling -> t105 == 0, t075 == 0
+    assert prev["t105"][2].item() == 0.0
+    assert prev["t075"][2].item() == 0.0
+
+    # Row 3 outgoing drive clears net and lands in opponent court
+    assert bool(prev["net_clear"][3])
+    assert bool(prev["land_in_opp"][3])
+
+
+def test_obs_layout_dimensions_and_clamping():
+    n = 8
+    root = torch.tensor([[-3.0, 0.2, 0.63]]).expand(n, 3).clone()
+    yaw = torch.zeros(n)
+    z3 = torch.zeros((n, 3))
+    z23 = torch.zeros((n, 23))
+    ball_p = torch.tensor([[-2.55, 0.0, 1.8]]).expand(n, 3).clone()
+    ball_v = torch.tensor([[0.0, 0.0, -2.0]]).expand(n, 3).clone()
+    prev = BS.preview_ball_trajectory(ball_p, ball_v)
+    inc = torch.tensor([True, False] * 4)
+    srv = torch.tensor([True, False] * 4)
+
+    actor = OL.build_actor_obs(
+        root_pos_court=root,
+        yaw=yaw,
+        gravity_b=torch.tensor([[0.0, 0.0, -1.0]]).expand(n, 3),
+        lin_vel_h=z3,
+        ang_vel_b=z3,
+        q_rel=z23,
+        qd=z23,
+        last_a_sent=z23,
+        hist1_q_rel=z23,
+        hist1_a_sent=z23,
+        hist2_q_rel=z23,
+        hist2_a_sent=z23,
+        racket_pos_h=z3,
+        racket_vel_h=z3,
+        racket_normal_h=torch.tensor([[0.0, 1.0, 0.0]]).expand(n, 3),
+        ball_pos_court=ball_p,
+        ball_vel_court=ball_v,
+        preview=prev,
+        home_pos_court=torch.zeros((n, 2)),
+        home_heading_err=torch.zeros(n),
+        target_landing_court=torch.tensor([[3.5, 0.0]]).expand(n, 2),
+        shot_arc=torch.zeros(n),
+        ball_incoming=inc,
+        is_serve=srv,
+    )
+    assert actor.shape == (n, 216)
+    assert actor.abs().max().item() <= OL.OBS_CLIP + 1e-6
+    # When ball_incoming is False (odd rows), ball & preview slices must be strictly zero
+    assert actor[1::2, OL.ACTOR_SLICES["ball_pos_h"]].abs().max().item() == 0.0
+    assert actor[1::2, OL.ACTOR_SLICES["preview_p105_h"]].abs().max().item() == 0.0
+    assert actor[1::2, OL.ACTOR_SLICES["target_landing_h"]].abs().max().item() == 0.0
+
+    critic = OL.build_critic_obs(
+        actor,
+        true_lin_vel_h=z3,
+        foot_contact=torch.ones((n, 2)),
+        foot_force_norm=torch.full((n, 2), 0.5),
+        racket_ang_vel_h=z3,
+        actuator_delays_norm=torch.full((n, 5), 0.5),
+        stage_task_onehot=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(n, 4),
+        shot_progress_priv=torch.zeros((n, 5)),
+    )
+    assert critic.shape == (n, 240)
+
+    hl = OL.build_hl_obs(
+        self_hist=torch.zeros((n, 14)),
+        opp_hist=torch.zeros((n, 14)),
+        ball_hist=torch.zeros((n, 30)),
+        preview=prev,
+        ball_incoming=inc,
+        is_serve=srv,
+        opp_is_serve=torch.zeros(n, dtype=torch.bool),
+        ball_outgoing=torch.zeros(n, dtype=torch.bool),
+    )
+    assert hl.shape == (n, 76)
+
+
+def test_action_contract_roundtrip_and_oob_penalty():
+    default_q = torch.zeros(23)
+    official_scale = torch.linspace(1.0, 1.8, 23)
+    soft_lo = torch.full((23,), -0.4)
+    soft_hi = torch.full((23,), 0.6)
+    contract = AC.Be2eActionContract(default_q, official_scale, soft_lo, soft_hi, train_scale=0.5)
+
+    # Strictly inside limits -> oob == 0 and official mapping reproduces q_target
+    a_in = torch.full((4, 23), 0.2)  # dq = +0.1 rad
+    q_t, a_sent, q_raw = contract(a_in)
+    assert torch.allclose(default_q + official_scale * a_sent, q_t, atol=1e-6)
+    assert contract.oob_penalty(q_raw, q_t).max().item() == 0.0
+
+    # Outside limits -> clipped to soft_hi and positive quadratic penalty
+    a_out = torch.full((4, 23), 2.0)  # dq = +1.0 rad > 0.6 -> excess 0.4 per joint
+    q_t2, a_sent2, q_raw2 = contract(a_out)
+    assert torch.allclose(q_t2, soft_hi.expand_as(q_t2), atol=1e-6)
+    assert torch.allclose(default_q + official_scale * a_sent2, q_t2, atol=1e-6)
+    assert math.isclose(contract.oob_penalty(q_raw2, q_t2)[0].item(), 23 * 0.4**2, rel_tol=1e-5)
+
+
+def test_rewards_anti_hacking_properties():
+    # 1. Monotonic best-distance progress cannot be hacked by oscillating back and forth
+    d_min = torch.tensor([2.0])
+    active = torch.tensor([True])
+    total = 0.0
+    for d in (1.5, 1.9, 1.5, 1.9, 1.2, 1.6, 0.2):
+        r, d_min = RW.best_distance_progress(torch.tensor([d]), d_min, active, weight_per_meter=2.0)
+        total += r.item()
+    # Must telescope strictly to 2.0 * (2.0 - 0.2) = 3.6
+    assert math.isclose(total, 3.6, rel_tol=1e-5)
+
+    # 2. Smooth clawback decays linearly to 0 at window_s with no cliff
+    fell = torch.tensor([True, True, True])
+    hit = torch.tensor([True, True, True])
+    dt_hit = torch.tensor([0.0, 0.75, 1.50])
+    paid = torch.tensor([12.0, 12.0, 12.0])  # capped at 10.0
+    cb = RW.smooth_fall_clawback(fell, hit, dt_hit, paid, c_max=1.0, window_s=1.5, cap_paid=10.0)
+    assert torch.allclose(cb, torch.tensor([-10.0, -5.0, 0.0]), atol=1e-5)
+
+    # 3. 40 ms land_acc gives pullback gradient even when slightly out of bounds (net_clear=True)
+    land_near = torch.tensor([[4.0, 0.0], [7.0, 0.0], [9.0, 0.0]])  # 0m, 3m (long OOB), 5m error
+    target = torch.tensor([[4.0, 0.0]]).expand(3, 2)
+    r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
+    assert r_acc[0] > r_acc[1] > r_acc[2]
+
+
+def test_be2e_actor_critic_and_ppo_lifecycle():
+    n, t = 16, 8
+    obs = TensorDict({"policy": torch.randn(n, 216), "critic": torch.randn(n, 240)}, batch_size=[n])
+    joint_names = [f"Hip_{i}" for i in range(13)] + [f"Shoulder_{i}" for i in range(8)] + ["Head_0", "Head_1"]
+    init_s, min_s, max_s = AC.per_joint_std_bounds(joint_names)
+    policy = Be2eActorCritic(
+        obs=obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=23,
+        init_std_per_joint=init_s,
+        min_std_per_joint=min_s,
+        max_std_per_joint=max_s,
+    )
+    assert isinstance(policy.actor_obs_normalizer, torch.nn.Identity)
+    # Clamping enforces per-joint bounds
+    with torch.no_grad():
+        policy.log_std.fill_(5.0)
+    policy.clamp_log_std_()
+    assert torch.allclose(policy.log_std.exp(), torch.tensor(max_s), atol=1e-5)
+
+    # Test PPO with Critic warmup (dynamic EV unfreeze) + Actor LR warmup + KL early stop + save/load
+    ppo = Be2ePPO(
+        policy=policy,
+        num_learning_epochs=2,
+        num_mini_batches=2,
+        learning_rate=1e-4,
+        critic_learning_rate=3e-4,
+        max_kl=0.015,
+        critic_unfreeze_ev=0.99,  # force wait until max cap
+        critic_warmup_max_iterations=2,
+        actor_warmup_iterations=4,
+        device="cpu",
+    )
+    ppo.init_storage("rl", n, t, obs, (23,))
+
+    actor_w0 = policy.actor[0].weight.detach().clone()
+    critic_w0 = policy.critic[0].weight.detach().clone()
+
+    def fill_and_update():
+        for _ in range(t):
+            ppo.act(obs)
+            ppo.process_env_step(obs, torch.ones(n), torch.zeros(n), {})
+        ppo.compute_returns(obs)
+        return ppo.update()
+
+    # Iter 1: Actor frozen (warmup_iters=1 < 2), Critic updates
+    m1 = fill_and_update()
+    assert m1["actor_lr"] == 0.0
+    assert torch.equal(policy.actor[0].weight, actor_w0)
+    assert not torch.equal(policy.critic[0].weight, critic_w0)
+
+    # Iter 2: reaches critic_warmup_max_iterations=2 -> unfreezes with linear LR warmup step 1/4
+    m2 = fill_and_update()
+    assert math.isclose(m2["actor_lr"], 1e-4 * 0.25, rel_tol=1e-5)
+    assert not torch.equal(policy.actor[0].weight, actor_w0)
+
+    # Save/load SplitOptimizer state_dict round-trip
+    sd = ppo.optimizer.state_dict()
+    ppo.optimizer.load_state_dict(sd)
+    assert ppo.optimizer.meta["unfrozen"] is True
+
+
+def test_torchscript_ball_preview_and_actor_batch_independence():
+    scripted_flags = torch.jit.script(BS.compute_ball_flags)
+    scripted_prev = torch.jit.script(BS.preview_ball_trajectory)
+    pos = torch.tensor([[-2.55, 0.0, 1.8], [3.0, -0.5, 1.5], [-1.0, 0.3, 0.9]])
+    vel = torch.tensor([[0.0, 0.0, -1.5], [-12.0, 1.0, 4.0], [10.0, 0.0, 5.0]])
+    f_eager = BS.compute_ball_flags(pos, vel)
+    f_jit = scripted_flags(pos, vel)
+    for a, b in zip(f_eager, f_jit):
+        assert torch.equal(a, b)
+    p_eager = BS.preview_ball_trajectory(pos, vel)
+    p_jit = scripted_prev(pos, vel)
+    for k in p_eager:
+        assert torch.allclose(p_eager[k].float(), p_jit[k].float(), atol=1e-5)
+
+    # LayerNorm actor TorchScript + batch independence across B=1, 2, 16
+    obs = TensorDict({"policy": torch.randn(2, 216), "critic": torch.randn(2, 240)}, batch_size=[2])
+    policy = Be2eActorCritic(obs=obs, obs_groups={"policy": ["policy"], "critic": ["critic"]}, num_actions=23).eval()
+    scripted_actor = torch.jit.script(policy.actor)
+    x = torch.randn(16, 216)
+    with torch.inference_mode():
+        y16 = scripted_actor(x)
+        y1 = torch.cat([scripted_actor(x[i : i + 1]) for i in range(16)], dim=0)
+        y2 = torch.cat([scripted_actor(x[i : i + 2]) for i in range(0, 16, 2)], dim=0)
+    assert torch.isfinite(y16).all()
+    assert torch.allclose(y16, y1, atol=1e-5)
+    assert torch.allclose(y16, y2, atol=1e-5)

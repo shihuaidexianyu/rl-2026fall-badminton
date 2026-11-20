@@ -133,6 +133,81 @@ SOLE_CLEARANCE = 0.001
 """Initial clearance of the lowest sole corner (matches the original S1b reset)."""
 
 
+def _foot_chain_cache(
+    fk: T1Kinematics, joint_names: list[str], device: torch.device, dtype: torch.dtype
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    list[list[tuple[torch.Tensor, torch.Tensor, int, torch.Tensor | None, torch.Tensor | None]]],
+]:
+    """Cache foot FK chain tensors on ``device`` so ``grounded_root_height`` needs zero CPU round-trips."""
+    cache = getattr(fk, "_gpu_foot_cache", None)
+    if cache is None:
+        cache = {}
+        fk._gpu_foot_cache = cache
+    key = (str(device), dtype, tuple(joint_names))
+    if key in cache:
+        return cache[key]
+    name_to_idx = {name: i for i, name in enumerate(joint_names)}
+    (ox, oy, oz), (sx, sy, sz) = SOLE_BOX
+    corners_t = torch.tensor(
+        [(ox + dx * sx / 2, oy + dy * sy / 2, oz - sz / 2) for dx in (-1, 1) for dy in (-1, 1)],
+        device=device,
+        dtype=dtype,
+    ).T.contiguous()  # (3, 4)
+    eye = torch.eye(3, device=device, dtype=dtype)
+    chains = []
+    for foot in ("left_foot_link", "right_foot_link"):
+        steps = []
+        for joint in fk.chain(foot):
+            fixed_r = rpy_matrix(joint.rpy).to(device=device, dtype=dtype)
+            xyz = torch.tensor(joint.xyz, device=device, dtype=dtype)
+            if joint.kind == "revolute":
+                j_idx = name_to_idx.get(joint.name, -1)
+                ax = torch.tensor(joint.axis, device=device, dtype=dtype)
+                ax = ax / ax.norm()
+                k_mat = torch.zeros((3, 3), device=device, dtype=dtype)
+                k_mat[0, 1], k_mat[0, 2] = -ax[2], ax[1]
+                k_mat[1, 0], k_mat[1, 2] = ax[2], -ax[0]
+                k_mat[2, 0], k_mat[2, 1] = -ax[1], ax[0]
+                k_sq = k_mat @ k_mat
+                steps.append((fixed_r, xyz, j_idx, k_mat, k_sq))
+            else:
+                steps.append((fixed_r, xyz, -1, None, None))
+        chains.append(steps)
+    cache[key] = (corners_t, eye, chains)
+    return corners_t, eye, chains
+
+
+def grounded_root_height_fast(
+    fk: T1Kinematics, joint_pos: torch.Tensor, joint_names: list[str], root_rot: torch.Tensor
+) -> torch.Tensor:
+    """Pure-device vectorized float32 ``grounded_root_height`` (zero CPU-GPU sync/round-trip)."""
+    dev, dtype = joint_pos.device, torch.float32
+    q = joint_pos.detach().to(dtype)
+    rot_w_z = root_rot.detach().to(dtype)[:, 2, :]  # (B, 3) world z row of R_w
+    batch = q.shape[0]
+    corners_t, eye, chains = _foot_chain_cache(fk, joint_names, dev, dtype)
+    lowest = None
+    for steps in chains:
+        rot = eye.unsqueeze(0).expand(batch, 3, 3)
+        pos = torch.zeros((batch, 3), device=dev, dtype=dtype)
+        for fixed_r, xyz, j_idx, k_mat, k_sq in steps:
+            pos = pos + torch.matmul(rot, xyz)
+            rot = torch.matmul(rot, fixed_r)
+            if k_mat is not None and j_idx >= 0:
+                ang = q[:, j_idx]
+                s = torch.sin(ang)[:, None, None]
+                c = torch.cos(ang)[:, None, None]
+                r_j = eye + s * k_mat + (1.0 - c) * k_sq
+                rot = torch.bmm(rot, r_j)
+        # pts: (B, 3, 4) in Trunk frame; world z = rot_w_z @ pts -> (B, 4)
+        pts = pos.unsqueeze(-1) + torch.matmul(rot, corners_t)
+        z = torch.bmm(rot_w_z.unsqueeze(1), pts).squeeze(1).amin(dim=1)
+        lowest = z if lowest is None else torch.minimum(lowest, z)
+    return -lowest + SOLE_CLEARANCE
+
+
 def grounded_root_height(
     fk: T1Kinematics, joint_pos: torch.Tensor, joint_names: list[str], root_rot: torch.Tensor
 ) -> torch.Tensor:
@@ -140,6 +215,8 @@ def grounded_root_height(
 
     ``joint_pos`` (N, J) in ``joint_names`` order, ``root_rot`` (N, 3, 3) world-from-trunk.
     """
+    if joint_pos.is_cuda:
+        return grounded_root_height_fast(fk, joint_pos, joint_names, root_rot)
     device = joint_pos.device
     q = {name: joint_pos[:, i].detach().double().cpu() for i, name in enumerate(joint_names)}
     rot_w = root_rot.detach().double().cpu()

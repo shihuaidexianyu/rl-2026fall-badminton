@@ -319,6 +319,7 @@ class DualAgentBadmintonEnvCfg(ManagerBasedRLEnvCfg):
     gravity_z = -9.81
     shuttle_landing_detection_height = 0.03
     hit_contact_threshold = 1.0
+    max_serve_height = 1.15
     return_history_window = 8
 
     process_reward_cap: int = 4

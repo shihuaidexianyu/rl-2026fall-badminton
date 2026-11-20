@@ -1,0 +1,53 @@
+"""PPO runner configurations for the clean-sheet T1 be2e pipeline (plan_ac.md §3.4)."""
+
+from isaaclab.utils import configclass
+from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
+
+
+@configclass
+class Be2eActorCriticCfg(RslRlPpoActorCriticCfg):
+    class_name: str = "Be2eActorCritic"
+    actor_obs_normalization: bool = False
+    critic_obs_normalization: bool = False
+    actor_hidden_dims: list[int] = (512, 512, 256)
+    critic_hidden_dims: list[int] = (512, 512, 256)
+    activation: str = "elu"
+    init_noise_std: float = 0.14
+    noise_std_type: str = "log"
+
+
+@configclass
+class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    class_name: str = "Be2ePPO"
+    value_loss_coef: float = 1.0
+    use_clipped_value_loss: bool = True
+    clip_param: float = 0.2
+    entropy_coef: float = 0.001
+    num_learning_epochs: int = 4
+    num_mini_batches: int = 8
+    learning_rate: float = 1.0e-4
+    critic_learning_rate: float = 3.0e-4
+    schedule: str = "adaptive"
+    gamma: float = 0.99
+    lam: float = 0.95
+    desired_kl: float = 0.01
+    max_kl: float = 0.03
+    min_actor_lr: float = 1.0e-5
+    max_actor_lr: float = 5.0e-4
+    max_grad_norm: float = 1.0
+    critic_unfreeze_ev: float = 0.85
+    critic_warmup_max_iterations: int = 0
+    critic_unfreeze_patience: int = 2
+    actor_warmup_iterations: int = 0
+
+
+@configclass
+class Be2eLocoPPORunnerCfg(RslRlOnPolicyRunnerCfg):
+    num_steps_per_env = 24
+    max_iterations = 4000
+    save_interval = 200
+    experiment_name = "t1_be2e"
+    obs_groups = {"policy": ["policy"], "critic": ["critic"]}
+    clip_actions = None  # env applies the uniform 0.5 rad contract; PPO scores raw Gaussian actions
+    policy = Be2eActorCriticCfg()
+    algorithm = Be2ePPOAlgorithmCfg()
