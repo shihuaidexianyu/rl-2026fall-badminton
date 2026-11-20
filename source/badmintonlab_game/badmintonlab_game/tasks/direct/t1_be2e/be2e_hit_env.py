@@ -114,6 +114,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         # Settlement latches (prevent double payment and enable exact clawbacks)
         self.min_racket_ball_dist = torch.full((n,), 10.0, device=dev)
+        self.step_min_rb_dist = torch.full((n,), 10.0, device=dev)
+        self.step_in_approach_win = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.best_approach_kern = torch.zeros(n, device=dev)
         self.approach_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         self.pred40_done = torch.zeros(n, dtype=torch.bool, device=dev)
         self.pred40_paid = torch.zeros(n, device=dev)
@@ -339,6 +342,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.hit_x[env_ids] = 0.0
         self.land_time[env_ids] = -1.0
         self.min_racket_ball_dist[env_ids] = 10.0
+        self.step_min_rb_dist[env_ids] = 10.0
+        self.step_in_approach_win[env_ids] = False
+        self.best_approach_kern[env_ids] = 0.0
         self.chase_min_dist[env_ids] = 10.0
         self.pred40_paid[env_ids] = 0.0
         self.pred40_land_err[env_ids] = float("nan")
@@ -556,16 +562,23 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.robot.write_root_velocity_to_sim(vel, env_ids=ids)
             self.inflight_push_t[ids] = math.inf
 
-        # 4. Update running min sweet-spot-to-ball distance inside hitting window (for 1-shot interval_approach)
-        bstate = self._get_ball_state()
-        b_pos = bstate["ball_pos"]
-        sweet_pos = self.robot.data.body_link_pos_w[:, self.sweet_id] - self.scene.env_origins
-        rb_dist = (sweet_pos - b_pos).norm(dim=-1)
-        in_win = (
-            self.ball_active & (~self.has_contact) & (b_pos[:, 0] < 0.0) & (b_pos[:, 2] >= 0.40) & (b_pos[:, 2] <= 1.80)
+        # 4. Compute substep-exact min sweet-spot-to-ball distance inside hitting window (1 ms / 2 ms precision)
+        rec_b = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)  # (d+1, N, 3)
+        sub_dist = (self._rec["center"] - self._rec["ball_pos"]).norm(dim=-1)  # (d+1, N), env_origins cancels
+        # Serve upper window capped at 1.45 m so approach bridge never rewards high-serve faults (> 1.15 m)
+        z_hi = torch.where(self.is_serve_shot, torch.full_like(self.clock, 1.45), torch.full_like(self.clock, 1.80))
+        sub_win = (
+            self.ball_active.unsqueeze(0)
+            & (rec_b[..., 0] < 0.0)
+            & (rec_b[..., 2] >= 0.40)
+            & (rec_b[..., 2] <= z_hi.unsqueeze(0))
         )
+        step_min_d = torch.where(sub_win, sub_dist, torch.full_like(sub_dist, 10.0)).amin(dim=0)
+        in_win = sub_win.any(dim=0) & (~self.has_contact) & (~is_loco) & (~self.fallen)
+        self.step_min_rb_dist = step_min_d
+        self.step_in_approach_win = in_win
         self.min_racket_ball_dist = torch.where(
-            in_win, torch.minimum(self.min_racket_ball_dist, rb_dist), self.min_racket_ball_dist
+            in_win, torch.minimum(self.min_racket_ball_dist, step_min_d), self.min_racket_ball_dist
         )
 
         # 5. Update per-shot completion / anti-suicide minimum window / multi-rally chaining
@@ -874,19 +887,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
 
         # ---- 4. Stage 2 Physical Shot Events (plan_ac.md §5.2)
-        # (a) One-shot dual-kernel interval_approach bridge (settled on contact_new or miss_event)
-        settle_app = (self.contact_new | self.miss_event) & (~self.approach_paid) & (~is_loco)
-        app_ev = self.bridge_scale * RW.interval_approach_event(
-            settle_app,
-            self.min_racket_ball_dist,
-            hrcfg.interval_approach,
-            hrcfg.interval_approach_sigma,
-            hrcfg.interval_approach_sigma_wide,
-        )
-        self.approach_paid |= settle_app
-
-        # (b) Legal contact event (2A: full physical collider; 2B/2C: sweet spot 1.0, frame 0.4)
+        # (a) Monotonic telescoping dual-kernel approach progress (0-step credit assignment, zero backswing penalty)
         legal_contact = self.contact_new & (~self.high_serve_fault) & (~self.fallen)
+        app_ev, self.best_approach_kern = RW.interval_approach_progress(
+            active=self.step_in_approach_win,
+            dist=self.step_min_rb_dist,
+            best_kern=self.best_approach_kern,
+            contact_now=legal_contact & (~is_loco),
+            weight=self.bridge_scale * hrcfg.interval_approach,
+            sigma=hrcfg.interval_approach_sigma,
+            sigma_wide=hrcfg.interval_approach_sigma_wide,
+        )
+
+        # (b) Legal contact event (2A: full physical collider + annealed icebreaker bridge; 2B/2C: sweet 1.0, frame 0.4)
         if self.in_2b_plus:
             c_val = torch.where(
                 self.sweet_hit,
@@ -895,6 +908,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             )
         else:
             c_val = torch.full_like(self.clock, hrcfg.contact_sweet)
+        c_val = c_val + self.bridge_scale * hrcfg.contact_bridge_2a
         contact_ev = legal_contact.float() * c_val
         self.shot_paid += contact_ev
 

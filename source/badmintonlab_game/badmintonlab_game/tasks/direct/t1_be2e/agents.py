@@ -72,6 +72,6 @@ class Be2eLocoPPORunnerCfg(RslRlOnPolicyRunnerCfg):
 @configclass
 class Be2eHitPPORunnerCfg(Be2eLocoPPORunnerCfg):
     max_iterations = 6000
-    save_interval = 200
+    save_interval = 100
     experiment_name = "t1_be2e_hit"
     algorithm = Be2eHitPPOAlgorithmCfg()

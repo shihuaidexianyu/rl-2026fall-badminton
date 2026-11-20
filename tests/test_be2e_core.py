@@ -212,6 +212,23 @@ def test_rewards_anti_hacking_properties():
     r_app = RW.interval_approach_event(torch.ones(4, dtype=torch.bool), d_rb)
     assert r_app[0] > r_app[1] > r_app[2] > r_app[3] and r_app[2].item() > 1.2
 
+    # 3c. Monotonic telescoping interval_approach_progress equals one-shot event, zero backswing penalty
+    best_k = torch.tensor([0.0])
+    tot_app = 0.0
+    for d in (1.10, 0.80, 1.20, 0.45, 0.90, 0.20, 0.60):
+        step_r, best_k = RW.interval_approach_progress(
+            torch.tensor([True]), torch.tensor([d]), best_k, torch.tensor([False]), weight=8.0
+        )
+        assert step_r.item() >= 0.0  # pulling back never incurs negative reward
+        tot_app += step_r.item()
+    expected_app = RW.interval_approach_event(torch.tensor([True]), torch.tensor([0.20]), weight=8.0).item()
+    assert math.isclose(tot_app, expected_app, rel_tol=1e-5)
+    # Contact completes remaining kernel up to full weight=8.0
+    hit_r, best_k = RW.interval_approach_progress(
+        torch.tensor([False]), torch.tensor([0.50]), best_k, torch.tensor([True]), weight=8.0
+    )
+    assert math.isclose(tot_app + hit_r.item(), 8.0, rel_tol=1e-5)
+
     # 4. Positive alive baseline (default) + signed linear gradient + sway cancellation under subtracted mode
     v_ref = torch.tensor([[0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.0, 0.0]])
     v_h = torch.tensor([[0.0, 0.0], [0.0, 0.3], [-0.25, 0.0], [0.25, 0.0], [0.0, 0.0]])

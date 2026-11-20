@@ -131,6 +131,16 @@ def early_arrival_bonus(
 
 
 # ------------------------------------------------------------------ Stage 2 primitives
+def interval_approach_kernel(
+    dist: torch.Tensor,
+    sigma: float = 0.30,
+    sigma_wide: float = 0.95,
+) -> torch.Tensor:
+    """Dual-kernel racket-ball proximity score in ``(0, 1]`` (wide arm-reach + narrow sweet-spot)."""
+    d_sq = dist.square()
+    return 0.55 * gauss(d_sq, sigma_wide) + 0.45 * gauss(d_sq, sigma)
+
+
 def interval_approach_event(
     settle_mask: torch.Tensor,
     min_racket_ball_dist: torch.Tensor,
@@ -138,13 +148,36 @@ def interval_approach_event(
     sigma: float = 0.30,
     sigma_wide: float = 0.95,
 ) -> torch.Tensor:
-    """One-shot dual-kernel approach reward settled on contact or miss; zero penalty on backswing.
-
-    Wide kernel (``sigma_wide``) provides a clear arm-reach gradient at 0.7–1.2 m initial distances;
-    narrow kernel (``sigma``) sharpens final sweet-spot convergence below 0.35 m.
-    """
-    kern = 0.55 * gauss(min_racket_ball_dist.square(), sigma_wide) + 0.45 * gauss(min_racket_ball_dist.square(), sigma)
+    """One-shot dual-kernel approach reward settled on contact or miss; zero penalty on backswing."""
+    kern = interval_approach_kernel(min_racket_ball_dist, sigma=sigma, sigma_wide=sigma_wide)
     return weight * kern * settle_mask.float()
+
+
+def interval_approach_progress(
+    active: torch.Tensor,
+    dist: torch.Tensor,
+    best_kern: torch.Tensor,
+    contact_now: torch.Tensor,
+    weight: float = 8.0,
+    sigma: float = 0.30,
+    sigma_wide: float = 0.95,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Monotonic telescoping dual-kernel approach progress (zero delay, zero backswing penalty).
+
+    Pays ``weight * max(0, kern(d_t) - best_kern)`` immediately on the exact control step the
+    racket achieves a new closest approach (or ``kern = 1.0`` on legal contact). Over a shot,
+    the sum telescopes strictly to ``weight * kern(min_t d_t)`` (mathematically identical total
+    to ``interval_approach_event``) while eliminating cross-rollout credit-assignment truncation.
+    """
+    k_now = torch.where(
+        contact_now,
+        torch.ones_like(best_kern),
+        interval_approach_kernel(dist, sigma=sigma, sigma_wide=sigma_wide),
+    )
+    elig = active | contact_now
+    delta = (k_now - best_kern).clamp_min(0.0) * elig.float()
+    updated = torch.where(elig, torch.maximum(best_kern, k_now), best_kern)
+    return weight * delta, updated
 
 
 def out_progress_reward(

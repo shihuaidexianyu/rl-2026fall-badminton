@@ -336,9 +336,10 @@ class Be2eHitRewardCfg:
     """Stage 2 pure-physical outcome + 40 ms RK4 placement + anti-suicide reward weights (plan_ac.md §5.2)."""
 
     # Exploration bridges (2A initial -> linearly annealed to 0 in 2B)
-    interval_approach: float = 6.0
+    interval_approach: float = 8.0
     interval_approach_sigma: float = 0.30
     interval_approach_sigma_wide: float = 0.95
+    contact_bridge_2a: float = 2.5
     out_progress: float = 2.5
     # Anti-turtle miss penalty
     miss: float = -3.0
