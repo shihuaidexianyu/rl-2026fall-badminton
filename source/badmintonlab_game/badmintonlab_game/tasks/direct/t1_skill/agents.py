@@ -30,3 +30,35 @@ class SkillPPORunnerCfg(RslRlOnPolicyRunnerCfg):
         desired_kl=0.01,
         max_grad_norm=1.0,
     )
+
+
+@configclass
+class JointPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
+    critic_warmup_iterations: int = 0
+    """Iterations at the start that train only the critic (see ``TaskBalancedPPO``)."""
+
+
+@configclass
+class SkillJointPPORunnerCfg(SkillPPORunnerCfg):
+    """Joint footwork + swing continuation: per-task advantage normalisation, fixed small learning rate.
+
+    The adaptive schedule keys on the KL of one global batch and drifts up when a task's actor is nearly frozen; the
+    mixed batch here has five tasks at very different reward scales, so the step size is held at 1e-4."""
+
+    max_iterations = 6000
+    algorithm = JointPPOAlgorithmCfg(
+        class_name="TaskBalancedPPO",
+        critic_warmup_iterations=10,
+        value_loss_coef=1.0,
+        use_clipped_value_loss=True,
+        clip_param=0.2,
+        entropy_coef=0.001,
+        num_learning_epochs=5,
+        num_mini_batches=8,
+        learning_rate=1.0e-4,
+        schedule="fixed",
+        gamma=0.99,
+        lam=0.95,
+        desired_kl=0.01,
+        max_grad_norm=1.0,
+    )

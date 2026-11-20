@@ -35,6 +35,58 @@ class TerminalBootstrapPPO(PPO):
         super().process_env_step(obs, rewards, dones, extras)
 
 
+def normalize_by_group(advantages: torch.Tensor, groups: torch.Tensor, min_count: int = 32) -> torch.Tensor:
+    """Zero-mean unit-std advantages inside each group (task); ``advantages`` is ``(T, N, 1)``, ``groups`` ``(T, N)``.
+
+    One global normalisation lets the task with the largest reward scale set the step direction for everyone.  A
+    group with fewer than ``min_count`` samples keeps the global normalisation."""
+    flat = advantages.reshape(-1)
+    out = (flat - flat.mean()) / (flat.std() + 1e-8)
+    ids = groups.reshape(-1)
+    for group in ids.unique():
+        mask = ids == group
+        if int(mask.sum()) >= min_count:
+            a = flat[mask]
+            out[mask] = (a - a.mean()) / (a.std() + 1e-8)
+    return out.reshape(advantages.shape)
+
+
+class TaskBalancedPPO(TerminalBootstrapPPO):
+    """:class:`TerminalBootstrapPPO` with advantages normalised per task (``extras["task_id"]`` of every step).
+
+    ``critic_warmup_iterations``: for that many PPO iterations the advantages and the entropy bonus are zero, so only
+    the critic learns.  A policy initialised by behaviour cloning comes with a random critic; its advantages would be
+    noise and would push a good actor away.  With a zero advantage the clipped surrogate has exactly zero gradient, and
+    Adam does not move parameters whose gradient is exactly zero, so the actor is unchanged (an entropy bonus alone
+    would still move ``log_std`` by about the learning rate per step)."""
+
+    def __init__(self, *args, critic_warmup_iterations: int = 0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._task_ids: list[torch.Tensor] = []
+        self.critic_warmup_iterations = critic_warmup_iterations
+        self._entropy_coef = self.entropy_coef
+        self._iterations_seen = 0
+
+    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+        task = extras.get("task_id")
+        if task is not None:
+            self._task_ids.append(task.to(self.device).clone())
+        super().process_env_step(obs, rewards, dones, extras)
+
+    def compute_returns(self, obs: TensorDict) -> None:
+        last_values = self.policy.evaluate(obs).detach()
+        grouped = len(self._task_ids) == self.storage.num_transitions_per_env
+        self.storage.compute_returns(last_values, self.gamma, self.lam, normalize_advantage=not grouped)
+        if grouped:
+            self.storage.advantages = normalize_by_group(self.storage.advantages, torch.stack(self._task_ids))
+        self._task_ids.clear()
+        warming = self._iterations_seen < self.critic_warmup_iterations
+        if warming:
+            self.storage.advantages = torch.zeros_like(self.storage.advantages)
+        self.entropy_coef = 0.0 if warming else self._entropy_coef
+        self._iterations_seen += 1
+
+
 OBS_CLIP = 5.0
 """Normalised observations are clipped to +-5 (T1 plan §3: 归一化后的连续量初始限幅到 ±5)."""
 
@@ -67,6 +119,7 @@ def install_ppo_classes() -> None:
     import rsl_rl.runners.on_policy_runner as runner_module
 
     runner_module.TerminalBootstrapPPO = TerminalBootstrapPPO
+    runner_module.TaskBalancedPPO = TaskBalancedPPO
     runner_module.ClippedActorCritic = ClippedActorCritic
 
 

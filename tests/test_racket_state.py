@@ -8,6 +8,25 @@ from badmintonlab_game.skill import racket_state as R
 from badmintonlab_game.skill import racket_trajectory as T
 
 
+def test_varied_swing_targets_keep_nominal_and_cover_directions_and_heights():
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(137)
+        height = torch.ones(4096)
+        base = torch.tensor([0.6, 0.0, 0.8]).expand(4096, 3)
+        direction, z = T.varied_targets(base, height)
+    nominal = (direction == base).all(-1)
+    assert 0.22 < nominal.float().mean() < 0.28
+    assert (z[nominal] == 1.0).all()
+    assert torch.allclose(direction.norm(dim=-1), torch.ones_like(z))
+    yaw = torch.rad2deg(torch.atan2(direction[:, 1], direction[:, 0]))
+    elevation = torch.rad2deg(direction[:, 2].asin())
+    assert -25.001 <= yaw.min() < -24 and 24 < yaw.max() <= 25.001
+    assert 19.999 <= elevation.min() < 21 and 64 < elevation.max() <= 65.001
+    for direction_bin in (yaw < -10, yaw.abs() < 5, yaw > 10):
+        heights = z[direction_bin]
+        assert 0.80 <= heights.min() < 0.82 and 1.23 < heights.max() <= 1.25
+
+
 def test_terminal_racket_errors_and_unsigned_face():
     p = torch.tensor([[1.0, 2.0, 1.0]])
     v = torch.tensor([[3.0, 4.0, 0.0]])

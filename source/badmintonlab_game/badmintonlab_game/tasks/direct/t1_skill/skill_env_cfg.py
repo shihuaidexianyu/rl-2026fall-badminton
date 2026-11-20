@@ -341,6 +341,72 @@ class ReceiveCfg:
 
 
 @configclass
+class ReceivePlannerCfg:
+    """Planner-commanded receive for the joint footwork + swing policy (off by default).
+
+    Scenarios come from a pre-planned pool (``skill.receive_pool``): robot start, shuttle feed, stance, contact time,
+    sweet-spot pose/velocity and outgoing shot, all solved once.  The command is a target position and the time left
+    (plus the strike fields); it carries no body-velocity.  The footwork reward backs the speed out of that time
+    constraint, ``distance / (deadline - now)``, instead of reading a speed from the plan.
+    """
+
+    enabled: bool = False
+    candidates: int = 131072
+    """Feeds tried when the pool is built (cached under ``tmp/receive_pool``); about a quarter are feasible."""
+    seed: int = 7
+    """Pool seed.  Independent of the env seed, so training and evaluation share one pool and one disjoint split."""
+    eval_fraction: float = 0.1
+    split: str = "train"
+    """``train`` (curriculum draws) or ``eval`` (held-out rows, whole range)."""
+    max_move_speed: float = 3.0
+    """Planner limit on distance / time-to-deadline; the curriculum opens rows up to this."""
+    move_lead_s: float = 0.3
+    """Seconds between the footwork deadline and contact.  The world-frame swing trajectory runs over this window; the
+    pool trajectory (``traj_*``) is solved for it.  It was 0.7 s, which left the footwork a median of 0.74 s for a
+    median 1.07 s of S1b reference time (85 % of the scenarios tighter than S1b's tightest budget class); 0.3 s leaves
+    1.14 s (49 %).  The pool's cache key hashes it, so changing it re-plans."""
+    walking_prep_s: float = 0.7
+    """The racket reward starts this long before the footwork deadline.  Until then the target is the ready pose
+    carried with the body, so the arm is rewarded for preparing while the legs are still travelling."""
+    blend_s: float = 0.1
+    """Over the last ``blend_s`` before the deadline the target moves from the carried ready pose to the world-frame
+    trajectory."""
+    start_limit: float = 1.0
+    limit_step: float = 0.25
+    full_fraction: float = 0.2
+    """Share of draws taken from the whole pool while the curriculum is still narrow."""
+    promote_ready: float = 0.5
+    promote_fall: float = 0.08
+    ema: float = 0.02
+    min_episodes: int = 5000
+    yaw_range: float = 0.5
+    """Initial heading is uniform in +-this (rad); the plan assumes a robot facing the net."""
+    post_hit_s: float = 2.5
+    """Episode ends this long after contact (the return flies for 0.8-1.4 s)."""
+    ball_free: bool = False
+    """Train without the shuttle: no launch, no contact sensing, no collision.  The command already carries the contact
+    point, time, racket velocity and face, and the trajectory rewards need no ball, so this is the same task minus the
+    ball's cost.  Evaluation (``T1-Skill-JointEval-v0``) keeps the real shuttle and collision."""
+    ball_free_post_hit_s: float = 0.8
+    """Ball-free episodes end this long after the designated contact (the swing's recovery is 0.55 s)."""
+    brake_s: float = 0.35
+    """Floor on the time used for the reference speed: near the target the reference falls as ``distance / brake_s``,
+    a gain of 2.9 / s, the same as the 1.4 m/s S1b guide (``guide_max_speed / guide_distance``) the footwork policy
+    was stopped with.  A harsher gain would fight the stopping terms."""
+    arrive_margin_s: float = 0.3
+    """The reference aims to arrive this long before the deadline.  The braking ramp decays with time constant
+    ``brake_s``; a fast approach handed over at ``brake_s + margin`` before the deadline has settled to ~0.1 m by it."""
+    speed_cap: float = 2.25
+    """Reference speed cap (m/s) when the speed probe is off.  With the probe on, the cap along the direction of
+    travel is the probe's current forward / lateral / backward ellipse, i.e. what the policy has shown it can track.
+    Either way a robot that is late is asked for at most that, never for the unbounded ``distance / small_time``."""
+    arrive_radius: float = 0.25
+    arrive_speed: float = 0.5
+    """At the deadline the robot counts as arrived inside this distance of the stance and below this speed.  This is a
+    statistic and the curriculum signal, not a reward: the planner leaves ``move_lead_s`` after the deadline."""
+
+
+@configclass
 class StaticReturnCfg:
     """Fixed-stance, ball-free racket trajectory and terminal-velocity tracking.
 
@@ -349,6 +415,8 @@ class StaticReturnCfg:
     """
 
     fixed_stance_xy: tuple[float, float] | None = None
+    varied_targets: bool = False
+    """Mix nominal swings with varied target heights and upward swing directions about court +x."""
     hit_height: tuple[float, float] = (0.9, 1.1)
     xy_jitter: float = 0.10
     hit_time_s: tuple[float, float] = (1.0, 1.8)
@@ -443,6 +511,9 @@ class T1SkillEnvCfg(DirectRLEnvCfg):
 
     # task mixture: weights indexed by TASK_* (shorter tuples are zero-padded)
     task_weights: tuple[float, ...] = (1.0, 0.0, 0.0, 0.0, 0.0)
+    planned_shots_per_kind: int = 0
+    planned_receive_max_move_speed: float = 1.0
+    receive_planner: ReceivePlannerCfg = ReceivePlannerCfg()
     velocity: VelocityCommandCfg = VelocityCommandCfg()
     curriculum: CurriculumCfg = CurriculumCfg()
     cruise_stop: CruiseStopCfg = CruiseStopCfg()
@@ -558,6 +629,62 @@ class T1MixedEnvCfg(T1SkillEnvCfg):
         super().__post_init__()
         self.curriculum.enabled = False  # full omni commands, random 10-40 ms delay
         self.episode_length_s = 20.0
+
+
+@configclass
+class T1ServeReceiveEnvCfg(T1MixedEnvCfg):
+    """One policy plays both official drops and opponent feeds with planner-selected targets."""
+
+    task_weights: tuple[float, ...] = (0.0, 0.0, 0.0, 0.5, 0.5)
+    planned_shots_per_kind: int = 1024
+    planned_receive_max_move_speed: float = 5.0
+
+
+@configclass
+class T1JointEnvCfg(T1SpeedProbeEnvCfg):
+    """Joint footwork + swing: the footwork mixture of the speed probe plus planner-commanded receives.
+
+    Continues from the footwork policy, so the speed probe, the goto stopping terms and the racket-ground rule keep
+    the settings that policy was trained with.  Receive is 40 % of the envs and the ball-free stationary return 10 %; its scenarios, curriculum and
+    time-constrained speed reference are described in :class:`ReceivePlannerCfg`.
+    """
+
+    task_weights: tuple[float, ...] = (0.25, 0.10, 0.15, 0.0, 0.40, 0.10)
+
+    def __post_init__(self):
+        self.serve.phase = 2  # the post-swing upright scale applies to receives too
+        self.serve.prior_anneal_steps = (0, 1)
+        super().__post_init__()
+        self.receive_planner.enabled = True
+        self.speed_probe.start_caps = (2.5, 1.85, 1.75)  # where the footwork run stood at its 1000th iteration
+        self.rewards.stop_ang_vel = 1.0
+        self.rewards.stop_require_feet = True
+        self.rewards.racket_fail_rule = True
+        self.cruise_stop.start_progress = 1.0
+        self.episode_length_s = 20.0
+
+
+@configclass
+class T1JointBallFreeEnvCfg(T1JointEnvCfg):
+    """Joint footwork + swing with the shuttle switched off (faster); the policy is ball-blind, as in the stationary return."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.receive_planner.ball_free = True
+
+
+@configclass
+class T1JointEvalEnvCfg(T1JointEnvCfg):
+    """Held-out planned receives only (``eval_joint.py``): whole eval split, no curriculum, no speed probe."""
+
+    task_weights: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+    record_episodes: bool = True
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.speed_probe.enabled = False
+        self.receive_planner.split = "eval"
+        self.receive_planner.start_limit = 1e9
 
 
 @configclass

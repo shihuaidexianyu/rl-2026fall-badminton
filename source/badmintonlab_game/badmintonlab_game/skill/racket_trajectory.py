@@ -13,6 +13,17 @@ from __future__ import annotations
 import torch
 
 
+def varied_targets(base_normal: torch.Tensor, base_height: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Keep one quarter of draws nominal; sample court-frame azimuth, elevation and height independently."""
+    nominal = torch.rand_like(base_height) < 0.25
+    yaw = torch.deg2rad(torch.empty_like(base_height).uniform_(-25, 25))
+    elevation = torch.deg2rad(torch.empty_like(base_height).uniform_(20, 65))
+    horizontal = elevation.cos()
+    normal = torch.stack((horizontal * yaw.cos(), horizontal * yaw.sin(), elevation.sin()), dim=-1)
+    height = torch.empty_like(base_height).uniform_(0.80, 1.25)
+    return torch.where(nominal[:, None], base_normal, normal), torch.where(nominal, base_height, height)
+
+
 def smoothstep(s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Quintic 0->1 and its derivative with respect to normalized time."""
     value = s**3 * (10 + s * (-15 + 6 * s))

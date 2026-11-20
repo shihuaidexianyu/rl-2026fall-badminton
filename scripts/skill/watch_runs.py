@@ -1,7 +1,8 @@
 """Watch skill training runs, evaluate every new 200-iteration checkpoint, and push Chinese summaries.
 
 S1b runs use the frozen footwork evaluator; stationary-return runs use their dedicated terminal racket-state
-evaluator.  Also push once when a run crashes or exits.
+evaluator; joint runs get the held-out planned-receive evaluation plus the S1b judge.  Also push once when a run
+crashes or exits.
 
     python scripts/skill/watch_runs.py --runs p1a2_rf p1a2_rf400 --static_return_runs static_return
 
@@ -135,13 +136,64 @@ def summarize_static_return(name: str, iteration: int, report: dict, log_text: s
     return title, "\n".join(lines)
 
 
+def summarize_joint(name: str, iteration: int, report: dict, log_text: str) -> tuple[str, str]:
+    """Joint run: held-out planned receives (``eval_joint.py``) and the frozen S1b judge (``eval_s1b.py``)."""
+    joint, s1b = report["joint"], report["s1b"]
+    a = joint["all"]
+    title = f"{name} {iteration}轮 联合 回球 {fmt_pct(a['legal_return_rate'])} 步法到位 {fmt_pct(s1b['arrival_rate'])}"
+    lines = [
+        f"**{name}，第 {iteration} 轮：留出集规划接球 合法回球 {fmt_pct(a['legal_return_rate'])}；S1b 到位 {fmt_pct(s1b['arrival_rate'])}**",
+        "",
+        f"规划接球（{a['episodes']} 回合，留出场景，全样本，跌倒与未触球都计入分母）：",
+        "",
+        "| 指标 | 结果 |",
+        "| --- | --- |",
+        f"| 截止时刻到位（0.25 m 内、速度<0.5） | {fmt_pct(a['arrived_rate'])} |",
+        f"| 触球 | {fmt_pct(a['contact_rate'])} |",
+        f"| 合法触球 | {fmt_pct(a['legal_contact_rate'])} |",
+        f"| 甜区触球 | {fmt_pct(a['sweet_spot_rate'])} |",
+        f"| 过网 | {fmt_pct(a['net_cross_rate'])} |",
+        f"| 合法回球（落入对方场内） | {fmt_pct(a['legal_return_rate'])} |",
+        f"| 击球时刻拍态达标 | {fmt_pct(a['swing_state_rate'])} |",
+        f"| 跌倒 | {fmt_pct(a['fall_rate'])} |",
+        "",
+        "按所需接近速度（到站位距离 / 规划留出的时间）分档：",
+        "",
+        "| 档 (m/s) | 回合 | 到位 | 触球 | 合法回球 | 跌倒 |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for key, row in joint["by_required_speed"].items():
+        if row["episodes"]:
+            lines.append(
+                f"| {key} | {row['episodes']} | {fmt_pct(row['arrived_rate'])} | {fmt_pct(row['contact_rate'])} | "
+                f"{fmt_pct(row['legal_return_rate'])} | {fmt_pct(row['fall_rate'])} |"
+            )
+    lines += [
+        "",
+        "步法回归检查（冻结的 S1b 评测，与原验收同一版）：",
+        "",
+        f"- 到位 {fmt_pct(s1b['arrival_rate'])}，截止稳定 {fmt_pct(s1b['deadline_stable_rate'])}，"
+        f"跌倒 {fmt_pct(s1b['fall_rate'])}，停稳前速度 {s1b['travel_speed']:.3f} m/s",
+    ]
+    for key in ("Receive/speed_limit", "Receive/arrived_rate_inside"):
+        value = last_metric(log_text, key)
+        if value is not None:
+            lines.append(f"- 训练内 {key}：{value:.3f}")
+    std = last_metric(log_text, "Mean action noise std")
+    lines.append(f"- 训练动作噪声 std：{std if std is not None else '—'}")
+    return title, "\n".join(lines)
+
+
 def evaluate(ckpt: str, kind: str = "s1b") -> dict | None:
+    if kind == "joint":
+        joint, s1b = evaluate(ckpt, "joint_receive"), evaluate(ckpt, "s1b")
+        return {"joint": joint, "s1b": s1b} if joint and s1b else None
     stem = os.path.splitext(os.path.basename(ckpt))[0]
-    prefix = "static_return" if kind == "static_return" else "s1b"
+    prefix = {"static_return": "static_return", "joint_receive": "joint"}.get(kind, "s1b")
     out = os.path.join(os.path.dirname(ckpt), f"{prefix}_{stem}.json")
     tag = os.path.basename(os.path.dirname(ckpt)).split("_", 2)[-1]
     log = os.path.join(CONSOLE, f"eval_{prefix}_{tag}_{stem}.log")
-    script = "eval_static_return.py" if kind == "static_return" else "eval_s1b.py"
+    script = {"static_return": "eval_static_return.py", "joint_receive": "eval_joint.py"}.get(kind, "eval_s1b.py")
     cmd = [sys.executable, f"scripts/skill/{script}", "--headless", "--checkpoint", ckpt]
     with open(log, "w") as f:
         code = subprocess.call(cmd, cwd=REPO, stdout=f, stderr=subprocess.STDOUT, timeout=3600)
@@ -156,13 +208,18 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--runs", nargs="*", default=[])
     p.add_argument("--static_return_runs", nargs="*", default=[])
+    p.add_argument("--joint_runs", nargs="*", default=[])
     p.add_argument("--every", type=int, default=200)
     p.add_argument("--poll", type=float, default=60.0)
     p.add_argument("--baseline", default=None)
     a = p.parse_args()
-    if not a.runs and not a.static_return_runs:
-        p.error("provide at least one S1b or stationary-return run")
-    jobs = [(name, "s1b") for name in a.runs] + [(name, "static_return") for name in a.static_return_runs]
+    if not a.runs and not a.static_return_runs and not a.joint_runs:
+        p.error("provide at least one S1b, stationary-return or joint run")
+    jobs = (
+        [(name, "s1b") for name in a.runs]
+        + [(name, "static_return") for name in a.static_return_runs]
+        + [(name, "joint") for name in a.joint_runs]
+    )
     baseline = None
     if a.baseline and os.path.exists(a.baseline):
         with open(a.baseline) as f:
@@ -200,6 +257,8 @@ def main():
                         )
                     elif kind == "static_return":
                         send(*summarize_static_return(name, n, report, text))
+                    elif kind == "joint":
+                        send(*summarize_joint(name, n, report, text))
                     else:
                         send(*summarize(name, n, report, baseline, text))
                     state["evaluated"].append(path)

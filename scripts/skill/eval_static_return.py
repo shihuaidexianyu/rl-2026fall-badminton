@@ -20,6 +20,7 @@ parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--episodes", type=int, default=1024)
 parser.add_argument("--num_envs", type=int, default=512)
 parser.add_argument("--seed", type=int, default=2025)
+parser.add_argument("--varied_targets", action="store_true", help="Evaluate the mixed swing directions and heights.")
 parser.add_argument("--output", default=None)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
@@ -49,6 +50,7 @@ def distribution(values: torch.Tensor, scale: float = 1.0) -> dict | None:
 
 def main():
     cfg = T1StaticReturnEvalEnvCfg()
+    cfg.static_return.varied_targets = args.varied_targets
     cfg.scene.num_envs = args.num_envs
     cfg.seed = args.seed
     cfg.record_episodes = True
@@ -77,6 +79,7 @@ def main():
         "episodes": n,
         "full_sample": True,
         "ball_free": True,
+        "varied_targets": args.varied_targets,
         "state_success_rate": float(rows["state_success"].float().mean()),
         "state_evaluated_rate": float(paid.float().mean()),
         "position_error_m": distribution(rows["racket_pos_error"][paid]),
@@ -106,7 +109,7 @@ def main():
     )
     out = args.output or os.path.join(
         os.path.dirname(os.path.abspath(args.checkpoint)),
-        f"static_return_{os.path.splitext(os.path.basename(args.checkpoint))[0]}.json",
+        f"static_return_{'varied_' if args.varied_targets else ''}{os.path.splitext(os.path.basename(args.checkpoint))[0]}.json",
     )
     with open(out, "w") as f:
         json.dump(result, f, indent=2)

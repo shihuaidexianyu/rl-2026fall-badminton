@@ -70,6 +70,22 @@ python scripts/skill/export_policy.py --checkpoint <model.pt>
 - **观测归一化扩宽（`scripts/skill/widen_obs_norm.py`，`skill/obs_norm.py`）**：rf400/2000 的运行归一化器已见过 3.5e8 个样本，几乎不再更新；`lin_vel_h` 在 ±5 限幅下前进约 1.6、侧向约 1.1 m/s 就饱和，`cmd_vel_h` 约 1.6/0.9 m/s。更快的命令或身体速度对策略来说与限幅边缘无法区分。做法：把 `lin_vel_h`、`cmd_vel_h`（actor 与 critic）和 `true_lin_vel_h`（critic）x/y 的 `std+eps` 乘 3，同时把第一层对应权重列乘 3。原范围内输入的第一层输出不变（实测最大差 2e-6），限幅边缘外扩 3 倍（前进约 4.6、侧向约 3.2 m/s）。`cmd_target_pos_h` 不动，因为它也承载 S1b 的 goto 偏移。只改 checkpoint 的数值，不改 203/222 布局和网络结构。
 - **接球晋级门槛**：TODO 只规定晋级时 S1b 必须全部达标、发球合法率下降 ≤5 个百分点，没有给接球本身的门槛。这里取全样本合法回球率 ≥ 60%（`receive_gate.DEFAULT_MIN_RETURN_RATE`，可用 `--min-return-rate` 改），与 S1b 的到位/稳定门槛一致。
 
+- **联合训练（`T1-Skill-Joint-v0`，`T1-Skill-JointEval-v0`；组 `joint_a`；2026-11-19 用户批准）**：步法最好的检查点 `speed_probe/model_1000`（S1b 71.6% / 72.8% / 0.0%）经 `scripts/skill/init_joint.py` 适配后续训：球、击球命令和 `cmd_mode` 的 STRIKE/RECOVER 通道在步法阶段恒为常数（std≈0、样本数 4.5e8，运行归一化器无法再适应），给它们物理量级的归一化并把第一层对应列清零，`cmd_target_pos_h` 的限幅从 1.4 m 放到 2.9 m；在步法输入上第一层输出与原检查点逐位相同（脚本断言）。
+  - **速度不进命令，由时间约束反推**：接球命令只有目标位置 + 剩余时间（加击球字段）。`rewards` 里的参考速度是 `distance / (deadline − now − arrive_margin_s)`（`footwork.time_constrained_speed`），时间下限 `brake_s`（0.35 s，增益 2.9/s，等于 1.4 m/s 引导的增益）使临近目标时线性减速；上限取速度探针当前分方向上限（前/侧/后椭圆），即策略已证明能跟踪的速度，晚到的机器人最多被要求这个速度。没有读取规划器的 `required_move_speed` 来构造奖励，它只用于场景排序（课程）和评测分档。
+  - **场景池**（`skill/receive_pool.py`，缓存 `tmp/receive_pool/`）：131072 个候选只规划一次（规划器每次调用约 12–14 s，与批大小无关），保留 63963 个可行场景，按 `required_move_speed` 排序并切出互不重叠的训练集 57567 行 / 留出评测集 6396 行。课程是排序后的前缀：起始 1.0 m/s，每次 +0.25，门槛是上限内场景的到位率 EMA ≥0.5 且跌倒 EMA ≤0.08（至少 5000 个回合），另有 20% 全范围抽样保留梯度。
+  - **挥拍轨迹**只覆盖截止时刻之后的 `move_lead_s`=0.7 s：时间零点是步法截止时刻（机器人应已到站位），此前球拍随身体。起始姿态来自默认姿态的正向运动学，轨迹参数（摆动时长、后摆距离、随挥）在建池时求解一次。接球的 `cmd_out_dir_h` 与定点回球一致（目标拍速向量 / 15），让 `static_band` 的挥拍技能可以直接复用。
+  - **接球的奖励窗口**：平衡惩罚在截止时刻到击球后 0.15 s 之间按 0.15 倍计（与发球同规则），之后 `gravity_xy`/`root_height` 乘 3；`arm_ready` 在该窗口内关闭，手臂由轨迹奖励引导。
+  - **PPO**：`TaskBalancedPPO` 按任务分别归一化 advantage（`extras["task_id"]`），固定学习率 1e-4、entropy 0.001（自适应调度会在冻结任务拖累下漂高）。任务配比 vel 25% / cruise_stop 10% / s1b 15% / 接球 40% / 无球定点回球 10%，步法部分沿用 speed_probe 的参数。
+  - **评测**：`scripts/skill/eval_joint.py`（留出集，全样本，按所需接近速度分档）加 `eval_s1b.py`；watcher 的 `--joint_runs` 每 200 轮推送两者。初始检查点在留出集上的基线（还没训练联合）：到位 34.2%，触球 0%。
+
+- **联合训练的后续改动（2026-11-19 至 11-20，均由 `receive_planner` 或 `T1-Skill-Joint*` 任务门控，其他任务不变）**：
+  - **无球训练**（`T1-Skill-JointBallFree-v0`，`receive_planner.ball_free`）：用户决定训练关球和碰撞以省资源，评测（`T1-Skill-JointEval-v0`）开真实碰撞；无球回合在击球后 `ball_free_post_hit_s` 结束（评测对齐用 2.5 s）。策略因此看不到球，击中球全靠规划器的击球点、时刻、拍速、拍面命令。
+  - **步法截止 0.3 s、边走边预备**：`move_lead_s` 0.7 → 0.3（场景池重规划），轨迹奖励起点提前 `walking_prep_s`=0.7 s，走路阶段目标由 `footwork.carry_with_body` 随身体平移/转向并在截止前 `blend_s`=0.1 s 渐变回世界系，窗口内关闭 `arm_ready`。动机是用户指出"到位后才挥拍"让时间约束不够用。**尚无评测证明有效。**
+  - **行为克隆合并**（`scripts/skill/bc_joint.py`、`skill/teacher_routing.py`）：按任务和阶段路由两位老师（步法老师标注步法任务、接球截止前和击球 0.55 s 之后；挥拍老师标注接球截止到击球后 0.55 s 和无球定点回球），每位老师只看自己训练时见过的字段；支持 DAgger（`--student --beta`）。
+  - **起点适配**：`scripts/skill/init_swing_joint.py`（挥拍 checkpoint：球输入清零且把常数折进偏置，步法命令字段给步法量级的归一化）、`make_ball_blind.py`、`init_joint.py`（步法 checkpoint）；均断言原输入上第一层/整网输出不变。
+  - **PPO**：`TaskBalancedPPO` 的 `critic_warmup_iterations`（前若干轮优势和熵置 0）。**注意：预热期间 actor 的输入归一化器仍在更新**；诊断显示预热不能保证 actor 输出不变，且从行为克隆学生起点 PPO 在学习率 1e-4 下 2–5 轮内崩溃（见 progress.md 2026-11-20 记录）。
+  - **单进程环境数**：PhysX 材质数上限 64K，约 65000 环境；`env.sim.physx.gpu_max_rigid_patch_count`/`contact_count` 需调大。
+
 ## 尚未实现（依赖 Stage 1 通过后的模型）
 
 - **Stage 2 喂球接球**：任务、喂球机（`skill/feeder.py`）、接球评测和晋级判定都已有代码，但**只有冒烟验证，还没训练过**。
