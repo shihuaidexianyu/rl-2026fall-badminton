@@ -1,0 +1,216 @@
+"""Frozen deterministic Stage 2 acceptance gate evaluator (plan_ac.md §5.3).
+
+Evaluates a single ``T1-Be2e-Hit2B-v0`` environment across all three Stage 2 suites
+without re-instantiating USD stages:
+  1. Official static-drop serve (1,024 trials, EventsCfg golden spawn + +-0.20 m / +-0.15 rad jitter)
+  2. Full-court holdout receive (2,048 trials, 0-2.5 m move, paired shot_arc = -0.8 vs +0.8)
+  3. 3-shot continuous rally (512 trials, consecutive 3-shot legal & no-fall rate)
+
+    python scripts/be2e/eval_stage2.py --headless --checkpoint logs/rsl_rl/t1_be2e_hit/<run>/model_N.pt
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from isaaclab.app import AppLauncher
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--checkpoint", required=True)
+parser.add_argument("--output", default=None)
+parser.add_argument("--num_envs", type=int, default=512)
+parser.add_argument("--serve_trials", type=int, default=1024)
+parser.add_argument("--receive_trials", type=int, default=2048)
+parser.add_argument("--rally_trials", type=int, default=512)
+parser.add_argument("--seed", type=int, default=1234)
+AppLauncher.add_app_launcher_args(parser)
+args = parser.parse_args()
+args.headless = True
+app = AppLauncher(args).app
+
+import badmintonlab_game.tasks  # noqa: E402, F401
+import gymnasium as gym  # noqa: E402
+import torch  # noqa: E402
+from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
+from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHitPPORunnerCfg  # noqa: E402
+from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2BEnvCfg  # noqa: E402
+from rsl_rl.runners import OnPolicyRunner  # noqa: E402
+
+install_be2e_ppo_classes()
+
+
+def _run_suite(
+    vec_env: Be2eVecEnv,
+    actor,
+    weights: tuple[float, float, float, float],
+    target_trials: int,
+    max_steps: int,
+    *,
+    receive_dist: float = 2.50,
+    fixed_arc_pair: bool = False,
+    rally_shots: int = 3,
+) -> tuple[list[dict[str, float]], list[tuple[int, bool]]]:
+    """Run one frozen suite inside the existing env; returns (shot_records, rally_outcomes)."""
+    base = vec_env.unwrapped
+    base.hit_task_weights = torch.tensor(weights, device=base.device, dtype=torch.float)
+    base.cur_receive_dist = float(receive_dist)
+    base.cfg.hit.rally_max_shots = (rally_shots, rally_shots)
+    base.cfg.hit.moving_start_prob_2b = 0.0
+    base.shot_records.clear()
+    base.record_shots = True
+
+    obs, _ = vec_env.reset()
+    n = base.num_envs
+    if fixed_arc_pair:
+        # Pair first half with shot_arc = -0.8 (flat/fast) and second half with +0.8 (high clear)
+        half = n // 2
+        base.shot_arc[:half] = -0.8
+        base.shot_arc[half:] = 0.8
+
+    rally_outcomes: list[tuple[int, bool]] = []
+    completed_eps = 0
+    for _ in range(max_steps):
+        if fixed_arc_pair:
+            half = n // 2
+            base.shot_arc[:half] = -0.8
+            base.shot_arc[half:] = 0.8
+        with torch.no_grad():
+            action = actor.act_inference(obs)
+            # Snapshot rally state right before auto-reset
+            pre_legal = base.rally_legal_shots.clone()
+            pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
+            pre_fell = base.fallen.clone()
+            obs, _, dones, _ = vec_env.step(action)
+        done_ids = dones.bool().nonzero(as_tuple=False).squeeze(-1)
+        if len(done_ids) > 0:
+            completed_eps += len(done_ids)
+            for i in done_ids.tolist():
+                total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
+                rally_outcomes.append((total_legal, bool(pre_fell[i].item())))
+        if completed_eps >= target_trials:
+            break
+
+    base.record_shots = False
+    return list(base.shot_records[:target_trials]), rally_outcomes[:target_trials]
+
+
+def main():
+    torch.manual_seed(args.seed)
+    env_cfg = T1Be2eHit2BEnvCfg()
+    env_cfg.scene.num_envs = args.num_envs
+    env_cfg.seed = args.seed
+    env_cfg.hit_curriculum.enabled = False
+    env_cfg.hit.ball_obs_noise_m = 0.0
+    env_cfg.hit.inflight_push_prob = 0.0
+    env_cfg.episode_length_s = 12.0
+
+    agent_cfg = Be2eHitPPORunnerCfg()
+    agent_cfg.seed = args.seed
+
+    vec_env = Be2eVecEnv(gym.make("T1-Be2e-Hit2B-v0", cfg=env_cfg))
+    runner = OnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=None, device=vec_env.device)
+    init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names)
+    runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
+    runner.load(args.checkpoint, load_optimizer=False)
+    actor = runner.alg.policy.eval()
+
+    # 1. Serve suite (1,024 trials)
+    srv_rec, _ = _run_suite(vec_env, actor, (0.0, 1.0, 0.0, 0.0), args.serve_trials, max_steps=900)
+    srv_n = max(len(srv_rec), 1)
+    srv_legal = sum(r["legal_in"] for r in srv_rec) / srv_n
+    srv_high = sum(r["high_serve_fault"] for r in srv_rec) / srv_n
+    srv_fall = sum(r["fell"] for r in srv_rec) / srv_n
+
+    # 2. Full-court holdout receive suite (2,048 trials, paired shot_arc = -0.8 vs +0.8)
+    rec_rec, _ = _run_suite(
+        vec_env,
+        actor,
+        (0.0, 0.0, 1.0, 0.0),
+        args.receive_trials,
+        max_steps=1500,
+        receive_dist=2.50,
+        fixed_arc_pair=True,
+    )
+    rec_n = max(len(rec_rec), 1)
+    rec_legal = sum(r["legal_in"] for r in rec_rec) / rec_n
+    rec_fall = sum(r["fell"] for r in rec_rec) / rec_n
+    errs = torch.tensor([r["land_err"] for r in rec_rec if r["legal_in"] > 0.5 and r["land_err"] == r["land_err"]])
+    med_err = float(errs.median().item()) if errs.numel() > 0 else float("inf")
+    z_low = torch.tensor(
+        [
+            r["pred_net_z"]
+            for r in rec_rec
+            if r["legal_in"] > 0.5 and r["shot_arc"] < 0.0 and r["pred_net_z"] == r["pred_net_z"]
+        ]
+    )
+    z_hi = torch.tensor(
+        [
+            r["pred_net_z"]
+            for r in rec_rec
+            if r["legal_in"] > 0.5 and r["shot_arc"] > 0.0 and r["pred_net_z"] == r["pred_net_z"]
+        ]
+    )
+    arc_sep = float((z_hi.median() - z_low.median()).item()) if (z_low.numel() > 0 and z_hi.numel() > 0) else 0.0
+
+    # 3. 3-shot continuous rally suite (512 trials)
+    _, ral_out = _run_suite(
+        vec_env, actor, (0.0, 0.0, 0.0, 1.0), args.rally_trials, max_steps=1200, receive_dist=2.20, rally_shots=3
+    )
+    ral_n = max(len(ral_out), 1)
+    ral_3shot = sum(1 for (cnt, fell) in ral_out if cnt >= 3 and not fell) / ral_n
+
+    gates = {
+        "serve_legal_96": srv_legal >= 0.96,
+        "serve_high_0p5": srv_high <= 0.005,
+        "serve_fall_1p0": srv_fall <= 0.01,
+        "receive_legal_80": rec_legal >= 0.80,
+        "receive_err_085": med_err <= 0.85,
+        "receive_arc_sep_090": arc_sep >= 0.90,
+        "receive_fall_4p0": rec_fall <= 0.04,
+        "rally_3shot_65": ral_3shot >= 0.65,
+    }
+    gates["passed"] = all(gates.values())
+    result = {
+        "checkpoint": os.path.abspath(args.checkpoint),
+        "serve": {"trials": len(srv_rec), "legal_rate": srv_legal, "high_fault_rate": srv_high, "fall_rate": srv_fall},
+        "receive": {
+            "trials": len(rec_rec),
+            "legal_rate": rec_legal,
+            "median_land_err_m": med_err,
+            "arc_net_z_sep_m": arc_sep,
+            "fall_rate": rec_fall,
+        },
+        "rally3": {"trials": len(ral_out), "three_shot_clean_rate": ral_3shot},
+        "stage2_gate": gates,
+    }
+    print(
+        f"[Stage2] Serve(n={len(srv_rec)}): legal={srv_legal:.2%} high={srv_high:.2%} fall={srv_fall:.2%} | "
+        f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} med_err={med_err:.2f}m arc_sep={arc_sep:.2f}m fall={rec_fall:.2%} | "
+        f"Rally3(n={len(ral_out)}): clean3={ral_3shot:.2%} -> Stage2={'PASS' if gates['passed'] else 'FAIL'}",
+        flush=True,
+    )
+    out = args.output or os.path.join(
+        os.path.dirname(os.path.abspath(args.checkpoint)),
+        f"stage2_{os.path.splitext(os.path.basename(args.checkpoint))[0]}.json",
+    )
+    with open(out, "w") as f:
+        json.dump(result, f, indent=2)
+    print(f"[Stage2] report: {out}", flush=True)
+    vec_env.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)
+    app.close()

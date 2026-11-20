@@ -11,7 +11,6 @@ from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.ppo import Be2ePPO
-from badmintonlab_game.skill import ballistics
 from tensordict import TensorDict
 
 
@@ -69,9 +68,9 @@ def test_rk4_preview_accuracy_and_boundaries():
         ]
     )
     prev = BS.preview_ball_trajectory(pos, vel)
-    ref_land, ref_t = ballistics.predict_landing(pos, vel, dt=0.005, horizon=3.0)
-    assert (prev["land_p"] - ref_land).norm(dim=-1).max().item() < 0.005
-    assert (prev["t_land"] - ref_t).abs().max().item() < 0.005
+    ref = BS.preview_ball_trajectory(pos, vel, dt=0.005, steps=600)
+    assert (prev["land_p"] - ref["land_p"]).norm(dim=-1).max().item() < 0.005
+    assert (prev["t_land"] - ref["t_land"]).abs().max().item() < 0.005
 
     # Row 0 started at z=0.90 RISING: t105 MUST be > 1.0 s (future descending crossing), NOT 0!
     assert prev["t105"][0].item() > 1.0
@@ -207,6 +206,14 @@ def test_rewards_anti_hacking_properties():
     target = torch.tensor([[4.0, 0.0]]).expand(3, 2)
     r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
     assert r_acc[0] > r_acc[1] > r_acc[2]
+
+    # 4. Zero-baseline velocity tracking pays strictly 0 at v=0 on moving commands, >0 on any step toward v_ref
+    v_ref = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
+    v_h = torch.tensor([[0.0, 0.0], [0.25, 0.0], [0.0, 0.0]])
+    vel_r, k_n = RW.adaptive_vel_track(v_h, v_ref, subtract_zero_baseline=True)
+    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0
+    assert vel_r[1].item() > 0.1
+    assert vel_r[2].item() > 3.0  # standing still on v_ref=0 still pays full hold score
 
 
 def test_be2e_actor_critic_and_ppo_lifecycle():

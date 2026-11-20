@@ -14,7 +14,7 @@ import time
 from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--task", default="T1-Skill-Move-v0")
+parser.add_argument("--task", default="T1-Be2e-Loco-v0")
 parser.add_argument("--num_envs", type=int, nargs="+", default=[4096])
 parser.add_argument("--warmup", type=int, default=5)
 parser.add_argument("--steps", type=int, default=20)
@@ -26,12 +26,20 @@ app = AppLauncher(args).app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
-from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eLocoEnvCfg  # noqa: E402
-from badmintonlab_game.tasks.direct.t1_skill.skill_env_cfg import T1SkillEnvCfg  # noqa: E402
+from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import (  # noqa: E402
+    T1Be2eHit2AEnvCfg,
+    T1Be2eHit2BEnvCfg,
+    T1Be2eLocoEnvCfg,
+)
 
 
 def profile_once(task: str, num_envs: int, warmup: int, steps: int):
-    cfg = T1Be2eLocoEnvCfg() if task.startswith("T1-Be2e-") else T1SkillEnvCfg()
+    if "Hit2B" in task or "Hit2C" in task:
+        cfg = T1Be2eHit2BEnvCfg()
+    elif "Hit" in task:
+        cfg = T1Be2eHit2AEnvCfg()
+    else:
+        cfg = T1Be2eLocoEnvCfg()
     cfg.scene.num_envs = num_envs
     if num_envs >= 16384:
         cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**22)

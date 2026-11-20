@@ -1,4 +1,4 @@
-"""PPO runner configurations for the clean-sheet T1 be2e pipeline (plan_ac.md §3.4)."""
+"""PPO runner configurations for the clean-sheet T1 be2e pipeline (plan_ac.md §3.4 & §5)."""
 
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, RslRlPpoAlgorithmCfg
@@ -42,6 +42,20 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
 
 
 @configclass
+class Be2eHitPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
+    """Stage 2 transfer PPO: Critic EV>=0.85 unfreeze (<=30 iters) + 15-iter Actor warmup + KL<=0.015."""
+
+    learning_rate: float = 1.0e-4
+    critic_learning_rate: float = 3.0e-4
+    desired_kl: float = 0.01
+    max_kl: float = 0.015
+    critic_unfreeze_ev: float = 0.85
+    critic_warmup_max_iterations: int = 30
+    critic_unfreeze_patience: int = 2
+    actor_warmup_iterations: int = 15
+
+
+@configclass
 class Be2eLocoPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     num_steps_per_env = 24
     max_iterations = 4000
@@ -51,3 +65,11 @@ class Be2eLocoPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     clip_actions = None  # env applies the uniform 0.5 rad contract; PPO scores raw Gaussian actions
     policy = Be2eActorCriticCfg()
     algorithm = Be2ePPOAlgorithmCfg()
+
+
+@configclass
+class Be2eHitPPORunnerCfg(Be2eLocoPPORunnerCfg):
+    max_iterations = 6000
+    save_interval = 200
+    experiment_name = "t1_be2e_hit"
+    algorithm = Be2eHitPPOAlgorithmCfg()

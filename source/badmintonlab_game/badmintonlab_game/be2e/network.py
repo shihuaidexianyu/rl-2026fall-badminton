@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import torch
@@ -172,7 +171,3 @@ class Be2eActorCritic(ActorCritic):
             - 0.5
         )
         return kl.sum(dim=-1).mean()
-
-
-# Keep math imported cleanly if needed later
-_LOG_2 = math.log(2.0)

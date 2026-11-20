@@ -4,14 +4,85 @@ from __future__ import annotations
 
 from typing import Any
 
+import gymnasium as gym
 import torch
 import torch.nn as nn
 import torch.optim as optim
+from rsl_rl.algorithms import PPO
+from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
-from badmintonlab_game.skill.ppo import TerminalBootstrapPPO
-
 from .network import Be2eActorCritic
+
+
+class TerminalBootstrapPPO(PPO):
+    """PPO whose truncation bootstrap uses the critic value of the pre-reset terminal observation."""
+
+    def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+        terminal = extras.get("terminal_obs")
+        time_outs = extras.get("time_outs")
+        if terminal is not None and time_outs is not None:
+            mask = time_outs.to(self.device).bool()
+            if mask.any():
+                ids = mask.nonzero(as_tuple=False).squeeze(-1)
+                term = TensorDict({key: value[ids] for key, value in terminal.items()}, batch_size=[len(ids)])
+                value = self.policy.evaluate(term).squeeze(-1)
+                rewards = rewards.clone()
+                rewards[ids] += self.gamma * value
+            extras = {key: value for key, value in extras.items() if key not in ("time_outs", "terminal_obs")}
+        super().process_env_step(obs, rewards, dones, extras)
+
+
+class Be2eVecEnv(VecEnv):
+    """RSL-RL VecEnv wrapper for T1Be2e environments; passes raw Gaussian actions through untouched."""
+
+    def __init__(self, env: gym.Env):
+        self.env = env
+        base = env.unwrapped
+        self.num_envs = base.num_envs
+        self.num_actions = base.cfg.action_space
+        self.max_episode_length = base.max_episode_length
+        self.device = base.device
+        self.env.reset()
+
+    @property
+    def unwrapped(self):
+        return self.env.unwrapped
+
+    @property
+    def cfg(self):
+        return self.unwrapped.cfg
+
+    @property
+    def episode_length_buf(self) -> torch.Tensor:
+        return self.unwrapped.episode_length_buf
+
+    @episode_length_buf.setter
+    def episode_length_buf(self, value: torch.Tensor):
+        self.unwrapped.episode_length_buf = value
+
+    def seed(self, seed: int = -1) -> int:
+        return self.unwrapped.seed(seed)
+
+    @staticmethod
+    def _td(obs: dict, n: int) -> TensorDict:
+        return TensorDict(dict(obs), batch_size=[n])
+
+    def get_observations(self) -> TensorDict:
+        return self._td(self.unwrapped._get_observations(), self.num_envs)
+
+    def reset(self):
+        obs, extras = self.env.reset()
+        return self._td(obs, self.num_envs), extras
+
+    def step(self, actions: torch.Tensor):
+        obs, rewards, terminated, truncated, extras = self.env.step(actions)
+        dones = (terminated | truncated).long()
+        extras["time_outs"] = truncated
+        return self._td(obs, self.num_envs), rewards, dones, extras
+
+    def close(self):
+        return self.env.close()
 
 
 class SplitOptimizer:
@@ -249,8 +320,9 @@ class Be2ePPO(TerminalBootstrapPPO):
 
 
 def install_be2e_ppo_classes() -> None:
-    """Expose ``Be2eActorCritic`` and ``Be2ePPO`` to ``OnPolicyRunner``'s dynamic lookup."""
+    """Expose ``Be2eActorCritic``, ``Be2ePPO`` and ``TerminalBootstrapPPO`` to ``OnPolicyRunner``."""
     import rsl_rl.runners.on_policy_runner as runner_module
 
+    runner_module.TerminalBootstrapPPO = TerminalBootstrapPPO
     runner_module.Be2eActorCritic = Be2eActorCritic
     runner_module.Be2ePPO = Be2ePPO

@@ -1,0 +1,269 @@
+"""Stage 2 ballistic ball feeder, EventsCfg serve spawn, and 2C stratified shot pool (plan_ac.md §5).
+
+Pure PyTorch (zero Isaac Sim dependency) so every ballistic solve, net-clearance check,
+serve spawn bound, and 3x3x3 stratified resampling invariant can be unit-tested directly.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from .ball_state import (
+    COURT_HALF_LEN,
+    SINGLES_HALF_W,
+    _rk4_step,
+    net_height_at_y,
+    preview_ball_trajectory,
+)
+
+# Official static-drop serve coordinates in canonical court frame (eval-play exact match)
+SERVE_RELEASE_LOCAL: tuple[float, float, float] = (-2.55, 0.0, 2.20)
+
+# Optimized EventsCfg golden serve/defense-compatible spawn zone (User Decision #3 & plan_ac.md §5.1)
+EVENTS_CFG_SPAWN_X: tuple[float, float] = (-2.95, -2.75)
+EVENTS_CFG_SPAWN_Y: tuple[float, float] = (-0.65, -0.45)
+EVENTS_CFG_SPAWN_YAW: tuple[float, float] = (-0.08, 0.08)
+
+# Opponent launch region for synthetic incoming feeds: (x_lo, x_hi, |y|_max, z_lo, z_hi)
+DEFAULT_LAUNCH_REGION: tuple[float, float, float, float, float] = (1.8, 5.2, 2.1, 1.1, 2.2)
+
+
+def flight_position(start: torch.Tensor, vel: torch.Tensor, time: torch.Tensor, dt: float = 0.01) -> torch.Tensor:
+    """Shuttle position ``(N, 3)`` after per-row ``time (N,)`` under exact official drag + gravity."""
+    if time.numel() == 0:
+        return start.clone()
+    p = start.clone()
+    v = vel.clone()
+    steps = int(math.ceil(float(time.max().item()) / dt))
+    out = p.clone()
+    for i in range(steps):
+        rem = (time - float(i) * dt).clamp(0.0, dt)
+        p_new, v_new = _rk4_step(p, v, dt)
+        frac = (rem / dt).unsqueeze(-1)
+        out = torch.where((rem > 0.0).unsqueeze(-1), p + frac * (p_new - p), out)
+        p, v = p_new, v_new
+    return out
+
+
+def solve_launch(
+    start: torch.Tensor,
+    target: torch.Tensor,
+    time: torch.Tensor,
+    iters: int = 6,
+    eps: float = 1e-3,
+    dt: float = 0.01,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Batched Newton inverse-ballistics solver: returns ``(vel (N, 3), residual_m (N,))``."""
+    n = start.shape[0]
+    if n == 0:
+        return torch.zeros_like(start), torch.zeros(0, device=start.device, dtype=start.dtype)
+    g = torch.tensor((0.0, 0.0, -9.81), device=start.device, dtype=start.dtype)
+    t = time.unsqueeze(-1).clamp_min(0.15)
+    # Initial guess: drag-free parabola scaled slightly upward to help Newton converge smoothly
+    vel = (target - start - 0.5 * g * t * t) / t
+    vel = vel * 1.15
+    for _ in range(iters):
+        pos = flight_position(start, vel, time, dt=dt)
+        err = pos - target
+        jac = torch.empty((n, 3, 3), device=start.device, dtype=start.dtype)
+        for k in range(3):
+            dv = torch.zeros_like(vel)
+            dv[:, k] = eps
+            jac[:, :, k] = (flight_position(start, vel + dv, time, dt=dt) - pos) / eps
+        # Small Levenberg damping avoids singular Jacobians on degenerate inputs
+        eye = torch.eye(3, device=start.device, dtype=start.dtype).unsqueeze(0)
+        step = torch.linalg.solve(jac + 1e-6 * eye, err.unsqueeze(-1)).squeeze(-1)
+        vel = vel - step.clamp(-25.0, 25.0)
+    residual = (flight_position(start, vel, time, dt=dt) - target).norm(dim=-1)
+    return vel, residual
+
+
+def _net_clear_incoming(
+    start: torch.Tensor, vel: torch.Tensor, dt: float = 0.02, steps: int = 100
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Check whether incoming shots (+x -> -x) clear the net plane ``x = 0`` above ``h_net(y)``."""
+    p = start.clone()
+    v = vel.clone()
+    n = p.shape[0]
+    crossed = torch.zeros(n, device=p.device, dtype=torch.bool)
+    net_y = torch.zeros(n, device=p.device, dtype=p.dtype)
+    net_z = torch.zeros(n, device=p.device, dtype=p.dtype)
+    for _ in range(steps):
+        p_new, v_new = _rk4_step(p, v, dt)
+        hit = (~crossed) & (p[:, 0] > 0.0) & (p_new[:, 0] <= 0.0)
+        dx = (p[:, 0] - p_new[:, 0]).clamp_min(1e-9)
+        frac = (p[:, 0] / dx).clamp(0.0, 1.0)
+        net_y = torch.where(hit, p[:, 1] + frac * (p_new[:, 1] - p[:, 1]), net_y)
+        net_z = torch.where(hit, p[:, 2] + frac * (p_new[:, 2] - p[:, 2]), net_z)
+        crossed = crossed | hit
+        p, v = p_new, v_new
+    ok = crossed & (net_z >= net_height_at_y(net_y) + 0.05) & (net_y.abs() <= 3.0)
+    return ok, net_z
+
+
+def sample_incoming_feed(
+    robot_xy: torch.Tensor,
+    dist_range: tuple[float, float],
+    flight_time_range: tuple[float, float],
+    hit_height_range: tuple[float, float],
+    launch_region: tuple[float, float, float, float, float] = DEFAULT_LAUNCH_REGION,
+    target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35),
+    max_req_move_speed: float = 2.6,
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
+
+    Returns dict with ``start (N, 3)``, ``velocity (N, 3)``, ``target (N, 3)``,
+    ``flight_time (N,)``, ``residual (N,)``.
+    """
+    n, dev = robot_xy.shape[0], robot_xy.device
+    if n == 0:
+        z3 = torch.zeros((0, 3), device=dev)
+        z1 = torch.zeros(0, device=dev)
+        return {"start": z3, "velocity": z3, "target": z3, "flight_time": z1, "residual": z1}
+
+    def uni(lo: float, hi: float) -> torch.Tensor:
+        return lo + (hi - lo) * torch.rand(n, device=dev, generator=generator)
+
+    angle = uni(-math.pi, math.pi)
+    dist = uni(dist_range[0], dist_range[1])
+    tx = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1])
+    ty = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3])
+    tz = uni(hit_height_range[0], hit_height_range[1])
+    target = torch.stack((tx, ty, tz), dim=-1)
+
+    actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)
+    t_flight = uni(flight_time_range[0], flight_time_range[1])
+    if max_req_move_speed > 0.0:
+        min_t = actual_dist / max_req_move_speed + 0.35
+        t_flight = torch.maximum(t_flight, min_t).clamp(flight_time_range[0], max(flight_time_range[1], 2.2))
+
+    x_lo, x_hi, y_max, z_lo, z_hi = launch_region
+    start = torch.stack((uni(x_lo, x_hi), uni(-y_max, y_max), uni(z_lo, z_hi)), dim=-1)
+    vel, res = solve_launch(start, target, t_flight)
+
+    # Single vectorized repair pass for rare low/flat trajectories that clip the net or exceed 55 m/s
+    clear, _ = _net_clear_incoming(start, vel)
+    bad = (~clear) | (vel.norm(dim=-1) > 55.0) | (res > 0.05) | (~torch.isfinite(vel).all(dim=-1))
+    if bad.any():
+        b_ids = bad.nonzero(as_tuple=False).squeeze(-1)
+        s_fix = start[b_ids].clone()
+        s_fix[:, 2] = 2.0
+        t_fix = (t_flight[b_ids] + 0.30).clamp(max=2.2)
+        v_fix, r_fix = solve_launch(s_fix, target[b_ids], t_fix)
+        start[b_ids] = s_fix
+        t_flight[b_ids] = t_fix
+        vel[b_ids] = v_fix
+        res[b_ids] = r_fix
+
+    return {"start": start, "velocity": vel, "target": target, "flight_time": t_flight, "residual": res}
+
+
+def sample_serve_spawn(
+    n: int,
+    device: torch.device | str,
+    jitter_xy: float = 0.20,
+    jitter_yaw: float = 0.15,
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample robot ``(xy (N, 2), yaw (N,))`` around the optimized EventsCfg serve/defense zone."""
+
+    def uni(lo: float, hi: float) -> torch.Tensor:
+        return lo + (hi - lo) * torch.rand(n, device=device, generator=generator)
+
+    x = (uni(*EVENTS_CFG_SPAWN_X) + uni(-jitter_xy, jitter_xy)).clamp(-6.4, -0.8)
+    y = (uni(*EVENTS_CFG_SPAWN_Y) + uni(-jitter_xy, jitter_xy)).clamp(-2.35, 2.35)
+    yaw = uni(*EVENTS_CFG_SPAWN_YAW) + uni(-jitter_yaw, jitter_yaw)
+    return torch.stack((x, y), dim=-1), yaw
+
+
+def sample_target_command(
+    n: int,
+    device: torch.device | str,
+    x_range: tuple[float, float] = (0.8, 6.2),
+    y_abs_max: float = 2.3,
+    arc_range: tuple[float, float] = (-1.0, 1.0),
+    generator: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Sample opponent-court target landing ``(N, 2)`` and desired ``shot_arc (N,)``."""
+
+    def uni(lo: float, hi: float) -> torch.Tensor:
+        return lo + (hi - lo) * torch.rand(n, device=device, generator=generator)
+
+    tx = uni(x_range[0], x_range[1])
+    ty = uni(-y_abs_max, y_abs_max)
+    arc = uni(arc_range[0], arc_range[1])
+    return torch.stack((tx, ty), dim=-1), arc
+
+
+class StratifiedBallPool:
+    """Stage 2C 3x3 court-grid x 3 speed/height stratified real-match incoming ball pool (plan_ac.md §5.1).
+
+    Prevents narrow-distribution collapse when replaying real shots collected from 2B mirror self-play.
+    """
+
+    def __init__(self, start_pos: torch.Tensor, start_vel: torch.Tensor, device: torch.device | str):
+        pos = start_pos.to(device=device, dtype=torch.float32).clone()
+        vel = start_vel.to(device=device, dtype=torch.float32).clone()
+        # Canonicalize into incoming direction (opponent x > 0 -> own half x < 0)
+        flip = pos[:, 0] < 0.0
+        if flip.any():
+            pos[flip, 0] = -pos[flip, 0]
+            pos[flip, 1] = -pos[flip, 1]
+            vel[flip, 0] = -vel[flip, 0]
+            vel[flip, 1] = -vel[flip, 1]
+
+        # Preview incoming trajectories to filter legal own-half landings & build 3x3x3 strata
+        prev = preview_ball_trajectory(pos, vel)
+        valid = prev["land_in_my"] & (prev["t_land"] >= 0.45) & (prev["t_land"] <= 2.8)
+        if not valid.any():
+            raise ValueError("StratifiedBallPool received zero valid own-half incoming shots.")
+
+        self.start_pos = pos[valid].contiguous()
+        self.start_vel = vel[valid].contiguous()
+        land_xy = prev["land_p"][valid, :2]
+        v105_mag = prev["v105"][valid].norm(dim=-1)
+
+        # 3x3 own-court landing grid: x in [-6.7, 0] (3 bins), y in [-2.59, 2.59] (3 bins)
+        gx = (((-land_xy[:, 0]) / COURT_HALF_LEN) * 3.0).long().clamp(0, 2)
+        gy = (((land_xy[:, 1] + SINGLES_HALF_W) / (2.0 * SINGLES_HALF_W)) * 3.0).long().clamp(0, 2)
+        # 3 arrival speed/tempo tertiles via quantiles
+        q33 = torch.quantile(v105_mag, 1.0 / 3.0)
+        q66 = torch.quantile(v105_mag, 2.0 / 3.0)
+        gs = torch.where(v105_mag < q33, 0, torch.where(v105_mag < q66, 1, 2)).long()
+        stratum_id = gx * 9 + gy * 3 + gs  # 0..26
+
+        self.strata: list[torch.Tensor] = []
+        for s in range(27):
+            idx = (stratum_id == s).nonzero(as_tuple=False).squeeze(-1)
+            if idx.numel() > 0:
+                self.strata.append(idx)
+        self.device = self.start_pos.device
+
+    @classmethod
+    def load(cls, path: str, device: torch.device | str) -> StratifiedBallPool:
+        data = torch.load(path, map_location=device, weights_only=True)
+        return cls(data["start_pos"], data["start_vel"], device=device)
+
+    @property
+    def size(self) -> int:
+        return int(self.start_pos.shape[0])
+
+    @property
+    def num_active_strata(self) -> int:
+        return len(self.strata)
+
+    def sample(self, n: int, generator: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """Uniformly sample across active strata, then uniformly within each chosen stratum."""
+        k = len(self.strata)
+        chosen_s = torch.randint(0, k, (n,), device=self.device, generator=generator)
+        chosen_idx = torch.empty(n, dtype=torch.long, device=self.device)
+        for s_idx, pool_ids in enumerate(self.strata):
+            mask = chosen_s == s_idx
+            cnt = int(mask.sum().item())
+            if cnt > 0:
+                pick = torch.randint(0, pool_ids.numel(), (cnt,), device=self.device, generator=generator)
+                chosen_idx[mask] = pool_ids[pick]
+        return self.start_pos[chosen_idx], self.start_vel[chosen_idx]

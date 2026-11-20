@@ -37,8 +37,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
-from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
-from badmintonlab_game.skill.ppo import SkillVecEnv, install_ppo_classes  # noqa: E402
+from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
 from isaaclab_tasks.utils import get_checkpoint_path  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
@@ -46,7 +45,6 @@ from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
-install_ppo_classes()
 install_be2e_ppo_classes()
 
 
@@ -90,7 +88,7 @@ def main(env_cfg, agent_cfg):
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     try:
-        vec_env = SkillVecEnv(env)
+        vec_env = Be2eVecEnv(env)
         runner = OnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         runner.add_git_repo_to_log(__file__)
 

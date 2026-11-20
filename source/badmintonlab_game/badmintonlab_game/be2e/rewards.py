@@ -16,6 +16,21 @@ def gauss(err_sq: torch.Tensor, sigma: float | torch.Tensor) -> torch.Tensor:
     return torch.exp(-err_sq / (sigma * sigma))
 
 
+def directional_cap(direction_h: torch.Tensor, caps: torch.Tensor) -> torch.Tensor:
+    """Elliptical speed cap along heading-frame directions ``(N, 2)`` from ``(fwd, lat, back)`` caps."""
+    u = direction_h / direction_h.norm(dim=-1, keepdim=True).clamp_min(1e-9)
+    cx = torch.where(u[:, 0] >= 0.0, caps[0], caps[2])
+    return 1.0 / ((u[:, 0] / cx).square() + (u[:, 1] / caps[1]).square()).sqrt().clamp_min(1e-9)
+
+
+def racket_failure(
+    racket_on_ground: torch.Tensor, active: torch.Tensor, fallen: torch.Tensor, failed: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One-shot racket-ground failure mask during non-hitting locomotion commands."""
+    event = racket_on_ground & active & (~fallen) & (~failed)
+    return event, failed | event
+
+
 # ------------------------------------------------------------------ Stage 1 primitives
 def braking_vel_ref(
     e_p: torch.Tensor,
@@ -38,15 +53,29 @@ def adaptive_vel_track(
     v_h: torch.Tensor,
     v_ref: torch.Tensor,
     w_narrow: float = 2.5,
-    w_wide: float = 1.0,
+    w_wide: float = 1.5,
+    subtract_zero_baseline: bool = True,
+    moving_thresh: float = 0.15,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Narrow + wide additive velocity tracking kernels with speed-adaptive sigmas."""
+    """Narrow + wide additive velocity tracking kernels with speed-adaptive sigmas.
+
+    When ``subtract_zero_baseline`` is enabled and ``|v_ref| > moving_thresh``, the free
+    residual kernel value at ``v_h = 0`` is subtracted and clamped at 0 so standing frozen
+    on a moving command pays strictly ``0.0`` while any step toward ``v_ref`` yields
+    immediate positive reward.
+    """
     ref_speed = v_ref.norm(dim=-1)
     err_sq = (v_h - v_ref).square().sum(dim=-1)
     sig_n = (0.25 * ref_speed).clamp_min(0.25)
     sig_w = (0.50 * ref_speed).clamp_min(0.60)
     k_n = gauss(err_sq, sig_n)
     k_w = gauss(err_sq, sig_w)
+    if subtract_zero_baseline:
+        moving = ref_speed > moving_thresh
+        ref_sq = ref_speed.square()
+        k_n_eff = torch.where(moving, (k_n - gauss(ref_sq, sig_n)).clamp_min(0.0), k_n)
+        k_w_eff = torch.where(moving, (k_w - gauss(ref_sq, sig_w)).clamp_min(0.0), k_w)
+        return w_narrow * k_n_eff + w_wide * k_w_eff, k_n_eff
     return w_narrow * k_n + w_wide * k_w, k_n
 
 

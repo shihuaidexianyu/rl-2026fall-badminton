@@ -16,12 +16,10 @@ from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.action_contract import Be2eActionContract
-from badmintonlab_game.skill import footwork as footwork_rules
+from badmintonlab_game.be2e.obs_layout import ProprioHistory
 from badmintonlab_game.skill import s1b
-from badmintonlab_game.skill import speed_curriculum as speed_rules
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 from badmintonlab_game.skill.kinematics import T1Kinematics, grounded_root_height
-from badmintonlab_game.skill.obs_layout import ProprioHistory
 
 from .be2e_env_cfg import SUBTASK_AGILE, SUBTASK_NAMES, SUBTASK_S1B, SUBTASK_STAND, T1Be2eLocoEnvCfg
 
@@ -229,15 +227,18 @@ class T1Be2eEnv(DirectRLEnv):
 
         # Apply virtual upper-body recoil wrench pulses / standstill trunk push
         self._apply_disturbances()
+        self._before_substeps()
 
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
-        for _ in range(self.cfg.decimation):
+        for k in range(self.cfg.decimation):
             self._sim_step_counter += 1
+            self._on_substep(k)
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and rendering:
                 self.sim.render()
             self.scene.update(dt=self.physics_dt)
+        self._after_substeps()
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
@@ -266,6 +267,15 @@ class T1Be2eEnv(DirectRLEnv):
         self._obs_cache = obs
         self.obs_buf = obs
         return obs, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
+
+    def _before_substeps(self) -> None:
+        pass
+
+    def _on_substep(self, k: int) -> None:
+        pass
+
+    def _after_substeps(self) -> None:
+        pass
 
     # ================================================================== disturbances
     def _apply_disturbances(self):
@@ -368,7 +378,7 @@ class T1Be2eEnv(DirectRLEnv):
             racket_down,
         )
         footwork = torch.ones_like(self.fallen)
-        self.racket_fail_event, self.command_racket_failed = footwork_rules.racket_failure(
+        self.racket_fail_event, self.command_racket_failed = RW.racket_failure(
             racket_down, footwork, self.fallen, self.command_racket_failed
         )
         self.episode_racket_fail |= self.racket_fail_event
@@ -429,6 +439,29 @@ class T1Be2eEnv(DirectRLEnv):
         lcfg, n, dev = self.cfg.loco, len(ids), self.device
         root = self._root_local()[ids, :2]
         x_lo, x_hi, y_lo, y_hi = lcfg.agile_bounds
+        if self.cfg.curriculum.enabled and self.curriculum_level == 0:
+            # L0 cold-start: forward-cone walking targets at 1.2–3.5 m, facing the direction of travel
+            # so bipedal stepping emerges rapidly before opening omnidirectional movement in L1.
+            cur_yaw = self._yaw()[ids]
+            ang = cur_yaw + (torch.rand(n, device=dev) * 2.0 - 1.0) * (math.pi / 4.0)
+            dist = 1.2 + torch.rand(n, device=dev) * 2.3
+            target = root + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
+            target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
+            target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
+            # If clamped too close (< 1.0 m), mirror toward court center (-3.5, 0.0)
+            actual_d = (target - root).norm(dim=-1)
+            to_center = torch.tensor((-3.5, 0.0), device=dev) - root
+            to_center = to_center / to_center.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            fallback = root + 2.2 * to_center
+            fallback[:, 0] = fallback[:, 0].clamp(x_lo, x_hi)
+            fallback[:, 1] = fallback[:, 1].clamp(y_lo, y_hi)
+            target = torch.where((actual_d < 1.0).unsqueeze(-1), fallback, target)
+            delta = target - root
+            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
+            self._issue_command(ids, target, target_yaw)
+            self.retarget_time[ids] = math.inf
+            return
+
         d_lo, d_hi = lcfg.agile_distance
         dist = d_lo + torch.rand(n, device=dev) * (d_hi - d_lo)
         ang = torch.rand(n, device=dev) * (2.0 * math.pi)
@@ -564,7 +597,7 @@ class T1Be2eEnv(DirectRLEnv):
         e_p = world_to_heading(self.stand_target - root[:, :2], yaw)
         dist = e_p.norm(dim=-1)
         caps = self._level_caps()
-        cap_along = speed_rules.cap_along(e_p, caps)
+        cap_along = RW.directional_cap(e_p, caps)
         v_ref, v_ref_mag = RW.braking_vel_ref(e_p, cap_along, a_brake=cfg.a_brake, r_dead=cfg.r_dead)
         heading_err = wrap_to_pi(self.target_yaw - yaw)
         w_ref = (heading_err / 0.5).clamp(-1.5, 1.5)
@@ -573,16 +606,28 @@ class T1Be2eEnv(DirectRLEnv):
         active_move = (~self.command_scored) & (~self.command_racket_failed)
 
         terms: dict[str, torch.Tensor] = {}
-        vel_rew, track_narrow = RW.adaptive_vel_track(v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide)
+        vel_rew, track_narrow = RW.adaptive_vel_track(
+            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, subtract_zero_baseline=True
+        )
         terms["vel_track"] = vel_rew
+
+        # Anti-standstill gate & gentle stall penalty when commanded to move outside stop_radius
+        at_goal = dist < cfg.stop_radius
+        moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
+        speed_mag = v_h.norm(dim=-1)
+        move_far = (v_ref_mag > 0.20) & (~at_goal)
+        move_gate = torch.where(
+            move_far, (speed_mag / cfg.stall_speed_thresh).clamp(0.0, 1.0), torch.ones_like(speed_mag)
+        )
+        stall_frac = (1.0 - speed_mag / cfg.stall_speed_thresh).clamp(0.0, 1.0)
+        terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
+
         yaw_err_sq = (w_z - w_ref).square()
-        terms["yaw_track"] = cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(
-            yaw_err_sq, 1.0
+        terms["yaw_track"] = move_gate * (
+            cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
         )
 
         # Gait shaping (off inside stop_radius to prevent stepping in place)
-        at_goal = dist < cfg.stop_radius
-        moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
         gait = (moving_cmd & (~at_goal)).float()
         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
         air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
@@ -621,9 +666,11 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
 
-        # Gentle arm_ready ONLY on non-recoil envs
+        # Gentle arm_ready ONLY on non-recoil envs and never as a free standstill annuity
         arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
-        terms["arm_ready"] = cfg.arm_ready * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
+        terms["arm_ready"] = (
+            cfg.arm_ready * move_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
+        )
 
         # Physical regularization + Option 1 OOB pullback
         terms["gravity_xy"] = cfg.gravity_xy * data.projected_gravity_b[:, :2].square().sum(-1)
@@ -677,7 +724,11 @@ class T1Be2eEnv(DirectRLEnv):
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         self._log_episodes(env_ids)
         super()._reset_idx(env_ids)
-        self.subtask[env_ids] = torch.multinomial(self.subtask_weights, len(env_ids), replacement=True)
+        if self.cfg.curriculum.enabled and self.curriculum_level == 0:
+            # L0 cold-start: 100% walking commands (no standstill / hold annuity before stepping is learned)
+            self.subtask[env_ids] = SUBTASK_AGILE
+        else:
+            self.subtask[env_ids] = torch.multinomial(self.subtask_weights, len(env_ids), replacement=True)
         self._sample_delays(env_ids)
         self._reset_robot(env_ids)
         self._park_ball(env_ids)
@@ -802,12 +853,16 @@ class T1Be2eEnv(DirectRLEnv):
             self.next_command_time[ids] = torch.where(active, first, inf)
             self.window_end[ids] = torch.where(active, inf, s1b.hold_duration(len(ids), dev))
 
-        # Agile schedule: immediate or short-delay 2 commands inside 8 s episode
+        # Agile schedule: immediate command at L0; short delay at L1+
         is_agile = sub == SUBTASK_AGILE
         if is_agile.any():
             ids = env_ids[is_agile]
             self.planned_commands[ids] = 2
-            self.next_command_time[ids] = 0.1 + torch.rand(len(ids), device=dev) * 0.4
+            if self.cfg.curriculum.enabled and self.curriculum_level == 0:
+                self.next_command_time[ids] = 0.0
+                self._issue_agile_command(ids, allow_retarget=False)
+            else:
+                self.next_command_time[ids] = 0.1 + torch.rand(len(ids), device=dev) * 0.4
 
         # Standstill schedule: hold in place for full episode
         is_stand = sub == SUBTASK_STAND

@@ -1,20 +1,89 @@
-"""Configuration for the clean-sheet T1 be2e environment (plan_ac.md §3–5)."""
+"""Configuration for the clean-sheet T1 be2e environments (Stage 1 loco & Stage 2A–2C hitting)."""
 
 from __future__ import annotations
 
+import dataclasses
+
 from isaaclab.envs import DirectRLEnvCfg
+from isaaclab.scene import InteractiveSceneCfg
+from isaaclab.sensors import ContactSensorCfg
 from isaaclab.sim import PhysxCfg, SimulationCfg
 from isaaclab.utils import configclass
 
 from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_court
+from badmintonlab_game.assets.robots.booster import BOOSTER_T1_CFG
 from badmintonlab_game.be2e.obs_layout import ACTOR_DIM, CRITIC_DIM
 from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, NUM_JOINTS, PHYSICS_DT, delay_steps
-from badmintonlab_game.tasks.direct.t1_skill.skill_env_cfg import T1SkillSceneCfg, TerminationCfg
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.badminton_scene_cfg import (
+    DualAgentSceneCfg,
+    _racket_sensor,
+)
+from badmintonlab_game.tasks.manager_based.badmintonlab_game.mdp.events import spawn_urdf_with_racket_material
 
+_OFFICIAL_SCENE = DualAgentSceneCfg(num_envs=1, env_spacing=15.0)
+_GROUND_PRIM = _racket_sensor(0, ground=True).filter_prim_paths_expr[0]
+_SHUTTLE_PRIM = "{ENV_REGEX_NS}/Shuttle"
+_ROBOT_PRIM = "{ENV_REGEX_NS}/Robot0"
+
+FALL_BODIES = ("Trunk", "H1", "H2", "Waist", "Hip_.*")
+SUPPORT_BODIES = ("AL.*", "AR.*", "left_hand_link", "right_hand_link", "racket_link", "Shank_.*")
+
+
+def _bodies_sensor(bodies: tuple[str, ...], history: int, target: str, air_time: bool = False) -> ContactSensorCfg:
+    return ContactSensorCfg(
+        prim_path=f"{_ROBOT_PRIM}/({'|'.join(bodies)})",
+        history_length=history,
+        track_air_time=air_time,
+        force_threshold=1.0,
+        filter_prim_paths_expr=[target],
+    )
+
+
+@configclass
+class T1Be2eSceneCfg(InteractiveSceneCfg):
+    """Single-robot T1 scene matching the official dual-agent robot, shuttle and court geometry."""
+
+    terrain = _OFFICIAL_SCENE.terrain
+    robot = BOOSTER_T1_CFG.replace(prim_path=_ROBOT_PRIM)
+    shuttle = _OFFICIAL_SCENE.shuttle
+    racket_contact = ContactSensorCfg(
+        prim_path=f"{_ROBOT_PRIM}/racket_link",
+        history_length=DECIMATION,
+        track_air_time=False,
+        force_threshold=1.0,
+        filter_prim_paths_expr=[_SHUTTLE_PRIM],
+    )
+    feet_contact = _bodies_sensor(("left_foot_link", "right_foot_link"), DECIMATION, _GROUND_PRIM, air_time=True)
+    fall_contact = _bodies_sensor(FALL_BODIES, DECIMATION, _GROUND_PRIM)
+    support_contact = _bodies_sensor(SUPPORT_BODIES, DECIMATION, _GROUND_PRIM)
+    dome_light = _OFFICIAL_SCENE.dome_light
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.robot.spawn = dataclasses.replace(
+            self.robot.spawn, merge_fixed_joints=False, func=spawn_urdf_with_racket_material
+        )
+
+
+@configclass
+class TerminationCfg:
+    min_root_height: float = 0.40
+    max_tilt_rad: float = 1.0
+    contact_force: float = 3.0
+
+
+# Stage 1 locomotion subtasks
 SUBTASK_AGILE = 0
 SUBTASK_S1B = 1
 SUBTASK_STAND = 2
 SUBTASK_NAMES = ("agile", "s1b", "stand")
+
+# Stage 2 hitting subtasks (exact order of Critic stage_task_onehot)
+HIT_LOCO = 0
+HIT_SERVE = 1
+HIT_RECEIVE = 2
+HIT_RALLY = 3
+HIT_TASK_NAMES = ("loco", "serve", "receive", "rally")
 
 
 @configclass
@@ -24,23 +93,20 @@ class Be2eLocoCurriculumCfg:
     enabled: bool = True
     start_level: int = 0
     max_level: int = 2
-    # Directional caps (forward, lateral, backward) in m/s per level
     speed_caps: tuple[tuple[float, float, float], ...] = (
-        (0.8, 0.5, 0.4),
-        (1.8, 1.4, 1.2),
+        (1.2, 0.7, 0.5),
+        (2.0, 1.5, 1.3),
         (2.8, 2.2, 2.0),
     )
-    fall_penalties: tuple[float, ...] = (-2.0, -4.0, -6.0)
+    fall_penalties: tuple[float, ...] = (-4.0, -5.0, -6.0)
     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
     fixed_delay_s: float = 0.010
     ema: float = 0.02
-    # Level 0 -> 1 gate (tracking + fall)
-    l0_promote_track: float = 0.55
+    l0_promote_track: float = 0.50
     l0_promote_fall: float = 0.12
-    l0_min_episodes: int = 10000
-    # Level 1 -> 2 gate (arrival + fall)
-    l1_promote_ready: float = 0.55
+    l0_min_episodes: int = 8000
+    l1_promote_ready: float = 0.50
     l1_promote_fall: float = 0.06
     l1_min_episodes: int = 15000
 
@@ -50,22 +116,18 @@ class Be2eLocoTaskCfg:
     """Stage 1 task sampling and disturbance settings (plan_ac.md §4.1)."""
 
     subtask_weights: tuple[float, float, float] = (0.55, 0.25, 0.20)
-    # Agile goto sampling region (includes near-net x = -0.5 to activate net_dist_norm)
     agile_bounds: tuple[float, float, float, float] = (-6.4, -0.5, -2.44, 2.44)
     agile_distance: tuple[float, float] = (0.1, 4.0)
     agile_retarget_prob: float = 0.30
     agile_retarget_delay_s: tuple[float, float] = (0.5, 1.2)
     agile_face_net_prob: float = 0.50
-    # Virtual swing recoil wrench pulses (applied via PhysX wrench, never overrides actions!)
     recoil_env_fraction: float = 0.50
     recoil_interval_s: tuple[float, float] = (1.5, 2.5)
     recoil_duration_s: tuple[float, float] = (0.15, 0.25)
     recoil_hand_force_n: tuple[float, float] = (8.0, 20.0)
     recoil_trunk_torque_nm: tuple[float, float] = (4.0, 10.0)
-    # Standstill trunk velocity push
     push_interval_s: tuple[float, float] = (2.0, 3.5)
     push_vel_mps: tuple[float, float] = (0.2, 0.5)
-    # Force-enable full recoil in eval stress test
     force_recoil_eval: bool = False
 
 
@@ -73,18 +135,16 @@ class Be2eLocoTaskCfg:
 class Be2eLocoRewardCfg:
     """Stage 1 pure-additive reward weights (plan_ac.md §4.2)."""
 
-    # Braking envelope velocity tracking (narrow + wide)
     a_brake: float = 2.5
     r_dead: float = 0.08
     vel_track_narrow: float = 2.5
-    vel_track_wide: float = 1.0
-    # Monotonic best-distance progress (event-like, per meter, unhackable)
-    progress_best: float = 2.0
-    # Yaw tracking (narrow + wide)
+    vel_track_wide: float = 1.5
+    stall_penalty: float = -0.4
+    stall_speed_thresh: float = 0.20
+    progress_best: float = 2.5
     yaw_track_narrow: float = 1.0
     yaw_track_wide: float = 0.3
-    # Gait shaping (off inside stop_radius)
-    feet_air_time: float = 0.6
+    feet_air_time: float = 1.2
     air_time_target: tuple[float, float] = (0.25, 0.35)
     air_time_min: float = 0.05
     foot_clearance: float = -0.4
@@ -92,10 +152,8 @@ class Be2eLocoRewardCfg:
     both_feet_air: float = -0.4
     gait_cmd_speed: float = 0.1
     gait_cmd_yaw: float = 0.2
-    # Smooth global distance attraction (no 0.25 m step cliff)
     goto_pos: float = 1.5
     goto_pos_sigma: float = 0.35
-    # Foot-only gated stillness inside stop_radius
     stop_radius: float = 0.25
     stop_speed: float = 2.0
     stop_speed_sigma: float = 0.18
@@ -105,18 +163,13 @@ class Be2eLocoRewardCfg:
     hold_tilt_sigma: float = 0.12
     stop_heading: float = 0.5
     stop_heading_sigma: float = 0.25
-    # Early-arrival one-shot event (0.30 s continuous stability, matching S1b)
     arrive_hold_s: float = 0.30
     arrive_base: float = 2.0
     arrive_speed_bonus: float = 2.0
-    # Gentle arm ready only on non-recoil envs
     arm_ready: float = 0.2
     arm_ready_sigma: float = 0.30
-    # Option 1 out-of-bounds pullback (rad^2 sum, zero inside soft limits)
     action_oob: float = -2.0
-    # Racket-ground failure (one-shot, masks positive goto/stop/progress/arrive)
     racket_fail: float = -2.0
-    # Common physical regularization
     gravity_xy: float = -2.0
     root_height: float = -1.0
     root_height_nominal: float = 0.63
@@ -143,7 +196,7 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
         render_interval=DECIMATION,
         physx=PhysxCfg(gpu_max_rigid_patch_count=2**21, gpu_max_rigid_contact_count=2**22),
     )
-    scene: T1SkillSceneCfg = T1SkillSceneCfg(num_envs=8192, env_spacing=15.0, replicate_physics=True)
+    scene: T1Be2eSceneCfg = T1Be2eSceneCfg(num_envs=8192, env_spacing=15.0, replicate_physics=True)
     court: BadmintonCourtCfg = BadmintonCourtCfg()
 
     action_space = NUM_JOINTS
@@ -153,6 +206,9 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
     train_action_scale: float = 0.5
     delay_s: tuple[float, float] = ACTUATOR_DELAY_S
     gravity_z: float = -9.81
+    shuttle_mass: float = 0.00519
+    shuttle_drag_k: float = 0.00110
+    hit_contact_threshold: float = 1.0
     shuttle_park_local: tuple[float, float, float] = (5.5, 4.0, 3.0)
 
     curriculum: Be2eLocoCurriculumCfg = Be2eLocoCurriculumCfg()
@@ -188,3 +244,172 @@ class T1Be2eS1bEvalEnvCfg(T1Be2eLocoEnvCfg):
         self.loco.subtask_weights = (0.0, 1.0, 0.0)
         self.loco.recoil_env_fraction = 0.0
         self.seed = 42
+
+
+# ============================================================================== Stage 2 configs
+@configclass
+class Be2eHitTaskCfg:
+    """Stage 2A / 2B / 2C task distribution, serve spawn, multi-rally and 2C pool settings (plan_ac.md §5.1)."""
+
+    stage: str = "2a"  # "2a", "2b", "2c"
+    # Subtask weights: (loco, serve, receive_single, multi_rally)
+    task_weights: tuple[float, float, float, float] = (0.20, 0.20, 0.60, 0.00)
+    # 2A / 2B receive feed parameters
+    receive_dist_start: float = 0.45
+    receive_dist_max: float = 2.80
+    receive_dist_step: float = 0.35
+    receive_flight_s_2a: tuple[float, float] = (1.10, 1.60)
+    receive_flight_s_2b: tuple[float, float] = (0.95, 1.75)
+    receive_height_2a: tuple[float, float] = (0.85, 1.25)
+    receive_height_2b: tuple[float, float] = (0.55, 1.65)
+    receive_spawn_bounds: tuple[float, float, float, float] = (-5.2, -1.6, -1.8, 1.8)
+    receive_yaw_jitter_2a: float = 0.20
+    receive_yaw_jitter_2b: float = 0.60
+    moving_start_prob_2b: float = 0.30
+    moving_prep_s: tuple[float, float] = (0.40, 0.90)
+    # Serve spawn around optimized EventsCfg zone + training robustness jitter
+    serve_jitter_xy: float = 0.20
+    serve_jitter_yaw: float = 0.15
+    serve_release_delay_s: float = 0.04
+    # Target landing & arc ranges
+    target_x_2a: tuple[float, float] = (2.0, 5.0)
+    target_y_2a: float = 1.8
+    arc_range_2a: tuple[float, float] = (-0.3, 0.5)
+    target_x_2b: tuple[float, float] = (0.8, 6.2)
+    target_y_2b: float = 2.3
+    arc_range_2b: tuple[float, float] = (-1.0, 1.0)
+    # Multi-rally settings (2B/2C)
+    rally_max_shots: tuple[int, int] = (2, 4)
+    rally_recover_s: tuple[float, float] = (0.80, 1.60)
+    home_defense_x: tuple[float, float] = (-4.2, -3.0)
+    home_defense_y: float = 0.60
+    # Minimum post-hit simulation window for anti-suicide check
+    post_land_tail_s: float = 0.30
+    post_hit_recover_s: float = 1.80
+    # 2C stratified real-match pool & robustness pressure
+    pool_path: str = ""
+    pool_fraction: float = 0.0
+    ball_obs_noise_m: float = 0.0
+    inflight_push_prob: float = 0.0
+    inflight_push_vel: tuple[float, float] = (0.15, 0.35)
+
+
+@configclass
+class Be2eHitRewardCfg:
+    """Stage 2 pure-physical outcome + 40 ms RK4 placement + anti-suicide reward weights (plan_ac.md §5.2)."""
+
+    # Exploration bridges (2A initial -> linearly annealed to 0 in 2B)
+    interval_approach: float = 3.0
+    interval_approach_sigma: float = 0.45
+    out_progress: float = 2.5
+    # Anti-turtle miss penalty
+    miss: float = -3.0
+    # Physical shot outcomes
+    contact_sweet: float = 1.0
+    contact_frame_2b: float = 0.4
+    sweet_half_y: float = 0.05
+    sweet_half_z: float = 0.07
+    collider_half_y: float = 0.07
+    collider_half_z: float = 0.10
+    net_cross: float = 2.5
+    land_in: float = 4.0
+    # 40 ms RK4 placement & arc match
+    land_acc_exp: float = 6.0
+    land_acc_lin: float = 0.5
+    arc_match: float = 2.0
+    arc_match_sigma: float = 0.65
+    # Rule faults & warning
+    fault_penalty: float = -5.0
+    serve_warn_z: float = 1.08
+    serve_limit_z: float = 1.15
+    serve_warn_max: float = 2.0
+    # Anti-suicide fall & linear-decay clawback
+    fall_2a: float = -3.0
+    fall_2b: float = -6.0
+    clawback_c_2a: float = 0.3
+    clawback_c_2b: float = 1.0
+    clawback_window_s: float = 1.5
+    clawback_cap: float = 10.0
+    # Incoming ball anchor chase (outside 0.70 m radius only)
+    chase_progress_per_m: float = 1.5
+    chase_radius_floor: float = 0.70
+    # Causal gravity_xy scaling around swing
+    swing_pre_window_s: float = 0.30
+    swing_post_low_s: float = 0.15
+    swing_post_high_s: float = 0.55
+    swing_grav_low: float = 0.50
+    swing_grav_high: float = 1.50
+
+
+@configclass
+class Be2eHitCurriculumCfg:
+    """Automatic 2A -> 2B promotion, bridge annealing, and receive-distance expansion (plan_ac.md §5.1)."""
+
+    enabled: bool = True
+    ema: float = 0.02
+    # 2A -> 2B promotion gate
+    promote_2b_return: float = 0.70
+    promote_2b_serve: float = 0.92
+    promote_2b_high_fault: float = 0.01
+    promote_2b_fall: float = 0.05
+    promote_2b_min_shots: int = 20000
+    # Bridge annealing duration once in 2B (in control steps; 300 iters x 24 = 7200 steps)
+    bridge_anneal_steps: int = 7200
+    # 2B automatic distance expansion
+    expand_return: float = 0.72
+    expand_fall: float = 0.05
+    expand_min_shots: int = 12000
+
+
+@configclass
+class T1Be2eHitEnvCfg(T1Be2eLocoEnvCfg):
+    """Stage 2 base hitting & serve environment (frozen 216/240 contract, direct PhysX ball collision)."""
+
+    episode_length_s = 10.0
+    hit: Be2eHitTaskCfg = Be2eHitTaskCfg()
+    hit_rewards: Be2eHitRewardCfg = Be2eHitRewardCfg()
+    hit_curriculum: Be2eHitCurriculumCfg = Be2eHitCurriculumCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Stage 2 inherits a trained Stage 1 chassis -> full speed caps & 10–40 ms random delays from step 0
+        self.curriculum.enabled = False
+        self.curriculum.start_level = self.curriculum.max_level
+        self.loco.subtask_weights = (0.65, 0.35, 0.0)
+        self.loco.recoil_env_fraction = 0.0
+
+
+@configclass
+class T1Be2eHit2AEnvCfg(T1Be2eHitEnvCfg):
+    """Stage 2A: Near-body icebreaker + official EventsCfg serve (auto-promotes into 2B)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.hit.stage = "2a"
+        self.hit.task_weights = (0.20, 0.20, 0.60, 0.00)
+        self.hit.receive_dist_start = 0.45
+
+
+@configclass
+class T1Be2eHit2BEnvCfg(T1Be2eHitEnvCfg):
+    """Stage 2B: Full-court expanding curriculum, placement/arc control, and 2–4 shot continuous rallies."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.hit.stage = "2b"
+        self.hit.task_weights = (0.20, 0.10, 0.38, 0.32)
+        self.hit.receive_dist_start = 0.80
+
+
+@configclass
+class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
+    """Stage 2C: Stratified real self-play pool + in-flight pushes + ball observation noise."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.hit.stage = "2c"
+        self.hit.receive_dist_start = 2.80
+        self.hit.pool_fraction = 0.50  # 50% of receive/rally (= 40% of total when loco+serve=30% -> configurable)
+        self.hit.ball_obs_noise_m = 0.015
+        self.hit.inflight_push_prob = 0.35
+        self.hit_curriculum.enabled = False

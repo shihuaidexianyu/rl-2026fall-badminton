@@ -27,15 +27,13 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
-from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
+from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.skill import s1b  # noqa: E402
-from badmintonlab_game.skill.ppo import SkillVecEnv, install_ppo_classes  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eLocoPPORunnerCfg  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eS1bEvalEnvCfg  # noqa: E402
 from isaaclab.utils.math import quat_apply  # noqa: E402
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
-install_ppo_classes()
 install_be2e_ppo_classes()
 
 
@@ -50,7 +48,7 @@ def main():
     agent_cfg = Be2eLocoPPORunnerCfg()
     agent_cfg.seed = s1b.EVAL_SEED
 
-    env = SkillVecEnv(gym.make("T1-Be2e-S1bEval-v0", cfg=env_cfg))
+    env = Be2eVecEnv(gym.make("T1-Be2e-S1bEval-v0", cfg=env_cfg))
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=env.device)
     init_s, min_s, max_s = per_joint_std_bounds(env.unwrapped.joint_names)
     runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)

@@ -278,3 +278,34 @@ def build_hl_obs(
             "semantics": semantics,
         },
     )
+
+
+class ProprioHistory:
+    """Two-step proprioception ring buffer ``(t-1, t-2)`` of ``(q_rel, a_sent)``.
+
+    On reset, both slots fill with the reset pose and zero action so step 0 has a valid history.
+    """
+
+    def __init__(self, num_envs: int, device: torch.device | str):
+        self.q = torch.zeros((2, num_envs, J), device=device)
+        self.a = torch.zeros((2, num_envs, J), device=device)
+
+    def reset(self, env_ids: torch.Tensor, q_rel: torch.Tensor, a_sent: torch.Tensor) -> None:
+        self.q[0, env_ids] = q_rel
+        self.q[1, env_ids] = q_rel
+        self.a[0, env_ids] = a_sent
+        self.a[1, env_ids] = a_sent
+
+    def push(self, q_rel: torch.Tensor, a_sent: torch.Tensor) -> None:
+        self.q[1].copy_(self.q[0])
+        self.q[0].copy_(q_rel)
+        self.a[1].copy_(self.a[0])
+        self.a[0].copy_(a_sent)
+
+    def fields(self) -> dict[str, torch.Tensor]:
+        return {
+            "hist1_q_rel": self.q[0],
+            "hist1_a_sent": self.a[0],
+            "hist2_q_rel": self.q[1],
+            "hist2_a_sent": self.a[1],
+        }

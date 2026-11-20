@@ -1,0 +1,1199 @@
+"""Stage 2A–2C direct-physics hitting, official serve, and multi-rally environment (plan_ac.md §5).
+
+Subclasses :class:`T1Be2eEnv` so the robot kinematics, Option 1 uniform-radian action contract,
+fixed 216/240 observation layout, and Stage 1 locomotion rewards are shared verbatim with zero
+code duplication.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+
+import torch
+from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_from_euler_xyz
+
+from badmintonlab_game.assets.court import net_height_at_y
+from badmintonlab_game.be2e import ball_feeder as BF
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import obs_layout as OL
+from badmintonlab_game.be2e import rewards as RW
+from badmintonlab_game.skill import s1b
+from badmintonlab_game.skill.contract import SOLE_OFFSET, serve_height_fault, world_to_heading, wrap_to_pi
+from badmintonlab_game.skill.kinematics import grounded_root_height
+
+from .be2e_env import T1Be2eEnv
+from .be2e_env_cfg import (
+    HIT_LOCO,
+    HIT_RALLY,
+    HIT_RECEIVE,
+    HIT_SERVE,
+    HIT_TASK_NAMES,
+    T1Be2eHitEnvCfg,
+)
+
+
+class T1Be2eHitEnv(T1Be2eEnv):
+    """Single-lineage Stage 2A–2C environment with real PhysX shuttle contact & 40 ms RK4 settlement."""
+
+    cfg: T1Be2eHitEnvCfg
+
+    def _init_buffers(self):
+        super()._init_buffers()
+        n, dev = self.num_envs, self.device
+        hcfg = self.cfg.hit
+
+        # Stage / automatic curriculum state
+        self.hit_stage = hcfg.stage.lower()  # "2a", "2b", "2c"
+        self.in_2b_plus = self.hit_stage in ("2b", "2c")
+        self.bridge_scale = 0.0 if self.in_2b_plus else 1.0
+        self.bridge_anneal_step = 0
+        self.cur_receive_dist = float(hcfg.receive_dist_start)
+        self.ema_return = 0.0
+        self.ema_serve = 0.0
+        self.ema_serve_high = 0.0
+        self.ema_hit_fall = 1.0
+        self.cur_stage_shots = 0
+        self.cur_expand_shots = 0
+
+        # Task assignment: 0=loco, 1=serve, 2=receive_single, 3=multi_rally
+        self.hit_task = torch.zeros(n, dtype=torch.long, device=dev)
+        self.hit_task_weights = torch.tensor(hcfg.task_weights, device=dev, dtype=torch.float)
+        self._stage_eye = torch.eye(4, device=dev)
+
+        # Shuttle dynamics & substep recording (zero CPU-GPU sync inside 1 ms loop)
+        self.ball_active = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._g_vec = torch.tensor((0.0, 0.0, self.cfg.gravity_z), device=dev)
+        self._zero_shuttle_t = torch.zeros((n, 1, 3), device=dev)
+        d1 = self.cfg.decimation + 1
+        self._rec = {
+            name: torch.zeros((d1, n, 3), device=dev)
+            for name in ("center", "normal", "axis_y", "axis_z", "ball_pos", "ball_vel")
+        }
+        self.fall_substep = torch.full((n,), self.cfg.decimation, dtype=torch.long, device=dev)
+
+        # Per-shot latched physics & reward settlement buffers
+        self.shot_id = torch.zeros(n, dtype=torch.long, device=dev)
+        self.is_serve_shot = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_contact = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.contact_new = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.contact_step = torch.full((n,), -1, dtype=torch.long, device=dev)
+        self.contact_count = torch.zeros(n, dtype=torch.long, device=dev)
+        self.contact_open = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.contact_z_w = torch.zeros(n, device=dev)
+        self.contact_local_yz = torch.zeros((n, 2), device=dev)
+        self.sweet_hit = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.collider_hit = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.hit_time = torch.full((n,), -1.0, device=dev)
+        self.hit_x = torch.zeros(n, device=dev)
+        self.high_serve_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_crossed_net = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_net_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_landed = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.has_landed_in = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.land_time = torch.full((n,), -1.0, device=dev)
+        self.landing_xy = torch.zeros((n, 2), device=dev)
+        self.miss_event = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.missed = torch.zeros(n, dtype=torch.bool, device=dev)
+
+        # Settlement latches (prevent double payment and enable exact clawbacks)
+        self.min_racket_ball_dist = torch.full((n,), 10.0, device=dev)
+        self.approach_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.pred40_done = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.pred40_paid = torch.zeros(n, device=dev)
+        self.pred40_clawed = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.pred40_land_err = torch.full((n,), float("nan"), device=dev)
+        self.pred40_net_z = torch.full((n,), float("nan"), device=dev)
+        self.net_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.land_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.landed_in_final = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.fault_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.shot_paid = torch.zeros(n, device=dev)
+        self.shot_logged = torch.zeros(n, dtype=torch.bool, device=dev)
+
+        # Chase monotonic progress (active only while ball_incoming & dist > 0.70 m)
+        self.chase_min_dist = torch.full((n,), 10.0, device=dev)
+
+        # Pending feed & multi-rally schedule
+        self.feed_time = torch.full((n,), math.inf, device=dev)
+        self.feed_start = torch.zeros((n, 3), device=dev)
+        self.feed_vel = torch.zeros((n, 3), device=dev)
+        self.fed = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.shot_end_time = torch.full((n,), math.inf, device=dev)
+        self.rally_target_shots = torch.ones(n, dtype=torch.long, device=dev)
+        self.rally_shots_done = torch.zeros(n, dtype=torch.long, device=dev)
+        self.rally_legal_shots = torch.zeros(n, dtype=torch.long, device=dev)
+        self.rally_next_feed_t = torch.full((n,), math.inf, device=dev)
+        self.inflight_push_t = torch.full((n,), math.inf, device=dev)
+
+        # Optional 2C stratified real-match shot pool
+        self.ball_pool: BF.StratifiedBallPool | None = None
+        if hcfg.pool_path:
+            self.ball_pool = BF.StratifiedBallPool.load(hcfg.pool_path, device=dev)
+            print(
+                f"[be2e_hit] Loaded 2C StratifiedBallPool: {self.ball_pool.size} shots "
+                f"across {self.ball_pool.num_active_strata}/27 strata",
+                flush=True,
+            )
+
+        # Per-step cached stateless ball flags & RK4 preview (shared by obs & rewards)
+        self._ball_cache: dict[str, torch.Tensor | dict[str, torch.Tensor]] | None = None
+
+        # Eval hook: optional shot record capture (used by eval_stage2.py)
+        self.record_shots: bool = False
+        self.shot_records: list[dict[str, float]] = []
+
+    # ================================================================== Stage 2 curriculum helpers
+    def _cur_fall_penalty(self) -> float:
+        r = self.cfg.hit_rewards
+        return float(r.fall_2b if self.in_2b_plus else r.fall_2a)
+
+    def _cur_clawback_c(self) -> float:
+        r = self.cfg.hit_rewards
+        return float(r.clawback_c_2b if self.in_2b_plus else r.clawback_c_2a)
+
+    def _cur_arc_weight(self) -> float:
+        return float(self.cfg.hit_rewards.arc_match if self.in_2b_plus else 0.0)
+
+    def _cur_task_weights(self) -> torch.Tensor:
+        if self.in_2b_plus and self.hit_stage == "2a":
+            # Auto-promoted from 2A -> 2B: shift to 2B multi-rally distribution
+            return torch.tensor((0.20, 0.10, 0.38, 0.32), device=self.device, dtype=torch.float)
+        return self.hit_task_weights
+
+    # ================================================================== 1 ms substep physics & latching
+    def _on_substep(self, k: int) -> None:
+        self._record_substep(k)
+        self._apply_shuttle_forces()
+
+    def _after_substeps(self) -> None:
+        self._record_substep(self.cfg.decimation)
+        self._locate_fall_substep()
+        self._latch_ball_events()
+        self._ball_cache = None
+
+    def _apply_shuttle_forces(self) -> None:
+        vel = self.shuttle.data.root_lin_vel_w
+        force_w = (
+            -self.cfg.shuttle_drag_k * vel.norm(dim=-1, keepdim=True) * vel + self.cfg.shuttle_mass * self._g_vec
+        ) * self.ball_active.unsqueeze(-1)
+        self.shuttle.permanent_wrench_composer.set_forces_and_torques(
+            forces=force_w.unsqueeze(1),
+            torques=self._zero_shuttle_t,
+            is_global=True,
+        )
+
+    def _record_substep(self, k: int) -> None:
+        rec = self._rec
+        rec["ball_pos"][k] = self.shuttle.data.root_pos_w
+        rec["ball_vel"][k] = self.shuttle.data.root_lin_vel_w
+        data = self.robot.data
+        rot = matrix_from_quat(data.body_link_quat_w[:, self.racket_id])
+        rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
+        rec["normal"][k] = rot[:, :, 0]
+        rec["axis_y"][k] = rot[:, :, 1]
+        rec["axis_z"][k] = rot[:, :, 2]
+
+    def _locate_fall_substep(self) -> None:
+        d = self.cfg.decimation
+        force = self.fall_contact.data.force_matrix_w_history.norm(dim=-1).amax(dim=(2, 3))
+        touching = force > self.cfg.termination.contact_force
+        earliest_h = torch.where(touching, torch.arange(d, device=self.device).expand_as(touching), -1).amax(dim=1)
+        self.fall_substep = torch.where(earliest_h >= 0, d - 1 - earliest_h, torch.full_like(earliest_h, d))
+
+    def _latch_ball_events(self) -> None:
+        d = self.cfg.decimation
+        dev = self.device
+        arange_n = torch.arange(self.num_envs, device=dev)
+
+        force = self.racket_contact.data.force_matrix_w_history.norm(dim=-1).amax(dim=(-1, -2))
+        touching = force > self.cfg.hit_contact_threshold
+        h_idx = torch.arange(d, device=dev).expand_as(touching)
+        earliest_h = torch.where(touching, h_idx, -1).amax(dim=1)
+        substep = (d - 1 - earliest_h).clamp(0, d - 1)
+
+        any_touch = touching.any(dim=1)
+        new = any_touch & (~self.has_contact) & self.ball_active & (substep < self.fall_substep)
+        self.contact_new = new
+
+        # Control-step edge detection for separate racket contacts (official double-hit rule)
+        started = any_touch & (~self.contact_open) & self.ball_active & (substep < self.fall_substep)
+        self.contact_count += started.long()
+        self.contact_open = touching[:, 0]
+        self.double_hit_fault |= self.contact_count >= 2
+
+        if new.any():
+            ids = new.nonzero(as_tuple=False).squeeze(-1)
+            k = substep[ids]
+            centre = self._rec["center"][k, ids]
+            normal = self._rec["normal"][k, ids]
+            axis_y = self._rec["axis_y"][k, ids]
+            axis_z = self._rec["axis_z"][k, ids]
+            ball_p = self._rec["ball_pos"][k, ids]
+            offset = ball_p - centre
+            on_face = offset - (offset * normal).sum(-1, keepdim=True) * normal
+            loc_y = (on_face * axis_y).sum(-1)
+            loc_z = (on_face * axis_z).sum(-1)
+            self.contact_local_yz[ids] = torch.stack((loc_y, loc_z), dim=-1)
+
+            hr = self.cfg.hit_rewards
+            self.sweet_hit[ids] = (loc_y / hr.sweet_half_y).square() + (loc_z / hr.sweet_half_z).square() <= 1.0
+            self.collider_hit[ids] = (loc_y.abs() <= hr.collider_half_y) & (loc_z.abs() <= hr.collider_half_z)
+            self.contact_z_w[ids] = ball_p[:, 2] - self.scene.env_origins[ids, 2]
+            self.hit_x[ids] = ball_p[:, 0] - self.scene.env_origins[ids, 0]
+            # Note: episode_length_buf will be incremented by +1 right after _after_substeps()
+            self.contact_step[ids] = self.episode_length_buf[ids] + 1
+            self.hit_time[ids] = self.clock[ids] + self.step_dt
+            self.has_contact[ids] = True
+            self.high_serve_fault[ids] = serve_height_fault(self.contact_z_w[ids], self.is_serve_shot[ids])
+
+        # 1 ms substep net crossing, net fault, and landing adjudication
+        court = self.cfg.court
+        pos = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)
+        old, nxt = pos[:-1], pos[1:]
+        steps = torch.arange(d, device=dev).unsqueeze(-1)
+        valid = steps < self.fall_substep.unsqueeze(0)
+
+        cross = valid & (old[..., 0] < court.net_x) & (nxt[..., 0] >= court.net_x)
+        dx = (nxt[..., 0] - old[..., 0]).clamp_min(1e-9)
+        frac = ((court.net_x - old[..., 0]) / dx).clamp(0.0, 1.0)
+        y_c = old[..., 1] + frac * (nxt[..., 1] - old[..., 1])
+        z_c = old[..., 2] + frac * (nxt[..., 2] - old[..., 2])
+        in_net_w = y_c.abs() <= court.doubles_half_width
+        h_net = net_height_at_y(y_c, court)
+        over = cross & in_net_w & (z_c >= h_net)
+        into_net = cross & in_net_w & (z_c < h_net)
+
+        self.has_crossed_net |= over.any(dim=0) & self.has_contact & (~self.has_landed)
+        self.has_net_fault |= into_net.any(dim=0) & self.has_contact & (~self.has_crossed_net) & (~self.has_landed)
+
+        ground = valid & (nxt[..., 2] <= BS.LANDING_Z)
+        first = ground.any(dim=0) & (~self.has_landed) & self.ball_active
+        self.miss_event.zero_()
+        if first.any():
+            k_g = torch.where(ground, steps, d).amin(dim=0).clamp(max=d - 1)
+            xy = nxt[k_g, arange_n, :2]
+            self.landing_xy = torch.where(first.unsqueeze(-1), xy, self.landing_xy)
+            self.land_time = torch.where(first, self.clock + self.step_dt, self.land_time)
+            inside = (
+                (xy[:, 0] > court.net_x)
+                & (xy[:, 0] <= court.half_length)
+                & (xy[:, 1].abs() <= court.singles_half_width)
+            )
+            self.has_landed_in |= first & inside & self.has_crossed_net
+            self.has_landed |= first
+            # Untouched ball hitting own side = miss
+            miss_now = first & (~self.has_contact) & (xy[:, 0] <= court.net_x)
+            self.miss_event = miss_now
+            self.missed |= miss_now
+
+    # ================================================================== Ball launch & shot lifecycle
+    def _clear_shot(self, env_ids: torch.Tensor) -> None:
+        self.shot_id[env_ids] += 1
+        for buf in (
+            self.is_serve_shot,
+            self.has_contact,
+            self.contact_new,
+            self.contact_open,
+            self.sweet_hit,
+            self.collider_hit,
+            self.high_serve_fault,
+            self.double_hit_fault,
+            self.has_crossed_net,
+            self.has_net_fault,
+            self.has_landed,
+            self.has_landed_in,
+            self.miss_event,
+            self.missed,
+            self.approach_paid,
+            self.pred40_done,
+            self.pred40_clawed,
+            self.net_paid,
+            self.land_paid,
+            self.landed_in_final,
+            self.fault,
+            self.fault_paid,
+            self.shot_logged,
+        ):
+            buf[env_ids] = False
+        self.contact_step[env_ids] = -1
+        self.contact_count[env_ids] = 0
+        self.contact_z_w[env_ids] = 0.0
+        self.hit_time[env_ids] = -1.0
+        self.hit_x[env_ids] = 0.0
+        self.land_time[env_ids] = -1.0
+        self.min_racket_ball_dist[env_ids] = 10.0
+        self.chase_min_dist[env_ids] = 10.0
+        self.pred40_paid[env_ids] = 0.0
+        self.pred40_land_err[env_ids] = float("nan")
+        self.pred40_net_z[env_ids] = float("nan")
+        self.shot_paid[env_ids] = 0.0
+        self.shot_end_time[env_ids] = math.inf
+
+    def _park_ball(self, env_ids: torch.Tensor) -> None:
+        super()._park_ball(env_ids)
+        self.ball_active[env_ids] = False
+        self.feed_time[env_ids] = math.inf
+        self.fed[env_ids] = False
+        self.rally_next_feed_t[env_ids] = math.inf
+        self._clear_shot(env_ids)
+
+    def launch_ball(
+        self, env_ids: torch.Tensor, pos_local: torch.Tensor, vel_w: torch.Tensor, is_serve: bool = False
+    ) -> None:
+        state = torch.zeros((len(env_ids), 13), device=self.device)
+        state[:, :3] = pos_local + self.scene.env_origins[env_ids]
+        state[:, 3] = 1.0
+        state[:, 7:10] = vel_w
+        self.shuttle.write_root_state_to_sim(state, env_ids=env_ids)
+        self._clear_shot(env_ids)
+        self.is_serve_shot[env_ids] = is_serve
+        self.ball_active[env_ids] = True
+        # Assign fresh recovery defense home position behind center line
+        hcfg = self.cfg.hit
+        m = len(env_ids)
+        hx = hcfg.home_defense_x[0] + torch.rand(m, device=self.device) * (
+            hcfg.home_defense_x[1] - hcfg.home_defense_x[0]
+        )
+        hy = (torch.rand(m, device=self.device) * 2.0 - 1.0) * hcfg.home_defense_y
+        self.stand_target[env_ids] = torch.stack((hx, hy), dim=-1)
+        self.target_yaw[env_ids] = 0.0
+        self.command_scored[env_ids] = True
+        self.retarget_time[env_ids] = math.inf
+        self.min_dist_so_far[env_ids] = (self._root_local()[env_ids, :2] - self.stand_target[env_ids]).norm(dim=-1)
+        # Optional Stage 2C in-flight trunk disturbance
+        if hcfg.inflight_push_prob > 0.0:
+            will_push = torch.rand(m, device=self.device) < hcfg.inflight_push_prob
+            delay = 0.25 + torch.rand(m, device=self.device) * 0.55
+            self.inflight_push_t[env_ids] = torch.where(
+                will_push, self.clock[env_ids] + delay, torch.full((m,), math.inf, device=self.device)
+            )
+        else:
+            self.inflight_push_t[env_ids] = math.inf
+
+    # ================================================================== Stateless ball state & preview
+    def _get_ball_state(self) -> dict:
+        if self._ball_cache is not None:
+            return self._ball_cache
+        ball_pos = self.shuttle.data.root_pos_w - self.scene.env_origins
+        ball_vel = self.shuttle.data.root_lin_vel_w
+
+        # Optional tiny 2C observation noise (obs only; reward truth still reads exact physics)
+        noise_m = self.cfg.hit.ball_obs_noise_m
+        if noise_m > 0.0:
+            obs_pos = ball_pos + (torch.rand_like(ball_pos) * 2.0 - 1.0) * noise_m
+            obs_vel = ball_vel + (torch.rand_like(ball_vel) * 2.0 - 1.0) * (noise_m * 4.0)
+        else:
+            obs_pos, obs_vel = ball_pos, ball_vel
+
+        ball_inc, is_serve, _, _ = BS.compute_ball_flags(obs_pos, obs_vel)
+        preview = BS.preview_ball_trajectory(obs_pos, obs_vel)
+        t_pred_hit, p_anchor_xy = BS.causal_intercept_anchor(preview)
+
+        self._ball_cache = {
+            "ball_pos": ball_pos,
+            "ball_vel": ball_vel,
+            "obs_pos": obs_pos,
+            "obs_vel": obs_vel,
+            "ball_inc": ball_inc,
+            "is_serve": is_serve,
+            "preview": preview,
+            "t_pred_hit": t_pred_hit,
+            "p_anchor_xy": p_anchor_xy,
+        }
+        return self._ball_cache
+
+    # ================================================================== Task updates & multi-rally
+    def _sample_receive_and_target(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        hcfg, dev = self.cfg.hit, self.device
+        n = len(ids)
+        # Target landing & arc
+        if self.in_2b_plus:
+            tgt, arc = BF.sample_target_command(n, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
+        else:
+            tgt, arc = BF.sample_target_command(n, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
+        self.target_landing_court[ids] = tgt
+        self.shot_arc[ids] = arc
+
+        # Incoming ball from 2C stratified pool or synthetic ballistic feeder
+        use_pool = (
+            torch.rand(n, device=dev) < hcfg.pool_fraction
+            if (self.ball_pool is not None and hcfg.pool_fraction > 0.0)
+            else torch.zeros(n, dtype=torch.bool, device=dev)
+        )
+        start = torch.empty((n, 3), device=dev)
+        vel = torch.empty((n, 3), device=dev)
+        if use_pool.any():
+            p_pos, p_vel = self.ball_pool.sample(int(use_pool.sum().item()))
+            start[use_pool] = p_pos
+            vel[use_pool] = p_vel
+        if (~use_pool).any():
+            syn_mask = ~use_pool
+            syn_ids = ids[syn_mask]
+            robot_xy = self._root_local()[syn_ids, :2]
+            flight_r = hcfg.receive_flight_s_2b if self.in_2b_plus else hcfg.receive_flight_s_2a
+            height_r = hcfg.receive_height_2b if self.in_2b_plus else hcfg.receive_height_2a
+            feed = BF.sample_incoming_feed(
+                robot_xy=robot_xy,
+                dist_range=(0.0, self.cur_receive_dist),
+                flight_time_range=flight_r,
+                hit_height_range=height_r,
+            )
+            start[syn_mask] = feed["start"]
+            vel[syn_mask] = feed["velocity"]
+        return start, vel
+
+    def _update_task(self) -> None:
+        eps = self.physics_dt * 0.1
+        hcfg = self.cfg.hit
+
+        # Anneal 2A exploration bridges once promoted to 2B
+        if self.in_2b_plus and self.bridge_scale > 0.0:
+            self.bridge_anneal_step += 1
+            anneal_n = max(1, self.cfg.hit_curriculum.bridge_anneal_steps)
+            self.bridge_scale = max(0.0, 1.0 - float(self.bridge_anneal_step) / float(anneal_n))
+
+        # 1. Stage 1 locomotion schedule for HIT_LOCO envs (and recovery hold tracking)
+        super()._update_task()
+        # Keep non-loco envs from being prematurely closed by Stage 1's window_end
+        is_loco = self.hit_task == HIT_LOCO
+        self.task_done = torch.where(is_loco, self.task_done, torch.zeros_like(self.task_done))
+
+        # 2. Launch scheduled initial feeds (serve release / receive feed)
+        due_feed = (~is_loco) & (~self.fed) & (self.clock >= self.feed_time - eps)
+        if due_feed.any():
+            ids = due_feed.nonzero(as_tuple=False).squeeze(-1)
+            srv_mask = self.hit_task[ids] == HIT_SERVE
+            if srv_mask.any():
+                s_ids = ids[srv_mask]
+                rel = torch.tensor(BF.SERVE_RELEASE_LOCAL, device=self.device).expand(len(s_ids), 3)
+                self.launch_ball(s_ids, rel, torch.zeros_like(rel), is_serve=True)
+            if (~srv_mask).any():
+                r_ids = ids[~srv_mask]
+                # Re-solve feed against robot's live xy (important for moving starts in 2B/2C!)
+                start, vel = self._sample_receive_and_target(r_ids)
+                self.launch_ball(r_ids, start, vel, is_serve=False)
+            self.fed[ids] = True
+            self._ball_cache = None
+
+        # 3. Optional Stage 2C in-flight trunk push
+        due_push = self.ball_active & (~self.has_contact) & (self.clock >= self.inflight_push_t - eps)
+        if due_push.any():
+            ids = due_push.nonzero(as_tuple=False).squeeze(-1)
+            m = len(ids)
+            mag = hcfg.inflight_push_vel[0] + torch.rand(m, device=self.device) * (
+                hcfg.inflight_push_vel[1] - hcfg.inflight_push_vel[0]
+            )
+            ang = torch.rand(m, device=self.device) * (2.0 * math.pi)
+            vel = self.robot.data.root_vel_w[ids].clone()
+            vel[:, 0] += mag * ang.cos()
+            vel[:, 1] += mag * ang.sin()
+            self.robot.write_root_velocity_to_sim(vel, env_ids=ids)
+            self.inflight_push_t[ids] = math.inf
+
+        # 4. Update running min sweet-spot-to-ball distance inside hitting window (for 1-shot interval_approach)
+        bstate = self._get_ball_state()
+        b_pos = bstate["ball_pos"]
+        sweet_pos = self.robot.data.body_link_pos_w[:, self.sweet_id] - self.scene.env_origins
+        rb_dist = (sweet_pos - b_pos).norm(dim=-1)
+        in_win = (
+            self.ball_active & (~self.has_contact) & (b_pos[:, 0] < 0.0) & (b_pos[:, 2] >= 0.40) & (b_pos[:, 2] <= 1.80)
+        )
+        self.min_racket_ball_dist = torch.where(
+            in_win, torch.minimum(self.min_racket_ball_dist, rb_dist), self.min_racket_ball_dist
+        )
+
+        # 5. Update per-shot completion / anti-suicide minimum window / multi-rally chaining
+        # Mark shot end time on miss or fault
+        bad_shot = (~is_loco) & (self.miss_event | (self.fault & torch.isinf(self.shot_end_time)))
+        self.shot_end_time = torch.where(bad_shot, self.clock + hcfg.post_land_tail_s, self.shot_end_time)
+
+        # After landing following contact: enforce max(t_land + 0.3 s, t_hit + 1.8 s)
+        landed_hit = (~is_loco) & self.has_contact & self.has_landed & torch.isinf(self.shot_end_time)
+        if landed_hit.any():
+            is_more_rally = (
+                (self.hit_task == HIT_RALLY)
+                & (self.rally_shots_done + 1 < self.rally_target_shots)
+                & self.has_landed_in
+                & (~self.fault)
+            )
+            # Final shot (or failed rally shot): hold until anti-suicide window completes
+            end_t = torch.maximum(self.land_time + hcfg.post_land_tail_s, self.hit_time + hcfg.post_hit_recover_s)
+            final_mask = landed_hit & (~is_more_rally)
+            self.shot_end_time = torch.where(final_mask, end_t, self.shot_end_time)
+
+            # Non-final legal rally shot: schedule next incoming feed without resetting robot!
+            chain_mask = landed_hit & is_more_rally & torch.isinf(self.rally_next_feed_t)
+            if chain_mask.any():
+                c_ids = chain_mask.nonzero(as_tuple=False).squeeze(-1)
+                rec_d = hcfg.rally_recover_s[0] + torch.rand(len(c_ids), device=self.device) * (
+                    hcfg.rally_recover_s[1] - hcfg.rally_recover_s[0]
+                )
+                self.rally_next_feed_t[c_ids] = torch.maximum(self.clock[c_ids] + 0.10, self.hit_time[c_ids] + rec_d)
+
+        # Launch chained next shot in multi-rally (preserving robot momentum & delay buffers!)
+        chain_due = (self.hit_task == HIT_RALLY) & (~self.fallen) & (self.clock >= self.rally_next_feed_t - eps)
+        if chain_due.any():
+            ids = chain_due.nonzero(as_tuple=False).squeeze(-1)
+            self._record_completed_shots(ids)
+            self.rally_shots_done[ids] += 1
+            self.rally_legal_shots[ids] += (self.has_landed_in[ids] & (~self.fault[ids])).long()
+            self.rally_next_feed_t[ids] = math.inf
+            start, vel = self._sample_receive_and_target(ids)
+            self.launch_ball(ids, start, vel, is_serve=False)
+            self._ball_cache = None
+
+        self.task_done |= (~is_loco) & (self.clock >= self.shot_end_time - eps)
+
+    # ================================================================== Observations (frozen 216 / 240)
+    def _compute_obs(self) -> dict:
+        data = self.robot.data
+        root = self._root_local()
+        yaw = self._yaw()
+        q_rel = data.joint_pos - self.contract.default_q
+        lin_vel_h = world_to_heading(data.root_lin_vel_w, yaw)
+        normal = quat_apply(data.body_link_quat_w[:, self.racket_id], self._unit[0].expand(self.num_envs, 3))
+        hist = self.history.fields()
+        heading_err = wrap_to_pi(self.target_yaw - yaw)
+
+        bstate = self._get_ball_state()
+        actor = OL.build_actor_obs(
+            root_pos_court=root,
+            yaw=yaw,
+            gravity_b=data.projected_gravity_b,
+            lin_vel_h=lin_vel_h,
+            ang_vel_b=data.root_ang_vel_b,
+            q_rel=q_rel,
+            qd=data.joint_vel,
+            last_a_sent=self.a_sent,
+            hist1_q_rel=hist["hist1_q_rel"],
+            hist1_a_sent=hist["hist1_a_sent"],
+            hist2_q_rel=hist["hist2_q_rel"],
+            hist2_a_sent=hist["hist2_a_sent"],
+            racket_pos_h=world_to_heading(data.body_link_pos_w[:, self.sweet_id] - data.root_pos_w, yaw),
+            racket_vel_h=world_to_heading(data.body_com_lin_vel_w[:, self.sweet_id], yaw),
+            racket_normal_h=world_to_heading(normal, yaw),
+            ball_pos_court=bstate["obs_pos"],
+            ball_vel_court=bstate["obs_vel"],
+            preview=bstate["preview"],
+            home_pos_court=self.stand_target,
+            home_heading_err=heading_err,
+            target_landing_court=self.target_landing_court,
+            shot_arc=self.shot_arc,
+            ball_incoming=bstate["ball_inc"],
+            is_serve=bstate["is_serve"],
+        )
+
+        # Critic 24-dim privileged extras (with live stage_task_onehot & shot_progress_priv)
+        feet_force = self._feet_force()
+        sweet_pos = data.body_link_pos_w[:, self.sweet_id] - self.scene.env_origins
+        rb_dist = (sweet_pos - bstate["ball_pos"]).norm(dim=-1)
+        recover_rem = torch.where(
+            self.has_contact,
+            (self.cfg.hit_rewards.clawback_window_s - (self.clock - self.hit_time)).clamp(0.0, 2.0) / 2.0,
+            torch.zeros_like(self.clock),
+        )
+        shot_priv = torch.stack(
+            (
+                (rb_dist / 4.0).clamp(0.0, 5.0),
+                self.has_contact.float(),
+                self.has_crossed_net.float(),
+                self.has_landed_in.float(),
+                recover_rem,
+            ),
+            dim=-1,
+        )
+        stage_onehot = self._stage_eye[self.hit_task]
+        critic = OL.build_critic_obs(
+            actor_obs=actor,
+            true_lin_vel_h=lin_vel_h,
+            foot_contact=(feet_force > s1b.FOOT_FORCE_THRESHOLD).float(),
+            foot_force_norm=feet_force / self.robot_weight,
+            racket_ang_vel_h=world_to_heading(data.body_com_ang_vel_w[:, self.racket_id], yaw),
+            actuator_delays_norm=self.delay_steps * self.physics_dt / 0.04,
+            stage_task_onehot=stage_onehot,
+            shot_progress_priv=shot_priv,
+        )
+        return {"policy": actor, "critic": critic}
+
+    # ================================================================== Rewards (plan_ac.md §5.2)
+    def _compute_rewards(self) -> torch.Tensor:
+        cfg, hrcfg, data, dt = self.cfg.rewards, self.cfg.hit_rewards, self.robot.data, self.step_dt
+        root = self._root_local()
+        yaw = self._yaw()
+        v_h = world_to_heading(data.root_lin_vel_w, yaw)[:, :2]
+        w_z = data.root_ang_vel_b[:, 2]
+
+        bstate = self._get_ball_state()
+        ball_inc = bstate["ball_inc"]
+        not_inc = (~ball_inc).float()
+        t_pred_hit = bstate["t_pred_hit"]
+        p_anchor_xy = bstate["p_anchor_xy"]
+
+        # ---- 1. Locomotion / Recovery (strictly masked OFF while ball_incoming == 1!)
+        e_p = world_to_heading(self.stand_target - root[:, :2], yaw)
+        dist = e_p.norm(dim=-1)
+        cap_along = RW.directional_cap(e_p, self._level_caps())
+        v_ref, v_ref_mag = RW.braking_vel_ref(e_p, cap_along, a_brake=cfg.a_brake, r_dead=cfg.r_dead)
+        heading_err = wrap_to_pi(self.target_yaw - yaw)
+        w_ref = (heading_err / 0.5).clamp(-1.5, 1.5)
+
+        is_loco = self.hit_task == HIT_LOCO
+        # Only enforce Stage 1 racket_fail when ball_incoming == 0
+        racket_fail_ev = self.racket_fail_event & (~ball_inc)
+        valid_cmd = (~(self.command_racket_failed & is_loco)).float()
+
+        terms: dict[str, torch.Tensor] = {}
+        vel_rew, track_narrow = RW.adaptive_vel_track(v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide)
+        terms["vel_track"] = not_inc * vel_rew
+        yaw_err_sq = (w_z - w_ref).square()
+        terms["yaw_track"] = not_inc * (
+            cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
+        )
+
+        # Gait shaping when moving (outside stop_radius & not incoming)
+        at_goal = dist < cfg.stop_radius
+        moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
+        gait = (moving_cmd & (~at_goal) & (~ball_inc)).float()
+        touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
+        air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
+        low_t, high_t = cfg.air_time_target
+        score = (air / low_t).clamp(0.0, 1.0) - ((air - high_t) / high_t).clamp(0.0, 1.0)
+        score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
+        air_event = gait * (touchdown.float() * score).sum(-1)
+
+        support = self._foot_support()
+        foot_pos = data.body_link_pos_w[:, self.foot_ids]
+        foot_vel = data.body_com_lin_vel_w[:, self.foot_ids]
+        sole_h = foot_pos[..., 2] - self.scene.env_origins[:, 2:3] - SOLE_OFFSET
+        swing = (~support) & (foot_vel[..., :2].norm(dim=-1) > 0.15)
+        low_c, high_c = cfg.clearance_band
+        band = (
+            RW.gauss((low_c - sole_h).clamp_min(0.0).square(), 0.03)
+            + RW.gauss((sole_h - high_c).clamp_min(0.0).square(), 0.05)
+            - 1.0
+        )
+        drag = ((1.0 - band) * swing).sum(-1) / swing.sum(-1).clamp_min(1)
+        terms["foot_clearance"] = cfg.foot_clearance * gait * drag
+        terms["both_feet_air"] = cfg.both_feet_air * gait * (~support.any(-1)).float()
+
+        # Anti-turtle: home_pos / stop_* strictly masked OFF during ball_incoming == 1
+        terms["goto_pos"] = not_inc * cfg.goto_pos * valid_cmd * RW.gauss(dist.square(), cfg.goto_pos_sigma)
+        foot_only = (support.any(-1) & (~self.non_foot_support)).float()
+        still_gate = not_inc * at_goal.float() * foot_only * valid_cmd
+        terms["stop_speed"] = cfg.stop_speed * still_gate * RW.gauss(v_h.square().sum(-1), cfg.stop_speed_sigma)
+        ang_sq = data.root_ang_vel_w.square().sum(-1)
+        terms["stop_ang_vel"] = cfg.stop_ang_vel * still_gate * RW.gauss(ang_sq, cfg.stop_ang_sigma)
+        tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+        terms["hold_tilt"] = cfg.hold_tilt * still_gate * RW.gauss(tilt.square(), cfg.hold_tilt_sigma)
+        terms["stop_heading"] = (
+            cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
+        )
+
+        # ---- 2. Causal balance scaling & physical regularization
+        dt_hit = self.clock - self.hit_time
+        pre_swing = ball_inc & (t_pred_hit < hrcfg.swing_pre_window_s)
+        post_low = self.has_contact & (dt_hit >= 0.0) & (dt_hit < hrcfg.swing_post_low_s)
+        post_ramp = self.has_contact & (dt_hit >= hrcfg.swing_post_low_s) & (dt_hit <= hrcfg.swing_post_high_s)
+        ramp_frac = (
+            (dt_hit - hrcfg.swing_post_low_s) / max(hrcfg.swing_post_high_s - hrcfg.swing_post_low_s, 1e-6)
+        ).clamp(0.0, 1.0)
+        grav_mult = torch.ones_like(dt_hit)
+        grav_mult = torch.where(pre_swing | post_low, torch.full_like(grav_mult, hrcfg.swing_grav_low), grav_mult)
+        grav_mult = torch.where(
+            post_ramp, hrcfg.swing_grav_low + ramp_frac * (hrcfg.swing_grav_high - hrcfg.swing_grav_low), grav_mult
+        )
+
+        terms["gravity_xy"] = cfg.gravity_xy * grav_mult * data.projected_gravity_b[:, :2].square().sum(-1)
+        terms["root_height"] = cfg.root_height * (root[:, 2] - cfg.root_height_nominal).square()
+        terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
+        terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
+        dq = (self.q_target - self.prev_q_target) / dt
+        terms["action_rate_legs"] = cfg.action_rate_legs * (
+            dq[:, self.leg_ids] / cfg.action_rate_legs_scale
+        ).square().mean(-1)
+        terms["action_rate_arms"] = cfg.action_rate_arms * (
+            dq[:, self.upper_ids] / cfg.action_rate_arms_scale
+        ).square().mean(-1)
+        normal_force = self.feet_contact.data.force_matrix_w[..., 2].abs().amax(-1)[:, self.feet_sensor_order]
+        loaded = normal_force > cfg.foot_slip_force_frac * self.robot_weight
+        slip = (foot_vel[..., :2].norm(dim=-1) / cfg.foot_slip_scale).square()
+        terms["foot_slip"] = cfg.foot_slip * (slip * loaded).sum(-1) / loaded.sum(-1).clamp_min(1)
+        terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().sum(-1)
+        terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
+
+        # ---- 3. Monotonic distance progress: loco/recovery home_pos AND incoming-ball chase (> 0.70 m)
+        active_home = (~ball_inc) & (
+            ((~self.command_scored) & (~self.command_racket_failed) & is_loco) | ((~is_loco) & self.has_contact)
+        )
+        prog_home, self.min_dist_so_far = RW.best_distance_progress(
+            dist, self.min_dist_so_far, active_home, weight_per_meter=cfg.progress_best
+        )
+        anchor_dist = (root[:, :2] - p_anchor_xy).norm(dim=-1)
+        chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
+        # Initialize chase_min_dist on first active step of a shot
+        init_chase = chase_active & (self.chase_min_dist > 9.0)
+        self.chase_min_dist = torch.where(
+            init_chase, anchor_dist.clamp_min(hrcfg.chase_radius_floor), self.chase_min_dist
+        )
+        prog_chase, self.chase_min_dist = RW.best_distance_progress(
+            anchor_dist,
+            self.chase_min_dist,
+            chase_active,
+            weight_per_meter=hrcfg.chase_progress_per_m,
+            radius_floor=hrcfg.chase_radius_floor,
+        )
+
+        t_ref = s1b.motion_reference(self.initial_distance)
+        t_elapsed = (self.clock - self.command_issue).clamp_min(0.0)
+        arrive_ev = RW.early_arrival_bonus(
+            self.arrived_event & is_loco, t_ref, t_elapsed, cfg.arrive_base, cfg.arrive_speed_bonus
+        )
+
+        # ---- 4. Stage 2 Physical Shot Events (plan_ac.md §5.2)
+        # (a) One-shot interval_approach bridge (settled on contact_new or miss_event)
+        settle_app = (self.contact_new | self.miss_event) & (~self.approach_paid) & (~is_loco)
+        app_ev = self.bridge_scale * RW.interval_approach_event(
+            settle_app, self.min_racket_ball_dist, hrcfg.interval_approach, hrcfg.interval_approach_sigma
+        )
+        self.approach_paid |= settle_app
+
+        # (b) Legal contact event (2A: full physical collider; 2B/2C: sweet spot 1.0, frame 0.4)
+        legal_contact = self.contact_new & (~self.high_serve_fault) & (~self.fallen)
+        if self.in_2b_plus:
+            c_val = torch.where(
+                self.sweet_hit,
+                torch.full_like(self.clock, hrcfg.contact_sweet),
+                torch.full_like(self.clock, hrcfg.contact_frame_2b),
+            )
+        else:
+            c_val = torch.full_like(self.clock, hrcfg.contact_sweet)
+        contact_ev = legal_contact.float() * c_val
+        self.shot_paid += contact_ev
+
+        # (c) Serve height soft warning penalty in (1.08, 1.15]
+        serve_warn_ev = RW.serve_height_warning_penalty(
+            self.contact_z_w,
+            self.contact_new & self.is_serve_shot,
+            hrcfg.serve_warn_z,
+            hrcfg.serve_limit_z,
+            hrcfg.serve_warn_max,
+        )
+
+        # (d) 40 ms post-contact RK4 immediate settlement: out_progress + land_acc + arc_match
+        out_prog_ev = torch.zeros_like(self.clock)
+        land_acc_ev = torch.zeros_like(self.clock)
+        arc_ev = torch.zeros_like(self.clock)
+        due_40 = (
+            self.has_contact
+            & (~self.pred40_done)
+            & (~self.fault)
+            & (~self.fallen)
+            & (self.episode_length_buf >= self.contact_step + 2)
+        )
+        if due_40.any():
+            ids = due_40.nonzero(as_tuple=False).squeeze(-1)
+            bp = bstate["ball_pos"][ids]
+            bv = bstate["ball_vel"][ids]
+            pred = BS.preview_ball_trajectory(bp, bv)
+            if self.bridge_scale > 0.0:
+                op = self.bridge_scale * RW.out_progress_reward(
+                    self.hit_x[ids],
+                    pred["land_p"][:, 0],
+                    pred["net_y_out"],
+                    pred["net_z_out"],
+                    bv[:, 0],
+                    pred["crossed_out"],
+                    weight=hrcfg.out_progress,
+                )
+                out_prog_ev[ids] = op
+            la = RW.landing_accuracy_reward(
+                pred["land_p"][:, :2],
+                self.target_landing_court[ids],
+                pred["net_clear"],
+                w_exp=hrcfg.land_acc_exp,
+                w_lin=hrcfg.land_acc_lin,
+            )
+            w_arc = self._cur_arc_weight()
+            ar = (
+                RW.arc_match_reward(
+                    pred["net_z_out"],
+                    self.shot_arc[ids],
+                    pred["land_in_opp"],
+                    weight=w_arc,
+                    sigma=hrcfg.arc_match_sigma,
+                )
+                if w_arc > 0.0
+                else torch.zeros_like(la)
+            )
+            land_acc_ev[ids] = la
+            arc_ev[ids] = ar
+            self.pred40_paid[ids] = la + ar
+            self.pred40_land_err[ids] = (pred["land_p"][:, :2] - self.target_landing_court[ids]).norm(dim=-1)
+            self.pred40_net_z[ids] = pred["net_z_out"]
+            self.pred40_done[ids] = True
+            self.shot_paid[ids] += la + ar + out_prog_ev[ids]
+
+        # (e) Actual net cross (+2.5) and actual in-bounds landing (+4.0)
+        net_now = self.has_crossed_net & (~self.net_paid) & (~self.fault) & (~self.fallen)
+        net_ev = hrcfg.net_cross * net_now.float()
+        self.net_paid |= net_now
+        self.shot_paid += net_ev
+
+        # Actual landing + non-fall timeout fallback (fall NEVER receives predicted land_in!)
+        will_timeout = ((self.episode_length_buf >= self.max_episode_length - 1) | self.task_done) & (~self.fallen)
+        timeout_pred_in = (
+            will_timeout & self.has_contact & (~self.land_paid) & (~self.fault) & bstate["preview"]["land_in_opp"]
+        )
+        land_now = (self.has_landed_in | timeout_pred_in) & (~self.land_paid) & (~self.fault) & (~self.fallen)
+        land_ev = hrcfg.land_in * land_now.float()
+        self.land_paid |= land_now
+        self.landed_in_final |= land_now
+        self.shot_paid += land_ev
+
+        # (f) Anti-turtle miss penalty (-3.0)
+        miss_ev = hrcfg.miss * self.miss_event.float()
+
+        # (g) Rule fault (-5.0 + 100% clawback) and 40 ms net-mismatch clawback
+        new_fault = (self.high_serve_fault | self.double_hit_fault) & (~self.fault_paid)
+        fault_ev = torch.where(new_fault, hrcfg.fault_penalty - self.shot_paid, torch.zeros_like(self.clock))
+        self.shot_paid = torch.where(new_fault, torch.zeros_like(self.shot_paid), self.shot_paid)
+        self.fault |= new_fault
+        self.fault_paid |= new_fault
+
+        pred_mismatch = (
+            (self.pred40_paid > 0.0)
+            & (~self.pred40_clawed)
+            & (~self.fault)
+            & (self.has_net_fault | (self.has_landed & (~self.has_crossed_net)))
+        )
+        mismatch_ev = torch.where(pred_mismatch, -self.pred40_paid, torch.zeros_like(self.clock))
+        self.shot_paid = torch.where(pred_mismatch, (self.shot_paid - self.pred40_paid).clamp_min(0.0), self.shot_paid)
+        self.pred40_clawed |= pred_mismatch
+
+        # (h) Anti-suicide fall penalty + linear-decay post-hit clawback
+        fall_pen = self._cur_fall_penalty() * self.fallen.float()
+        fall_claw = RW.smooth_fall_clawback(
+            self.fallen,
+            self.has_contact,
+            self.clock - self.hit_time,
+            self.shot_paid,
+            c_max=self._cur_clawback_c(),
+            window_s=hrcfg.clawback_window_s,
+            cap_paid=hrcfg.clawback_cap,
+        )
+
+        events = {
+            "progress_best": prog_home,
+            "chase_progress": prog_chase,
+            "early_arrive": arrive_ev,
+            "feet_air_time": cfg.feet_air_time * air_event,
+            "racket_fail": cfg.racket_fail * racket_fail_ev.float(),
+            "interval_approach": app_ev,
+            "out_progress": out_prog_ev,
+            "contact": contact_ev,
+            "net_cross": net_ev,
+            "land_in": land_ev,
+            "land_acc": land_acc_ev,
+            "arc_match": arc_ev,
+            "miss": miss_ev,
+            "serve_warn": serve_warn_ev,
+            "fault": fault_ev,
+            "pred_mismatch": mismatch_ev,
+            "fall": fall_pen,
+            "fall_clawback": fall_claw,
+        }
+
+        scaled = {k: v * dt for k, v in terms.items()}
+        reward = sum(scaled.values()) + sum(events.values())
+        for name, val in {**scaled, **events}.items():
+            self.episode_sums.setdefault(name, torch.zeros(self.num_envs, device=self.device))
+            self.episode_sums[name] += val
+        self.track_sum += track_narrow * (moving_cmd & (~ball_inc)).float()
+        self.track_count += (moving_cmd & (~ball_inc)).float()
+        return reward
+
+    # ================================================================== Reset & Spawn
+    def _reset_idx(self, env_ids: Sequence[int] | None) -> None:
+        if env_ids is None:
+            env_ids = self.robot._ALL_INDICES
+        env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
+
+        # Log finished episodes & shots BEFORE resetting
+        self._log_hit_episodes(env_ids)
+        super(T1Be2eEnv, self)._reset_idx(env_ids)
+
+        n = len(env_ids)
+        self.hit_task[env_ids] = torch.multinomial(self._cur_task_weights(), n, replacement=True)
+        # Keep Stage 1 subtask assigned cleanly for HIT_LOCO envs
+        self.subtask[env_ids] = torch.multinomial(self.subtask_weights, n, replacement=True)
+        self._sample_delays(env_ids)
+        self._reset_hit_robot(env_ids)
+        self._park_ball(env_ids)
+        self._reset_task_state(env_ids)
+        self._setup_hit_episodes(env_ids)
+
+        q_rel = self.robot.data.joint_pos[env_ids] - self.contract.default_q
+        self.a_sent[env_ids] = 0.0
+        self.history.reset(env_ids, q_rel, torch.zeros_like(q_rel))
+        self._obs_cache = None
+        self._ball_cache = None
+
+    def _reset_hit_robot(self, env_ids: torch.Tensor) -> None:
+        n, dev = len(env_ids), self.device
+        hcfg = self.cfg.hit
+        ht = self.hit_task[env_ids]
+
+        joints = self.robot.data.default_joint_pos[env_ids].clone()
+        joints += (torch.rand_like(joints) * 2.0 - 1.0) * self.spread * s1b.POSE_SCALE
+        limits = self.robot.data.soft_joint_pos_limits[env_ids]
+        joints = joints.clamp(limits[..., 0], limits[..., 1])
+
+        roll, pitch = ((torch.rand(n, device=dev) * 2.0 - 1.0) * 0.01 for _ in range(2))
+        pos_xy, _ = s1b.points(n, dev)
+        yaw = (torch.rand(n, device=dev) * 2.0 - 1.0) * s1b.YAW_RANGE
+
+        # Serve envs spawn around optimized EventsCfg zone + training jitter
+        is_srv = ht == HIT_SERVE
+        if is_srv.any():
+            s_xy, s_yaw = BF.sample_serve_spawn(
+                int(is_srv.sum().item()), dev, hcfg.serve_jitter_xy, hcfg.serve_jitter_yaw
+            )
+            pos_xy[is_srv] = s_xy
+            yaw[is_srv] = s_yaw
+
+        # Receive / Rally envs spawn in mid/back court roughly facing the net
+        is_rec = (ht == HIT_RECEIVE) | (ht == HIT_RALLY)
+        if is_rec.any():
+            m = int(is_rec.sum().item())
+            bx0, bx1, by0, by1 = hcfg.receive_spawn_bounds
+            rx = bx0 + torch.rand(m, device=dev) * (bx1 - bx0)
+            ry = by0 + torch.rand(m, device=dev) * (by1 - by0)
+            yj = hcfg.receive_yaw_jitter_2b if self.in_2b_plus else hcfg.receive_yaw_jitter_2a
+            pos_xy[is_rec] = torch.stack((rx, ry), dim=-1)
+            yaw[is_rec] = (torch.rand(m, device=dev) * 2.0 - 1.0) * yj
+
+        state = self.robot.data.default_root_state[env_ids].clone()
+        state[:, :2] = pos_xy + self.scene.env_origins[env_ids, :2]
+        state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
+        grounded = grounded_root_height(self.fk, joints, self.joint_names, matrix_from_quat(state[:, 3:7]))
+        state[:, 2] = grounded + self.scene.env_origins[env_ids, 2]
+        state[:, 7:] = 0.0
+        self.robot.write_root_state_to_sim(state, env_ids=env_ids)
+        self.robot.write_joint_state_to_sim(joints, torch.zeros_like(joints), env_ids=env_ids)
+        self.robot.set_joint_position_target(joints, env_ids=env_ids)
+        self.q_target[env_ids] = joints
+        self.q_raw[env_ids] = joints
+        self.prev_q_target[env_ids] = joints
+
+    def _setup_hit_episodes(self, env_ids: torch.Tensor) -> None:
+        dev = self.device
+        hcfg = self.cfg.hit
+        ht = self.hit_task[env_ids]
+
+        self.rally_shots_done[env_ids] = 0
+        self.rally_legal_shots[env_ids] = 0
+        self.rally_target_shots[env_ids] = 1
+        self.rally_next_feed_t[env_ids] = math.inf
+        self.inflight_push_t[env_ids] = math.inf
+
+        # Non-loco envs disable Stage 1 random command timer
+        non_loco = ht != HIT_LOCO
+        if non_loco.any():
+            nl_ids = env_ids[non_loco]
+            self.planned_commands[nl_ids] = 0
+            self.next_command_time[nl_ids] = math.inf
+            self.window_end[nl_ids] = math.inf
+            self.retarget_time[nl_ids] = math.inf
+            self.push_next_t[nl_ids] = math.inf
+            self.recoil_env[nl_ids] = False
+            self.recoil_next_t[nl_ids] = math.inf
+
+        # Serve schedule: drop at (-2.55, 0, 2.2) shortly after reset
+        is_srv = ht == HIT_SERVE
+        if is_srv.any():
+            s_ids = env_ids[is_srv]
+            m = len(s_ids)
+            if self.in_2b_plus:
+                tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
+            else:
+                tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
+            self.target_landing_court[s_ids] = tgt
+            self.shot_arc[s_ids] = arc
+            self.feed_time[s_ids] = hcfg.serve_release_delay_s
+            self.fed[s_ids] = False
+
+        # Receive & Rally schedule
+        is_rec = (ht == HIT_RECEIVE) | (ht == HIT_RALLY)
+        if is_rec.any():
+            r_ids = env_ids[is_rec]
+            m = len(r_ids)
+            # In 2B/2C, 30% of receive/rally episodes start moving before ball launches
+            moving_p = hcfg.moving_start_prob_2b if self.in_2b_plus else 0.0
+            moving = torch.rand(m, device=dev) < moving_p
+            prep = hcfg.moving_prep_s[0] + torch.rand(m, device=dev) * (hcfg.moving_prep_s[1] - hcfg.moving_prep_s[0])
+            self.feed_time[r_ids] = torch.where(moving, prep, torch.full((m,), 0.04, device=dev))
+            self.fed[r_ids] = False
+            if moving.any():
+                m_ids = r_ids[moving]
+                self._issue_agile_command(m_ids, allow_retarget=False)
+
+            is_ral = self.hit_task[r_ids] == HIT_RALLY
+            if is_ral.any():
+                ral_ids = r_ids[is_ral]
+                lo_s, hi_s = hcfg.rally_max_shots
+                self.rally_target_shots[ral_ids] = torch.randint(lo_s, hi_s + 1, (len(ral_ids),), device=dev)
+
+    # ================================================================== Logging & Auto Curriculum
+    def _record_completed_shots(self, ids: torch.Tensor) -> None:
+        if not self.record_shots or len(ids) == 0:
+            return
+        legal = (self.has_landed_in[ids] | self.landed_in_final[ids]) & (~self.fault[ids])
+        err = torch.where(
+            self.has_landed[ids],
+            (self.landing_xy[ids] - self.target_landing_court[ids]).norm(dim=-1),
+            self.pred40_land_err[ids],
+        )
+        for j, i in enumerate(ids.tolist()):
+            self.shot_records.append(
+                {
+                    "task": float(self.hit_task[i].item()),
+                    "contact": float(self.has_contact[i].item()),
+                    "sweet": float(self.sweet_hit[i].item()),
+                    "net_cross": float(self.has_crossed_net[i].item()),
+                    "legal_in": float(legal[j].item()),
+                    "high_serve_fault": float(self.high_serve_fault[i].item()),
+                    "double_hit_fault": float(self.double_hit_fault[i].item()),
+                    "fell": float(self.fallen[i].item()),
+                    "land_err": float(err[j].item()),
+                    "shot_arc": float(self.shot_arc[i].item()),
+                    "pred_net_z": float(self.pred40_net_z[i].item()),
+                }
+            )
+
+    def _log_hit_episodes(self, env_ids: torch.Tensor) -> None:
+        ran = env_ids[self.episode_length_buf[env_ids] > 0]
+        if len(ran) == 0:
+            for val in self.episode_sums.values():
+                val[env_ids] = 0.0
+            return
+        log = self._step_log
+        for name, val in self.episode_sums.items():
+            log[f"Episode_Reward/{name}"] = val[ran].mean() / self.max_episode_length_s
+            val[env_ids] = 0.0
+
+        fell = self.fallen[ran].float()
+        log["Episode_Termination/fall"] = fell.mean()
+        log["Episode_Termination/task_done"] = self.task_done[ran].float().mean()
+        counts = self.clip_count[ran].clamp_min(1.0)
+        log["Diag/action_clip_rate"] = (self.clip_sum[ran] / counts).mean()
+
+        # Per-task & Stage 2 hitting diagnostics
+        ht = self.hit_task[ran]
+        for tid, name in enumerate(HIT_TASK_NAMES):
+            m = ht == tid
+            if m.any():
+                log[f"Hit/{name}_fall"] = fell[m].mean()
+
+        hit_mask = (ht != HIT_LOCO) & self.fed[ran]
+        if hit_mask.any():
+            h_ids = ran[hit_mask]
+            self._record_completed_shots(h_ids)
+            legal_in = (self.has_landed_in[h_ids] | self.landed_in_final[h_ids]) & (~self.fault[h_ids])
+            log["Hit/contact_rate"] = self.has_contact[h_ids].float().mean()
+            log["Hit/sweet_rate"] = self.sweet_hit[h_ids].float().mean()
+            log["Hit/net_cross_rate"] = self.has_crossed_net[h_ids].float().mean()
+            log["Hit/legal_return_rate"] = legal_in.float().mean()
+            log["Hit/miss_rate"] = self.missed[h_ids].float().mean()
+            log["Hit/fault_rate"] = self.fault[h_ids].float().mean()
+            log["Hit/fall_rate"] = self.fallen[h_ids].float().mean()
+
+            has_err = self.has_landed[h_ids] & self.has_crossed_net[h_ids]
+            if has_err.any():
+                e_ids = h_ids[has_err]
+                err = (self.landing_xy[e_ids] - self.target_landing_court[e_ids]).norm(dim=-1)
+                log["Hit/land_err_m"] = err.mean()
+
+            srv_m = self.hit_task[h_ids] == HIT_SERVE
+            rec_m = (self.hit_task[h_ids] == HIT_RECEIVE) | (self.hit_task[h_ids] == HIT_RALLY)
+            srv_rate = float(legal_in[srv_m].float().mean().item()) if srv_m.any() else None
+            srv_high = float(self.high_serve_fault[h_ids][srv_m].float().mean().item()) if srv_m.any() else None
+            rec_rate = float(legal_in[rec_m].float().mean().item()) if rec_m.any() else None
+            hit_fall = float(self.fallen[h_ids].float().mean().item())
+            if srv_rate is not None:
+                log["Hit/serve_legal_rate"] = torch.tensor(srv_rate)
+                log["Hit/serve_high_fault"] = torch.tensor(srv_high)
+            if rec_rate is not None:
+                log["Hit/receive_legal_rate"] = torch.tensor(rec_rate)
+            ral_m = self.hit_task[h_ids] == HIT_RALLY
+            if ral_m.any():
+                total_ral = self.rally_legal_shots[h_ids][ral_m] + legal_in[ral_m].long()
+                log["Hit/rally_legal_shots"] = total_ral.float().mean()
+
+            self._advance_hit_curriculum(rec_rate, srv_rate, srv_high, hit_fall, len(h_ids))
+
+        log["HitCur/in_2b_plus"] = torch.tensor(float(self.in_2b_plus))
+        log["HitCur/bridge_scale"] = torch.tensor(self.bridge_scale)
+        log["HitCur/receive_dist"] = torch.tensor(self.cur_receive_dist)
+        log["HitCur/ema_return"] = torch.tensor(self.ema_return)
+        log["HitCur/ema_serve"] = torch.tensor(self.ema_serve)
+        log["HitCur/ema_hit_fall"] = torch.tensor(self.ema_hit_fall)
+
+    def _advance_hit_curriculum(
+        self,
+        rec_rate: float | None,
+        srv_rate: float | None,
+        srv_high: float | None,
+        hit_fall: float,
+        count: int,
+    ) -> None:
+        ccfg = self.cfg.hit_curriculum
+        if not ccfg.enabled:
+            return
+        alpha = 1.0 - (1.0 - ccfg.ema) ** max(count / 64.0, 1.0)
+        if rec_rate is not None:
+            self.ema_return += alpha * (rec_rate - self.ema_return)
+        if srv_rate is not None:
+            self.ema_serve += alpha * (srv_rate - self.ema_serve)
+        if srv_high is not None:
+            self.ema_serve_high += alpha * (srv_high - self.ema_serve_high)
+        self.ema_hit_fall += alpha * (hit_fall - self.ema_hit_fall)
+        self.cur_stage_shots += count
+        self.cur_expand_shots += count
+
+        # Auto-promote 2A -> 2B
+        if not self.in_2b_plus:
+            if (
+                self.cur_stage_shots >= ccfg.promote_2b_min_shots
+                and self.ema_return >= ccfg.promote_2b_return
+                and self.ema_serve >= ccfg.promote_2b_serve
+                and self.ema_serve_high <= ccfg.promote_2b_high_fault
+                and self.ema_hit_fall <= ccfg.promote_2b_fall
+            ):
+                self.in_2b_plus = True
+                self.cur_expand_shots = 0
+                print(
+                    f"[be2e_hit] Auto-promoted 2A -> 2B! "
+                    f"(return={self.ema_return:.3f}, serve={self.ema_serve:.3f}, "
+                    f"high_fault={self.ema_serve_high:.4f}, fall={self.ema_hit_fall:.3f})",
+                    flush=True,
+                )
+            return
+
+        # In 2B: automatically expand receive distance up to 2.80 m
+        hcfg = self.cfg.hit
+        if (
+            self.cur_receive_dist < hcfg.receive_dist_max - 1e-6
+            and self.cur_expand_shots >= ccfg.expand_min_shots
+            and self.ema_return >= ccfg.expand_return
+            and self.ema_hit_fall <= ccfg.expand_fall
+        ):
+            self.cur_receive_dist = min(hcfg.receive_dist_max, self.cur_receive_dist + hcfg.receive_dist_step)
+            self.cur_expand_shots = 0
+            print(
+                f"[be2e_hit] Expanded receive max dist -> {self.cur_receive_dist:.2f} m "
+                f"(return={self.ema_return:.3f}, fall={self.ema_hit_fall:.3f})",
+                flush=True,
+            )

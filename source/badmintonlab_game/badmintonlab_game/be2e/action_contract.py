@@ -16,7 +16,7 @@ TRAIN_ACTION_SCALE: float = 0.5
 """Uniform physical radian increment per action unit during training."""
 
 # Per-joint-group exploration stds in training action units (multiply by 0.5 for rad).
-# Legs / waist / ankles: 0.14 (= 0.07 rad ~ 4 deg), cap 0.30 (= 0.15 rad).
+# Legs / waist / ankles: 0.26 (= 0.13 rad ~ 7.5 deg), cap 0.45 (= 0.225 rad).
 # Shoulders / elbows:    0.28 (= 0.14 rad ~ 8 deg), cap 0.55 (= 0.275 rad).
 # Head:                  0.10 (= 0.05 rad ~ 3 deg), cap 0.20 (= 0.10 rad).
 STD_MIN: float = 0.03
@@ -35,8 +35,8 @@ def per_joint_std_bounds(joint_names: Sequence[str]) -> tuple[list[float], list[
             init_std.append(0.10)
             max_std.append(0.20)
         else:
-            init_std.append(0.14)
-            max_std.append(0.30)
+            init_std.append(0.26)
+            max_std.append(0.45)
         min_std.append(STD_MIN)
     return init_std, min_std, max_std
 
