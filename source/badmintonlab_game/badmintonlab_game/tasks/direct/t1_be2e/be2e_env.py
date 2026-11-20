@@ -607,34 +607,33 @@ class T1Be2eEnv(DirectRLEnv):
 
         terms: dict[str, torch.Tensor] = {}
         vel_rew, track_narrow = RW.adaptive_vel_track(
-            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, subtract_zero_baseline=True
+            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin, subtract_zero_baseline=True
         )
         terms["vel_track"] = vel_rew
 
-        # Anti-standstill gate & gentle stall penalty when commanded to move outside stop_radius
+        # Anti-standstill & anti-march-in-place gate strictly along target direction v_along
         at_goal = dist < cfg.stop_radius
         moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
-        speed_mag = v_h.norm(dim=-1)
+        u_ref = v_ref / v_ref_mag.clamp_min(1e-6).unsqueeze(-1)
+        v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
         move_far = (v_ref_mag > 0.20) & (~at_goal)
-        move_gate = torch.where(
-            move_far, (speed_mag / cfg.stall_speed_thresh).clamp(0.0, 1.0), torch.ones_like(speed_mag)
-        )
-        stall_frac = (1.0 - speed_mag / cfg.stall_speed_thresh).clamp(0.0, 1.0)
+        fwd_gate = torch.where(move_far, (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0), torch.ones_like(v_along))
+        stall_frac = (1.0 - v_along / cfg.stall_speed_thresh).clamp(0.0, 1.0)
         terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
 
         yaw_err_sq = (w_z - w_ref).square()
-        terms["yaw_track"] = move_gate * (
+        terms["yaw_track"] = fwd_gate * (
             cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
         )
 
-        # Gait shaping (off inside stop_radius to prevent stepping in place)
+        # Gait shaping (off inside stop_radius; air_time strictly gated by forward velocity v_along!)
         gait = (moving_cmd & (~at_goal)).float()
         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
         air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
         low_t, high_t = cfg.air_time_target
         score = (air / low_t).clamp(0.0, 1.0) - ((air - high_t) / high_t).clamp(0.0, 1.0)
         score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
-        air_event = gait * (touchdown.float() * score).sum(-1)
+        air_event = fwd_gate * gait * (touchdown.float() * score).sum(-1)
 
         support = self._foot_support()
         foot_pos = data.body_link_pos_w[:, self.foot_ids]
@@ -666,10 +665,10 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
 
-        # Gentle arm_ready ONLY on non-recoil envs and never as a free standstill annuity
+        # Gentle arm_ready ONLY on non-recoil envs and gated by forward progress during moving commands
         arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
         terms["arm_ready"] = (
-            cfg.arm_ready * move_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
+            cfg.arm_ready * fwd_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
         )
 
         # Physical regularization + Option 1 OOB pullback

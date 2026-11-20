@@ -24,11 +24,9 @@ def add_rsl_rl_args(parser: argparse.ArgumentParser):
     arg_group.add_argument("--load_run", type=str, default=None, help="Name of the run folder to resume from.")
     arg_group.add_argument("--checkpoint", type=str, default=None, help="Checkpoint file to resume from.")
     arg_group.add_argument(
-        "--logger", type=str, default=None, choices={"wandb", "tensorboard", "neptune"}, help="Logger module to use."
+        "--logger", choices=("console", "neptune"), default=None, help="Training logger (default: console)."
     )
-    arg_group.add_argument(
-        "--log_project_name", type=str, default=None, help="Name of the logging project when using wandb or neptune."
-    )
+    arg_group.add_argument("--log_project_name", default=None, help="Neptune project name.")
 
 
 def update_rsl_rl_cfg(agent_cfg, args_cli: argparse.Namespace):
@@ -57,8 +55,7 @@ def update_rsl_rl_cfg(agent_cfg, args_cli: argparse.Namespace):
         agent_cfg.run_name = args_cli.run_name
     if args_cli.logger is not None:
         agent_cfg.logger = args_cli.logger
-    if agent_cfg.logger in {"wandb", "neptune"} and args_cli.log_project_name:
-        agent_cfg.wandb_project = args_cli.log_project_name
+    if agent_cfg.logger == "neptune" and args_cli.log_project_name:
         agent_cfg.neptune_project = args_cli.log_project_name
 
     return agent_cfg

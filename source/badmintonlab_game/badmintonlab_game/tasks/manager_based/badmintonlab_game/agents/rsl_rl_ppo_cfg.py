@@ -9,6 +9,7 @@ from isaaclab_rl.rsl_rl import RslRlOnPolicyRunnerCfg, RslRlPpoActorCriticCfg, R
 
 @configclass
 class PPORunnerCfg(RslRlOnPolicyRunnerCfg):
+    logger: str = "console"
     num_steps_per_env = 24
     max_iterations = 50000
     save_interval = 500

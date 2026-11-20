@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""Lightweight training curve viewer for be2e console logs.
+
+Reads ``logs/console/be2e_*.log`` directly and renders:
+  * Instant high-res Unicode Braille plots + health diagnosis right in the terminal
+  * Optional live auto-refresh mode (``--watch 10``)
+  * Optional crisp PNG chart via matplotlib (``--png [path]``)
+  * Optional zero-dependency offline SVG HTML dashboard (``--html [path]``)
+
+Examples::
+
+    python scripts/be2e/plot_curve.py                          # latest log in terminal
+    python scripts/be2e/plot_curve.py --watch 10               # live dashboard every 10s
+    python scripts/be2e/plot_curve.py --png                    # save PNG next to log
+    python scripts/be2e/plot_curve.py --html                   # save standalone HTML
+    python scripts/be2e/plot_curve.py --list                   # list all metric keys
+    python scripts/be2e/plot_curve.py --metrics "Mean reward,Loco/track_kernel"
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import math
+import os
+import re
+import sys
+import time
+from dataclasses import dataclass, field
+
+# Unicode Braille 2x4 sub-pixel bit layout:
+#   col 0: bits 0,1,2,6 (rows 0..3)
+#   col 1: bits 3,4,5,7 (rows 0..3)
+_BRAILLE_BITS = (
+    (0x01, 0x08),
+    (0x02, 0x10),
+    (0x04, 0x20),
+    (0x40, 0x80),
+)
+
+_ITER_RE = re.compile(r"Learning iteration\s+(\d+)/(\d+)")
+_COMP_RE = re.compile(r"Computation:\s+([\d.]+)\s+steps/s")
+_KV_RE = re.compile(r"^\s*([A-Za-z0-9_./ -]+?):\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\s*$")
+_STR_KV_RE = re.compile(r"^\s*(Time elapsed|ETA|Iteration time):\s+(.+?)\s*$")
+
+
+@dataclass
+class ParsedLog:
+    path: str
+    iters: list[int] = field(default_factory=list)
+    max_iters: int = 0
+    series: dict[str, list[tuple[int, float]]] = field(default_factory=dict)
+    elapsed: str = "-"
+    eta: str = "-"
+    iter_time: str = "-"
+    latest_sps: float = 0.0
+
+    def latest(self, key: str) -> float | None:
+        pts = self.series.get(key)
+        return pts[-1][1] if pts else None
+
+    def is_stage2(self) -> bool:
+        return any(k.startswith("Hit/") or k.startswith("HitCur/") for k in self.series)
+
+
+def parse_console_log(path: str) -> ParsedLog:
+    """Parse an RSL-RL console log file into per-metric ``(iter, value)`` series."""
+    out = ParsedLog(path=path)
+    cur_iter: int | None = None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for raw in f:
+            line = raw.rstrip("\r\n")
+            m = _ITER_RE.search(line)
+            if m:
+                cur_iter = int(m.group(1))
+                out.max_iters = int(m.group(2))
+                out.iters.append(cur_iter)
+                continue
+            if cur_iter is None:
+                continue
+            mc = _COMP_RE.search(line)
+            if mc:
+                sps = float(mc.group(1))
+                out.latest_sps = sps
+                out.series.setdefault("Steps/s", []).append((cur_iter, sps))
+                continue
+            ms = _STR_KV_RE.match(line)
+            if ms:
+                k, v = ms.group(1), ms.group(2)
+                if k == "Time elapsed":
+                    out.elapsed = v
+                elif k == "ETA":
+                    out.eta = v
+                elif k == "Iteration time":
+                    out.iter_time = v
+                    try:
+                        out.series.setdefault("Iteration time (s)", []).append((cur_iter, float(v.rstrip("s"))))
+                    except ValueError:
+                        pass
+                continue
+            mk = _KV_RE.match(line)
+            if mk:
+                key = mk.group(1).strip()
+                val = float(mk.group(2))
+                if math.isfinite(val):
+                    out.series.setdefault(key, []).append((cur_iter, val))
+    return out
+
+
+def find_latest_log(pattern: str = "logs/console/be2e_*.log") -> str:
+    files = sorted(glob.glob(pattern), key=os.path.getmtime, reverse=True)
+    if not files:
+        raise FileNotFoundError(f"未找到日志文件 ({pattern})，请用 --log 指定日志路径。")
+    return files[0]
+
+
+def ema_smooth(values: list[float], alpha: float) -> list[float]:
+    if not values or alpha <= 0.0:
+        return list(values)
+    beta = max(0.0, min(0.99, alpha))
+    out = [values[0]]
+    cur = values[0]
+    for v in values[1:]:
+        cur = beta * cur + (1.0 - beta) * v
+        out.append(cur)
+    return out
+
+
+# 常用指标的纯中文名称映射（用于 PNG / HTML / 终端图头）
+_CN_TITLES: dict[str, str] = {
+    "Mean reward": "平均总回报",
+    "Mean episode length": "平均存活步数",
+    "Episode_Reward/progress_best": "前进进度奖励",
+    "Episode_Reward/vel_track": "速度跟踪奖励",
+    "Episode_Reward/yaw_track": "朝向跟踪奖励",
+    "Episode_Reward/feet_air_time": "抬脚腾空奖励",
+    "Episode_Reward/stall_penalty": "原地停滞惩罚",
+    "Episode_Reward/goto_pos": "靠近目标奖励",
+    "Episode_Reward/stop_speed": "到点停稳速度奖",
+    "Episode_Reward/action_oob": "动作超限拉回罚",
+    "Episode_Termination/fall": "回合跌倒率",
+    "Loco/track_kernel": "速度跟踪精度",
+    "Loco/ready_rate": "到点稳定率",
+    "Loco/deadline_stable_rate": "截止稳定率",
+    "Loco/racket_fail_rate": "球拍触地率",
+    "Diag/action_clip_rate": "动作裁剪率",
+    "Curriculum/level": "当前课程等级",
+    "Mean mean_kl loss": "策略 KL 散度",
+    "Mean critic_ev loss": "价值函数拟合度 (EV)",
+    "Mean actor_lr loss": "策略学习率",
+    "Mean kl_early_stop loss": "KL 早停比例",
+    "Mean action noise std": "动作探索标准差",
+    "Hit/legal_return_rate": "合法回球率",
+    "Hit/contact_rate": "有效触球率",
+    "Hit/sweet_rate": "甜区击球率",
+    "Hit/net_cross_rate": "合法过网率",
+    "Hit/serve_legal_rate": "合法开球率",
+    "Hit/serve_high_fault": "开球超高违例率",
+    "Hit/fall_rate": "击球跌倒率",
+    "Hit/miss_rate": "漏球率",
+    "Hit/land_err_m": "落点误差 (米)",
+    "Hit/rally_legal_shots": "连续多拍合法拍数",
+    "HitCur/receive_dist": "接球移动距离上限 (米)",
+    "HitCur/bridge_scale": "探索桥梁退火系数",
+    "Steps/s": "仿真吞吐 (步/秒)",
+}
+
+
+def cn_title(key: str) -> str:
+    return _CN_TITLES.get(key, key)
+
+
+def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
+    """Select the 6 most informative (metric_key, Chinese display title) panels for the detected stage."""
+    if log.is_stage2():
+        keys = [
+            "Mean reward",
+            "Hit/legal_return_rate",
+            "Hit/contact_rate",
+            "Hit/serve_legal_rate",
+            "Hit/fall_rate",
+            "Hit/land_err_m",
+            "HitCur/receive_dist",
+            "Mean critic_ev loss",
+            "Mean mean_kl loss",
+        ]
+    else:
+        keys = [
+            "Mean reward",
+            "Episode_Reward/progress_best",
+            "Loco/track_kernel",
+            "Episode_Termination/fall",
+            "Episode_Reward/feet_air_time",
+            "Mean episode length",
+            "Loco/ready_rate",
+            "Diag/action_clip_rate",
+            "Mean mean_kl loss",
+        ]
+    panels = [(k, cn_title(k)) for k in keys if k in log.series]
+    return panels[:6] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
+
+
+def diagnose_health(log: ParsedLog) -> list[str]:
+    """Produce concise plain-Chinese diagnostic bullets from the latest metrics."""
+    notes: list[str] = []
+    if not log.iters:
+        return ["⏳ 日志中尚未出现完整 iteration 输出（环境正在初始化）"]
+    it = log.iters[-1]
+
+    kl_stop = log.latest("Mean kl_early_stop loss")
+    if kl_stop is not None and kl_stop > 0.5 and it > 5:
+        notes.append(f"⚠️ KL 早停触发偏高 ({kl_stop:.2f})，可留意 actor_lr 适应情况")
+
+    clip = log.latest("Diag/action_clip_rate")
+    if clip is not None and clip > 0.05:
+        notes.append(f"⚠️ 动作裁剪率偏高 ({clip:.1%} > 5%)，检查 action_oob 权重")
+
+    if log.is_stage2():
+        lr = log.latest("Mean actor_lr loss")
+        ev = log.latest("Mean critic_ev loss")
+        if lr is not None and lr == 0.0:
+            notes.append(f"🧊 Critic 预热阶段（Actor 冻结中，当前 critic_ev={ev or 0.0:.2f}，目标 ≥0.85）")
+        ret = log.latest("Hit/legal_return_rate")
+        cont = log.latest("Hit/contact_rate")
+        if cont is not None and ret is not None:
+            notes.append(f"🏸 当前触球率 {cont:.1%}，合法回球率 {ret:.1%}")
+    else:
+        lvl = log.latest("Curriculum/level")
+        air = log.latest("Episode_Reward/feet_air_time") or 0.0
+        prog = log.latest("Episode_Reward/progress_best") or 0.0
+        fall = log.latest("Episode_Termination/fall")
+        track = log.latest("Loco/track_kernel") or 0.0
+        ready = log.latest("Loco/ready_rate") or 0.0
+        if it >= 100 and air < 1e-4 and prog < 0.02:
+            notes.append("🚨 警告：检测到疑似「死站不动」局部最优（feet_air_time≈0, progress_best≈0）")
+        elif it >= 80 and air > 0.05 and prog < 0.06 and track < 0.03:
+            notes.append("🚨 警告：检测到疑似「原地踏步」刷分（feet_air_time高，但前进进度与速度跟踪极低）")
+        elif prog > 0.05 or air > 0.002:
+            notes.append(f"🏃 已开始迈步移动（progress_best={prog:.3f}, feet_air_time={air:.4f}, track={track:.3f}）")
+        else:
+            notes.append(f"🌱 冷启动探索中（iter={it}, track={track:.3f}, fall={(fall or 0.0):.1%}）")
+        if lvl is not None:
+            notes.append(f"📈 当前课程等级 L{int(round(lvl))}（ready_rate={ready:.1%}, fall={(fall or 0.0):.1%}）")
+    return notes
+
+
+def _fmt(v: float) -> str:
+    av = abs(v)
+    if av >= 1000:
+        return f"{v:,.0f}"
+    if av >= 10:
+        return f"{v:.2f}"
+    if av >= 0.1 or av == 0.0:
+        return f"{v:.3f}"
+    return f"{v:.4f}"
+
+
+def render_braille_box(
+    pts: list[tuple[int, float]], title: str, width: int = 38, height: int = 7, smooth: float = 0.0
+) -> list[str]:
+    """Render a compact high-resolution Unicode Braille line plot as a list of fixed-width lines."""
+    if not pts:
+        return [f" {title}: (无数据)"]
+    xs = [p[0] for p in pts]
+    ys_raw = [p[1] for p in pts]
+    ys = ema_smooth(ys_raw, smooth) if smooth > 0.0 else ys_raw
+
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(ys), max(ys)
+    if abs(y_max - y_min) < 1e-9:
+        pad = max(abs(y_max) * 0.1, 0.1)
+        y_min -= pad
+        y_max += pad
+    if x_max == x_min:
+        x_max = x_min + 1
+
+    pw = width * 2
+    ph = height * 4
+    grid = [[0] * width for _ in range(height)]
+
+    def plot_px(px: int, py: int) -> None:
+        if 0 <= px < pw and 0 <= py < ph:
+            cx, subx = divmod(px, 2)
+            cy, suby = divmod(py, 4)
+            grid[cy][cx] |= _BRAILLE_BITS[suby][subx]
+
+    # Map points and connect consecutive pixels with Bresenham segments
+    prev_px: int | None = None
+    prev_py: int | None = None
+    for x, y in zip(xs, ys):
+        px = int(round((x - x_min) / (x_max - x_min) * (pw - 1)))
+        py = int(round((1.0 - (y - y_min) / (y_max - y_min)) * (ph - 1)))
+        if prev_px is not None and prev_py is not None:
+            steps = max(abs(px - prev_px), abs(py - prev_py), 1)
+            for s in range(steps + 1):
+                ix = int(round(prev_px + (px - prev_px) * s / steps))
+                iy = int(round(prev_py + (py - prev_py) * s / steps))
+                plot_px(ix, iy)
+        else:
+            plot_px(px, py)
+        prev_px, prev_py = px, py
+
+    cur_v = ys_raw[-1]
+    delta = ys_raw[-1] - ys_raw[0]
+    sign = "+" if delta >= 0 else ""
+    header = f" {title}  最新={_fmt(cur_v)} ({sign}{_fmt(delta)})"
+    y_hi = f"{_fmt(y_max):>8}"
+    y_mid = f"{_fmt(0.5 * (y_min + y_max)):>8}"
+    y_lo = f"{_fmt(y_min):>8}"
+    blank_y = " " * 8
+
+    lines = [header]
+    lines.append(f"{y_hi} ┐" + "".join(chr(0x2800 + c) for c in grid[0]))
+    mid_row = height // 2
+    for r in range(1, height - 1):
+        lbl = y_mid if r == mid_row else blank_y
+        lines.append(f"{lbl} │" + "".join(chr(0x2800 + c) for c in grid[r]))
+    if height > 1:
+        lines.append(f"{y_lo} └" + "".join(chr(0x2800 + c) for c in grid[-1]))
+    x_axis = f"{x_min}" + " " * max(1, width - len(str(x_min)) - len(str(x_max))) + f"{x_max}"
+    lines.append(f"{blank_y}  {x_axis}")
+    return lines
+
+
+def print_terminal_dashboard(log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0) -> None:
+    """Print summary banner, 2-column Braille plots, and milestone snapshot table."""
+    cur_it = log.iters[-1] if log.iters else 0
+    pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
+    print("=" * 104)
+    print(
+        f" 📊 {os.path.basename(log.path)}  |  iter {cur_it}/{log.max_iters} ({pct:.1f}%)  |  "
+        f"{log.latest_sps:,.0f} steps/s  |  iter={log.iter_time}  |  已跑 {log.elapsed}  |  ETA {log.eta}"
+    )
+    for note in diagnose_health(log):
+        print(f" {note}")
+    print("=" * 104)
+
+    if not log.iters:
+        return
+
+    # 2-column Braille plot grid
+    box_w, box_h = 38, 7
+    col_w = 50
+    rendered = [render_braille_box(log.series.get(k, []), title, box_w, box_h, smooth) for k, title in panels]
+    for i in range(0, len(rendered), 2):
+        left = rendered[i]
+        right = rendered[i + 1] if i + 1 < len(rendered) else [""] * len(left)
+        n_rows = max(len(left), len(right))
+        for r in range(n_rows):
+            l_txt = left[r] if r < len(left) else ""
+            r_txt = right[r] if r < len(right) else ""
+            # Pad left column cleanly (accounting for wide CJK chars in header line)
+            vis_len = sum(2 if ord(ch) > 0x2E80 and not (0x2800 <= ord(ch) <= 0x28FF) else 1 for ch in l_txt)
+            pad = max(2, col_w - vis_len)
+            print(f"{l_txt}{' ' * pad}{r_txt}")
+        print()
+
+    # Compact milestone table (up to 6 evenly spaced iterations)
+    n_it = len(log.iters)
+    idxs = sorted({int(round(j * (n_it - 1) / min(5, n_it - 1))) for j in range(min(6, n_it))}) if n_it > 1 else [0]
+    pick_iters = [log.iters[i] for i in idxs]
+    lookup = {k: dict(log.series.get(k, [])) for k, _ in panels}
+    hdr = f"{'Metric':<30}" + "".join(f"{f'it {it}':>11}" for it in pick_iters)
+    print(hdr)
+    print("-" * len(hdr))
+    for k, _ in panels:
+        row = f"{k:<30}"
+        for it in pick_iters:
+            v = lookup[k].get(it)
+            row += f"{(_fmt(v) if v is not None else '-'):>11}"
+        print(row)
+
+
+def save_png(log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smooth: float = 0.6) -> str:
+    """Export a high-DPI dark-mode multi-panel PNG chart via matplotlib."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    n = len(panels)
+    cols = 2 if n > 1 else 1
+    rows = math.ceil(n / cols)
+    plt.style.use("dark_background")
+    plt.rcParams["font.sans-serif"] = ["Noto Sans CJK SC", "Noto Sans CJK JP", "AR PL KaitiM GB", "DejaVu Sans"]
+    plt.rcParams["axes.unicode_minus"] = False
+    fig, axes = plt.subplots(rows, cols, figsize=(7.2 * cols, 3.5 * rows), dpi=140, squeeze=False)
+    fig.patch.set_facecolor("#11161d")
+
+    colors = ("#4fc3f7", "#81c784", "#ffb74d", "#e57373", "#ba68c8", "#4dd0e1")
+    for idx, (key, title) in enumerate(panels):
+        ax = axes[idx // cols][idx % cols]
+        ax.set_facecolor("#161c26")
+        pts = log.series.get(key, [])
+        if pts:
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            c = colors[idx % len(colors)]
+            ax.plot(xs, ys, color=c, alpha=0.30, linewidth=1.0, label="原始值")
+            if smooth > 0.0 and len(ys) > 2:
+                ax.plot(xs, ema_smooth(ys, smooth), color=c, linewidth=2.0, label="平滑曲线")
+            else:
+                ax.plot(xs, ys, color=c, linewidth=2.0)
+            ax.set_title(f"{title}（最新：{_fmt(ys[-1])}）", fontsize=11, color="#e6edf3", pad=7)
+        else:
+            ax.set_title(f"{title}（暂无数据）", fontsize=11, color="#8b949e")
+        ax.set_xlabel("训练轮数", fontsize=8.5, color="#9da7b3")
+        ax.grid(True, color="#2b3442", linestyle="--", linewidth=0.6)
+        ax.tick_params(colors="#9da7b3", labelsize=8)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        for sp in ("bottom", "left"):
+            ax.spines[sp].set_color("#3b4554")
+
+    for idx in range(n, rows * cols):
+        axes[idx // cols][idx % cols].set_visible(False)
+
+    cur_it = log.iters[-1] if log.iters else 0
+    pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
+    stage_label = "阶段二 击球与发球训练曲线" if log.is_stage2() else "阶段一 敏捷移动训练曲线"
+    fig.suptitle(
+        f"{stage_label}  |  进度：第 {cur_it}/{log.max_iters} 轮 ({pct:.1f}%)  |  "
+        f"吞吐：{log.latest_sps:,.0f} 步/秒  |  已用时：{log.elapsed}",
+        fontsize=12,
+        color="#f0f6fc",
+        y=0.992,
+    )
+    fig.tight_layout(rect=(0, 0, 1, 0.96))
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    fig.savefig(out_path, facecolor=fig.get_facecolor())
+    plt.close(fig)
+    return out_path
+
+
+def _svg_panel(pts: list[tuple[int, float]], title: str, color: str, smooth: float = 0.6) -> str:
+    w, h = 540, 210
+    pad_l, pad_r, pad_t, pad_b = 58, 18, 28, 28
+    if not pts:
+        return f'<div class="card"><h3>{title}</h3><p class="empty">暂无数据</p></div>'
+    xs = [p[0] for p in pts]
+    ys_raw = [p[1] for p in pts]
+    ys_s = ema_smooth(ys_raw, smooth) if smooth > 0.0 else ys_raw
+    x_min, x_max = min(xs), max(xs)
+    y_min, y_max = min(min(ys_raw), min(ys_s)), max(max(ys_raw), max(ys_s))
+    if abs(y_max - y_min) < 1e-9:
+        y_min -= 0.1
+        y_max += 0.1
+    if x_max == x_min:
+        x_max = x_min + 1
+
+    def sx(x: float) -> float:
+        return pad_l + (x - x_min) / (x_max - x_min) * (w - pad_l - pad_r)
+
+    def sy(y: float) -> float:
+        return pad_t + (1.0 - (y - y_min) / (y_max - y_min)) * (h - pad_t - pad_b)
+
+    raw_poly = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in zip(xs, ys_raw))
+    sm_poly = " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in zip(xs, ys_s))
+    grid_lines = []
+    for frac in (0.0, 0.5, 1.0):
+        yv = y_min + frac * (y_max - y_min)
+        yp = sy(yv)
+        grid_lines.append(
+            f'<line x1="{pad_l}" y1="{yp:.1f}" x2="{w - pad_r}" y2="{yp:.1f}" stroke="#2b3442" stroke-dasharray="3,3"/>'
+            f'<text x="{pad_l - 6}" y="{yp + 4:.1f}" text-anchor="end" fill="#9da7b3" font-size="11">{_fmt(yv)}</text>'
+        )
+    return (
+        f'<div class="card">'
+        f'<h3>{title} <span class="val">最新 {_fmt(ys_raw[-1])}</span></h3>'
+        f'<svg viewBox="0 0 {w} {h}" width="100%">'
+        + "".join(grid_lines)
+        + f'<polyline fill="none" stroke="{color}" stroke-opacity="0.28" stroke-width="1.3" points="{raw_poly}"/>'
+        + f'<polyline fill="none" stroke="{color}" stroke-width="2.2" points="{sm_poly}"/>'
+        + f'<text x="{pad_l}" y="{h - 6}" fill="#9da7b3" font-size="11">第 {x_min} 轮</text>'
+        + f'<text x="{w - pad_r}" y="{h - 6}" text-anchor="end" fill="#9da7b3" font-size="11">第 {x_max} 轮</text>'
+        + "</svg></div>"
+    )
+
+
+def save_html(
+    log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smooth: float = 0.6, refresh_s: int = 0
+) -> str:
+    """Export a zero-dependency standalone HTML dashboard with crisp inline SVG curves."""
+    colors = ("#4fc3f7", "#81c784", "#ffb74d", "#e57373", "#ba68c8", "#4dd0e1")
+    cards = "\n".join(
+        _svg_panel(log.series.get(k, []), title, colors[i % len(colors)], smooth) for i, (k, title) in enumerate(panels)
+    )
+    notes = "".join(f"<li>{n}</li>" for n in diagnose_health(log))
+    cur_it = log.iters[-1] if log.iters else 0
+    stage_label = "阶段二 击球与发球训练曲线" if log.is_stage2() else "阶段一 敏捷移动训练曲线"
+    refresh_meta = f'<meta http-equiv="refresh" content="{refresh_s}">' if refresh_s > 0 else ""
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">{refresh_meta}
+<title>{stage_label} - {os.path.basename(log.path)}</title>
+<style>
+  body {{ background:#0d1117; color:#e6edf3; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; margin:18px; }}
+  .head {{ background:#161b22; border:1px solid #30363d; border-radius:10px; padding:14px 18px; margin-bottom:16px; }}
+  .head h2 {{ margin:0 0 8px 0; font-size:17px; }}
+  .meta {{ color:#8b949e; font-size:13px; margin-bottom:8px; }}
+  .notes {{ margin:6px 0 0 18px; padding:0; font-size:13px; line-height:1.6; }}
+  .grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:14px; }}
+  .card {{ background:#161b22; border:1px solid #30363d; border-radius:10px; padding:12px 14px; }}
+  .card h3 {{ margin:0 0 6px 0; font-size:14px; display:flex; justify-content:space-between; }}
+  .val {{ color:#58a6ff; font-family:monospace; }}
+  .empty {{ color:#8b949e; font-size:13px; }}
+</style>
+</head>
+<body>
+  <div class="head">
+    <h2>{stage_label}（{os.path.basename(log.path)}）</h2>
+    <div class="meta">第 {cur_it}/{log.max_iters} 轮 &nbsp;|&nbsp; 吞吐 {log.latest_sps:,.0f} 步/秒 &nbsp;|&nbsp; 单轮 {log.iter_time} &nbsp;|&nbsp; 已用时 {log.elapsed} &nbsp;|&nbsp; 预计剩余 {log.eta}</div>
+    <ul class="notes">{notes}</ul>
+  </div>
+  <div class="grid">{cards}</div>
+</body>
+</html>
+"""
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(html)
+    return out_path
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--log", default=None, help="Path to console log (default: latest logs/console/be2e_*.log).")
+    parser.add_argument("--metrics", default=None, help="Comma-separated metric keys to plot.")
+    parser.add_argument("--list", action="store_true", help="List all available metric keys in the log and exit.")
+    parser.add_argument(
+        "--smooth", type=float, default=0.5, help="EMA smoothing for PNG/HTML (0..0.95; terminal uses 0)."
+    )
+    parser.add_argument(
+        "--term_smooth", type=float, default=0.0, help="Optional EMA smoothing for terminal Braille plots."
+    )
+    parser.add_argument("--watch", type=int, default=0, help="Auto-refresh terminal view every N seconds (0=once).")
+    parser.add_argument("--png", nargs="?", const="AUTO", default=None, help="Save PNG chart (optional path).")
+    parser.add_argument(
+        "--html", nargs="?", const="AUTO", default=None, help="Save standalone SVG HTML (optional path)."
+    )
+    args = parser.parse_args(argv)
+
+    log_path = args.log or find_latest_log()
+
+    def run_once() -> ParsedLog:
+        log = parse_console_log(log_path)
+        if args.list:
+            print(f"Available metrics in {log_path} ({len(log.series)} keys):")
+            for k in sorted(log.series):
+                print(f"  {k:<36} latest={_fmt(log.series[k][-1][1])}")
+            return log
+        if args.metrics:
+            keys = [m.strip() for m in args.metrics.split(",") if m.strip()]
+            panels = [(k, cn_title(k)) for k in keys]
+        else:
+            panels = default_panels(log)
+        print_terminal_dashboard(log, panels, smooth=args.term_smooth)
+        stem = os.path.splitext(log_path)[0]
+        if args.png is not None:
+            p_out = f"{stem}.png" if args.png == "AUTO" else args.png
+            save_png(log, panels, p_out, smooth=args.smooth)
+            print(f"\n🖼️  PNG 已保存: {p_out}")
+        if args.html is not None:
+            h_out = f"{stem}.html" if args.html == "AUTO" else args.html
+            save_html(log, panels, h_out, smooth=args.smooth, refresh_s=args.watch)
+            print(f"🌐 HTML 已保存: {h_out}")
+        return log
+
+    if args.watch > 0:
+        try:
+            while True:
+                sys.stdout.write("\033[2J\033[H")
+                sys.stdout.flush()
+                run_once()
+                print(f"\n(每 {args.watch} 秒自动刷新，按 Ctrl-C 退出)")
+                time.sleep(args.watch)
+        except KeyboardInterrupt:
+            return 0
+    else:
+        run_once()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

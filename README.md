@@ -27,3 +27,11 @@ python scripts/rsl_rl/train.py --headless
 ```bash
 python scripts/rsl_rl/train.py --headless --num_envs 4 --max_iterations 2
 ```
+
+## 查看训练曲线
+
+BE2E 曲线工具直接读取 `logs/console/` 下的训练日志。
+
+```bash
+python scripts/be2e/plot_curve.py --html
+```

@@ -57,6 +57,7 @@ class Be2eHitPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
 
 @configclass
 class Be2eLocoPPORunnerCfg(RslRlOnPolicyRunnerCfg):
+    logger: str = "console"
     num_steps_per_env = 24
     max_iterations = 4000
     save_interval = 200

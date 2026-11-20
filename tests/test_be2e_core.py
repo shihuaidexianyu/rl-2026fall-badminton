@@ -207,13 +207,15 @@ def test_rewards_anti_hacking_properties():
     r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
     assert r_acc[0] > r_acc[1] > r_acc[2]
 
-    # 4. Zero-baseline velocity tracking pays strictly 0 at v=0 on moving commands, >0 on any step toward v_ref
-    v_ref = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 0.0]])
-    v_h = torch.tensor([[0.0, 0.0], [0.25, 0.0], [0.0, 0.0]])
+    # 4. Zero-baseline velocity tracking pays strictly 0 for standstill/sideways/backward, >0 for forward steps
+    v_ref = torch.tensor([[1.2, 0.0], [1.2, 0.0], [1.2, 0.0], [1.2, 0.0], [0.0, 0.0]])
+    v_h = torch.tensor([[0.0, 0.0], [0.0, 0.3], [-0.3, 0.0], [0.25, 0.0], [0.0, 0.0]])
     vel_r, k_n = RW.adaptive_vel_track(v_h, v_ref, subtract_zero_baseline=True)
-    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0
-    assert vel_r[1].item() > 0.1
-    assert vel_r[2].item() > 3.0  # standing still on v_ref=0 still pays full hold score
+    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0  # standstill
+    assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0  # pure sideways bobbing
+    assert vel_r[2].item() == 0.0 and k_n[2].item() == 0.0  # backward
+    assert vel_r[3].item() > 0.4  # strong immediate gradient at 0.25 m/s forward
+    assert vel_r[4].item() > 3.0  # standing still on v_ref=0 still pays full hold score
 
 
 def test_be2e_actor_critic_and_ppo_lifecycle():
