@@ -9,7 +9,19 @@ _TASKS = (
     ("T1-Be2e-LocoFast-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoFastEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
     ("T1-Be2e-S1bEval-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eS1bEvalEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
     ("T1-Be2e-Hit2A-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2AEnvCfg", "agents:Be2eHitPPORunnerCfg"),
+    (
+        "T1-Be2e-Hit2AFast-v0",
+        "be2e_hit_env:T1Be2eHitEnv",
+        "be2e_env_cfg:T1Be2eHit2AFastEnvCfg",
+        "agents:Be2eHitPPORunnerCfg",
+    ),
     ("T1-Be2e-Hit2B-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2BEnvCfg", "agents:Be2eHitPPORunnerCfg"),
+    (
+        "T1-Be2e-Hit2BFast-v0",
+        "be2e_hit_env:T1Be2eHitEnv",
+        "be2e_env_cfg:T1Be2eHit2BFastEnvCfg",
+        "agents:Be2eHitPPORunnerCfg",
+    ),
     ("T1-Be2e-Hit2C-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2CEnvCfg", "agents:Be2eHitPPORunnerCfg"),
 )
 

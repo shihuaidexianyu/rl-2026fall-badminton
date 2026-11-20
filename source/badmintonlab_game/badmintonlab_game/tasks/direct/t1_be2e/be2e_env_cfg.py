@@ -456,6 +456,30 @@ class T1Be2eHit2BEnvCfg(T1Be2eHitEnvCfg):
 
 
 @configclass
+class T1Be2eHit2AFastEnvCfg(T1Be2eHit2AEnvCfg):
+    """Stage 2A fast 500 Hz (2 ms x 10) pretraining (tunnel-free up to 18 m/s; polish final iters at 1 ms)."""
+
+    decimation = 10
+    sim: SimulationCfg = SimulationCfg(
+        dt=0.002,
+        render_interval=10,
+        physx=PhysxCfg(gpu_max_rigid_patch_count=2**21, gpu_max_rigid_contact_count=2**22),
+    )
+
+
+@configclass
+class T1Be2eHit2BFastEnvCfg(T1Be2eHit2BEnvCfg):
+    """Stage 2B fast 500 Hz (2 ms x 10) pretraining (polish final iters at 1 ms before 2C / Stage 3)."""
+
+    decimation = 10
+    sim: SimulationCfg = SimulationCfg(
+        dt=0.002,
+        render_interval=10,
+        physx=PhysxCfg(gpu_max_rigid_patch_count=2**21, gpu_max_rigid_contact_count=2**22),
+    )
+
+
+@configclass
 class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
     """Stage 2C: Stratified real self-play pool + in-flight pushes + ball observation noise."""
 
