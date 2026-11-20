@@ -236,7 +236,7 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
 
 @configclass
 class T1Be2eLocoFastEnvCfg(T1Be2eLocoEnvCfg):
-    """Stage 1 fast 200 Hz (5 ms x 4) locomotion pretraining (4x faster; polish final ~250 iters at 1 ms x 20)."""
+    """Stage 1 fast 200 Hz (5 ms x 4) locomotion pretraining (standard humanoid solver; polish final iters at 1 ms)."""
 
     decimation = 4
     sim: SimulationCfg = SimulationCfg(
@@ -244,6 +244,20 @@ class T1Be2eLocoFastEnvCfg(T1Be2eLocoEnvCfg):
         render_interval=4,
         physx=PhysxCfg(gpu_max_rigid_patch_count=2**21, gpu_max_rigid_contact_count=2**22),
     )
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Standard Isaac Lab humanoid locomotion solver (4 pos / 1 vel / no self-collision);
+        # 1 ms polish, frozen S1b eval, and Stage 2 hitting retain exact official 8 / 4 / True.
+        self.scene.robot.spawn = dataclasses.replace(
+            self.scene.robot.spawn,
+            articulation_props=dataclasses.replace(
+                self.scene.robot.spawn.articulation_props,
+                enabled_self_collisions=False,
+                solver_position_iteration_count=4,
+                solver_velocity_iteration_count=1,
+            ),
+        )
 
 
 @configclass

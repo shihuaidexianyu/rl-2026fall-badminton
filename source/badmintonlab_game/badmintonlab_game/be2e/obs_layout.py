@@ -11,7 +11,7 @@ from collections import OrderedDict
 
 import torch
 
-from badmintonlab_game.skill.contract import NUM_JOINTS, world_to_heading
+from badmintonlab_game.skill.contract import NUM_JOINTS
 
 J = NUM_JOINTS
 OBS_CLIP: float = 5.0
@@ -148,63 +148,75 @@ def build_actor_obs(
     ball_incoming: torch.Tensor,
     is_serve: torch.Tensor,
 ) -> torch.Tensor:
-    """Assemble and fixed-scale the 216-dim Actor observation (TorchScript-friendly math)."""
+    """Assemble and fixed-scale the 216-dim Actor observation (single cos/sin, TorchScript-friendly)."""
     inc = ball_incoming.float().unsqueeze(-1)
     srv = is_serve.float().unsqueeze(-1)
 
-    # Net awareness: distance to x = 0 clipped to 3 m, plus +x court normal in H-frame
+    # Precompute heading rotation once (replaces 8 redundant cos/sin calls in world_to_heading)
+    c = torch.cos(yaw)
+    s = torch.sin(yaw)
+
+    def rot3(v: torch.Tensor) -> torch.Tensor:
+        return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1], v[:, 2]), dim=-1)
+
+    def rot2(v: torch.Tensor) -> torch.Tensor:
+        return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]), dim=-1)
+
+    # Net awareness: distance to x = 0 clipped to 3 m, plus +x court normal in H-frame (cos(-y), sin(-y)) = (c, -s)
     net_dist = (-root_pos_court[:, 0]).clamp(0.0, 3.0) / 3.0
-    net_dir_h = torch.stack((torch.cos(-yaw), torch.sin(-yaw)), dim=-1)
+    net_dir_h = torch.stack((c, -s), dim=-1)
 
     # Ball & preview transformed from court frame to robot-relative H-frame
-    ball_pos_h = world_to_heading(ball_pos_court - root_pos_court, yaw)
-    ball_vel_h = world_to_heading(ball_vel_court, yaw)
-    p14_h = world_to_heading(preview["p14"] - root_pos_court, yaw)
-    p105_h = world_to_heading(preview["p105"] - root_pos_court, yaw)
-    v105_h = world_to_heading(preview["v105"], yaw)
-    p075_h = world_to_heading(preview["p075"] - root_pos_court, yaw)
-    land_xy_h = world_to_heading(preview["land_p"][:, :2] - root_pos_court[:, :2], yaw)
+    ball_pos_h = rot3(ball_pos_court - root_pos_court)
+    ball_vel_h = rot3(ball_vel_court)
+    p14_h = rot3(preview["p14"] - root_pos_court)
+    p105_h = rot3(preview["p105"] - root_pos_court)
+    v105_h = rot3(preview["v105"])
+    p075_h = rot3(preview["p075"] - root_pos_court)
+    land_xy_h = rot2(preview["land_p"][:, :2] - root_pos_court[:, :2])
 
-    home_pos_h = world_to_heading(home_pos_court - root_pos_court[:, :2], yaw)
+    home_pos_h = rot2(home_pos_court - root_pos_court[:, :2])
     home_sc = torch.stack((torch.sin(home_heading_err), torch.cos(home_heading_err)), dim=-1)
-    target_land_h = world_to_heading(target_landing_court - root_pos_court[:, :2], yaw)
+    target_land_h = rot2(target_landing_court - root_pos_court[:, :2])
 
-    parts = {
-        "root_height": (root_pos_court[:, 2:3] - 0.65) / 0.30,
-        "gravity_b": gravity_b,
-        "lin_vel_h": lin_vel_h / 3.0,
-        "ang_vel_b": ang_vel_b / 3.0,
-        "q_rel": q_rel,
-        "qd": qd / 10.0,
-        "last_a_sent": last_a_sent,
-        "hist1_q_rel": hist1_q_rel,
-        "hist1_a_sent": hist1_a_sent,
-        "hist2_q_rel": hist2_q_rel,
-        "hist2_a_sent": hist2_a_sent,
-        "racket_pos_h": racket_pos_h,
-        "racket_vel_h": racket_vel_h / 15.0,
-        "racket_normal_h": racket_normal_h,
-        "net_dist_norm": net_dist.unsqueeze(-1),
-        "net_dir_h": net_dir_h,
-        "ball_pos_h": inc * (ball_pos_h / 4.0),
-        "ball_vel_h": inc * (ball_vel_h / 15.0),
-        "preview_p14_h": inc * (p14_h / 4.0),
-        "preview_t14": inc * (preview["t14"].unsqueeze(-1) / 3.0),
-        "preview_p105_h": inc * (p105_h / 4.0),
-        "preview_t105": inc * (preview["t105"].unsqueeze(-1) / 3.0),
-        "preview_v105_h": inc * (v105_h / 15.0),
-        "preview_p075_h": inc * (p075_h / 4.0),
-        "preview_t075": inc * (preview["t075"].unsqueeze(-1) / 3.0),
-        "preview_land_xy_h": inc * (land_xy_h / 4.0),
-        "preview_t_land": inc * (preview["t_land"].unsqueeze(-1) / 3.0),
-        "home_pos_h": home_pos_h / 3.0,
-        "home_heading_sc": home_sc,
-        "target_landing_h": inc * (target_land_h / 6.0),
-        "shot_arc": inc * shot_arc.unsqueeze(-1),
-        "ball_incoming": inc,
-        "is_serve": srv,
-    }
-    return pack_clamped(ACTOR_FIELDS, parts)
+    return torch.cat(
+        (
+            (root_pos_court[:, 2:3] - 0.65) / 0.30,
+            gravity_b,
+            lin_vel_h / 3.0,
+            ang_vel_b / 3.0,
+            q_rel,
+            qd / 10.0,
+            last_a_sent,
+            hist1_q_rel,
+            hist1_a_sent,
+            hist2_q_rel,
+            hist2_a_sent,
+            racket_pos_h,
+            racket_vel_h / 15.0,
+            racket_normal_h,
+            net_dist.unsqueeze(-1),
+            net_dir_h,
+            inc * (ball_pos_h / 4.0),
+            inc * (ball_vel_h / 15.0),
+            inc * (p14_h / 4.0),
+            inc * (preview["t14"].unsqueeze(-1) / 3.0),
+            inc * (p105_h / 4.0),
+            inc * (preview["t105"].unsqueeze(-1) / 3.0),
+            inc * (v105_h / 15.0),
+            inc * (p075_h / 4.0),
+            inc * (preview["t075"].unsqueeze(-1) / 3.0),
+            inc * (land_xy_h / 4.0),
+            inc * (preview["t_land"].unsqueeze(-1) / 3.0),
+            home_pos_h / 3.0,
+            home_sc,
+            inc * (target_land_h / 6.0),
+            inc * shot_arc.unsqueeze(-1),
+            inc,
+            srv,
+        ),
+        dim=-1,
+    ).clamp(-OBS_CLIP, OBS_CLIP)
 
 
 def build_critic_obs(
@@ -217,18 +229,18 @@ def build_critic_obs(
     stage_task_onehot: torch.Tensor,
     shot_progress_priv: torch.Tensor,
 ) -> torch.Tensor:
-    extra = pack_clamped(
-        CRITIC_EXTRA_FIELDS,
-        {
-            "true_lin_vel_h": true_lin_vel_h / 3.0,
-            "foot_contact": foot_contact,
-            "foot_force": foot_force_norm,
-            "racket_ang_vel_h": racket_ang_vel_h / 15.0,
-            "actuator_delays": actuator_delays_norm,
-            "stage_task_onehot": stage_task_onehot,
-            "shot_progress_priv": shot_progress_priv,
-        },
-    )
+    extra = torch.cat(
+        (
+            true_lin_vel_h / 3.0,
+            foot_contact,
+            foot_force_norm,
+            racket_ang_vel_h / 15.0,
+            actuator_delays_norm,
+            stage_task_onehot,
+            shot_progress_priv,
+        ),
+        dim=-1,
+    ).clamp(-OBS_CLIP, OBS_CLIP)
     return torch.cat((actor_obs, extra), dim=-1)
 
 

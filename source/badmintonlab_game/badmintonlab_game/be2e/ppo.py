@@ -258,7 +258,11 @@ class Be2ePPO(TerminalBootstrapPPO):
             if not actor_active or early_stopped:
                 continue
 
-            self.policy.act(obs_batch, masks=masks_batch, hidden_state=hidden_states_batch[0])
+            # Build policy distribution directly without wasted RNG sampling from policy.act()
+            if hasattr(self.policy, "_update_distribution") and hasattr(self.policy, "get_actor_obs"):
+                self.policy._update_distribution(self.policy.get_actor_obs(obs_batch))
+            else:
+                self.policy.act(obs_batch, masks=masks_batch, hidden_state=hidden_states_batch[0])
             actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
             mu_batch = self.policy.action_mean
             sigma_batch = self.policy.action_std

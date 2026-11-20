@@ -54,17 +54,18 @@ def adaptive_vel_track(
     v_ref: torch.Tensor,
     w_narrow: float = 2.5,
     w_wide: float = 1.0,
-    w_lin: float = 2.0,
+    w_lin: float = 2.5,
     subtract_zero_baseline: bool = True,
     moving_thresh: float = 0.15,
+    gauss_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Narrow + wide Gaussian + linear forward-projection velocity tracking.
+    """Narrow + wide Gaussian + SIGNED linear forward-projection velocity tracking.
 
     When ``subtract_zero_baseline`` is enabled and ``|v_ref| > moving_thresh``:
-    * The free Gaussian residual at ``v_h = 0`` is subtracted and clamped at 0.
-    * A smooth linear forward-projection term ``w_lin * clip(v_along / |v_ref|, 0, 1)``
-      provides immediate constant gradient from ``v_along = 0`` while paying strictly ``0``
-      for standstill, sideways bobbing, or backward motion.
+    * The linear projection ``w_lin * clip((v_h . u_ref) / |v_ref|, -1, 1)`` is SIGNED
+      so any zero-displacement forward/backward torso swaying cancels identically to 0.
+    * Optional ``gauss_gate`` (e.g. ``stepped_gate`` requiring >0.15 m net travel) blocks
+      in-place rocking from harvesting the asymmetric Gaussian tail.
     """
     ref_speed = v_ref.norm(dim=-1)
     err_sq = (v_h - v_ref).square().sum(dim=-1)
@@ -76,14 +77,17 @@ def adaptive_vel_track(
         moving = ref_speed > moving_thresh
         ref_sq = ref_speed.square()
         u_ref = v_ref / ref_speed.clamp_min(1e-6).unsqueeze(-1)
-        v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
-        lin_term = w_lin * (v_along / ref_speed.clamp_min(0.30)).clamp(0.0, 1.0)
+        v_along_signed = (v_h * u_ref).sum(dim=-1)
+        lin_term = w_lin * (v_along_signed / ref_speed.clamp_min(0.30)).clamp(-1.0, 1.0)
         k_n_eff = torch.where(moving, (k_n - gauss(ref_sq, sig_n)).clamp_min(0.0), k_n)
         k_w_eff = torch.where(moving, (k_w - gauss(ref_sq, sig_w)).clamp_min(0.0), k_w)
-        # Strictly zero out Gaussian residual when not moving forward at all on moving commands
-        fwd_pos = (~moving) | (v_along > 0.0)
+        fwd_pos = (~moving) | (v_along_signed > 0.0)
         k_n_eff = k_n_eff * fwd_pos.float()
         k_w_eff = k_w_eff * fwd_pos.float()
+        if gauss_gate is not None:
+            g = torch.where(moving, gauss_gate, torch.ones_like(gauss_gate))
+            k_n_eff = k_n_eff * g
+            k_w_eff = k_w_eff * g
         rew = w_narrow * k_n_eff + w_wide * k_w_eff + torch.where(moving, lin_term, torch.zeros_like(lin_term))
         return rew, k_n_eff
     return w_narrow * k_n + w_wide * k_w, k_n

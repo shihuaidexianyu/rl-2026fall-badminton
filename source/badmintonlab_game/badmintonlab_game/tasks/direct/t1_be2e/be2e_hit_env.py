@@ -19,7 +19,13 @@ from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.skill import s1b
-from badmintonlab_game.skill.contract import SOLE_OFFSET, serve_height_fault, world_to_heading, wrap_to_pi
+from badmintonlab_game.skill.contract import (
+    SOLE_OFFSET,
+    serve_height_fault,
+    world_to_heading,
+    wrap_to_pi,
+    yaw_from_quat,
+)
 from badmintonlab_game.skill.kinematics import grounded_root_height
 
 from .be2e_env import T1Be2eEnv
@@ -614,6 +620,62 @@ class T1Be2eHitEnv(T1Be2eEnv):
             racket_ang_vel_h=world_to_heading(data.body_com_ang_vel_w[:, self.racket_id], yaw),
             actuator_delays_norm=self.delay_steps * self.physics_dt / 0.04,
             stage_task_onehot=stage_onehot,
+            shot_progress_priv=shot_priv,
+        )
+        return {"policy": actor, "critic": critic}
+
+    def _compute_obs_idx(self, env_ids: torch.Tensor) -> dict:
+        """Compute 216/240 observations ONLY for freshly reset ``env_ids`` (shuttle is parked -> zero RK4 cost)."""
+        m = len(env_ids)
+        data = self.robot.data
+        root = data.root_pos_w[env_ids] - self.scene.env_origins[env_ids]
+        yaw = yaw_from_quat(data.root_quat_w[env_ids])
+        q_rel = data.joint_pos[env_ids] - self.contract.default_q
+        lin_vel_h = world_to_heading(data.root_lin_vel_w[env_ids], yaw)
+        normal = quat_apply(data.body_link_quat_w[env_ids, self.racket_id], self._unit[0].expand(m, 3))
+        heading_err = wrap_to_pi(self.target_yaw[env_ids] - yaw)
+        z_prev = {k: v[:m] for k, v in self._zero_preview.items()}
+
+        actor = OL.build_actor_obs(
+            root_pos_court=root,
+            yaw=yaw,
+            gravity_b=data.projected_gravity_b[env_ids],
+            lin_vel_h=lin_vel_h,
+            ang_vel_b=data.root_ang_vel_b[env_ids],
+            q_rel=q_rel,
+            qd=data.joint_vel[env_ids],
+            last_a_sent=self.a_sent[env_ids],
+            hist1_q_rel=self.history.q[0, env_ids],
+            hist1_a_sent=self.history.a[0, env_ids],
+            hist2_q_rel=self.history.q[1, env_ids],
+            hist2_a_sent=self.history.a[1, env_ids],
+            racket_pos_h=world_to_heading(data.body_link_pos_w[env_ids, self.sweet_id] - data.root_pos_w[env_ids], yaw),
+            racket_vel_h=world_to_heading(data.body_com_lin_vel_w[env_ids, self.sweet_id], yaw),
+            racket_normal_h=world_to_heading(normal, yaw),
+            ball_pos_court=self._zero_ball_p[:m],
+            ball_vel_court=self._zero_ball_v[:m],
+            preview=z_prev,
+            home_pos_court=self.stand_target[env_ids],
+            home_heading_err=heading_err,
+            target_landing_court=self.target_landing_court[env_ids],
+            shot_arc=self.shot_arc[env_ids],
+            ball_incoming=self._false_n[:m],
+            is_serve=self._false_n[:m],
+        )
+        feet_force = self.feet_contact.data.force_matrix_w[env_ids].norm(dim=-1).amax(dim=-1)[:, self.feet_sensor_order]
+        sweet_pos = data.body_link_pos_w[env_ids, self.sweet_id] - self.scene.env_origins[env_ids]
+        ball_pos = self.shuttle.data.root_pos_w[env_ids] - self.scene.env_origins[env_ids]
+        rb_dist = (sweet_pos - ball_pos).norm(dim=-1)
+        shot_priv = torch.zeros((m, 5), device=self.device)
+        shot_priv[:, 0] = (rb_dist / 4.0).clamp(0.0, 5.0)
+        critic = OL.build_critic_obs(
+            actor_obs=actor,
+            true_lin_vel_h=lin_vel_h,
+            foot_contact=(feet_force > s1b.FOOT_FORCE_THRESHOLD).float(),
+            foot_force_norm=feet_force / self.robot_weight,
+            racket_ang_vel_h=world_to_heading(data.body_com_ang_vel_w[env_ids, self.racket_id], yaw),
+            actuator_delays_norm=self.delay_steps[env_ids] * self.physics_dt / 0.04,
+            stage_task_onehot=self._stage_eye[self.hit_task[env_ids]],
             shot_progress_priv=shot_priv,
         )
         return {"policy": actor, "critic": critic}

@@ -108,6 +108,8 @@ class T1Be2eEnv(DirectRLEnv):
         self.ema_ready = 0.0
         self.ema_fall = 1.0
         self.level_episodes = 0
+        # GPU accumulators for batched curriculum EMA updates (1 sync / 24 steps instead of ~72 / iter)
+        self._cur_buf = torch.zeros(6, device=dev)  # [ep_cnt, fall_sum, track_sum, track_cnt, ready_sum, ready_cnt]
 
         # Command & S1b-compatible bookkeeping
         self.command_uid = torch.full((n,), -1, dtype=torch.long, device=dev)
@@ -254,12 +256,16 @@ class T1Be2eEnv(DirectRLEnv):
 
         obs = self._compute_obs()
         self.extras = {"subtask_id": self.subtask.clone()}
-        if self.reset_time_outs.any():
-            self.extras["terminal_obs"] = {key: value.clone() for key, value in obs.items()}
         reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:
+            if self.reset_time_outs.any():
+                self.extras["terminal_obs"] = {key: value.clone() for key, value in obs.items()}
             self._reset_idx(reset_ids)
-            obs = self._compute_obs()
+            sub_obs = self._compute_obs_idx(reset_ids)
+            obs["policy"][reset_ids] = sub_obs["policy"]
+            obs["critic"][reset_ids] = sub_obs["critic"]
+        if self.common_step_counter % 24 == 0:
+            self._flush_curriculum_gpu()
         if self._step_log:
             self.extras["log"] = self._step_log
             self._step_log = {}
@@ -282,42 +288,42 @@ class T1Be2eEnv(DirectRLEnv):
         lcfg, dev = self.cfg.loco, self.device
         recoil_scale = self._level_recoil_scale()
         if recoil_scale > 0.0:
+            # Fully vectorized GPU branchless recoil update (zero .any() / .nonzero() sync)
+            n = self.num_envs
             start = self.recoil_env & (self.clock >= self.recoil_next_t)
-            if start.any():
-                ids = start.nonzero(as_tuple=False).squeeze(-1)
-                m = len(ids)
-                dur = lcfg.recoil_duration_s[0] + torch.rand(m, device=dev) * (
-                    lcfg.recoil_duration_s[1] - lcfg.recoil_duration_s[0]
-                )
-                gap = lcfg.recoil_interval_s[0] + torch.rand(m, device=dev) * (
-                    lcfg.recoil_interval_s[1] - lcfg.recoil_interval_s[0]
-                )
-                self.recoil_end_t[ids] = self.clock[ids] + dur
-                self.recoil_next_t[ids] = self.recoil_end_t[ids] + gap
+            dur = lcfg.recoil_duration_s[0] + torch.rand(n, device=dev) * (
+                lcfg.recoil_duration_s[1] - lcfg.recoil_duration_s[0]
+            )
+            gap = lcfg.recoil_interval_s[0] + torch.rand(n, device=dev) * (
+                lcfg.recoil_interval_s[1] - lcfg.recoil_interval_s[0]
+            )
+            new_end = self.clock + dur
+            self.recoil_end_t = torch.where(start, new_end, self.recoil_end_t)
+            self.recoil_next_t = torch.where(start, new_end + gap, self.recoil_next_t)
 
-                # Horizontal + upward-biased hand force (never slams racket downward into floor)
-                f_mag = recoil_scale * (
-                    lcfg.recoil_hand_force_n[0]
-                    + torch.rand(m, device=dev) * (lcfg.recoil_hand_force_n[1] - lcfg.recoil_hand_force_n[0])
-                )
-                ang = torch.rand(m, device=dev) * (2.0 * math.pi)
-                fz = torch.rand(m, device=dev) * 0.45
-                f_dir = torch.stack((ang.cos(), ang.sin(), fz), dim=-1)
-                f_dir = f_dir / f_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                hand_f = f_mag.unsqueeze(-1) * f_dir
+            f_mag = recoil_scale * (
+                lcfg.recoil_hand_force_n[0]
+                + torch.rand(n, device=dev) * (lcfg.recoil_hand_force_n[1] - lcfg.recoil_hand_force_n[0])
+            )
+            ang = torch.rand(n, device=dev) * (2.0 * math.pi)
+            fz = torch.rand(n, device=dev) * 0.45
+            f_dir = torch.stack((ang.cos(), ang.sin(), fz), dim=-1)
+            f_dir = f_dir / f_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            hand_f = f_mag.unsqueeze(-1) * f_dir
 
-                t_mag = recoil_scale * (
-                    lcfg.recoil_trunk_torque_nm[0]
-                    + torch.rand(m, device=dev) * (lcfg.recoil_trunk_torque_nm[1] - lcfg.recoil_trunk_torque_nm[0])
-                )
-                t_dir = torch.randn((m, 3), device=dev)
-                t_dir = t_dir / t_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-                trunk_t = t_mag.unsqueeze(-1) * t_dir
+            t_mag = recoil_scale * (
+                lcfg.recoil_trunk_torque_nm[0]
+                + torch.rand(n, device=dev) * (lcfg.recoil_trunk_torque_nm[1] - lcfg.recoil_trunk_torque_nm[0])
+            )
+            t_dir = torch.randn((n, 3), device=dev)
+            t_dir = t_dir / t_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            trunk_t = t_mag.unsqueeze(-1) * t_dir
 
-                self.recoil_forces[ids, 0] = 0.0
-                self.recoil_forces[ids, 1] = hand_f
-                self.recoil_torques[ids, 0] = trunk_t
-                self.recoil_torques[ids, 1] = 0.0
+            start3 = start.unsqueeze(-1)
+            self.recoil_forces[:, 0] = 0.0
+            self.recoil_forces[:, 1] = torch.where(start3, hand_f, self.recoil_forces[:, 1])
+            self.recoil_torques[:, 0] = torch.where(start3, trunk_t, self.recoil_torques[:, 0])
+            self.recoil_torques[:, 1] = 0.0
 
             active = (self.recoil_env & (self.clock < self.recoil_end_t)).float().view(-1, 1, 1)
             self.robot.permanent_wrench_composer.set_forces_and_torques(
@@ -361,11 +367,14 @@ class T1Be2eEnv(DirectRLEnv):
         speed = self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
         eps = self.physics_dt * 0.1
 
-        # Mid-motion retargeting on agile subtask
-        retarget = (self.subtask == SUBTASK_AGILE) & (~self.command_scored) & (self.clock >= self.retarget_time - eps)
-        if retarget.any():
-            ids = retarget.nonzero(as_tuple=False).squeeze(-1)
-            self._issue_agile_command(ids, allow_retarget=False)
+        # Mid-motion retargeting on agile subtask (inactive at L0 -> skip sync)
+        if not (self.cfg.curriculum.enabled and self.curriculum_level == 0):
+            retarget = (
+                (self.subtask == SUBTASK_AGILE) & (~self.command_scored) & (self.clock >= self.retarget_time - eps)
+            )
+            if retarget.any():
+                ids = retarget.nonzero(as_tuple=False).squeeze(-1)
+                self._issue_agile_command(ids, allow_retarget=False)
 
         distance = (root[:, :2] - self.stand_target).norm(dim=-1)
         racket_down = self._racket_on_ground()
@@ -520,18 +529,70 @@ class T1Be2eEnv(DirectRLEnv):
         if len(real) == 0:
             return
         log = self._step_log
-        ready = self.ready_seen[real].float().mean()
-        log["Loco/ready_rate"] = ready
+        ready_f = self.ready_seen[real].float()
+        log["Loco/ready_rate"] = ready_f.mean()
         log["Loco/deadline_stable_rate"] = self.deadline_ready[real].float().mean()
         log["Loco/racket_fail_rate"] = self.command_racket_failed[real].float().mean()
-        alpha = 1.0 - (1.0 - self.cfg.curriculum.ema) ** max(len(real) / 64.0, 1.0)
-        self.ema_ready += alpha * (float(ready.item()) - self.ema_ready)
+        # Accumulate on GPU (flushed once per 24 steps, zero per-step .item() sync)
+        self._cur_buf[4] += ready_f.sum()
+        self._cur_buf[5] += float(len(real))
 
     # ================================================================== observations (216 / 240)
     def _get_observations(self) -> dict:
         if self._obs_cache is None:
             self._obs_cache = self._compute_obs()
         return self._obs_cache
+
+    def _compute_obs_idx(self, env_ids: torch.Tensor) -> dict:
+        """Compute 216/240 observations ONLY for ``env_ids`` (avoids 2x full-batch work on resets)."""
+        m = len(env_ids)
+        data = self.robot.data
+        root = data.root_pos_w[env_ids] - self.scene.env_origins[env_ids]
+        yaw = yaw_from_quat(data.root_quat_w[env_ids])
+        q_rel = data.joint_pos[env_ids] - self.contract.default_q
+        lin_vel_h = world_to_heading(data.root_lin_vel_w[env_ids], yaw)
+        normal = quat_apply(data.body_link_quat_w[env_ids, self.racket_id], self._unit[0].expand(m, 3))
+        heading_err = wrap_to_pi(self.target_yaw[env_ids] - yaw)
+        z_prev = {k: v[:m] for k, v in self._zero_preview.items()}
+
+        actor = OL.build_actor_obs(
+            root_pos_court=root,
+            yaw=yaw,
+            gravity_b=data.projected_gravity_b[env_ids],
+            lin_vel_h=lin_vel_h,
+            ang_vel_b=data.root_ang_vel_b[env_ids],
+            q_rel=q_rel,
+            qd=data.joint_vel[env_ids],
+            last_a_sent=self.a_sent[env_ids],
+            hist1_q_rel=self.history.q[0, env_ids],
+            hist1_a_sent=self.history.a[0, env_ids],
+            hist2_q_rel=self.history.q[1, env_ids],
+            hist2_a_sent=self.history.a[1, env_ids],
+            racket_pos_h=world_to_heading(data.body_link_pos_w[env_ids, self.sweet_id] - data.root_pos_w[env_ids], yaw),
+            racket_vel_h=world_to_heading(data.body_com_lin_vel_w[env_ids, self.sweet_id], yaw),
+            racket_normal_h=world_to_heading(normal, yaw),
+            ball_pos_court=self._zero_ball_p[:m],
+            ball_vel_court=self._zero_ball_v[:m],
+            preview=z_prev,
+            home_pos_court=self.stand_target[env_ids],
+            home_heading_err=heading_err,
+            target_landing_court=self.target_landing_court[env_ids],
+            shot_arc=self.shot_arc[env_ids],
+            ball_incoming=self._false_n[:m],
+            is_serve=self._false_n[:m],
+        )
+        feet_force = self.feet_contact.data.force_matrix_w[env_ids].norm(dim=-1).amax(dim=-1)[:, self.feet_sensor_order]
+        critic = OL.build_critic_obs(
+            actor_obs=actor,
+            true_lin_vel_h=lin_vel_h,
+            foot_contact=(feet_force > s1b.FOOT_FORCE_THRESHOLD).float(),
+            foot_force_norm=feet_force / self.robot_weight,
+            racket_ang_vel_h=world_to_heading(data.body_com_ang_vel_w[env_ids, self.racket_id], yaw),
+            actuator_delays_norm=self.delay_steps[env_ids] * self.physics_dt / 0.04,
+            stage_task_onehot=self._loco_stage_onehot[:m],
+            shot_progress_priv=self._zero_shot_priv[:m],
+        )
+        return {"policy": actor, "critic": critic}
 
     def _compute_obs(self) -> dict:
         data = self.robot.data
@@ -611,19 +672,30 @@ class T1Be2eEnv(DirectRLEnv):
             1.0 - (tilt - cfg.upright_tilt_full) / max(cfg.upright_tilt_zero - cfg.upright_tilt_full, 1e-4)
         ).clamp(0.0, 1.0)
 
-        terms: dict[str, torch.Tensor] = {}
-        vel_rew, track_narrow = RW.adaptive_vel_track(
-            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin, subtract_zero_baseline=True
-        )
-        terms["vel_track"] = upright_gate * vel_rew
-
-        # Anti-standstill & anti-march-in-place gate strictly along target direction v_along
+        # Anti-sway stepped gate: 0 while net forward travel <= 0.15 m (torso sway radius), 1 by 0.50 m
         at_goal = dist < cfg.stop_radius
         moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
         u_ref = v_ref / v_ref_mag.clamp_min(1e-6).unsqueeze(-1)
         v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
         move_far = (v_ref_mag > 0.20) & (~at_goal)
-        fwd_gate = torch.where(move_far, (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0), torch.ones_like(v_along))
+        net_travel = (self.initial_distance - self.min_dist_so_far).clamp_min(0.0)
+        stepped_gate = torch.where(move_far, ((net_travel - 0.15) / 0.35).clamp(0.0, 1.0), torch.ones_like(net_travel))
+        fwd_gate = torch.where(
+            move_far, stepped_gate * (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0), torch.ones_like(v_along)
+        )
+
+        terms: dict[str, torch.Tensor] = {}
+        vel_rew, track_narrow = RW.adaptive_vel_track(
+            v_h,
+            v_ref,
+            cfg.vel_track_narrow,
+            cfg.vel_track_wide,
+            cfg.vel_track_lin,
+            subtract_zero_baseline=True,
+            gauss_gate=stepped_gate,
+        )
+        terms["vel_track"] = upright_gate * vel_rew
+
         stall_frac = (1.0 - v_along / cfg.stall_speed_thresh).clamp(0.0, 1.0)
         terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
 
@@ -900,14 +972,36 @@ class T1Be2eEnv(DirectRLEnv):
 
         t_cnt = self.track_count[ran]
         has = t_cnt > 0
-        track_val = float((self.track_sum[ran][has] / t_cnt[has]).mean().item()) if has.any() else self.ema_track
-        fall_val = float(fell.mean().item())
-        log["Loco/track_kernel"] = torch.tensor(track_val)
-        self._advance_curriculum(track_val, fall_val, len(ran))
+        t_ratios = torch.where(has, self.track_sum[ran] / t_cnt.clamp_min(1.0), torch.zeros_like(t_cnt))
+        n_has = has.float().sum()
+        log["Loco/track_kernel"] = torch.where(
+            n_has > 0, t_ratios.sum() / n_has.clamp_min(1.0), torch.tensor(self.ema_track, device=self.device)
+        )
+        # Accumulate on GPU; curriculum EMA flushes once per 24 steps (zero per-step .item() sync)
+        self._cur_buf[0] += float(len(ran))
+        self._cur_buf[1] += fell.sum()
+        self._cur_buf[2] += t_ratios.sum()
+        self._cur_buf[3] += n_has
         log["Curriculum/level"] = torch.tensor(float(self.curriculum_level))
         log["Curriculum/ema_track"] = torch.tensor(self.ema_track)
         log["Curriculum/ema_ready"] = torch.tensor(self.ema_ready)
         log["Curriculum/ema_fall"] = torch.tensor(self.ema_fall)
+
+    def _flush_curriculum_gpu(self):
+        cur = self.cfg.curriculum
+        if not cur.enabled:
+            self._cur_buf.zero_()
+            return
+        vals = self._cur_buf.tolist()
+        self._cur_buf.zero_()
+        ep_cnt, fall_sum, track_sum, track_cnt, ready_sum, ready_cnt = vals
+        if ready_cnt > 0.5:
+            r_alpha = 1.0 - (1.0 - cur.ema) ** max(ready_cnt / 64.0, 1.0)
+            self.ema_ready += r_alpha * (ready_sum / ready_cnt - self.ema_ready)
+        if ep_cnt > 0.5:
+            track = track_sum / track_cnt if track_cnt > 0.5 else self.ema_track
+            fall = fall_sum / ep_cnt
+            self._advance_curriculum(track, fall, int(round(ep_cnt)))
 
     def _advance_curriculum(self, track: float, fall: float, count: int):
         cur = self.cfg.curriculum
