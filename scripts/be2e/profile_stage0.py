@@ -30,6 +30,7 @@ from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import (  # noqa: E402
     T1Be2eHit2AEnvCfg,
     T1Be2eHit2BEnvCfg,
     T1Be2eLocoEnvCfg,
+    T1Be2eLocoFastEnvCfg,
 )
 
 
@@ -38,6 +39,8 @@ def profile_once(task: str, num_envs: int, warmup: int, steps: int):
         cfg = T1Be2eHit2BEnvCfg()
     elif "Hit" in task:
         cfg = T1Be2eHit2AEnvCfg()
+    elif "LocoFast" in task:
+        cfg = T1Be2eLocoFastEnvCfg()
     else:
         cfg = T1Be2eLocoEnvCfg()
     cfg.scene.num_envs = num_envs

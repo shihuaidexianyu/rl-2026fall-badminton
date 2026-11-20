@@ -235,6 +235,18 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
 
 
 @configclass
+class T1Be2eLocoFastEnvCfg(T1Be2eLocoEnvCfg):
+    """Stage 1 fast 200 Hz (5 ms x 4) locomotion pretraining (4x faster; polish final ~250 iters at 1 ms x 20)."""
+
+    decimation = 4
+    sim: SimulationCfg = SimulationCfg(
+        dt=0.005,
+        render_interval=4,
+        physx=PhysxCfg(gpu_max_rigid_patch_count=2**21, gpu_max_rigid_contact_count=2**22),
+    )
+
+
+@configclass
 class T1Be2eS1bEvalEnvCfg(T1Be2eLocoEnvCfg):
     """Frozen S1b evaluation scene exposing the 216-dim be2e observation."""
 
