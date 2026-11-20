@@ -67,16 +67,25 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.hit_task_weights = torch.tensor(hcfg.task_weights, device=dev, dtype=torch.float)
         self._stage_eye = torch.eye(4, device=dev)
 
-        # Shuttle dynamics & substep recording (zero CPU-GPU sync inside 1 ms loop)
+        # Shuttle dynamics & substep recording (zero CPU-GPU sync inside 1 ms loop; lazy quat->rot on contact only)
         self.ball_active = torch.zeros(n, dtype=torch.bool, device=dev)
         self._g_vec = torch.tensor((0.0, 0.0, self.cfg.gravity_z), device=dev)
         self._zero_shuttle_t = torch.zeros((n, 1, 3), device=dev)
         d1 = self.cfg.decimation + 1
         self._rec = {
-            name: torch.zeros((d1, n, 3), device=dev)
-            for name in ("center", "normal", "axis_y", "axis_z", "ball_pos", "ball_vel")
+            "center": torch.zeros((d1, n, 3), device=dev),
+            "racket_quat": torch.zeros((d1, n, 4), device=dev),
+            "ball_pos": torch.zeros((d1, n, 3), device=dev),
+            "ball_vel": torch.zeros((d1, n, 3), device=dev),
         }
+        self._rec["racket_quat"][..., 0] = 1.0
         self.fall_substep = torch.full((n,), self.cfg.decimation, dtype=torch.long, device=dev)
+
+        # Free-flight RK4 preview cache (recompute only on launch, contact, height crossing, or every 0.20 s)
+        self._prev_cache = BS.preview_ball_trajectory(self._zero_ball_p, self._zero_ball_v)
+        self._prev_dirty = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._prev_age = torch.zeros(n, dtype=torch.long, device=dev)
+        self._prev_last_step: int = -1
 
         # Per-shot latched physics & reward settlement buffers
         self.shot_id = torch.zeros(n, dtype=torch.long, device=dev)
@@ -196,11 +205,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         rec["ball_pos"][k] = self.shuttle.data.root_pos_w
         rec["ball_vel"][k] = self.shuttle.data.root_lin_vel_w
         data = self.robot.data
-        rot = matrix_from_quat(data.body_link_quat_w[:, self.racket_id])
         rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
-        rec["normal"][k] = rot[:, :, 0]
-        rec["axis_y"][k] = rot[:, :, 1]
-        rec["axis_z"][k] = rot[:, :, 2]
+        rec["racket_quat"][k] = data.body_link_quat_w[:, self.racket_id]
 
     def _locate_fall_substep(self) -> None:
         d = self.cfg.decimation
@@ -234,9 +240,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
             ids = new.nonzero(as_tuple=False).squeeze(-1)
             k = substep[ids]
             centre = self._rec["center"][k, ids]
-            normal = self._rec["normal"][k, ids]
-            axis_y = self._rec["axis_y"][k, ids]
-            axis_z = self._rec["axis_z"][k, ids]
+            rot = matrix_from_quat(self._rec["racket_quat"][k, ids])
+            normal = rot[:, :, 0]
+            axis_y = rot[:, :, 1]
+            axis_z = rot[:, :, 2]
             ball_p = self._rec["ball_pos"][k, ids]
             offset = ball_p - centre
             on_face = offset - (offset * normal).sum(-1, keepdim=True) * normal
@@ -253,6 +260,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
             self.hit_time[ids] = self.clock[ids] + self.step_dt
             self.has_contact[ids] = True
+            self._prev_dirty[ids] = True
             self.high_serve_fault[ids] = serve_height_fault(self.contact_z_w[ids], self.is_serve_shot[ids])
 
         # 1 ms substep net crossing, net fault, and landing adjudication
@@ -341,6 +349,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
         self.ball_active[env_ids] = False
+        self._prev_dirty[env_ids] = False
+        self._prev_age[env_ids] = 0
         self.feed_time[env_ids] = math.inf
         self.fed[env_ids] = False
         self.rally_next_feed_t[env_ids] = math.inf
@@ -357,6 +367,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._clear_shot(env_ids)
         self.is_serve_shot[env_ids] = is_serve
         self.ball_active[env_ids] = True
+        self._prev_dirty[env_ids] = True
+        self._prev_age[env_ids] = 0
         # Assign fresh recovery defense home position behind center line
         hcfg = self.cfg.hit
         m = len(env_ids)
@@ -395,7 +407,52 @@ class T1Be2eHitEnv(T1Be2eEnv):
             obs_pos, obs_vel = ball_pos, ball_vel
 
         ball_inc, is_serve, _, _ = BS.compute_ball_flags(obs_pos, obs_vel)
-        preview = BS.preview_ball_trajectory(obs_pos, obs_vel)
+
+        # Free-flight RK4 cache: only recompute on launch, post-contact (<=40 ms), height crossing,
+        # noisy obs (2C), or periodic 0.20 s drift sync; otherwise advance countdown timers by step_dt.
+        pc = self._prev_cache
+        active_fly = self.ball_active & (~self.has_landed)
+        step_changed = self._prev_last_step != int(self.common_step_counter)
+        if step_changed:
+            dt = self.step_dt
+            post_hit_fresh = self.has_contact & (self.episode_length_buf <= self.contact_step + 2)
+            cross_soon = (
+                ((pc["t14"] > 0.0) & (pc["t14"] <= dt))
+                | ((pc["t105"] > 0.0) & (pc["t105"] <= dt))
+                | ((pc["t075"] > 0.0) & (pc["t075"] <= dt))
+            )
+            need = active_fly & (
+                self._prev_dirty | post_hit_fresh | cross_soon | (self._prev_age >= 10) | (noise_m > 0.0)
+            )
+            cached = active_fly & (~need)
+            if cached.any():
+                for tk in ("t14", "t105", "t075", "t_land"):
+                    pc[tk] = torch.where(cached, (pc[tk] - dt).clamp_min(0.0), pc[tk])
+                # Keep already-below descending height targets synced to current shuttle state
+                desc = obs_vel[:, 2] <= 0.0
+                for pk, tk, h_val in (
+                    ("p14", "t14", BS.HEIGHT_HIGH),
+                    ("p105", "t105", BS.HEIGHT_MID),
+                    ("p075", "t075", BS.HEIGHT_LOW),
+                ):
+                    at_now = (cached & desc & (obs_pos[:, 2] <= h_val) & (pc[tk] <= 1e-5)).unsqueeze(-1)
+                    pc[pk] = torch.where(at_now, obs_pos, pc[pk])
+                at105 = (cached & desc & (obs_pos[:, 2] <= BS.HEIGHT_MID) & (pc["t105"] <= 1e-5)).unsqueeze(-1)
+                pc["v105"] = torch.where(at105, obs_vel, pc["v105"])
+                self._prev_age = torch.where(cached, self._prev_age + 1, self._prev_age)
+            self._prev_last_step = int(self.common_step_counter)
+        else:
+            need = active_fly & self._prev_dirty
+
+        if need.any():
+            r_ids = need.nonzero(as_tuple=False).squeeze(-1)
+            sub_prev = BS.preview_ball_trajectory(obs_pos[r_ids], obs_vel[r_ids])
+            for k, val in sub_prev.items():
+                pc[k][r_ids] = val
+            self._prev_dirty[r_ids] = False
+            self._prev_age[r_ids] = 0
+
+        preview = pc
         t_pred_hit, p_anchor_xy = BS.causal_intercept_anchor(preview)
 
         self._ball_cache = {
