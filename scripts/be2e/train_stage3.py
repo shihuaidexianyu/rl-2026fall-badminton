@@ -163,10 +163,12 @@ def main(env_cfg, agent_cfg):
             print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
             payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
             sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
-            ac_sd = {k: v for k, v in sd.items() if k.startswith(("actor.", "critic."))}
-            missing, unexpected = runner.alg.policy.load_state_dict(ac_sd, strict=False)
+            actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
+            critic_sd = {k[len("critic.") :]: v for k, v in sd.items() if k.startswith("critic.")}
+            runner.alg.policy.actor.load_state_dict(actor_sd, strict=True)
+            runner.alg.policy.critic.load_state_dict(critic_sd, strict=True)
             print(
-                f"[Stage3] Loaded {len(ac_sd)} tensors (kept fresh log_std; missing={missing}, unexpected={unexpected})",
+                f"[Stage3] Loaded actor ({len(actor_sd)} tensors) + critic ({len(critic_sd)} tensors); fresh log_std & optimizer",
                 flush=True,
             )
             # Moderate fresh exploration std so warm-started brain adapts smoothly to real 1 ms PhysX
