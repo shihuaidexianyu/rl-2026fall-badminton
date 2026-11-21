@@ -26,6 +26,7 @@ import math
 import os
 import re
 import select
+import shutil
 import sys
 import termios
 import time
@@ -116,9 +117,9 @@ class ParsedLog:
 
     def stage_label(self) -> str:
         if self.is_stage3():
-            return "阶段三 · 战术自对弈 (PFSP)"
+            return "阶段三 · 战术自对弈"
         if self.is_polish():
-            return "阶段二 · 1ms 功率优雅度精修"
+            return "阶段二 · 功率精修"
         if self.is_stage2():
             return "阶段二 · 击球与发球"
         return "阶段一 · 敏捷移动"
@@ -633,24 +634,27 @@ def print_terminal_dashboard(
     log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0, *, color: bool = True
 ) -> None:
     """Print colored summary banner, progress bar, 2-column Braille plots, and milestone table."""
+    term_cols, term_rows = shutil.get_terminal_size((110, 44))
     cur_it = log.iters[-1] if log.iters else 0
     pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
-    bar_w = 18
+    bar_w = 12
     filled = int(round(bar_w * min(max(pct / 100.0, 0.0), 1.0)))
     bar = _paint("█" * filled, _CYAN, color) + _paint("░" * (bar_w - filled), _DIM, color)
     stage_label = log.stage_label()
+    notes = diagnose_health(log)
 
-    rule = _paint("━" * 104, _BORDER, color)
+    rule_w = min(102, max(60, term_cols - 1))
+    rule = _paint("━" * rule_w, _BORDER, color)
     print(rule)
     print(
-        f" {_paint('📊 ' + stage_label, _WHITE, color)}  "
-        f"[{bar}] {_paint(f'{cur_it}/{log.max_iters} ({pct:.1f}%)', _BOLD + _CYAN, color)}  "
-        f"{_paint('|', _DIM, color)}  {_paint(f'{log.latest_sps:,.0f} 步/秒', _GREEN, color)}  "
-        f"{_paint('|', _DIM, color)}  单轮 {log.iter_time}  "
-        f"{_paint('|', _DIM, color)}  已跑 {log.elapsed}  "
-        f"{_paint('|', _DIM, color)}  剩余 {log.eta}"
+        f" {_paint('📊 ' + stage_label, _WHITE, color)} "
+        f"[{bar}] {_paint(f'{cur_it}/{log.max_iters} ({pct:.1f}%)', _BOLD + _CYAN, color)} "
+        f"{_paint('|', _DIM, color)} {_paint(f'{log.latest_sps:,.0f} 步/秒', _GREEN, color)} "
+        f"{_paint('|', _DIM, color)} {log.iter_time}/轮 "
+        f"{_paint('|', _DIM, color)} 已跑 {log.elapsed} "
+        f"{_paint('|', _DIM, color)} 剩 {log.eta}"
     )
-    for note in diagnose_health(log):
+    for note in notes:
         if note.startswith("🚨"):
             c = _BOLD + _RED
         elif note.startswith("⚠️"):
@@ -665,8 +669,12 @@ def print_terminal_dashboard(
     if not log.iters:
         return
 
-    # 2-column Braille plot grid
-    box_w, box_h = 38, 7
+    # Auto-fit Braille box height to terminal rows so top banner (progress + throughput) never scrolls off-screen
+    n_plot_rows = max(1, math.ceil(len(panels) / 2))
+    fixed_rows = 3 + len(notes) + (2 + len(panels)) + 3  # banner + table + footer margin
+    avail_per_row = (term_rows - fixed_rows) // n_plot_rows
+    box_h = max(4, min(7, avail_per_row - 3))
+    box_w = 38
     col_w = 54
     rendered = [
         render_braille_box(
@@ -965,10 +973,13 @@ def main(argv: list[str] | None = None) -> int:
             while True:
                 buf = io.StringIO()
                 with redirect_stdout(buf):
-                    run_once()
+                    log_now = run_once()
                     ts = time.strftime("%H:%M:%S")
-                    footer = f"上次刷新 {ts}  ·  每 {args.watch} 秒原位刷新  ·  按 q 或 Ctrl-C 退出"
-                    print(f"\n {_paint(footer, _DIM, use_color)}")
+                    footer = (
+                        f"吞吐 {log_now.latest_sps:,.0f} 步/秒 · 单轮 {log_now.iter_time} · 剩余 {log_now.eta}  "
+                        f"|  刷新 {ts} (每 {args.watch}s) · 按 q 退出"
+                    )
+                    print(f" {_paint(footer, _DIM, use_color)}")
                 frame = "\033[H" + "\033[K\n".join(buf.getvalue().splitlines()) + "\033[K\033[J"
                 sys.stdout.write(frame)
                 sys.stdout.flush()
