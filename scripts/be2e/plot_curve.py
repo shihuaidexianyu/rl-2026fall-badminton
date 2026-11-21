@@ -66,7 +66,7 @@ _PANEL_COLORS = (
     "\033[38;5;177m",  # 丁香紫（抬脚腾空）
     "\033[38;5;80m",  # 青绿（存活步数）
 )
-_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall")
+_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall", "power_w")
 
 
 def _paint(text: str, code: str, color: bool) -> str:
@@ -93,11 +93,35 @@ class ParsedLog:
         pts = self.series.get(key)
         return pts[-1][1] if pts else None
 
+    def is_stage3(self) -> bool:
+        if any(k.startswith("SP/") for k in self.series):
+            return True
+        base = os.path.basename(self.path).lower()
+        return ("s3" in base) or ("selfplay" in base)
+
     def is_stage2(self) -> bool:
+        if self.is_stage3():
+            return False
         if any(k.startswith("Hit/") or k.startswith("HitCur/") for k in self.series):
             return True
         base = os.path.basename(self.path).lower()
         return ("s2" in base) or ("hit" in base)
+
+    def is_polish(self) -> bool:
+        if not self.is_stage2():
+            return False
+        if "Episode_Reward/joint_power" in self.series:
+            return True
+        return "polish" in os.path.basename(self.path).lower()
+
+    def stage_label(self) -> str:
+        if self.is_stage3():
+            return "阶段三 · 战术自对弈 (PFSP)"
+        if self.is_polish():
+            return "阶段二 · 1ms 功率优雅度精修"
+        if self.is_stage2():
+            return "阶段二 · 击球与发球"
+        return "阶段一 · 敏捷移动"
 
 
 def parse_console_log(path: str) -> ParsedLog:
@@ -182,6 +206,8 @@ _CN_TITLES: dict[str, str] = {
     "Loco/deadline_stable_rate": "截止稳定率",
     "Loco/racket_fail_rate": "球拍触地违例率",
     "Diag/action_clip_rate": "动作裁剪率",
+    "Diag/mech_power_w": "电机有效功率 (W)",
+    "Episode_Reward/joint_power": "功率优雅度罚项",
     "Curriculum/level": "当前课程等级",
     "Curriculum/ema_track": "速度跟踪 (升级EMA)",
     "Curriculum/ema_ready": "到点刹停 (升级EMA)",
@@ -196,13 +222,23 @@ _CN_TITLES: dict[str, str] = {
     "Hit/sweet_rate": "甜区击球率",
     "Hit/net_cross_rate": "合法过网率",
     "Hit/serve_legal_rate": "合法开球率",
+    "Hit/receive_legal_rate": "接球合法率",
     "Hit/serve_high_fault": "开球超高违例率",
     "Hit/fall_rate": "击球跌倒率",
     "Hit/miss_rate": "漏球率",
     "Hit/land_err_m": "落点误差 (米)",
     "Hit/rally_legal_shots": "连续多拍合法拍数",
     "HitCur/receive_dist": "接球移动距离上限 (米)",
+    "HitCur/receive_dist_p90": "接球距离 P90 (米)",
     "HitCur/bridge_scale": "探索桥梁退火系数",
+    "SP/win_vs_base": "对硬编码基线胜率",
+    "SP/win_vs_hist": "对历史池胜率",
+    "SP/win_vs_self": "自对弈胜率",
+    "SP/mean_rally_hits": "回合平均拍数",
+    "SP/serve_fault_rate": "开球违例率",
+    "SP/self_fall_rate": "自摔率",
+    "SP/pool_size": "PFSP 快照数",
+    "SP/phase_selfplay": "自对弈阶段标志",
     "Steps/s": "仿真吞吐 (步/秒)",
 }
 
@@ -213,6 +249,26 @@ def cn_title(key: str) -> str:
 
 def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
     """Return ``(target_value, short_label, lower_is_better)`` for curriculum upgrade/acceptance gates."""
+    if log.is_stage3():
+        if key == "SP/win_vs_base":
+            return (0.65, "晋级/门禁≥0.65", False)
+        if key == "SP/mean_rally_hits":
+            return (4.0, "多拍≥4.0", False)
+        if key == "SP/serve_fault_rate":
+            return (0.05, "违例≤0.05", True)
+        return None
+    if log.is_polish():
+        if key == "Diag/mech_power_w":
+            return (180.0, "节能目标≤180W", True)
+        if key == "Hit/legal_return_rate":
+            return (0.80, "保持≥0.80", False)
+        if key == "Hit/serve_legal_rate":
+            return (0.96, "发球≥0.96", False)
+        if key == "Hit/fall_rate":
+            return (0.04, "稳定≤0.04", True)
+        if key == "Hit/land_err_m":
+            return (0.80, "目标≤0.80", True)
+        return None
     if log.is_stage2():
         in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
         if key == "Hit/legal_return_rate":
@@ -245,7 +301,27 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
 
 def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
     """Select the 6 panels centered on active curriculum promotion & acceptance criteria."""
-    if log.is_stage2():
+    if log.is_stage3():
+        keys = [
+            "SP/win_vs_base",
+            "SP/win_vs_hist",
+            "SP/mean_rally_hits",
+            "SP/self_fall_rate",
+            "Mean reward",
+            "SP/pool_size",
+        ]
+    elif log.is_polish():
+        keys = [
+            "Diag/mech_power_w",
+            "Hit/legal_return_rate",
+            "Hit/land_err_m",
+            "Hit/fall_rate",
+            "Hit/rally_legal_shots",
+            "Mean action noise std",
+            "Episode_Reward/joint_power",
+            "Mean reward",
+        ]
+    elif log.is_stage2():
         keys = [
             "Hit/legal_return_rate",
             "Hit/serve_legal_rate",
@@ -303,7 +379,18 @@ def diagnose_health(log: ParsedLog) -> list[str]:
     if clip is not None and clip > 0.05:
         notes.append(f"⚠️ 动作裁剪率偏高 ({clip:.1%} > 5%)，检查 action_oob 权重")
 
-    if log.is_stage2():
+    if log.is_stage3():
+        in_sp = (log.latest("SP/phase_selfplay") or 0.0) > 0.5
+        wb = log.latest("SP/win_vs_base") or 0.0
+        wh = log.latest("SP/win_vs_hist") or 0.0
+        hits = log.latest("SP/mean_rally_hits") or 0.0
+        pool_n = int(round(log.latest("SP/pool_size") or 0.0))
+        phase_str = "PFSP 左脚踩右脚自对弈" if in_sp else "硬编码热身期"
+        notes.append(
+            f"🏸 {phase_str}：对基线胜率 {wb:.1%}/65% {'✅' if wb >= 0.65 else '⏳'} · "
+            f"对历史池 {wh:.1%} (快照 {pool_n}) · 平均拍数 {hits:.2f}"
+        )
+    elif log.is_stage2():
         lr = log.latest("Mean actor_lr loss")
         ev = log.latest("Mean critic_ev loss")
         if lr is not None and lr == 0.0:
@@ -312,8 +399,24 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         srv = log.latest("Hit/serve_legal_rate") or 0.0
         hf = log.latest("Hit/serve_high_fault") or 0.0
         fl = log.latest("Hit/fall_rate") or 0.0
+        err = log.latest("Hit/land_err_m") or 0.0
         in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
-        if not in_2b:
+        if log.is_polish():
+            p_pts = log.series.get("Diag/mech_power_w", [])
+            cur_w = p_pts[-1][1] if p_pts else 0.0
+            init_w = p_pts[0][1] if p_pts else cur_w
+            drop_pct = ((init_w - cur_w) / max(init_w, 1e-6)) * 100.0 if init_w > 0 else 0.0
+            jp = log.latest("Episode_Reward/joint_power") or 0.0
+            std_v = log.latest("Mean action noise std") or 0.0
+            notes.append(
+                f"⚡ 功率精修（1ms×20）：电机功耗 {cur_w:.1f}W（较起跑 {init_w:.0f}W 降 {drop_pct:+.1f}%）· "
+                f"joint_power={jp:.4f} · std={std_v:.2f}"
+            )
+            notes.append(
+                f"🎯 精修守线：回球 {ret:.1%} · 发球 {srv:.1%} · 落点 {err:.2f}m≤0.80m {'✅' if err <= 0.80 else '⏳'} · "
+                f"跌倒 {fl:.1%}≤4% {'✅' if fl <= 0.04 else '⏳'}"
+            )
+        elif not in_2b:
             notes.append(
                 f"🎯 升级标准 2A→2B：回球 {ret:.1%}/70% {'✅' if ret >= 0.70 else '⏳'} · "
                 f"开球 {srv:.1%}/92% {'✅' if srv >= 0.92 else '⏳'} · "
@@ -534,7 +637,7 @@ def print_terminal_dashboard(
     bar_w = 18
     filled = int(round(bar_w * min(max(pct / 100.0, 0.0), 1.0)))
     bar = _paint("█" * filled, _CYAN, color) + _paint("░" * (bar_w - filled), _DIM, color)
-    stage_label = "阶段二 · 击球与发球" if log.is_stage2() else "阶段一 · 敏捷移动"
+    stage_label = log.stage_label()
 
     rule = _paint("━" * 104, _BORDER, color)
     print(rule)
@@ -669,7 +772,7 @@ def save_png(log: ParsedLog, panels: list[tuple[str, str]], out_path: str, smoot
 
     cur_it = log.iters[-1] if log.iters else 0
     pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
-    stage_label = "阶段二 击球与发球训练曲线" if log.is_stage2() else "阶段一 敏捷移动训练曲线"
+    stage_label = f"{log.stage_label()}训练曲线"
     fig.suptitle(
         f"{stage_label}  |  进度：第 {cur_it}/{log.max_iters} 轮 ({pct:.1f}%)  |  "
         f"吞吐：{log.latest_sps:,.0f} 步/秒  |  已用时：{log.elapsed}",
@@ -761,7 +864,7 @@ def save_html(
     )
     notes = "".join(f"<li>{n}</li>" for n in diagnose_health(log))
     cur_it = log.iters[-1] if log.iters else 0
-    stage_label = "阶段二 击球与发球训练曲线" if log.is_stage2() else "阶段一 敏捷移动训练曲线"
+    stage_label = f"{log.stage_label()}训练曲线"
     refresh_meta = f'<meta http-equiv="refresh" content="{refresh_s}">' if refresh_s > 0 else ""
     html = f"""<!DOCTYPE html>
 <html lang="zh-CN">
