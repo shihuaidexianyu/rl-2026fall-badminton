@@ -81,7 +81,8 @@ def _run_suite(
 
         # Wait for EVERY env in the cohort to finish its 1st episode -> zero fast-failure survivorship bias!
         wave_done = torch.zeros(n, dtype=torch.bool, device=base.device)
-        seen_shot_envs: set[int] = set()
+        wave_shots: list[dict[str, float] | None] = [None] * n
+        wave_rallies: list[tuple[int, bool] | None] = [None] * n
         rec_cursor = 0
 
         for _ in range(max_steps):
@@ -100,25 +101,26 @@ def _run_suite(
                     power_acc += float(base.last_mech_power_w[active_mask].mean().item())
                     power_steps += 1
 
-            # Capture each env's first-episode shot records only
+            # Capture each env's first-episode shot records indexed by env_id (never completion order!)
             while rec_cursor < len(base.shot_records):
                 rec = base.shot_records[rec_cursor]
                 rec_cursor += 1
                 eid = int(rec.get("env_id", -1))
-                if eid < 0 or eid not in seen_shot_envs:
-                    shot_records_out.append(rec)
-                    if eid >= 0:
-                        seen_shot_envs.add(eid)
+                if 0 <= eid < n and wave_shots[eid] is None:
+                    wave_shots[eid] = rec
 
             new_done = dones.bool() & (~wave_done)
             done_ids = new_done.nonzero(as_tuple=False).squeeze(-1)
             if len(done_ids) > 0:
                 for i in done_ids.tolist():
                     total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
-                    rally_outcomes.append((total_legal, bool(pre_fell[i].item())))
+                    wave_rallies[i] = (total_legal, bool(pre_fell[i].item()))
                 wave_done[done_ids] = True
             if wave_done.all():
                 break
+
+        shot_records_out.extend(r for r in wave_shots if r is not None)
+        rally_outcomes.extend(r for r in wave_rallies if r is not None)
 
     base.record_shots = False
     mean_power_w = power_acc / max(power_steps, 1)
