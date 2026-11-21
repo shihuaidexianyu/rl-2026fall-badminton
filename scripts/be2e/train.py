@@ -161,7 +161,7 @@ def main(env_cfg, agent_cfg):
                     summary = []
                     for idx, jname in enumerate(vec_env.unwrapped.joint_names):
                         if "Head" in jname:
-                            tgt_s = 0.04
+                            tgt_s = 0.10  # 2.5x calmer than 0.25 without 1/(2*sigma^2) KL explosion on Adam warmup!
                         elif "_Ankle_" in jname:
                             tgt_s = 0.14
                         elif "Shoulder" in jname or "Elbow" in jname:

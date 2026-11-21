@@ -107,15 +107,15 @@ class Be2eHit2CPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
     num_mini_batches: int = 8  # 98,304 samples/batch x 32 steps/iter -> 6-8x faster effective policy updates!
     learning_rate: float = 3.0e-4
     critic_learning_rate: float = 5.0e-4
-    desired_kl: float = 0.020
-    max_kl: float = 0.050
+    desired_kl: float = 0.030
+    max_kl: float = 0.060
     max_actor_lr: float = 1.0e-3
     critic_warmup_max_iterations: int = 15
-    actor_warmup_iterations: int = 6
+    actor_warmup_iterations: int = 10
 
 
 @configclass
 class Be2eHit2CPPORunnerCfg(Be2eHitPPORunnerCfg):
     max_iterations = 500
-    save_interval = 100
+    save_interval = 50
     algorithm = Be2eHit2CPPOAlgorithmCfg()

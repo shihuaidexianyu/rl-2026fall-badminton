@@ -968,16 +968,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 weight=hrcfg.chase_vel_weight,
             )
         if hrcfg.chassis_smooth != 0.0:
+            # Zero-cost inside exp during active sprint/swing so sprinting gets full +w (zero slow-down bias!)
             cs_cost = RW.tank_chassis_stability_cost(
                 data.root_lin_vel_w,
                 data.root_ang_vel_b,
-                swing_mask=swing_mask,
+                swing_mask=swing_mask | sprint_mask,
                 vz_weight=hrcfg.chassis_smooth_vz,
                 ang_xy_weight=hrcfg.chassis_smooth_ang_xy,
-                swing_scale=hrcfg.chassis_smooth_swing_scale,
+                swing_scale=0.0 if hrcfg.chassis_smooth > 0.0 else hrcfg.chassis_smooth_swing_scale,
             )
             terms["chassis_smooth"] = (
-                RW.positive_elastic_reward(cs_cost, hrcfg.chassis_smooth, scale=0.8)
+                RW.positive_elastic_reward(cs_cost, hrcfg.chassis_smooth, scale=1.5)
                 if hrcfg.chassis_smooth > 0.0
                 else hrcfg.chassis_smooth * cs_cost
             )
@@ -997,12 +998,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 normal_force, self.robot_weight, bw_thresh=hrcfg.foot_impact_bw_thresh
             )
             terms["foot_impact_soft"] = (
-                RW.positive_elastic_reward(fi_cost, hrcfg.foot_impact_soft, scale=3.0)
+                RW.positive_elastic_reward(fi_cost, hrcfg.foot_impact_soft, scale=15.0)
                 if hrcfg.foot_impact_soft > 0.0
                 else hrcfg.foot_impact_soft * fi_cost
             )
         if hrcfg.knee_ankle_smooth != 0.0 and len(self.knee_ankle_ids) > 0:
-            ka_mult = torch.where(sprint_mask | swing_mask, torch.full_like(dt_hit, 0.35), torch.ones_like(dt_hit))
+            ka_mult = torch.where(
+                sprint_mask | swing_mask,
+                torch.zeros_like(dt_hit) if hrcfg.knee_ankle_smooth > 0.0 else torch.full_like(dt_hit, 0.35),
+                torch.ones_like(dt_hit),
+            )
             ka_cost = RW.elastic_joint_damp_cost(
                 data.joint_vel[:, self.knee_ankle_ids],
                 self.prev_qd[:, self.knee_ankle_ids],
@@ -1011,17 +1016,25 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 phase_mult=ka_mult,
             )
             terms["knee_ankle_smooth"] = (
-                RW.positive_elastic_reward(ka_cost, hrcfg.knee_ankle_smooth, scale=0.6)
+                RW.positive_elastic_reward(ka_cost, hrcfg.knee_ankle_smooth, scale=2.5)
                 if hrcfg.knee_ankle_smooth > 0.0
                 else hrcfg.knee_ankle_smooth * ka_cost
             )
         if hrcfg.arm_elastic_damp != 0.0:
             r_arm_mult = torch.ones_like(dt_hit)
-            r_arm_mult = torch.where(swing_mask, torch.full_like(r_arm_mult, hrcfg.arm_damp_swing_scale), r_arm_mult)
+            r_arm_mult = torch.where(
+                swing_mask | sprint_mask,
+                torch.zeros_like(r_arm_mult) if hrcfg.arm_elastic_damp > 0.0 else torch.full_like(r_arm_mult, hrcfg.arm_damp_swing_scale),
+                r_arm_mult,
+            )
             r_arm_mult = torch.where(
                 post_ramp, hrcfg.arm_damp_swing_scale + ramp_frac * (1.0 - hrcfg.arm_damp_swing_scale), r_arm_mult
             )
-            l_arm_mult = torch.where(swing_mask, torch.full_like(dt_hit, 0.40), torch.ones_like(dt_hit))
+            l_arm_mult = torch.where(
+                swing_mask | sprint_mask,
+                torch.zeros_like(dt_hit) if hrcfg.arm_elastic_damp > 0.0 else torch.full_like(dt_hit, 0.40),
+                torch.ones_like(dt_hit),
+            )
             r_arm_c = RW.elastic_joint_damp_cost(
                 data.joint_vel[:, self.right_arm_ids],
                 self.prev_qd[:, self.right_arm_ids],
@@ -1040,7 +1053,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             )
             arm_cost = 0.5 * r_arm_c + 0.5 * l_arm_c
             terms["arm_elastic_damp"] = (
-                RW.positive_elastic_reward(arm_cost, hrcfg.arm_elastic_damp, scale=0.6)
+                RW.positive_elastic_reward(arm_cost, hrcfg.arm_elastic_damp, scale=2.5)
                 if hrcfg.arm_elastic_damp > 0.0
                 else hrcfg.arm_elastic_damp * arm_cost
             )
@@ -1048,7 +1061,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             q_head_rel = data.joint_pos[:, self.head_ids] - self.contract.default_q[self.head_ids]
             h_cost = RW.head_gimbal_cost(q_head_rel, data.joint_vel[:, self.head_ids], dq[:, self.head_ids])
             terms["head_quiet"] = (
-                RW.positive_elastic_reward(h_cost, hrcfg.head_quiet, scale=1.0)
+                RW.positive_elastic_reward(h_cost, hrcfg.head_quiet, scale=8.0)
                 if hrcfg.head_quiet > 0.0
                 else hrcfg.head_quiet * h_cost
             )

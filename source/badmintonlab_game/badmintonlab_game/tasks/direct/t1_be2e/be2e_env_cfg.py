@@ -559,9 +559,9 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.receive_flight_s_2b = (0.80, 1.45)
         self.hit.receive_max_req_speed = 3.5
         self.hit.receive_min_time_margin = 0.22
-        self.hit.receive_spawn_bounds = (-5.5, -1.5, -2.0, 2.0)
+        self.hit.receive_spawn_bounds = (-4.5, -2.0, -1.5, 1.5)
         self.hit.rally_recover_s = (0.70, 1.30)
-        self.hit.pool_fraction = 0.35
+        self.hit.pool_fraction = 0.20
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.25
 
@@ -570,48 +570,48 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_curriculum.per_env_dist = True
         self.hit_curriculum.dist_levels = (2.0, 2.4, 2.8, 3.2, 3.6, 4.0, 4.5)
 
-        # 1. Extreme sprint unlock (remove penguin gait brakes & make sprint velocity the #1 movement drive)
+        # 1. Extreme sprint unlock (overwhelming #1 movement drive: zero smoothness bribe during sprints!)
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
             (3.8, 3.0, 2.5),
         )
-        self.rewards.a_brake = 5.8
+        self.rewards.a_brake = 6.0
         self.rewards.both_feet_air = 0.0  # allow true airborne sprint flight phase
-        self.rewards.action_rate_legs_scale = 14.0  # allow high-cadence hip/knee stride turnover
+        self.rewards.action_rate_legs_scale = 16.0  # allow high-cadence hip/knee stride turnover
         self.rewards.clearance_band = (0.05, 0.28)  # allow athletic knee lift
-        self.rewards.vel_track_narrow = 2.2
-        self.rewards.vel_track_wide = 0.8
-        self.rewards.vel_track_lin = 1.4
-        self.rewards.progress_best = 1.6
-        self.rewards.arrive_speed_bonus = 3.0
-        self.hit_rewards.chase_progress_per_m = 2.8
-        self.hit_rewards.chase_vel_weight = 8.0
+        self.rewards.vel_track_narrow = 4.0
+        self.rewards.vel_track_wide = 1.5
+        self.rewards.vel_track_lin = 2.5
+        self.rewards.progress_best = 2.2
+        self.rewards.arrive_speed_bonus = 4.5
+        self.hit_rewards.chase_progress_per_m = 3.5
+        self.hit_rewards.chase_vel_weight = 12.0
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.chase_vel_radius = 0.60
-        self.hit_rewards.sprint_grav_scale = 0.25  # allow 20-25 deg forward lean during explosive acceleration
+        self.hit_rewards.sprint_grav_scale = 0.15  # allow aggressive forward sprint lean
         self.hit_rewards.sprint_dist_thresh = 0.45
 
-        # 2. Positive-Gaussian elastic shock-absorption (knee/ankle suspension + arm follow-through + CoM glide)
-        self.hit_rewards.root_height_band = (0.53, 0.65)  # zero penalty inside elastic crouch band
-        self.hit_rewards.chassis_smooth = 0.35  # POSITIVE exp(-cost) smooth CoM & trunk glide
-        self.hit_rewards.foot_impact_soft = 0.35  # POSITIVE exp(-impact_excess) soft knee/ankle landing
-        self.hit_rewards.foot_impact_bw_thresh = 2.5
-        self.hit_rewards.knee_ankle_smooth = 0.30  # POSITIVE exp(-jerk) compliant knee/ankle cushioning
-        self.hit_rewards.arm_elastic_damp = 0.40  # POSITIVE exp(-arm_jerk) shock-absorbing arm follow-through
-        self.hit_rewards.arm_damp_swing_scale = 0.08  # preserve 100% explosive smash whip
-        self.rewards.torque = -0.03  # ultra-light copper loss breaks static stiffness without capping sprint burst
+        # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
+        self.hit_rewards.root_height_band = (0.52, 0.66)  # zero penalty inside elastic crouch band
+        self.hit_rewards.chassis_smooth = 0.18
+        self.hit_rewards.foot_impact_soft = 0.18
+        self.hit_rewards.foot_impact_bw_thresh = 2.8
+        self.hit_rewards.knee_ankle_smooth = 0.15
+        self.hit_rewards.arm_elastic_damp = 0.22
+        self.hit_rewards.arm_damp_swing_scale = 0.0  # 0.0 inside exp -> full +w during swing burst!
+        self.rewards.torque = -0.02  # ultra-light copper loss breaks static stiffness without limiting sprint burst
 
-        # 3. Gentle phase-decoupled idle power saving (0.0x on legs during sprint & recovery!) + POSITIVE head gimbal
-        self.hit_rewards.joint_power = -0.40
+        # 3. Gentle phase-decoupled idle power saving (0.0x on legs during sprint!) + steep-gradient head gimbal
+        self.hit_rewards.joint_power = -0.35
         self.hit_rewards.joint_power_chase_leg_scale = 0.0
-        self.hit_rewards.joint_power_swing_arm_scale = 0.08
-        self.hit_rewards.joint_power_swing_other_scale = 0.15
+        self.hit_rewards.joint_power_swing_arm_scale = 0.05
+        self.hit_rewards.joint_power_swing_other_scale = 0.10
         self.hit_rewards.joint_power_idle_mult = 1.65
-        self.hit_rewards.head_quiet = 0.85  # POSITIVE exp(-head_cost) gimbal lock (strong zero-suicide signal)
+        self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
 
-        # Dominant shot & anti-fall incentives
-        self.hit_rewards.miss = -4.0
-        self.hit_rewards.net_cross = 3.0
-        self.hit_rewards.land_in = 4.5
+        # Dominant shot & anti-miss incentives (sprinting to save far balls is massively rewarded!)
+        self.hit_rewards.miss = -6.0
+        self.hit_rewards.net_cross = 3.5
+        self.hit_rewards.land_in = 5.0
         self.hit_rewards.fall_2b = -8.0
