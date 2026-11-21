@@ -15,9 +15,9 @@ from badmintonlab_game.be2e.ppo import Be2ePPO
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv, _quat_rotate_x
 from badmintonlab_game.be2e.tactical_baseline import (
     NUM_BASELINE_STYLES,
-    STYLE_AGGRESSIVE_DRIVE,
+    STYLE_BACKHAND_LOCK,
     STYLE_CORNERS,
-    STYLE_DEEP_LOB,
+    STYLE_NET_RUSH,
     STYLE_WRONG_FOOT,
     RuleTacticalBaseline,
 )
@@ -213,11 +213,19 @@ def test_rule_tactical_baseline_all_styles():
     tgt_wf, _, _ = base.act_commands(obs, style_ids=STYLE_WRONG_FOOT)
     assert tgt_wf[2, 1] < -1.0  # hits behind opponent's +y sprint
 
-    # All 4 styles produce valid finite bounded actions
-    styles = torch.tensor([STYLE_CORNERS, STYLE_AGGRESSIVE_DRIVE, STYLE_DEEP_LOB, STYLE_WRONG_FOOT])
-    raw = base.act_raw(obs, style_ids=styles)
-    assert raw.shape == (4, 5) and torch.isfinite(raw).all()
-    assert NUM_BASELINE_STYLES == 4
+    tgt_bh, _, _ = base.act_commands(obs, style_ids=STYLE_BACKHAND_LOCK)
+    assert tgt_bh[0, 1] < -1.0  # opp over-shifted to +y=1.5 -> switches down the line to -y
+    assert tgt_bh[1, 1] > 1.0  # opp at -y=-1.5 -> pins backhand +y flank
+
+    tgt_nr, arc_nr, home_nr = base.act_commands(obs, style_ids=STYLE_NET_RUSH)
+    assert tgt_nr[1, 0] < 1.6 and arc_nr[1] < -0.4 and home_nr[1, 0] > -2.6  # deep opp -> tight net drop & rush forward
+
+    # All 8 styles produce valid finite bounded actions
+    styles = torch.arange(NUM_BASELINE_STYLES, dtype=torch.long)
+    obs8 = obs.repeat(2, 1)
+    raw = base.act_raw(obs8, style_ids=styles)
+    assert raw.shape == (8, 5) and torch.isfinite(raw).all()
+    assert NUM_BASELINE_STYLES == 8
 
 
 def test_pfsp_pool_warmup_promotion_and_priority():

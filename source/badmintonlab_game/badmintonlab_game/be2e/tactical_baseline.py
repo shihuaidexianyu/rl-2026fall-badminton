@@ -17,18 +17,26 @@ STYLE_CORNERS: int = 0
 STYLE_AGGRESSIVE_DRIVE: int = 1
 STYLE_DEEP_LOB: int = 2
 STYLE_WRONG_FOOT: int = 3
+STYLE_NET_RUSH: int = 4
+STYLE_BACKHAND_LOCK: int = 5
+STYLE_BODY_JAM: int = 6
+STYLE_TEMPO_DECEPTION: int = 7
 
 STYLE_NAMES: tuple[str, ...] = (
     "corners",
     "aggressive_drive",
     "deep_lob_grind",
     "wrong_foot_reactive",
+    "net_rush_drop",
+    "backhand_pressure",
+    "body_jam_attack",
+    "tempo_deception",
 )
 NUM_BASELINE_STYLES: int = len(STYLE_NAMES)
 
 
 class RuleTacticalBaseline(nn.Module):
-    """Batched GPU/CPU multi-style rule-based badminton tactical opponent.
+    """Batched GPU/CPU 8-style rule-based badminton tactical opponent.
 
     Styles:
       0. ``corners`` (standard benchmark anchor): targets the opponent's farthest open corner,
@@ -37,9 +45,17 @@ class RuleTacticalBaseline(nn.Module):
       1. ``aggressive_drive``: fast flat drives & tight front-court angles (low ``shot_arc``)
          paired with an aggressive forward base ``home_x = -2.85``.
       2. ``deep_lob_grind``: high-margin deep baseline clears pulling opponent side-to-side to
-         test stamina and footwork recovery, with occasional front drops when opponent retreats past 4.8 m.
+         test stamina and footwork recovery, with occasional front drops when opponent retreats past 4.9 m.
       3. ``wrong_foot_reactive``: predicts opponent movement via ``(opp_vx, opp_vy)`` and plays
          behind their momentum ("打回头球") to punish over-commitment.
+      4. ``net_rush_drop``: tight front-court net drops pulling opponent forward, then flat punch
+         clears over their head once ``opp_x < 2.65``; camps aggressively forward at ``home_x = -2.45``.
+      5. ``backhand_pressure``: relentlessly pins the opponent's left/backhand flank (``+y`` for a
+         right-handed T1), switching abruptly down-the-line to ``-y`` only when opponent over-shifts ``opp_y > 1.15``.
+      6. ``body_jam_attack``: fires fast low drives directly into the opponent's body/hip to cramp
+         their swing, alternating with deep open-corner kills when opponent stands off-center.
+      7. ``tempo_deception``: extreme high-lob / sharp-drop tempo swings paired with varied short
+         and flick-deep opening serves to stress anticipation and court coverage.
     """
 
     def __init__(self) -> None:
@@ -125,17 +141,78 @@ class RuleTacticalBaseline(nn.Module):
         hx3 = torch.full((n,), -3.30, device=dev, dtype=dtype)
         hy3 = (0.25 * ball_y).clamp(-0.70, 0.70)
 
-        # Select per-court style via gather
-        tx = torch.stack((tx0, tx1, tx2, tx3), dim=1).gather(1, sid.clamp(0, 3).unsqueeze(1)).squeeze(1)
-        ty = torch.stack((ty0, ty1, ty2, ty3), dim=1).gather(1, sid.clamp(0, 3).unsqueeze(1)).squeeze(1)
-        arc = torch.stack((arc0, arc1, arc2, arc3), dim=1).gather(1, sid.clamp(0, 3).unsqueeze(1)).squeeze(1)
-        hx = torch.stack((hx0, hx1, hx2, hx3), dim=1).gather(1, sid.clamp(0, 3).unsqueeze(1)).squeeze(1)
-        hy = torch.stack((hy0, hy1, hy2, hy3), dim=1).gather(1, sid.clamp(0, 3).unsqueeze(1)).squeeze(1)
+        # --- Style 4: net_rush_drop (tight net drops + flat punch clears over rushing opponent) ---
+        opp_at_net = opp_x < 2.65
+        tx4 = torch.where(opp_at_net, torch.full((n,), 5.55, device=dev, dtype=dtype), torch.full((n,), 1.25, device=dev, dtype=dtype))
+        ty4 = open_side * 1.75
+        arc4 = torch.where(opp_at_net, torch.full((n,), 0.25, device=dev, dtype=dtype), torch.full((n,), -0.65, device=dev, dtype=dtype))
+        hx4 = torch.full((n,), -2.45, device=dev, dtype=dtype)
+        hy4 = (0.30 * ball_y).clamp(-0.85, 0.85)
 
-        # Safe, varied legal opening serves (all styles keep high serve clearance & in-bounds margin)
-        srv_tx = torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 4.30, device=dev, dtype=dtype), torch.full((n,), 5.00, device=dev, dtype=dtype))
-        srv_ty = tie_sign * torch.where(sid == STYLE_DEEP_LOB, torch.full((n,), 1.45, device=dev, dtype=dtype), torch.full((n,), 1.05, device=dev, dtype=dtype))
-        srv_arc = torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 0.15, device=dev, dtype=dtype), torch.full((n,), 0.50, device=dev, dtype=dtype))
+        # --- Style 5: backhand_pressure (relentless +y flank pin for right-handed opponent, switch on over-shift) ---
+        over_shifted_bh = opp_y > 1.15
+        opp_deep_bh = opp_x > 4.10
+        tx5 = torch.where(opp_deep_bh, torch.full((n,), 1.95, device=dev, dtype=dtype), torch.full((n,), 5.35, device=dev, dtype=dtype))
+        ty5 = torch.where(over_shifted_bh, torch.full((n,), -1.95, device=dev, dtype=dtype), torch.full((n,), 1.95, device=dev, dtype=dtype))
+        arc5 = torch.where(opp_deep_bh, torch.full((n,), -0.45, device=dev, dtype=dtype), torch.full((n,), 0.45, device=dev, dtype=dtype))
+        hx5 = torch.full((n,), -3.20, device=dev, dtype=dtype)
+        hy5 = torch.full((n,), 0.30, device=dev, dtype=dtype)
+
+        # --- Style 6: body_jam_attack (cramp swing with fast body drives, punish wide recovery) ---
+        opp_centered = opp_y.abs() < 0.90
+        tx6 = torch.where(opp_centered, (opp_x + 0.35).clamp(2.0, 5.2), torch.full((n,), 5.20, device=dev, dtype=dtype))
+        ty6 = torch.where(opp_centered, (opp_y - 0.30).clamp(-2.0, 2.0), open_side * 1.90)
+        arc6 = torch.where(opp_centered, torch.full((n,), -0.75, device=dev, dtype=dtype), torch.full((n,), -0.25, device=dev, dtype=dtype))
+        hx6 = torch.full((n,), -3.00, device=dev, dtype=dtype)
+        hy6 = (0.20 * ball_y).clamp(-0.65, 0.65)
+
+        # --- Style 7: tempo_deception (extreme high-lob vs sharp-drop alternation + varied serves) ---
+        ball_x = ball[:, 0] * 6.7
+        go_high = ((ball_x + opp_y) >= 0.0) ^ (opp_x > 3.90)
+        tx7 = torch.where(go_high, torch.full((n,), 5.75, device=dev, dtype=dtype), torch.full((n,), 1.35, device=dev, dtype=dtype))
+        ty7 = open_side * 1.90
+        arc7 = torch.where(go_high, torch.full((n,), 0.88, device=dev, dtype=dtype), torch.full((n,), -0.78, device=dev, dtype=dtype))
+        hx7 = torch.full((n,), -3.50, device=dev, dtype=dtype)
+        hy7 = (-0.15 * opp_y).clamp(-0.70, 0.70)
+
+        # Select per-court style via gather
+        sid_c = sid.clamp(0, NUM_BASELINE_STYLES - 1).unsqueeze(1)
+        tx = torch.stack((tx0, tx1, tx2, tx3, tx4, tx5, tx6, tx7), dim=1).gather(1, sid_c).squeeze(1)
+        ty = torch.stack((ty0, ty1, ty2, ty3, ty4, ty5, ty6, ty7), dim=1).gather(1, sid_c).squeeze(1)
+        arc = torch.stack((arc0, arc1, arc2, arc3, arc4, arc5, arc6, arc7), dim=1).gather(1, sid_c).squeeze(1)
+        hx = torch.stack((hx0, hx1, hx2, hx3, hx4, hx5, hx6, hx7), dim=1).gather(1, sid_c).squeeze(1)
+        hy = torch.stack((hy0, hy1, hy2, hy3, hy4, hy5, hy6, hy7), dim=1).gather(1, sid_c).squeeze(1)
+
+        # Safe, varied legal opening serves (short low serves, body serves, and deep flick clears)
+        short_srv = (sid == STYLE_NET_RUSH) | ((sid == STYLE_TEMPO_DECEPTION) & (tie_sign < 0.0))
+        flick_srv = (sid == STYLE_DEEP_LOB) | ((sid == STYLE_TEMPO_DECEPTION) & (tie_sign >= 0.0))
+        srv_tx = torch.where(
+            short_srv,
+            torch.full((n,), 2.75, device=dev, dtype=dtype),
+            torch.where(
+                flick_srv,
+                torch.full((n,), 5.45, device=dev, dtype=dtype),
+                torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 4.30, device=dev, dtype=dtype), torch.full((n,), 5.00, device=dev, dtype=dtype)),
+            ),
+        )
+        srv_ty = torch.where(
+            sid == STYLE_BACKHAND_LOCK,
+            torch.full((n,), 1.45, device=dev, dtype=dtype),
+            torch.where(
+                sid == STYLE_BODY_JAM,
+                torch.full((n,), 0.25, device=dev, dtype=dtype) * tie_sign,
+                tie_sign * torch.where(flick_srv, torch.full((n,), 1.45, device=dev, dtype=dtype), torch.full((n,), 1.05, device=dev, dtype=dtype)),
+            ),
+        )
+        srv_arc = torch.where(
+            short_srv,
+            torch.full((n,), -0.10, device=dev, dtype=dtype),
+            torch.where(
+                flick_srv,
+                torch.full((n,), 0.65, device=dev, dtype=dtype),
+                torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 0.15, device=dev, dtype=dtype), torch.full((n,), 0.50, device=dev, dtype=dtype)),
+            ),
+        )
 
         tx = torch.where(is_serve, srv_tx, tx).clamp(0.8, 6.2)
         ty = torch.where(is_serve, srv_ty, ty).clamp(-2.3, 2.3)
