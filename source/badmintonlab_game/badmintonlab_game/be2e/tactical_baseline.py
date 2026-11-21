@@ -76,6 +76,7 @@ class RuleTacticalBaseline(nn.Module):
         opp_vy = opp[:, 5] * 3.0
         ball_y = ball[:, 1] * 2.6
         is_serve = sem[:, 1] > 0.5
+        opp_is_serve = sem[:, 2] > 0.5
 
         if tie_sign is None:
             # Deterministic sign alternation from self x / ball y parity when opponent stands centered
@@ -139,8 +140,9 @@ class RuleTacticalBaseline(nn.Module):
         tx = torch.where(is_serve, srv_tx, tx).clamp(0.8, 6.2)
         ty = torch.where(is_serve, srv_ty, ty).clamp(-2.3, 2.3)
         arc = torch.where(is_serve, srv_arc, arc).clamp(-1.0, 1.0)
-        hx = hx.clamp(-5.2, -1.5)
-        hy = hy.clamp(-1.6, 1.6)
+        # While opponent prepares opening serve, hold centered mid-court receive stance (don't retreat deep!)
+        hx = torch.where(opp_is_serve, torch.full((n,), -2.75, device=dev, dtype=dtype), hx).clamp(-5.2, -1.5)
+        hy = torch.where(opp_is_serve, torch.zeros((n,), device=dev, dtype=dtype), hy).clamp(-1.6, 1.6)
         return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1)
 
     @torch.no_grad()

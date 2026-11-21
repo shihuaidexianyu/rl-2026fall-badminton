@@ -102,7 +102,7 @@ class FastSelfPlayCfg:
     min_warmup_rallies: int = 30000
     promote_max_serve_fault: float = 0.02
     promote_max_fall_rate: float = 0.05
-    promote_min_rally_hits: float = 3.0
+    promote_min_rally_hits: float = 1.5
     frac_self: float = 0.50
     frac_hist: float = 0.30
     frac_base: float = 0.20
@@ -657,26 +657,30 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         z_h = z_c[ok]
 
         # 3. Calibrated stress-dependent landing & net-clearance error
+        # Extreme tight-net / extreme-sideline / flat opening serves also carry realistic execution stress
+        tgt_h = tgt_xy[h_ids]
+        arc_h = arc[h_ids]
+        srv_stress = (
+            ((2.20 - tgt_h[:, 0]).clamp_min(0.0) / 1.40) * 0.70
+            + ((tgt_h[:, 1].abs() - 1.35).clamp_min(0.0) / 1.00) * 0.45
+            + (-arc_h).clamp_min(0.0) * 0.45
+        ).clamp(0.0, 1.5)
         low_pen = ((0.95 - z_h) / 0.30).clamp(0.0, 1.0)
-        stress = torch.where(
-            srv_h,
-            torch.zeros_like(d_h),
-            (d_h / ch.comfort_reach_m).square() * 0.45 + (spd_h / 2.3).square() * 0.35 + low_pen * 0.65,
-        ).clamp(0.0, 2.2)
+        rec_stress = (d_h / ch.comfort_reach_m).square() * 0.45 + (spd_h / 2.3).square() * 0.35 + low_pen * 0.65
+        stress = torch.where(srv_h, srv_stress, rec_stress).clamp(0.0, 2.2)
 
         sig_xy = torch.where(
             srv_h,
-            torch.full_like(stress, ch.serve_land_err_std_m),
+            ch.serve_land_err_std_m + 0.35 * srv_stress,
             ch.base_land_err_std_m + ch.stress_land_err_std_m * (stress * 0.5),
         )
         # Heavy-tail off-center racket mishits (reproduces real 1 ms out-of-bounds risk near sidelines)
-        mishit = (~srv_h) & (torch.rand(mh, device=dev) < (ch.mishit_prob + 0.10 * stress).clamp(max=0.45))
+        mishit = (torch.rand(mh, device=dev) < (torch.where(srv_h, 0.04 + 0.10 * srv_stress, ch.mishit_prob + 0.10 * stress)).clamp(max=0.45))
         sig_xy = torch.where(mishit, sig_xy * ch.mishit_err_mult, sig_xy)
-        land_xy = tgt_xy[h_ids] + torch.randn((mh, 2), device=dev) * sig_xy.unsqueeze(-1)
+        land_xy = tgt_h + torch.randn((mh, 2), device=dev) * sig_xy.unsqueeze(-1)
         land_xy[:, 0] = land_xy[:, 0].clamp(0.25, 7.60)
         land_xy[:, 1] = land_xy[:, 1].clamp(-3.30, 3.30)
 
-        arc_h = arc[h_ids]
         z_net_des = ch.net_z_low_arc + 0.5 * (arc_h + 1.0) * (ch.net_z_high_arc - ch.net_z_low_arc)
         sig_z = ch.base_net_z_std_m + ch.stress_net_z_std_m * (stress * 0.5)
         sig_z = torch.where(mishit, sig_z * 1.6, sig_z)

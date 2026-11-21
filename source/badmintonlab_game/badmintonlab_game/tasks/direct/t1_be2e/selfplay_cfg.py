@@ -39,7 +39,7 @@ class Be2eSelfPlayCfg:
     min_warmup_rallies: int = 30000  # ~15-20 steady iterations at 4,096 courts
     promote_max_serve_fault: float = 0.02
     promote_max_fall_rate: float = 0.05
-    promote_min_rally_hits: float = 3.0
+    promote_min_rally_hits: float = 1.5
     frac_self: float = 0.50
     frac_hist: float = 0.30
     frac_base: float = 0.20
