@@ -126,6 +126,8 @@ class Be2eSprintPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
     desired_kl: float = 0.025
     max_kl: float = 0.060
     max_actor_lr: float = 1.5e-3
+    critic_warmup_max_iterations: int = 10
+    actor_warmup_iterations: int = 5
 
 
 @configclass

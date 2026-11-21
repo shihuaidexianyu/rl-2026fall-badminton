@@ -303,11 +303,16 @@ class T1Be2eLocoSprintFastEnvCfg(T1Be2eLocoFastEnvCfg):
         self.loco.recoil_env_fraction = 0.0
 
         self.rewards.a_brake = 8.0
+        self.rewards.subtract_zero_baseline = True  # zero velocity reward at v=0 -> mathematically kills standing/marching!
         self.rewards.vel_track_narrow = 4.0
         self.rewards.vel_track_wide = 2.0
-        self.rewards.vel_track_lin = 6.0
-        self.rewards.progress_best = 3.0
-        self.rewards.feet_air_time = 1.0
+        self.rewards.vel_track_lin = 12.0  # steep linear forward-speed slope from 0 all the way to 4.5 m/s
+        self.rewards.yaw_track_narrow = 0.3
+        self.rewards.yaw_track_wide = 0.1
+        self.rewards.progress_best = 5.0  # +5.0/m traveled (up to +60 per 12 m sprint!)
+        self.rewards.feet_air_time = 0.2
+        self.rewards.air_time_floor = 0.0  # ZERO reward for lifting feet in place!
+        self.rewards.fwd_gate_speed = 0.8
         self.rewards.both_feet_air = 0.0
         self.rewards.upright_tilt_full = 0.42  # allow aggressive ~24 deg forward sprint lean with 100% reward
         self.rewards.upright_tilt_zero = 0.80
