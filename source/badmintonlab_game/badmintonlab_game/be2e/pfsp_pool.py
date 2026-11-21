@@ -1,0 +1,328 @@
+"""Two-stage warmup -> Prioritized Fictitious Self-Play (PFSP) opponent manager (plan_ac.md §6.2).
+
+Stage A (``warmup``):
+    100% of courts pit the learning policy against the multi-style hardcoded rule baseline until
+    ``ema_win_vs_baseline >= promote_win_rate`` across at least ``min_warmup_rallies`` rallies.
+
+Stage B (``selfplay``):
+    Splits courts into three disjoint partitions (all strictly On-Policy):
+      * ``frac_self`` (default 50%): latest policy vs latest policy ("左脚踩右脚" main engine)
+      * ``frac_hist`` (default 30%): latest policy vs PFSP-sampled historical policy snapshots
+      * ``frac_base`` (default 20%): latest policy vs multi-style hardcoded anchor baseline
+
+Pure PyTorch (zero Isaac Sim dependency) with full ``state_dict`` / ``load_state_dict`` persistence.
+"""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from .network import build_ln_mlp
+from .tactical import infer_ln_mlp_hidden_dims
+from .tactical_baseline import NUM_BASELINE_STYLES
+
+MATCH_BASE: int = 0
+MATCH_HIST: int = 1
+MATCH_SELF: int = 2
+
+
+@dataclass
+class ArchivedOpponent:
+    """One frozen historical Actor snapshot and its tracked win-rate statistics vs current learner."""
+
+    tag: str
+    iteration: int
+    actor: nn.Sequential
+    ema_learner_win: float = 0.5
+    games: int = 0
+
+
+class PFSPOpponentPool:
+    """Manages warmup-to-selfplay promotion, PFSP historical sampling, and court routing."""
+
+    def __init__(
+        self,
+        num_courts: int,
+        device: torch.device | str,
+        *,
+        initial_phase: str = "auto",
+        promote_win_rate: float = 0.65,
+        min_warmup_rallies: int = 2000,
+        frac_self: float = 0.50,
+        frac_hist: float = 0.30,
+        frac_base: float = 0.20,
+        max_snapshots: int = 20,
+        pfsp_power: float = 2.0,
+        pfsp_floor: float = 0.05,
+        ema_alpha: float = 0.05,
+        actor_in_dim: int = 76,
+        actor_out_dim: int = 5,
+        actor_hidden_dims: tuple[int, ...] = (256, 256),
+        activation: str = "elu",
+    ) -> None:
+        if initial_phase not in ("auto", "warmup", "selfplay"):
+            raise ValueError(f"Unsupported initial_phase: {initial_phase!r}")
+        total_f = frac_self + frac_hist + frac_base
+        if abs(total_f - 1.0) > 1e-4:
+            raise ValueError(f"frac_self + frac_hist + frac_base must sum to 1.0, got {total_f}")
+
+        self.num_courts = int(num_courts)
+        self.device = torch.device(device)
+        self.initial_phase = initial_phase
+        self.in_selfplay: bool = initial_phase == "selfplay"
+        self.auto_promote: bool = initial_phase == "auto"
+
+        self.promote_win_rate = float(promote_win_rate)
+        self.min_warmup_rallies = int(min_warmup_rallies)
+        self.frac_self = float(frac_self)
+        self.frac_hist = float(frac_hist)
+        self.frac_base = float(frac_base)
+        self.max_snapshots = int(max_snapshots)
+        self.pfsp_power = float(pfsp_power)
+        self.pfsp_floor = float(pfsp_floor)
+        self.ema_alpha = float(ema_alpha)
+
+        self.actor_in_dim = int(actor_in_dim)
+        self.actor_out_dim = int(actor_out_dim)
+        self.actor_hidden_dims = tuple(actor_hidden_dims)
+        self.activation = str(activation)
+
+        # Fixed court-index slices for deterministic partition layout (used by both_sides_selfplay=True too)
+        self.n_self = int(round(self.num_courts * self.frac_self))
+        self.n_hist = int(round(self.num_courts * self.frac_hist))
+        self.n_base = self.num_courts - self.n_self - self.n_hist
+
+        # Per-court assignment tensors
+        self.match_type = torch.full((self.num_courts,), MATCH_BASE, dtype=torch.long, device=self.device)
+        self.learner_side = torch.randint(0, 2, (self.num_courts,), dtype=torch.long, device=self.device)
+        self.baseline_style = torch.randint(
+            0, NUM_BASELINE_STYLES, (self.num_courts,), dtype=torch.long, device=self.device
+        )
+        self.hist_slot = torch.full((self.num_courts,), -1, dtype=torch.long, device=self.device)
+        self.tie_sign = torch.where(
+            torch.rand(self.num_courts, device=self.device) < 0.5, 1.0, -1.0
+        )
+
+        # Historical snapshot archive & telemetry EMAs
+        self.snapshots: list[ArchivedOpponent] = []
+        self.warmup_rallies: int = 0
+        self.ema_win_base: float = 0.0
+        self.ema_win_hist: float = 0.5
+        self.ema_win_self: float = 0.5
+        self._refresh_match_types()
+
+    def _refresh_match_types(self) -> None:
+        """Assign per-court ``match_type`` according to active phase and archive availability."""
+        if not self.in_selfplay:
+            self.match_type.fill_(MATCH_BASE)
+            return
+        self.match_type[: self.n_self] = MATCH_SELF
+        if self.snapshots:
+            self.match_type[self.n_self : self.n_self + self.n_hist] = MATCH_HIST
+        else:
+            # Before first historical snapshot exists, use baseline anchor (never idle courts)
+            self.match_type[self.n_self : self.n_self + self.n_hist] = MATCH_BASE
+        self.match_type[self.n_self + self.n_hist :] = MATCH_BASE
+
+    def sampling_probs(self) -> torch.Tensor:
+        """Compute PFSP sampling probabilities across archived snapshots (harder opponents sampled more)."""
+        k = len(self.snapshots)
+        if k == 0:
+            return torch.empty(0, device=self.device)
+        wins = torch.tensor([s.ema_learner_win for s in self.snapshots], dtype=torch.float32, device=self.device)
+        hardness = (1.0 - wins).clamp(0.0, 1.0)
+        weights = hardness.pow(self.pfsp_power) + self.pfsp_floor
+        return weights / weights.sum().clamp_min(1e-8)
+
+    def assign_on_reset(self, court_ids: torch.Tensor) -> None:
+        """Re-randomize learner side, baseline style, tie-breaker, and PFSP snapshot on reset courts."""
+        if len(court_ids) == 0:
+            return
+        m = len(court_ids)
+        self._refresh_match_types()
+        self.learner_side[court_ids] = torch.randint(0, 2, (m,), dtype=torch.long, device=self.device)
+        self.baseline_style[court_ids] = torch.randint(
+            0, NUM_BASELINE_STYLES, (m,), dtype=torch.long, device=self.device
+        )
+        self.tie_sign[court_ids] = torch.where(torch.rand(m, device=self.device) < 0.5, 1.0, -1.0)
+
+        hist_mask = self.match_type[court_ids] == MATCH_HIST
+        if hist_mask.any() and self.snapshots:
+            h_ids = court_ids[hist_mask]
+            probs = self.sampling_probs()
+            self.hist_slot[h_ids] = torch.multinomial(probs, len(h_ids), replacement=True)
+        non_hist = ~hist_mask
+        if non_hist.any():
+            self.hist_slot[court_ids[non_hist]] = -1
+
+    def add_snapshot(self, actor_mlp: nn.Sequential, iteration: int, tag: str | None = None) -> ArchivedOpponent:
+        """Freeze a deep copy of the current Actor MLP and insert it into the PFSP pool."""
+        clone = copy.deepcopy(actor_mlp).to(self.device)
+        clone.eval()
+        for p in clone.parameters():
+            p.requires_grad_(False)
+
+        entry = ArchivedOpponent(
+            tag=tag or f"iter_{iteration}",
+            iteration=int(iteration),
+            actor=clone,
+            ema_learner_win=0.5,
+            games=0,
+        )
+        if len(self.snapshots) >= self.max_snapshots:
+            # Evict the easiest (highest learner win rate) non-oldest snapshot to preserve anchor diversity
+            evict_idx = max(range(1, len(self.snapshots)), key=lambda i: self.snapshots[i].ema_learner_win)
+            self.snapshots.pop(evict_idx)
+            # Remap any active hist_slot indices cleanly
+            self.hist_slot = torch.where(self.hist_slot == evict_idx, torch.zeros_like(self.hist_slot), self.hist_slot)
+            self.hist_slot = torch.where(self.hist_slot > evict_idx, self.hist_slot - 1, self.hist_slot)
+        self.snapshots.append(entry)
+        self._refresh_match_types()
+        return entry
+
+    def record_outcomes(
+        self,
+        court_ids: torch.Tensor,
+        winner_side: torch.Tensor,
+        actor_for_promotion: nn.Sequential | None = None,
+        iteration: int = 0,
+    ) -> bool:
+        """Update per-partition and per-snapshot win-rate EMAs; returns True if warmup just promoted."""
+        valid = winner_side >= 0
+        if not valid.any():
+            return False
+        c_ids = court_ids[valid]
+        w_side = winner_side[valid]
+        mtype = self.match_type[c_ids]
+        learner_won = (w_side == self.learner_side[c_ids]).float()
+
+        # 1. Baseline outcomes
+        base_m = mtype == MATCH_BASE
+        if base_m.any():
+            n_b = int(base_m.sum().item())
+            rate = float(learner_won[base_m].mean().item())
+            a = 1.0 - (1.0 - self.ema_alpha) ** max(n_b / 32.0, 1.0)
+            if self.warmup_rallies == 0 and not self.in_selfplay:
+                self.ema_win_base = rate
+            else:
+                self.ema_win_base += a * (rate - self.ema_win_base)
+            if not self.in_selfplay:
+                self.warmup_rallies += n_b
+
+        # 2. Historical snapshot outcomes
+        hist_m = mtype == MATCH_HIST
+        if hist_m.any() and self.snapshots:
+            n_h = int(hist_m.sum().item())
+            rate = float(learner_won[hist_m].mean().item())
+            a = 1.0 - (1.0 - self.ema_alpha) ** max(n_h / 32.0, 1.0)
+            self.ema_win_hist += a * (rate - self.ema_win_hist)
+            slots = self.hist_slot[c_ids[hist_m]]
+            wins_h = learner_won[hist_m]
+            for idx in slots.unique().tolist():
+                if 0 <= idx < len(self.snapshots):
+                    sm = slots == idx
+                    cnt = int(sm.sum().item())
+                    r_i = float(wins_h[sm].mean().item())
+                    snap = self.snapshots[idx]
+                    a_i = 1.0 - (1.0 - self.ema_alpha) ** max(cnt / 16.0, 1.0)
+                    snap.ema_learner_win = r_i if snap.games == 0 else snap.ema_learner_win + a_i * (r_i - snap.ema_learner_win)
+                    snap.games += cnt
+
+        # 3. Self-vs-Self sanity tracking (should stay close to 0.50)
+        self_m = mtype == MATCH_SELF
+        if self_m.any():
+            n_s = int(self_m.sum().item())
+            rate = float(learner_won[self_m].mean().item())
+            a = 1.0 - (1.0 - self.ema_alpha) ** max(n_s / 32.0, 1.0)
+            self.ema_win_self += a * (rate - self.ema_win_self)
+
+        # 4. Automatic Stage A (warmup) -> Stage B (PFSP self-play) promotion
+        if (
+            not self.in_selfplay
+            and self.auto_promote
+            and self.warmup_rallies >= self.min_warmup_rallies
+            and self.ema_win_base >= self.promote_win_rate
+        ):
+            self.in_selfplay = True
+            if actor_for_promotion is not None:
+                self.add_snapshot(actor_for_promotion, iteration=iteration, tag=f"warmup_grad_{iteration}")
+            self._refresh_match_types()
+            # Reassign all courts cleanly on next reset (and immediately assign hist slots for hist slice)
+            hist_slice = torch.arange(self.n_self, self.n_self + self.n_hist, device=self.device, dtype=torch.long)
+            if len(hist_slice) > 0 and self.snapshots:
+                self.hist_slot[hist_slice] = torch.multinomial(
+                    self.sampling_probs(), len(hist_slice), replacement=True
+                )
+            print(
+                f"[PFSP] Auto-promoted warmup -> selfplay! "
+                f"(win_vs_base={self.ema_win_base:.3f} >= {self.promote_win_rate:.2f} "
+                f"over {self.warmup_rallies} rallies, snapshots={len(self.snapshots)})",
+                flush=True,
+            )
+            return True
+        return False
+
+    @torch.no_grad()
+    def act_historical(self, hl_obs: torch.Tensor, slot_ids: torch.Tensor) -> torch.Tensor:
+        """Run frozen historical snapshots for a batch of opponent observations."""
+        out = torch.zeros((hl_obs.shape[0], self.actor_out_dim), device=hl_obs.device, dtype=hl_obs.dtype)
+        if not self.snapshots or hl_obs.shape[0] == 0:
+            return out
+        for idx in slot_ids.unique().tolist():
+            if 0 <= idx < len(self.snapshots):
+                m = slot_ids == idx
+                out[m] = self.snapshots[idx].actor(hl_obs[m])
+        return out
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "in_selfplay": self.in_selfplay,
+            "warmup_rallies": self.warmup_rallies,
+            "ema_win_base": self.ema_win_base,
+            "ema_win_hist": self.ema_win_hist,
+            "ema_win_self": self.ema_win_self,
+            "snapshots": [
+                {
+                    "tag": s.tag,
+                    "iteration": s.iteration,
+                    "ema_learner_win": s.ema_learner_win,
+                    "games": s.games,
+                    "state_dict": {k: v.cpu() for k, v in s.actor.state_dict().items()},
+                }
+                for s in self.snapshots
+            ],
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        self.in_selfplay = bool(state.get("in_selfplay", self.in_selfplay))
+        self.warmup_rallies = int(state.get("warmup_rallies", 0))
+        self.ema_win_base = float(state.get("ema_win_base", 0.0))
+        self.ema_win_hist = float(state.get("ema_win_hist", 0.5))
+        self.ema_win_self = float(state.get("ema_win_self", 0.5))
+        self.snapshots.clear()
+        for item in state.get("snapshots", []):
+            sd = item["state_dict"]
+            h_dims = infer_ln_mlp_hidden_dims(sd, prefix="")
+            in_d = int(sd["0.weight"].shape[1])
+            last_idx = max(int(k.split(".")[0]) for k in sd if k.endswith(".weight") and sd[k].ndim == 2)
+            out_d = int(sd[f"{last_idx}.weight"].shape[0])
+            actor = build_ln_mlp(in_d, out_d, h_dims, activation=self.activation).to(self.device)
+            actor.load_state_dict(sd, strict=True)
+            actor.eval()
+            for p in actor.parameters():
+                p.requires_grad_(False)
+            self.snapshots.append(
+                ArchivedOpponent(
+                    tag=str(item["tag"]),
+                    iteration=int(item["iteration"]),
+                    actor=actor,
+                    ema_learner_win=float(item.get("ema_learner_win", 0.5)),
+                    games=int(item.get("games", 0)),
+                )
+            )
+        self._refresh_match_types()

@@ -1,0 +1,478 @@
+"""Pure-PyTorch unit tests for Stage 3 tactical self-play modules (no Isaac Sim required)."""
+
+from __future__ import annotations
+
+import math
+from types import SimpleNamespace
+
+import torch
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import obs_layout as OL
+from badmintonlab_game.be2e import tactical as TAC
+from badmintonlab_game.be2e.network import Be2eActorCritic
+from badmintonlab_game.be2e.pfsp_pool import MATCH_BASE, MATCH_HIST, MATCH_SELF, PFSPOpponentPool
+from badmintonlab_game.be2e.ppo import Be2ePPO
+from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv, _quat_rotate_x
+from badmintonlab_game.be2e.tactical_baseline import (
+    NUM_BASELINE_STYLES,
+    STYLE_AGGRESSIVE_DRIVE,
+    STYLE_CORNERS,
+    STYLE_DEEP_LOB,
+    STYLE_WRONG_FOOT,
+    RuleTacticalBaseline,
+)
+from badmintonlab_game.skill.contract import NUM_JOINTS, world_to_heading, yaw_from_quat
+from tensordict import TensorDict
+
+
+def _quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:
+    half = 0.5 * yaw
+    return torch.stack((torch.cos(half), torch.zeros_like(half), torch.zeros_like(half), torch.sin(half)), dim=-1)
+
+
+def test_tactical_action_decode_encode_and_zero_center():
+    # Zero raw action maps cleanly to center-court target (3.5, 0), arc 0, and home (-3.35, 0)
+    z = torch.zeros((4, 5))
+    tgt, arc, home, u = TAC.decode_tactical_action(z)
+    assert torch.allclose(tgt, torch.tensor([[3.5, 0.0]]).expand(4, 2), atol=1e-6)
+    assert torch.allclose(arc, torch.zeros(4), atol=1e-6)
+    assert torch.allclose(home, torch.tensor([[-3.35, 0.0]]).expand(4, 2), atol=1e-6)
+    assert torch.allclose(u, torch.zeros(4, 5), atol=1e-6)
+
+    # Extreme raw actions stay strictly inside legal singles court bounds
+    extreme = torch.tensor([[-100.0, -100.0, -100.0, -100.0, -100.0], [100.0, 100.0, 100.0, 100.0, 100.0]])
+    tgt_e, arc_e, home_e, _ = TAC.decode_tactical_action(extreme)
+    assert (tgt_e[:, 0] >= 0.8 - 1e-5).all() and (tgt_e[:, 0] <= 6.2 + 1e-5).all()
+    assert (tgt_e[:, 1].abs() <= 2.3 + 1e-5).all()
+    assert (arc_e.abs() <= 1.0 + 1e-5).all()
+    assert (home_e[:, 0] >= -5.2 - 1e-5).all() and (home_e[:, 0] <= -1.5 + 1e-5).all()
+    assert (home_e[:, 1].abs() <= 1.6 + 1e-5).all()
+
+    # Exact roundtrip for interior commands
+    raw = torch.randn((16, 5)) * 0.8
+    t, a, h, _ = TAC.decode_tactical_action(raw)
+    raw_rt = TAC.encode_tactical_action(t, a, h)
+    assert torch.allclose(raw, raw_rt, atol=1e-4)
+
+
+def test_180_degree_mirror_symmetry_low_and_high_level():
+    """Rotating robots + shuttle by 180 deg around Z must give IDENTICAL 216-dim LL & 76-dim HL obs."""
+    n = 6
+    torch.manual_seed(7)
+    p0_pos = torch.stack(
+        (torch.empty(n).uniform_(-5.0, -1.0), torch.empty(n).uniform_(-2.0, 2.0), torch.full((n,), 0.68)), dim=-1
+    )
+    p0_vel = torch.randn((n, 3)) * 0.8
+    p0_yaw = torch.empty(n).uniform_(-0.5, 0.5)
+    p0_q = _quat_from_yaw(p0_yaw)
+    grav_b = torch.tensor([[0.05, -0.03, -0.998]]).expand(n, 3)
+
+    opp_pos = torch.stack(
+        (torch.empty(n).uniform_(1.0, 5.0), torch.empty(n).uniform_(-2.0, 2.0), torch.full((n,), 0.68)), dim=-1
+    )
+    opp_vel = torch.randn((n, 3)) * 0.8
+    opp_yaw = torch.empty(n).uniform_(math.pi - 0.5, math.pi + 0.5)
+
+    ball_p = torch.stack(
+        (torch.empty(n).uniform_(-3.0, 3.0), torch.empty(n).uniform_(-2.0, 2.0), torch.empty(n).uniform_(0.6, 2.5)),
+        dim=-1,
+    )
+    ball_v = torch.randn((n, 3)) * 4.0
+    racket_offset_w = torch.randn((n, 3)) * 0.3
+    racket_vel_w = torch.randn((n, 3)) * 2.0
+    racket_q = _quat_from_yaw(p0_yaw + 0.3)
+
+    # Rotate EVERYTHING by 180 deg around Z for side 1
+    def rot180(v: torch.Tensor) -> torch.Tensor:
+        return torch.stack((-v[:, 0], -v[:, 1], v[:, 2]), dim=-1)
+
+    p1_pos = rot180(p0_pos)
+    p1_vel = rot180(p0_vel)
+    p1_yaw = TAC.wrap_to_pi(p0_yaw + math.pi)
+    p1_q = _quat_from_yaw(p1_yaw)
+    opp1_pos = rot180(opp_pos)
+    opp1_vel = rot180(opp_vel)
+    opp1_yaw = TAC.wrap_to_pi(opp_yaw + math.pi)
+    ball1_p = rot180(ball_p)
+    ball1_v = rot180(ball_v)
+    racket1_q = _quat_from_yaw(p1_yaw + 0.3)
+
+    # Compare 76-dim HL obs
+    h0 = TAC.TacticalHistory(n, "cpu")
+    h1 = TAC.TacticalHistory(n, "cpu")
+    sf0 = TAC.pack_agent_frame_7d(
+        TAC.canonicalize_pos(p0_pos, 0), TAC.canonicalize_vel(p0_vel, 0), TAC.canonicalize_yaw(p0_yaw, 0), grav_b
+    )
+    of0 = TAC.pack_agent_frame_7d(
+        TAC.canonicalize_pos(opp_pos, 0), TAC.canonicalize_vel(opp_vel, 0), TAC.canonicalize_yaw(opp_yaw, 0), grav_b
+    )
+    bf0 = TAC.pack_ball_frame_6d(TAC.canonicalize_pos(ball_p, 0), TAC.canonicalize_vel(ball_v, 0))
+    h0.reset(torch.arange(n), sf0, of0, bf0)
+
+    sf1 = TAC.pack_agent_frame_7d(
+        TAC.canonicalize_pos(p1_pos, 1), TAC.canonicalize_vel(p1_vel, 1), TAC.canonicalize_yaw(p1_yaw, 1), grav_b
+    )
+    of1 = TAC.pack_agent_frame_7d(
+        TAC.canonicalize_pos(opp1_pos, 1), TAC.canonicalize_vel(opp1_vel, 1), TAC.canonicalize_yaw(opp1_yaw, 1), grav_b
+    )
+    bf1 = TAC.pack_ball_frame_6d(TAC.canonicalize_pos(ball1_p, 1), TAC.canonicalize_vel(ball1_v, 1))
+    h1.reset(torch.arange(n), sf1, of1, bf1)
+
+    bp0_c, bv0_c = TAC.canonicalize_pos(ball_p, 0), TAC.canonicalize_vel(ball_v, 0)
+    bp1_c, bv1_c = TAC.canonicalize_pos(ball1_p, 1), TAC.canonicalize_vel(ball1_v, 1)
+    hl0 = TAC.build_stage3_hl_obs(h0, BS.preview_ball_trajectory(bp0_c, bv0_c), *BS.compute_ball_flags(bp0_c, bv0_c))
+    hl1 = TAC.build_stage3_hl_obs(h1, BS.preview_ball_trajectory(bp1_c, bv1_c), *BS.compute_ball_flags(bp1_c, bv1_c))
+    assert hl0.shape == (n, OL.HL_DIM)
+    assert torch.allclose(hl0, hl1, atol=1e-5)
+
+    # Compare 216-dim LL obs (heading-frame vectors must be invariant!)
+    z_j = torch.zeros((n, NUM_JOINTS))
+    z_ang = torch.zeros((n, 3))
+    tgt = torch.tensor([[4.5, -1.2]]).expand(n, 2)
+    home = torch.tensor([[-3.4, 0.2]]).expand(n, 2)
+    arc = torch.full((n,), 0.4)
+
+    ll0 = OL.build_actor_obs(
+        root_pos_court=TAC.canonicalize_pos(p0_pos, 0),
+        yaw=TAC.canonicalize_yaw(yaw_from_quat(p0_q), 0),
+        gravity_b=grav_b,
+        lin_vel_h=world_to_heading(p0_vel, yaw_from_quat(p0_q)),
+        ang_vel_b=z_ang,
+        q_rel=z_j,
+        qd=z_j,
+        last_a_sent=z_j,
+        hist1_q_rel=z_j,
+        hist1_a_sent=z_j,
+        hist2_q_rel=z_j,
+        hist2_a_sent=z_j,
+        racket_pos_h=world_to_heading(racket_offset_w, yaw_from_quat(p0_q)),
+        racket_vel_h=world_to_heading(racket_vel_w, yaw_from_quat(p0_q)),
+        racket_normal_h=world_to_heading(_quat_rotate_x(racket_q), yaw_from_quat(p0_q)),
+        ball_pos_court=bp0_c,
+        ball_vel_court=bv0_c,
+        preview=BS.preview_ball_trajectory(bp0_c, bv0_c),
+        home_pos_court=home,
+        home_heading_err=TAC.wrap_to_pi(-TAC.canonicalize_yaw(yaw_from_quat(p0_q), 0)),
+        target_landing_court=tgt,
+        shot_arc=arc,
+        ball_incoming=BS.compute_ball_flags(bp0_c, bv0_c)[0],
+        is_serve=BS.compute_ball_flags(bp0_c, bv0_c)[1],
+    )
+    ll1 = OL.build_actor_obs(
+        root_pos_court=TAC.canonicalize_pos(p1_pos, 1),
+        yaw=TAC.canonicalize_yaw(yaw_from_quat(p1_q), 1),
+        gravity_b=grav_b,
+        lin_vel_h=world_to_heading(p1_vel, yaw_from_quat(p1_q)),
+        ang_vel_b=z_ang,
+        q_rel=z_j,
+        qd=z_j,
+        last_a_sent=z_j,
+        hist1_q_rel=z_j,
+        hist1_a_sent=z_j,
+        hist2_q_rel=z_j,
+        hist2_a_sent=z_j,
+        racket_pos_h=world_to_heading(rot180(racket_offset_w), yaw_from_quat(p1_q)),
+        racket_vel_h=world_to_heading(rot180(racket_vel_w), yaw_from_quat(p1_q)),
+        racket_normal_h=world_to_heading(_quat_rotate_x(racket1_q), yaw_from_quat(p1_q)),
+        ball_pos_court=bp1_c,
+        ball_vel_court=bv1_c,
+        preview=BS.preview_ball_trajectory(bp1_c, bv1_c),
+        home_pos_court=home,
+        home_heading_err=TAC.wrap_to_pi(-TAC.canonicalize_yaw(yaw_from_quat(p1_q), 1)),
+        target_landing_court=tgt,
+        shot_arc=arc,
+        ball_incoming=BS.compute_ball_flags(bp1_c, bv1_c)[0],
+        is_serve=BS.compute_ball_flags(bp1_c, bv1_c)[1],
+    )
+    assert ll0.shape == (n, OL.ACTOR_DIM)
+    assert torch.allclose(ll0, ll1, atol=1e-5)
+
+
+def test_rule_tactical_baseline_all_styles():
+    base = RuleTacticalBaseline()
+    obs = torch.zeros((4, OL.HL_DIM))
+    s_opp = OL.HL_SLICES["opp_hist"]
+    # Case 0: opponent crowded forward-left (x=2.0, y=+1.5) -> corners should hit deep-right with high arc
+    obs[0, s_opp.start + 0] = 2.0 / 6.7
+    obs[0, s_opp.start + 1] = 1.5 / 2.6
+    # Case 1: opponent deep-right (x=5.0, y=-1.5) -> corners should drop short-left with low arc
+    obs[1, s_opp.start + 0] = 5.0 / 6.7
+    obs[1, s_opp.start + 1] = -1.5 / 2.6
+    # Case 2: opponent sprinting toward +y (opp_vy=+1.8 m/s) -> wrong_foot hits behind them (-y)
+    obs[2, s_opp.start + 0] = 3.0 / 6.7
+    obs[2, s_opp.start + 1] = -0.5 / 2.6
+    obs[2, s_opp.start + 5] = 1.8 / 3.0
+    # Case 3: opening serve
+    obs[3, OL.HL_SLICES["semantics"].start + 1] = 1.0
+
+    tgt, arc, home = base.act_commands(obs, style_ids=STYLE_CORNERS)
+    assert tgt[0, 0] > 4.5 and tgt[0, 1] < -1.0 and arc[0] > 0.3
+    assert tgt[1, 0] < 2.2 and tgt[1, 1] > 1.0 and arc[1] < -0.2
+    assert tgt[3, 0] > 4.0 and arc[3] > 0.3
+
+    tgt_wf, _, _ = base.act_commands(obs, style_ids=STYLE_WRONG_FOOT)
+    assert tgt_wf[2, 1] < -1.0  # hits behind opponent's +y sprint
+
+    # All 4 styles produce valid finite bounded actions
+    styles = torch.tensor([STYLE_CORNERS, STYLE_AGGRESSIVE_DRIVE, STYLE_DEEP_LOB, STYLE_WRONG_FOOT])
+    raw = base.act_raw(obs, style_ids=styles)
+    assert raw.shape == (4, 5) and torch.isfinite(raw).all()
+    assert NUM_BASELINE_STYLES == 4
+
+
+def test_pfsp_pool_warmup_promotion_and_priority():
+    pool = PFSPOpponentPool(
+        num_courts=20,
+        device="cpu",
+        initial_phase="auto",
+        promote_win_rate=0.65,
+        min_warmup_rallies=40,
+        pfsp_power=2.0,
+        pfsp_floor=0.05,
+        ema_alpha=0.25,
+    )
+    assert not pool.in_selfplay
+    assert (pool.match_type == MATCH_BASE).all()
+
+    dummy_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    ids = torch.arange(20)
+    # 1. First 20 rallies at 50% win rate -> NOT enough rallies & too low win rate
+    win_half = torch.where(ids < 10, pool.learner_side, 1 - pool.learner_side)
+    assert not pool.record_outcomes(ids, win_half, actor_for_promotion=dummy_actor, iteration=1)
+    assert not pool.in_selfplay
+
+    # 2. Next 40 rallies at 100% win rate -> crosses min_warmup_rallies & 65% -> promotes!
+    promoted = False
+    for it in (2, 3, 4):
+        promoted |= pool.record_outcomes(ids, pool.learner_side.clone(), actor_for_promotion=dummy_actor, iteration=it)
+    assert promoted and pool.in_selfplay
+    assert len(pool.snapshots) == 1
+    assert (pool.match_type[: pool.n_self] == MATCH_SELF).all()
+    assert (pool.match_type[pool.n_self : pool.n_self + pool.n_hist] == MATCH_HIST).all()
+    assert (pool.match_type[pool.n_self + pool.n_hist :] == MATCH_BASE).all()
+
+    # 3. Harder snapshot gets strictly higher PFSP sampling probability than easy snapshot
+    pool.add_snapshot(dummy_actor, iteration=100, tag="hard")
+    pool.snapshots[0].ema_learner_win = 0.90  # easy opponent
+    pool.snapshots[1].ema_learner_win = 0.20  # hard opponent
+    probs = pool.sampling_probs()
+    assert probs[1] > probs[0] * 5.0
+
+    # 4. State dict roundtrip preserves phase, EMAs, and snapshot weights
+    sd = pool.state_dict()
+    pool2 = PFSPOpponentPool(num_courts=20, device="cpu", initial_phase="auto")
+    pool2.load_state_dict(sd)
+    assert pool2.in_selfplay and len(pool2.snapshots) == 2
+    assert math.isclose(pool2.snapshots[1].ema_learner_win, 0.20, rel_tol=1e-6)
+
+
+class _MockRobot:
+    def __init__(self, n: int, side: int):
+        self.joint_names = [f"Joint_{i}" for i in range(NUM_JOINTS)]
+        pos = torch.zeros((n, 3))
+        pos[:, 0] = -2.85 if side == 0 else 2.85
+        pos[:, 2] = 0.68
+        yaw = torch.full((n,), 0.0 if side == 0 else math.pi)
+        quat = _quat_from_yaw(yaw)
+        self.data = SimpleNamespace(
+            default_joint_pos=torch.zeros((n, NUM_JOINTS)),
+            soft_joint_pos_limits=torch.stack(
+                (torch.full((n, NUM_JOINTS), -1.5), torch.full((n, NUM_JOINTS), 1.5)), dim=-1
+            ),
+            joint_pos=torch.zeros((n, NUM_JOINTS)),
+            joint_vel=torch.zeros((n, NUM_JOINTS)),
+            root_pos_w=pos,
+            root_quat_w=quat,
+            root_lin_vel_w=torch.zeros((n, 3)),
+            root_ang_vel_b=torch.zeros((n, 3)),
+            projected_gravity_b=torch.tensor([[0.0, 0.0, -1.0]]).expand(n, 3).clone(),
+            body_link_pos_w=pos.unsqueeze(1).repeat(1, 2, 1),
+            body_com_lin_vel_w=torch.zeros((n, 2, 3)),
+            body_link_quat_w=quat.unsqueeze(1).repeat(1, 2, 1),
+        )
+
+    def find_bodies(self, name: str):
+        return ([0 if name == "racket_sweet_spot" else 1], [name])
+
+
+class _MockDualEnv:
+    def __init__(self, n: int = 8):
+        self.num_envs = n
+        self.device = torch.device("cpu")
+        self.max_episode_length = 200
+        self.defer_reset = False
+        self.cfg = SimpleNamespace()
+        self.scene = SimpleNamespace(env_origins=torch.zeros((n, 3)))
+        self._robots = (_MockRobot(n, 0), _MockRobot(n, 1))
+        self._shuttle = SimpleNamespace(
+            data=SimpleNamespace(
+                root_pos_w=torch.tensor([[-2.55, 0.0, 1.5]]).expand(n, 3).clone(),
+                root_lin_vel_w=torch.tensor([[0.0, 0.0, -2.0]]).expand(n, 3).clone(),
+            )
+        )
+        self.rally_resolved = torch.zeros(n, dtype=torch.bool)
+        self.rally_loser = torch.full((n,), -1, dtype=torch.long)
+        self.hit_count = torch.zeros((n, 2), dtype=torch.long)
+        self.last_hitter = torch.full((n,), -1, dtype=torch.long)
+        self.net_fault = torch.zeros(n, dtype=torch.bool)
+        self.out_fault = torch.zeros(n, dtype=torch.bool)
+        self.serve_height_fault = torch.zeros(n, dtype=torch.bool)
+        self.double_hit_fault = torch.zeros(n, dtype=torch.bool)
+        self.substep_calls = 0
+        self.reset_calls: list[list[int]] = []
+
+    @property
+    def unwrapped(self):
+        return self
+
+    def reset(self):
+        self._reset_idx(torch.arange(self.num_envs))
+        return {}, {}
+
+    def _reset_idx(self, env_ids: torch.Tensor):
+        self.reset_calls.append(env_ids.tolist())
+        self.rally_resolved[env_ids] = False
+        self.rally_loser[env_ids] = -1
+        self.hit_count[env_ids] = 0
+
+    def step(self, action: torch.Tensor):
+        assert action.shape == (self.num_envs, 2 * NUM_JOINTS)
+        self.substep_calls += 1
+        # Simulate court 0 resolving mid-macro-step (on substep 3) with loser = side 1 -> side 0 wins!
+        if self.substep_calls == 3:
+            self.rally_resolved[0] = True
+            self.rally_loser[0] = 1
+            self.hit_count[0, 0] = 2
+        # Simulate court 1 timing out on substep 7
+        truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+        if self.substep_calls == 7:
+            truncated[1] = True
+        terminated = self.rally_resolved.clone()
+        return {}, torch.zeros(self.num_envs), terminated, truncated, {}
+
+    def close(self):
+        pass
+
+
+def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
+    n = 8
+    mock = _MockDualEnv(n)
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (64, 64))
+    sp_cfg = SimpleNamespace(
+        macro_steps=10,
+        macro_steps_min=10,
+        macro_steps_max=10,
+        win_reward=1.0,
+        self_fall_penalty=-0.15,
+        fall_height_thresh=0.45,
+        fall_tilt_rad=1.25,
+        early_cross_bonus=0.0,
+        early_cross_cap=3,
+        early_cross_anneal_iters=100,
+        action_smooth_coef=-0.02,
+        action_sat_coef=0.0,
+        initial_phase="auto",
+        promote_win_rate=0.65,
+        min_warmup_rallies=100,
+        both_sides_selfplay=False,
+    )
+    vec = SelfPlayHierarchicalVecEnv(mock, ll_actor, selfplay_cfg=sp_cfg)
+    assert mock.defer_reset is True
+    assert vec.num_envs == n and vec.num_actions == 5
+    mock.reset_calls.clear()
+
+    # Force learner onto side 0 for court 0 so we know court 0 should get +1.0 win reward
+    vec.pool.learner_side[0] = 0
+    obs = vec.get_observations()
+    assert obs["policy"].shape == (n, OL.HL_DIM)
+
+    # One synchronous 5 Hz macro-step (10 x 50 Hz low-level steps)
+    next_obs, rew, dones, extras = vec.step(torch.zeros((n, 5)))
+    assert mock.substep_calls == 10
+    # Deferred reset ran ONCE at the macro-step boundary for courts [0, 1] (NOT mid-step!)
+    assert mock.reset_calls == [[0, 1]]
+    assert math.isclose(rew[0].item(), 1.0, abs_tol=1e-5)
+    assert dones[0].item() == 1 and dones[1].item() == 1 and dones[2].item() == 0
+    assert bool(extras["time_outs"][1].item()) is True and bool(extras["time_outs"][0].item()) is False
+    assert "terminal_obs" in extras
+
+    # Plug straight into Be2eActorCritic (76->256->256->5) + Be2ePPO for a full rollout & update
+    ac = Be2eActorCritic(
+        obs=next_obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=5,
+        actor_hidden_dims=(64, 64),
+        critic_hidden_dims=(64, 64),
+    )
+    ppo = Be2ePPO(
+        ac,
+        num_learning_epochs=2,
+        num_mini_batches=2,
+        learning_rate=3e-4,
+        critic_learning_rate=5e-4,
+        desired_kl=0.015,
+        max_kl=0.05,
+        device="cpu",
+    )
+    ppo.init_storage("rl", n, 4, next_obs, [5])
+    cur = next_obs
+    for _ in range(4):
+        act = ppo.act(cur)
+        cur, r, d, ex = vec.step(act)
+        ppo.process_env_step(cur, r, d, ex)
+    ppo.compute_returns(cur)
+    stats = ppo.update()
+    assert all(math.isfinite(v) for v in stats.values())
+
+
+def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):
+    # 1. Verify both_sides_selfplay=True exposes exact 1.5N strictly on-policy batch
+    n = 10
+    mock = _MockDualEnv(n)
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (32, 32))
+    sp_cfg = SimpleNamespace(
+        macro_steps=4,
+        macro_steps_min=4,
+        macro_steps_max=4,
+        win_reward=1.0,
+        self_fall_penalty=-0.15,
+        fall_height_thresh=0.45,
+        fall_tilt_rad=1.25,
+        early_cross_bonus=0.03,
+        early_cross_cap=3,
+        early_cross_anneal_iters=100,
+        action_smooth_coef=-0.02,
+        action_sat_coef=-0.002,
+        action_sat_margin=2.2,
+        initial_phase="selfplay",
+        frac_self=0.50,
+        frac_hist=0.30,
+        frac_base=0.20,
+        both_sides_selfplay=True,
+    )
+    vec = SelfPlayHierarchicalVecEnv(mock, ll_actor, selfplay_cfg=sp_cfg)
+    assert vec.num_envs == 15  # 2 * 5 self-vs-self + 3 hist + 2 base
+    obs, rew, dones, _ = vec.step(torch.zeros((15, 5)))
+    assert obs["policy"].shape == (15, OL.HL_DIM)
+    assert rew.shape == (15,) and dones.shape == (15,)
+
+    # 2. Verify load_frozen_actor_mlp roundtrip preserves exact outputs & freezes grads
+    dummy_obs = TensorDict(
+        {"policy": torch.randn((3, OL.ACTOR_DIM)), "critic": torch.randn((3, OL.CRITIC_DIM))},
+        batch_size=[3],
+    )
+    ac = Be2eActorCritic(
+        obs=dummy_obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=NUM_JOINTS,
+        actor_hidden_dims=(64, 32),
+        critic_hidden_dims=(64, 32),
+    ).eval()
+    ckpt = tmp_path / "model_test.pt"
+    torch.save({"model_state_dict": ac.state_dict()}, ckpt)
+    loaded = TAC.load_frozen_actor_mlp(
+        str(ckpt), device="cpu", expected_in_dim=OL.ACTOR_DIM, expected_out_dim=NUM_JOINTS
+    )
+    assert all(not p.requires_grad for p in loaded.parameters())
+    with torch.inference_mode():
+        assert torch.allclose(ac.actor(dummy_obs["policy"]), loaded(dummy_obs["policy"]), atol=1e-6)

@@ -68,6 +68,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self._drag_k = float(cfg.shuttle_drag_k)
         self._mass = float(cfg.shuttle_mass)
         self._g_vec = torch.tensor((0.0, 0.0, float(cfg.gravity_z)), device=self.device)
+        self.defer_reset: bool = bool(getattr(cfg, "defer_reset", False))
         for sensor_name in ("racket_contact_0", "racket_contact_1"):
             history_len = int(getattr(self.cfg.scene, sensor_name).history_length)
             if history_len != int(self.cfg.decimation):
@@ -112,7 +113,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.agent_reward_buf = torch.stack((reward_0, reward_1), dim=1)
         self.reward_buf = self.agent_reward_buf.mean(dim=1)
         reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
-        if len(reset_ids) > 0:
+        if len(reset_ids) > 0 and not self.defer_reset:
             self.recorder_manager.record_pre_reset(reset_ids)
             self._reset_idx(reset_ids)
             self.recorder_manager.record_post_reset(reset_ids)

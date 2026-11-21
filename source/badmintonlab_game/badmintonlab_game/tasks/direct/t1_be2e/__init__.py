@@ -29,12 +29,18 @@ _TASKS = (
         "agents:Be2eHitPPORunnerCfg",
     ),
     ("T1-Be2e-Hit2C-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2CEnvCfg", "agents:Be2eHitPPORunnerCfg"),
+    (
+        "T1-Be2e-SelfPlay-v0",
+        "badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env:DualAgentBadmintonEnv",
+        "selfplay_cfg:T1Be2eSelfPlayEnvCfg",
+        "selfplay_cfg:Be2eTacticalPPORunnerCfg",
+    ),
 )
 
 for _task_id, _entry, _env_cfg, _agent_cfg in _TASKS:
     gym.register(
         id=_task_id,
-        entry_point=f"{_PKG}.{_entry}",
+        entry_point=_entry if "." in _entry else f"{_PKG}.{_entry}",
         disable_env_checker=True,
         kwargs={
             "env_cfg_entry_point": f"{_PKG}.{_env_cfg}",
