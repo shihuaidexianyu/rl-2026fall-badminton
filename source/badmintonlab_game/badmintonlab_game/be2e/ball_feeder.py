@@ -124,6 +124,7 @@ def sample_incoming_feed(
     launch_region: tuple[float, float, float, float, float] = DEFAULT_LAUNCH_REGION,
     target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35),
     max_req_move_speed: float = 2.6,
+    min_time_margin: float = 0.35,
     dist_max_per_env: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -158,7 +159,7 @@ def sample_incoming_feed(
     actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)
     t_flight = uni(flight_time_range[0], flight_time_range[1])
     if max_req_move_speed > 0.0:
-        min_t = actual_dist / max_req_move_speed + 0.35
+        min_t = actual_dist / max_req_move_speed + float(min_time_margin)
         t_flight = torch.maximum(t_flight, min_t).clamp(flight_time_range[0], max(flight_time_range[1], 2.2))
 
     x_lo, x_hi, y_max, z_lo, z_hi = launch_region

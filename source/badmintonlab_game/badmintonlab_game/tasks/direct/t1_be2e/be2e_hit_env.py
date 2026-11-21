@@ -189,16 +189,40 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.record_shots: bool = False
         self.shot_records: list[dict[str, float]] = []
 
-        # Phase-aware biomechanics motor power masks & Wattage telemetry
+        # Phase-aware biomechanics motor power, elastic damping & head gimbal masks + telemetry
         self.right_arm_mask = torch.tensor(
             [jn.startswith("Right_Shoulder_") or jn.startswith("Right_Elbow_") for jn in self.joint_names],
             dtype=torch.bool,
             device=dev,
         )
+        self.right_arm_ids = self.right_arm_mask.nonzero(as_tuple=False).squeeze(-1)
+        self.left_arm_ids = torch.tensor(
+            [i for i, jn in enumerate(self.joint_names) if jn.startswith("Left_Shoulder_") or jn.startswith("Left_Elbow_")],
+            dtype=torch.long,
+            device=dev,
+        )
+        self.knee_ankle_ids = torch.tensor(
+            [i for i, jn in enumerate(self.joint_names) if "_Knee_" in jn or "_Ankle_" in jn],
+            dtype=torch.long,
+            device=dev,
+        )
+        self.head_ids = torch.tensor(
+            [i for i, jn in enumerate(self.joint_names) if jn in ("AAHead_yaw", "Head_pitch")],
+            dtype=torch.long,
+            device=dev,
+        )
         self.leg_mask = torch.zeros(len(self.joint_names), dtype=torch.bool, device=dev)
         self.leg_mask[self.leg_ids] = True
+        self.prev_qd = torch.zeros((n, len(self.joint_names)), device=dev)
         self.power_sum = torch.zeros(n, device=dev)
         self.power_count = torch.zeros(n, device=dev)
+        self.idle_power_sum = torch.zeros(n, device=dev)
+        self.idle_power_cnt = torch.zeros(n, device=dev)
+        self.peak_speed_ep = torch.zeros(n, device=dev)
+        self.chase_speed_sum = torch.zeros(n, device=dev)
+        self.chase_speed_cnt = torch.zeros(n, device=dev)
+        self.head_vel_sq_sum = torch.zeros(n, device=dev)
+        self.foot_impact_peak_ep = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
@@ -559,6 +583,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 dist_range=(0.0, self.cur_receive_dist),
                 flight_time_range=flight_r,
                 hit_height_range=height_r,
+                max_req_move_speed=hcfg.receive_max_req_speed,
+                min_time_margin=hcfg.receive_min_time_margin,
                 dist_max_per_env=dist_max_env,
             )
             start[syn_mask] = feed["start"]
@@ -880,7 +906,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
 
-        # ---- 2. Causal balance scaling & physical regularization
+        # ---- 2. Causal balance scaling, sprint unlock, elastic suspension & head gimbal
         dt_hit = self.clock - self.hit_time
         pre_swing = ball_inc & (t_pred_hit < hrcfg.swing_pre_window_s)
         post_low = self.has_contact & (dt_hit >= 0.0) & (dt_hit < hrcfg.swing_post_low_s)
@@ -888,23 +914,33 @@ class T1Be2eHitEnv(T1Be2eEnv):
         ramp_frac = (
             (dt_hit - hrcfg.swing_post_low_s) / max(hrcfg.swing_post_high_s - hrcfg.swing_post_low_s, 1e-6)
         ).clamp(0.0, 1.0)
+        swing_mask = pre_swing | post_low
+        # Active sprint covers BOTH incoming-ball chase AND fast recovery/footwork > sprint_dist_thresh
+        sprint_mask = ball_inc | ((~ball_inc) & (dist > hrcfg.sprint_dist_thresh))
+        anchor_dist = (root[:, :2] - p_anchor_xy).norm(dim=-1)
+        chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
+
         grav_mult = torch.ones_like(dt_hit)
-        grav_mult = torch.where(pre_swing | post_low, torch.full_like(grav_mult, hrcfg.swing_grav_low), grav_mult)
+        if hrcfg.sprint_grav_scale < 1.0:
+            grav_mult = torch.where(sprint_mask, torch.full_like(grav_mult, hrcfg.sprint_grav_scale), grav_mult)
+        grav_mult = torch.where(swing_mask, torch.full_like(grav_mult, hrcfg.swing_grav_low), grav_mult)
         grav_mult = torch.where(
             post_ramp, hrcfg.swing_grav_low + ramp_frac * (hrcfg.swing_grav_high - hrcfg.swing_grav_low), grav_mult
         )
 
         terms["gravity_xy"] = cfg.gravity_xy * grav_mult * data.projected_gravity_b[:, :2].square().sum(-1)
-        terms["root_height"] = cfg.root_height * (root[:, 2] - cfg.root_height_nominal).square()
+        terms["root_height"] = cfg.root_height * RW.elastic_height_cost(
+            root[:, 2], cfg.root_height_nominal, band=hrcfg.root_height_band
+        )
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
         terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
         norm_power, raw_watts = RW.phase_joint_power_cost(
             data.applied_torque,
             data.joint_vel,
             self.rated_torque,
-            swing_mask=pre_swing | post_low,
+            swing_mask=swing_mask,
             right_arm_mask=self.right_arm_mask,
-            chase_mask=ball_inc,
+            chase_mask=sprint_mask,
             leg_mask=self.leg_mask,
             omega_ref=hrcfg.joint_power_omega_ref,
             neg_work_scale=hrcfg.joint_power_neg_scale,
@@ -916,13 +952,26 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.last_mech_power_w = raw_watts
         self.power_sum += raw_watts
         self.power_count += 1.0
+        is_idle_now = (~sprint_mask) & (~swing_mask)
+        self.idle_power_sum += raw_watts * is_idle_now.float()
+        self.idle_power_cnt += is_idle_now.float()
         if hrcfg.joint_power != 0.0:
             terms["joint_power"] = hrcfg.joint_power * norm_power
+        if hrcfg.chase_vel_weight > 0.0:
+            terms["chase_vel"] = RW.chase_velocity_reward(
+                root[:, :2],
+                data.root_lin_vel_w[:, :2],
+                p_anchor_xy,
+                chase_active,
+                v_target=hrcfg.chase_vel_target,
+                radius_floor=hrcfg.chase_vel_radius,
+                weight=hrcfg.chase_vel_weight,
+            )
         if hrcfg.chassis_smooth != 0.0:
             terms["chassis_smooth"] = hrcfg.chassis_smooth * RW.tank_chassis_stability_cost(
                 data.root_lin_vel_w,
                 data.root_ang_vel_b,
-                swing_mask=pre_swing | post_low,
+                swing_mask=swing_mask,
                 vz_weight=hrcfg.chassis_smooth_vz,
                 ang_xy_weight=hrcfg.chassis_smooth_ang_xy,
                 swing_scale=hrcfg.chassis_smooth_swing_scale,
@@ -938,8 +987,63 @@ class T1Be2eHitEnv(T1Be2eEnv):
         loaded = normal_force > cfg.foot_slip_force_frac * self.robot_weight
         slip = (foot_vel[..., :2].norm(dim=-1) / cfg.foot_slip_scale).square()
         terms["foot_slip"] = cfg.foot_slip * (slip * loaded).sum(-1) / loaded.sum(-1).clamp_min(1)
+        if hrcfg.foot_impact_soft != 0.0:
+            terms["foot_impact_soft"] = hrcfg.foot_impact_soft * RW.foot_impact_soft_cost(
+                normal_force, self.robot_weight, bw_thresh=hrcfg.foot_impact_bw_thresh
+            )
+        if hrcfg.knee_ankle_smooth != 0.0 and len(self.knee_ankle_ids) > 0:
+            ka_mult = torch.where(sprint_mask | swing_mask, torch.full_like(dt_hit, 0.35), torch.ones_like(dt_hit))
+            terms["knee_ankle_smooth"] = hrcfg.knee_ankle_smooth * RW.elastic_joint_damp_cost(
+                data.joint_vel[:, self.knee_ankle_ids],
+                self.prev_qd[:, self.knee_ankle_ids],
+                dt,
+                acc_scale=hrcfg.knee_ankle_acc_scale,
+                phase_mult=ka_mult,
+            )
+        if hrcfg.arm_elastic_damp != 0.0:
+            r_arm_mult = torch.ones_like(dt_hit)
+            r_arm_mult = torch.where(swing_mask, torch.full_like(r_arm_mult, hrcfg.arm_damp_swing_scale), r_arm_mult)
+            r_arm_mult = torch.where(
+                post_ramp, hrcfg.arm_damp_swing_scale + ramp_frac * (1.0 - hrcfg.arm_damp_swing_scale), r_arm_mult
+            )
+            l_arm_mult = torch.where(swing_mask, torch.full_like(dt_hit, 0.40), torch.ones_like(dt_hit))
+            r_arm_c = RW.elastic_joint_damp_cost(
+                data.joint_vel[:, self.right_arm_ids],
+                self.prev_qd[:, self.right_arm_ids],
+                dt,
+                acc_scale=hrcfg.arm_damp_acc_scale,
+                vel_weight=hrcfg.arm_damp_vel_weight,
+                phase_mult=r_arm_mult,
+            )
+            l_arm_c = RW.elastic_joint_damp_cost(
+                data.joint_vel[:, self.left_arm_ids],
+                self.prev_qd[:, self.left_arm_ids],
+                dt,
+                acc_scale=hrcfg.arm_damp_acc_scale * 0.85,
+                vel_weight=hrcfg.arm_damp_vel_weight * 1.25,
+                phase_mult=l_arm_mult,
+            )
+            terms["arm_elastic_damp"] = hrcfg.arm_elastic_damp * (0.5 * r_arm_c + 0.5 * l_arm_c)
+        if hrcfg.head_quiet != 0.0 and len(self.head_ids) > 0:
+            q_head_rel = data.joint_pos[:, self.head_ids] - self.contract.default_q[self.head_ids]
+            terms["head_quiet"] = hrcfg.head_quiet * RW.head_gimbal_cost(
+                q_head_rel, data.joint_vel[:, self.head_ids], dq[:, self.head_ids]
+            )
         terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().sum(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
+
+        # Live biomechanics telemetry accumulators
+        spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
+        self.peak_speed_ep = torch.maximum(self.peak_speed_ep, spd_xy)
+        far_chase = chase_active & (anchor_dist > hrcfg.chase_vel_radius)
+        self.chase_speed_sum += spd_xy * far_chase.float()
+        self.chase_speed_cnt += far_chase.float()
+        if len(self.head_ids) > 0:
+            self.head_vel_sq_sum += data.joint_vel[:, self.head_ids].square().mean(dim=-1)
+        self.foot_impact_peak_ep = torch.maximum(
+            self.foot_impact_peak_ep, (normal_force / max(self.robot_weight, 1.0)).amax(dim=-1)
+        )
+        self.prev_qd.copy_(data.joint_vel)
 
         # ---- 3. Monotonic distance progress: loco/recovery home_pos AND incoming-ball chase (> 0.70 m)
         active_home = (~ball_inc) & (
@@ -948,8 +1052,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
         prog_home, self.min_dist_so_far = RW.best_distance_progress(
             dist, self.min_dist_so_far, active_home, weight_per_meter=cfg.progress_best
         )
-        anchor_dist = (root[:, :2] - p_anchor_xy).norm(dim=-1)
-        chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
         # Initialize chase_min_dist on first active step of a shot
         init_chase = chase_active & (self.chase_min_dist > 9.0)
         self.chase_min_dist = torch.where(
@@ -1158,6 +1260,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._setup_hit_episodes(env_ids)
 
         q_rel = self.robot.data.joint_pos[env_ids] - self.contract.default_q
+        self.prev_qd[env_ids] = self.robot.data.joint_vel[env_ids]
         self.a_sent[env_ids] = 0.0
         self.history.reset(env_ids, q_rel, torch.zeros_like(q_rel))
         self._obs_cache = None
@@ -1301,8 +1404,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if len(ran) == 0:
             for val in self.episode_sums.values():
                 val[env_ids] = 0.0
-            self.power_sum[env_ids] = 0.0
-            self.power_count[env_ids] = 0.0
+            for buf in (
+                self.power_sum,
+                self.power_count,
+                self.idle_power_sum,
+                self.idle_power_cnt,
+                self.peak_speed_ep,
+                self.chase_speed_sum,
+                self.chase_speed_cnt,
+                self.head_vel_sq_sum,
+                self.foot_impact_peak_ep,
+            ):
+                buf[env_ids] = 0.0
             return
         log = self._step_log
         for name, val in self.episode_sums.items():
@@ -1316,8 +1429,29 @@ class T1Be2eHitEnv(T1Be2eEnv):
         log["Diag/action_clip_rate"] = (self.clip_sum[ran] / counts).mean()
         p_counts = self.power_count[ran].clamp_min(1.0)
         log["Diag/mech_power_w"] = (self.power_sum[ran] / p_counts).mean()
-        self.power_sum[env_ids] = 0.0
-        self.power_count[env_ids] = 0.0
+        log["Diag/peak_speed_mps"] = self.peak_speed_ep[ran].mean()
+        log["Diag/head_vel_rms"] = (self.head_vel_sq_sum[ran] / p_counts).sqrt().mean()
+        log["Diag/foot_impact_peak_bw"] = self.foot_impact_peak_ep[ran].mean()
+        has_idle = self.idle_power_cnt[ran] > 0.5
+        if has_idle.any():
+            log["Diag/idle_power_w"] = (self.idle_power_sum[ran][has_idle] / self.idle_power_cnt[ran][has_idle]).mean()
+        has_chase = self.chase_speed_cnt[ran] > 0.5
+        if has_chase.any():
+            log["Diag/chase_speed_mps"] = (
+                self.chase_speed_sum[ran][has_chase] / self.chase_speed_cnt[ran][has_chase]
+            ).mean()
+        for buf in (
+            self.power_sum,
+            self.power_count,
+            self.idle_power_sum,
+            self.idle_power_cnt,
+            self.peak_speed_ep,
+            self.chase_speed_sum,
+            self.chase_speed_cnt,
+            self.head_vel_sq_sum,
+            self.foot_impact_peak_ep,
+        ):
+            buf[env_ids] = 0.0
 
         # Per-task & Stage 2 hitting diagnostics
         ht = self.hit_task[ran]

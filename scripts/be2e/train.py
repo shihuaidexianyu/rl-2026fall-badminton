@@ -37,6 +37,17 @@ parser.add_argument(
     default=0.0,
     help="If > 0 on --init_checkpoint, raise Right_Shoulder/Right_Elbow/Waist exploration std to at least this value.",
 )
+parser.add_argument(
+    "--boost_leg_std",
+    type=float,
+    default=0.0,
+    help="If > 0 on --init_checkpoint, raise Hip/Knee/Ankle/Waist exploration std to at least this value.",
+)
+parser.add_argument(
+    "--pool_path",
+    default=None,
+    help="Optional Stage 2C StratifiedBallPool .pt path override (sets env_cfg.hit.pool_path).",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=4, help="Keep only the newest N model_*.pt checkpoints.")
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -93,6 +104,8 @@ def main(env_cfg, agent_cfg):
         agent_cfg.max_iterations = args_cli.max_iterations
     if args_cli.device is not None:
         env_cfg.sim.device = agent_cfg.device = args_cli.device
+    if args_cli.pool_path is not None and hasattr(env_cfg, "hit"):
+        env_cfg.hit.pool_path = args_cli.pool_path
     env_cfg.seed = agent_cfg.seed
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
@@ -143,6 +156,17 @@ def main(env_cfg, agent_cfg):
                                 runner.alg.policy.log_std[idx] = target_log_s
                                 boosted.append(f"{jname}:{old_s:.2f}->{args_cli.boost_arm_std:.2f}")
                 print(f"[INFO] Boosted right-arm/waist exploration std: {', '.join(boosted) or 'none'}")
+            if args_cli.boost_leg_std > 0.0:
+                target_log_s = math.log(args_cli.boost_leg_std)
+                boosted = []
+                with torch.no_grad():
+                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
+                        if any(k in jname for k in ("_Hip_", "_Knee_", "_Ankle_")) or jname == "Waist":
+                            old_s = float(runner.alg.policy.log_std[idx].exp().item())
+                            if runner.alg.policy.log_std[idx].item() < target_log_s:
+                                runner.alg.policy.log_std[idx] = target_log_s
+                                boosted.append(f"{jname}:{old_s:.2f}->{args_cli.boost_leg_std:.2f}")
+                print(f"[INFO] Boosted leg/waist exploration std: {', '.join(boosted) or 'none'}")
             runner.alg.policy.clamp_log_std_()
             runner.current_learning_iteration = 0
 

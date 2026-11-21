@@ -327,3 +327,94 @@ def tank_chassis_stability_cost(
     in_sw = swing_mask.to(device=raw.device, dtype=raw.dtype)
     mult = in_sw * swing_scale + (1.0 - in_sw) * 1.0
     return raw * mult
+
+
+def chase_velocity_reward(
+    root_xy: torch.Tensor,
+    vel_xy: torch.Tensor,
+    anchor_xy: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    v_target: float = 3.4,
+    radius_floor: float = 0.65,
+    weight: float = 2.5,
+) -> torch.Tensor:
+    """Signed sprint velocity projection toward incoming intercept anchor outside arm-reach radius.
+
+    Zero-integral under oscillation, strictly masked off once within ``radius_floor`` so hitting
+    alignment is never disturbed, and provides immediate 20 ms sprint acceleration gradients.
+    """
+    delta = anchor_xy - root_xy
+    dist = delta.norm(dim=-1)
+    u = delta / dist.clamp_min(1e-6).unsqueeze(-1)
+    v_toward = (vel_xy * u).sum(dim=-1)
+    far = active & (dist > radius_floor)
+    scaled = (v_toward / max(v_target, 1e-3)).clamp(-0.5, 1.0)
+    return weight * scaled * far.to(dtype=vel_xy.dtype)
+
+
+def elastic_height_cost(
+    root_z: torch.Tensor,
+    nominal_z: float,
+    band: tuple[float, float] | None = None,
+) -> torch.Tensor:
+    """Quadratic root-height deviation; when ``band=(lo, hi)`` is set, zero penalty inside crouch band."""
+    if band is None:
+        return (root_z - nominal_z).square()
+    lo, hi = float(band[0]), float(band[1])
+    below = (lo - root_z).clamp_min(0.0)
+    above = (root_z - hi).clamp_min(0.0)
+    return below.square() + above.square()
+
+
+def foot_impact_soft_cost(
+    foot_normal_force: torch.Tensor,
+    robot_weight: float,
+    *,
+    bw_thresh: float = 1.85,
+) -> torch.Tensor:
+    """Soft landing impact excess penalty above ``bw_thresh`` body-weights per foot.
+
+    Zero cost for compliant elastic strides (<= 1.85x BW), smoothly penalizes stiff-legged
+    stomping force spikes (3-5x BW) to drive eccentric knee/ankle shock absorption.
+    """
+    bw = foot_normal_force / max(float(robot_weight), 1.0)
+    excess = (bw - float(bw_thresh)).clamp_min(0.0)
+    return excess.square().sum(dim=-1)
+
+
+def elastic_joint_damp_cost(
+    qd_now: torch.Tensor,
+    qd_prev: torch.Tensor,
+    dt: float,
+    *,
+    acc_scale: float = 60.0,
+    vel_scale: float = 10.0,
+    vel_weight: float = 0.0,
+    phase_mult: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Smooth joint-acceleration (shock/jerk) + optional velocity damping over a joint subset."""
+    qdd = (qd_now - qd_prev) / max(float(dt), 1e-4)
+    cost = (qdd / max(float(acc_scale), 1e-3)).square().mean(dim=-1)
+    if vel_weight > 0.0:
+        cost = cost + float(vel_weight) * (qd_now / max(float(vel_scale), 1e-3)).square().mean(dim=-1)
+    if phase_mult is not None:
+        cost = cost * phase_mult.to(device=cost.device, dtype=cost.dtype)
+    return cost
+
+
+def head_gimbal_cost(
+    q_head_rel: torch.Tensor,
+    qd_head: torch.Tensor,
+    dq_head: torch.Tensor,
+    *,
+    pos_weight: float = 1.0,
+    vel_weight: float = 0.15,
+    rate_weight: float = 0.15,
+    rate_scale: float = 4.0,
+) -> torch.Tensor:
+    """Dedicated head gimbal lock eliminating random high-speed head servo jitter."""
+    pos_term = pos_weight * q_head_rel.square().sum(dim=-1)
+    vel_term = vel_weight * qd_head.square().sum(dim=-1)
+    rate_term = rate_weight * (dq_head / max(float(rate_scale), 1e-3)).square().sum(dim=-1)
+    return pos_term + vel_term + rate_term

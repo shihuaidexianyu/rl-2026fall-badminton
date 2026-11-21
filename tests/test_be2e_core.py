@@ -434,3 +434,61 @@ def test_tank_chassis_stability_cost():
     c = RW.tank_chassis_stability_cost(v_w, w_b, swing_mask=torch.tensor([False, True]))
     assert math.isclose(c[0].item(), 0.75, rel_tol=1e-5)
     assert math.isclose(c[1].item(), 0.75 * 0.25, rel_tol=1e-5)
+
+
+def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
+    # 1. Chase velocity reward fires ONLY outside radius_floor and rewards fast approach toward anchor
+    root_xy = torch.tensor([[-4.0, 0.0], [-4.0, 0.0], [-2.1, 0.0]])
+    anchor_xy = torch.tensor([[-2.0, 0.0], [-2.0, 0.0], [-2.0, 0.0]])
+    vel_xy = torch.tensor([[3.4, 0.0], [-2.0, 0.0], [3.4, 0.0]])
+    active = torch.tensor([True, True, True])
+    r_ch = RW.chase_velocity_reward(root_xy, vel_xy, anchor_xy, active, v_target=3.4, radius_floor=0.65, weight=2.5)
+    assert math.isclose(r_ch[0].item(), 2.5, rel_tol=1e-5)  # full sprint toward far anchor
+    assert r_ch[1].item() < 0.0  # retreating is negative
+    assert r_ch[2].item() == 0.0  # inside 0.65 m hitting zone -> masked off!
+
+    # 2. Elastic height deadband gives zero penalty inside crouch band [0.53, 0.65], quadratic outside
+    z = torch.tensor([0.48, 0.53, 0.59, 0.65, 0.70])
+    hc = RW.elastic_height_cost(z, nominal_z=0.63, band=(0.53, 0.65))
+    assert hc[1].item() == 0.0 and hc[2].item() == 0.0 and hc[3].item() == 0.0
+    assert math.isclose(hc[0].item(), 0.05**2, rel_tol=1e-5)
+    assert math.isclose(hc[4].item(), 0.05**2, rel_tol=1e-5)
+
+    # 3. Soft foot impact excess is strictly zero for elastic strides <= 1.85 BW and positive for hard stomps
+    forces = torch.tensor([[150.0, 180.0], [400.0, 0.0]])  # robot weight = 300 N -> [0.5, 0.6] vs [1.33, 0]
+    imp = RW.foot_impact_soft_cost(forces, robot_weight=100.0, bw_thresh=1.85)
+    assert imp[0].item() == 0.0  # 1.5 and 1.8 <= 1.85 BW
+    assert math.isclose(imp[1].item(), (4.0 - 1.85) ** 2, rel_tol=1e-5)
+
+    # 4. Elastic joint acceleration damping & head gimbal lock
+    qd_now = torch.tensor([[4.0, 0.0], [0.0, 0.0]])
+    qd_prev = torch.tensor([[0.0, 0.0], [0.0, 0.0]])
+    damp = RW.elastic_joint_damp_cost(qd_now, qd_prev, dt=0.02, acc_scale=100.0, vel_weight=0.2, vel_scale=4.0)
+    assert damp[0].item() > 0.0 and damp[1].item() == 0.0
+    hq = RW.head_gimbal_cost(
+        torch.tensor([[0.0, 0.0], [0.5, -0.5]]),
+        torch.tensor([[0.0, 0.0], [2.0, 2.0]]),
+        torch.tensor([[0.0, 0.0], [4.0, 0.0]]),
+    )
+    assert hq[0].item() == 0.0 and hq[1].item() > 1.5
+
+    # 5. Phase-decoupled mechanical power gives 0.0 leg penalty when chase_leg_scale=0.0 during sprint/recovery
+    tau = torch.tensor([[50.0, 0.0, 0.0], [50.0, 0.0, 0.0]])
+    qd = torch.tensor([[4.0, 0.0, 0.0], [4.0, 0.0, 0.0]])
+    rated = torch.tensor([100.0, 40.0, 40.0])
+    leg_m = torch.tensor([True, False, False])
+    rarm_m = torch.tensor([False, True, False])
+    p_cost, _ = RW.phase_joint_power_cost(
+        tau,
+        qd,
+        rated,
+        swing_mask=torch.tensor([False, False]),
+        right_arm_mask=rarm_m,
+        chase_mask=torch.tensor([True, False]),
+        leg_mask=leg_m,
+        chase_leg_scale=0.0,
+        idle_non_racket_mult=1.65,
+    )
+    assert p_cost[0].item() == 0.0  # sprinting/recovering legs pay ZERO mechanical power cost!
+    assert p_cost[1].item() > 0.0  # standing idle still pays idle power cost!
+
