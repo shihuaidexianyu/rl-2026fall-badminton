@@ -178,11 +178,11 @@ class TacticalHistory:
     ) -> None:
         """Shift newest frame into slot 0 for all (or ``active_mask``) environments."""
         if active_mask is None:
-            self.self_buf[1:].copy_(self.self_buf[:-1])
+            self.self_buf[1:].copy_(self.self_buf[:-1].clone())
             self.self_buf[0].copy_(self_f)
-            self.opp_buf[1:].copy_(self.opp_buf[:-1])
+            self.opp_buf[1:].copy_(self.opp_buf[:-1].clone())
             self.opp_buf[0].copy_(opp_f)
-            self.ball_buf[1:].copy_(self.ball_buf[:-1])
+            self.ball_buf[1:].copy_(self.ball_buf[:-1].clone())
             self.ball_buf[0].copy_(ball_f)
             return
         m = active_mask.unsqueeze(-1)
