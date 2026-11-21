@@ -510,3 +510,25 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     assert p_cost[0].item() == 0.0  # sprinting/recovering legs pay ZERO mechanical power cost!
     assert p_cost[1].item() > 0.0  # standing idle still pays idle power cost!
 
+    # 6. Stratified 4-bucket distance feeder covers near, mid, sprint, and extreme corner shots inside court
+    from badmintonlab_game.be2e import ball_feeder as BF
+
+    gen = torch.Generator().manual_seed(7)
+    rxy = torch.tensor([[-4.8, -1.6], [-2.0, 1.5]]).repeat(250, 1)  # 500 envs across court
+    buckets = ((0.25, 1.20, 0.15), (1.20, 2.20, 0.25), (2.20, 3.30, 0.35), (3.30, 4.50, 0.25))
+    feed = BF.sample_incoming_feed(
+        rxy,
+        dist_range=(0.0, 4.5),
+        flight_time_range=(0.85, 1.45),
+        hit_height_range=(0.6, 1.6),
+        max_req_move_speed=3.5,
+        min_time_margin=0.22,
+        dist_buckets=buckets,
+        generator=gen,
+    )
+    real_d = (feed["target"][:, :2] - rxy).norm(dim=-1)
+    assert ((real_d >= 0.20) & (real_d < 1.25)).float().mean().item() > 0.10
+    assert ((real_d >= 2.20) & (real_d < 3.30)).float().mean().item() > 0.25
+    assert (real_d >= 3.30).float().mean().item() > 0.18
+
+

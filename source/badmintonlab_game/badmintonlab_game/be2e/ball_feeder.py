@@ -7,6 +7,7 @@ serve spawn bound, and 3x3x3 stratified resampling invariant can be unit-tested 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -126,12 +127,16 @@ def sample_incoming_feed(
     max_req_move_speed: float = 2.6,
     min_time_margin: float = 0.35,
     dist_max_per_env: torch.Tensor | None = None,
+    dist_buckets: Sequence[tuple[float, float, float]] | None = None,
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
 
-    When ``dist_max_per_env (N,)`` is provided (per-env curriculum), radial distance is
-    sampled uniformly in ``[dist_range[0], dist_max_per_env[i]]`` for each environment.
+    * When ``dist_buckets`` is provided as ``((d_lo, d_max, prob), ...)``, each env samples a
+      distance stratum according to ``prob`` and selects an in-court landing target matching
+      that exact distance bucket (eliminating court-boundary clamping collapse of far shots).
+    * Otherwise, when ``dist_max_per_env (N,)`` is provided, radial distance is sampled
+      uniformly in ``[dist_range[0], dist_max_per_env[i]]``.
     Returns dict with ``start (N, 3)``, ``velocity (N, 3)``, ``target (N, 3)``,
     ``flight_time (N,)``, ``residual (N,)``.
     """
@@ -145,14 +150,41 @@ def sample_incoming_feed(
         return lo + (hi - lo) * torch.rand(n, device=dev, generator=generator)
 
     angle = uni(-math.pi, math.pi)
-    if dist_max_per_env is not None:
-        lo_d = float(dist_range[0])
-        hi_d = dist_max_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(lo_d)
-        dist = lo_d + (hi_d - lo_d) * torch.rand(n, device=dev, generator=generator)
+    if dist_buckets is not None and len(dist_buckets) > 0:
+        b_tensor = torch.tensor(dist_buckets, device=dev, dtype=robot_xy.dtype)
+        probs = b_tensor[:, 2].clamp_min(0.0)
+        probs = probs / probs.sum().clamp_min(1e-8)
+        b_idx = torch.multinomial(probs, n, replacement=True, generator=generator)
+        b_lo = b_tensor[b_idx, 0]
+        b_hi = b_tensor[b_idx, 1]
+        dist = b_lo + (b_hi - b_lo) * torch.rand(n, device=dev, generator=generator)
+
+        # In-court distance-matched target selection (K=24 court candidates + 1 polar candidate)
+        # prevents .clamp(target_bounds) from collapsing 3.5-4.5 m shots into 1.0 m near-wall shots.
+        k_cand = 24
+        cx = target_bounds[0] + (target_bounds[1] - target_bounds[0]) * torch.rand(
+            (n, k_cand), device=dev, generator=generator, dtype=robot_xy.dtype
+        )
+        cy = target_bounds[2] + (target_bounds[3] - target_bounds[2]) * torch.rand(
+            (n, k_cand), device=dev, generator=generator, dtype=robot_xy.dtype
+        )
+        px = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1]).unsqueeze(1)
+        py = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3]).unsqueeze(1)
+        cand_x = torch.cat((px, cx), dim=1)
+        cand_y = torch.cat((py, cy), dim=1)
+        cand_d = ((cand_x - robot_xy[:, 0:1]).square() + (cand_y - robot_xy[:, 1:2]).square()).sqrt()
+        best = (cand_d - dist.unsqueeze(1)).abs().argmin(dim=1, keepdim=True)
+        tx = cand_x.gather(1, best).squeeze(1)
+        ty = cand_y.gather(1, best).squeeze(1)
     else:
-        dist = uni(dist_range[0], dist_range[1])
-    tx = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1])
-    ty = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3])
+        if dist_max_per_env is not None:
+            lo_d = float(dist_range[0])
+            hi_d = dist_max_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(lo_d)
+            dist = lo_d + (hi_d - lo_d) * torch.rand(n, device=dev, generator=generator)
+        else:
+            dist = uni(dist_range[0], dist_range[1])
+        tx = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1])
+        ty = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3])
     tz = uni(hit_height_range[0], hit_height_range[1])
     target = torch.stack((tx, ty, tz), dim=-1)
 

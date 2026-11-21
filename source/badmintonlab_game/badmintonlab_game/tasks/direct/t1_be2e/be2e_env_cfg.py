@@ -359,6 +359,7 @@ class Be2eHitTaskCfg:
     receive_flight_s_2b: tuple[float, float] = (0.95, 1.75)
     receive_max_req_speed: float = 2.6
     receive_min_time_margin: float = 0.35
+    receive_dist_buckets: tuple[tuple[float, float, float], ...] | None = None
     receive_height_2a: tuple[float, float] = (0.85, 1.25)
     receive_height_2b: tuple[float, float] = (0.55, 1.65)
     receive_spawn_bounds: tuple[float, float, float, float] = (-5.2, -1.6, -1.8, 1.8)
@@ -617,15 +618,24 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.receive_flight_s_2b = (0.85, 1.45)
         self.hit.receive_max_req_speed = 3.5
         self.hit.receive_min_time_margin = 0.22
-        self.hit.receive_spawn_bounds = (-4.5, -2.0, -1.5, 1.5)
+        self.hit.receive_spawn_bounds = (-5.2, -1.6, -1.9, 1.9)
+        # Explicit 4-bucket stratified distance proportions across all court ranges:
+        #   15% near-body reflex (0.25-1.20 m) | 25% mid-court footwork (1.20-2.20 m)
+        #   35% cross-court sprint (2.20-3.30 m) | 25% extreme corner save (3.30-4.50 m)
+        self.hit.receive_dist_buckets = (
+            (0.25, 1.20, 0.15),
+            (1.20, 2.20, 0.25),
+            (2.20, 3.30, 0.35),
+            (3.30, 4.50, 0.25),
+        )
         self.hit.rally_recover_s = (0.70, 1.30)
-        self.hit.pool_fraction = 0.20
+        self.hit.pool_fraction = 0.15
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.20
 
-        # Speed-gated per-env curriculum climbs 2.3 -> 2.6 m on accuracy, then 3.0 -> 4.5 m as peak_speed >= 1.75 m/s
-        self.hit_curriculum.enabled = True
-        self.hit_curriculum.per_env_dist = True
+        # Stratified buckets provide full-spectrum distance coverage directly from step 0
+        self.hit_curriculum.enabled = False
+        self.hit_curriculum.per_env_dist = False
         self.hit_curriculum.dist_levels = (2.0, 2.3, 2.6, 3.0, 3.4, 3.9, 4.5)
 
         # 1. Extreme sprint unlock (exact sprint_probe_v2 breakthrough recipe: subtract_zero_baseline + steep linear drive!)

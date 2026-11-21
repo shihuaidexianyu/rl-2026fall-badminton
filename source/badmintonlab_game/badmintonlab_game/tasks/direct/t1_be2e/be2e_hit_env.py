@@ -219,6 +219,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.idle_power_sum = torch.zeros(n, device=dev)
         self.idle_power_cnt = torch.zeros(n, device=dev)
         self.peak_speed_ep = torch.zeros(n, device=dev)
+        self.shot_max_dist_ep = torch.zeros(n, device=dev)
         self.chase_speed_sum = torch.zeros(n, device=dev)
         self.chase_speed_cnt = torch.zeros(n, device=dev)
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
@@ -586,6 +587,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 max_req_move_speed=hcfg.receive_max_req_speed,
                 min_time_margin=hcfg.receive_min_time_margin,
                 dist_max_per_env=dist_max_env,
+                dist_buckets=hcfg.receive_dist_buckets if self.in_2b_plus else None,
             )
             start[syn_mask] = feed["start"]
             vel[syn_mask] = feed["velocity"]
@@ -1096,6 +1098,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
         # Initialize chase_min_dist on first active step of a shot
         init_chase = chase_active & (self.chase_min_dist > 9.0)
+        self.shot_max_dist_ep = torch.where(
+            init_chase, torch.maximum(self.shot_max_dist_ep, anchor_dist), self.shot_max_dist_ep
+        )
         self.chase_min_dist = torch.where(
             init_chase, anchor_dist.clamp_min(hrcfg.chase_radius_floor), self.chase_min_dist
         )
@@ -1452,6 +1457,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.idle_power_sum,
                 self.idle_power_cnt,
                 self.peak_speed_ep,
+                self.shot_max_dist_ep,
                 self.chase_speed_sum,
                 self.chase_speed_cnt,
                 self.head_vel_sq_sum,
@@ -1471,7 +1477,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         log["Diag/action_clip_rate"] = (self.clip_sum[ran] / counts).mean()
         p_counts = self.power_count[ran].clamp_min(1.0)
         log["Diag/mech_power_w"] = (self.power_sum[ran] / p_counts).mean()
-        log["Diag/peak_speed_mps"] = self.peak_speed_ep[ran].mean()
+        # Measure peak sprint speed on episodes that actually require sprinting (HIT_LOCO or far balls >= 1.80 m)
+        # so standstill serves and 0.4 m body-reflex shots do not dilute the sprint telemetry.
+        sprint_ep = (self.hit_task[ran] == HIT_LOCO) | (self.shot_max_dist_ep[ran] >= 1.80)
+        log["Diag/peak_speed_mps"] = (
+            self.peak_speed_ep[ran][sprint_ep].mean() if sprint_ep.any() else self.peak_speed_ep[ran].mean()
+        )
         log["Diag/head_vel_rms"] = (self.head_vel_sq_sum[ran] / p_counts).sqrt().mean()
         log["Diag/foot_impact_peak_bw"] = self.foot_impact_peak_ep[ran].mean()
         has_idle = self.idle_power_cnt[ran] > 0.5
@@ -1549,12 +1560,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 log["Hit/rally_legal_shots"] = total_ral.float().mean()
 
         ccfg = self.cfg.hit_curriculum
-        if self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
+        rec_ral_ep = (self.hit_task[ran] == HIT_RECEIVE) | (self.hit_task[ran] == HIT_RALLY)
+        has_d = rec_ral_ep & (self.shot_max_dist_ep[ran] > 0.05)
+        if self.cfg.hit.receive_dist_buckets is not None and has_d.any():
+            real_d = self.shot_max_dist_ep[ran][has_d]
+            log["HitCur/receive_dist"] = real_d.mean()
+            log["HitCur/receive_dist_p90"] = torch.quantile(real_d, 0.90)
+        elif self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
             env_d = self._dist_table[self.env_dist_level]
             log["HitCur/receive_dist"] = env_d.mean()
             log["HitCur/receive_dist_p90"] = torch.quantile(env_d, 0.90)
         else:
             log["HitCur/receive_dist"] = torch.tensor(self.cur_receive_dist)
+        self.shot_max_dist_ep[env_ids] = 0.0
         log["HitCur/in_2b_plus"] = torch.tensor(float(self.in_2b_plus))
         log["HitCur/bridge_scale"] = torch.tensor(self.bridge_scale)
         log["HitCur/ema_return"] = torch.tensor(self.ema_return)
