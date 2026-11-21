@@ -280,7 +280,9 @@ class Be2ePPO(TerminalBootstrapPPO):
                     cur_actor_lr = max(self.min_actor_lr, cur_actor_lr / 1.5)
                     if in_warmup:
                         self.actor_target_lr = max(self.min_actor_lr, self.actor_target_lr / 1.5)
-                    meta["actor_lr"] = cur_actor_lr
+                        meta["actor_lr"] = self.actor_target_lr
+                    else:
+                        meta["actor_lr"] = cur_actor_lr
                     for pg in self.actor_optimizer.param_groups:
                         pg["lr"] = cur_actor_lr
                     self.learning_rate = cur_actor_lr

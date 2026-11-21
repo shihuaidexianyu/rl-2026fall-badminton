@@ -600,14 +600,10 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.knee_ankle_smooth = 0.15
         self.hit_rewards.arm_elastic_damp = 0.22
         self.hit_rewards.arm_damp_swing_scale = 0.0  # 0.0 inside exp -> full +w during swing burst!
-        self.rewards.torque = -0.02  # ultra-light copper loss breaks static stiffness without limiting sprint burst
 
-        # 3. Gentle phase-decoupled idle power saving (0.0x on legs during sprint!) + steep-gradient head gimbal
-        self.hit_rewards.joint_power = -0.35
-        self.hit_rewards.joint_power_chase_leg_scale = 0.0
-        self.hit_rewards.joint_power_swing_arm_scale = 0.05
-        self.hit_rewards.joint_power_swing_other_scale = 0.10
-        self.hit_rewards.joint_power_idle_mult = 1.65
+        # 3. Full-power unleashed (zero artificial wattage/torque penalty; real hardware motor limits only!) + head gimbal
+        self.rewards.torque = 0.0
+        self.hit_rewards.joint_power = 0.0
         self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
 
         # Dominant shot & anti-miss incentives (sprinting to save far balls is massively rewarded!)
