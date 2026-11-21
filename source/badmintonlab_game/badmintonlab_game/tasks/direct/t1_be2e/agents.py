@@ -115,6 +115,27 @@ class Be2eHit2CPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
 
 
 @configclass
+class Be2eSprintPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
+    """Fast high-throughput PPO for the 5 ms pure-sprint speed-ceiling probe."""
+
+    entropy_coef: float = 0.002
+    num_learning_epochs: int = 5
+    num_mini_batches: int = 16
+    learning_rate: float = 5.0e-4
+    critic_learning_rate: float = 1.0e-3
+    desired_kl: float = 0.025
+    max_kl: float = 0.060
+    max_actor_lr: float = 1.5e-3
+
+
+@configclass
+class Be2eSprintPPORunnerCfg(Be2eLocoPPORunnerCfg):
+    max_iterations = 400
+    save_interval = 100
+    algorithm = Be2eSprintPPOAlgorithmCfg()
+
+
+@configclass
 class Be2eHit2CPPORunnerCfg(Be2eHitPPORunnerCfg):
     max_iterations = 500
     save_interval = 50

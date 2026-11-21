@@ -124,6 +124,13 @@ class ParsedLog:
             return True
         return "polish" in os.path.basename(self.path).lower()
 
+    def is_sprint_probe(self) -> bool:
+        if self.is_stage2() or self.is_stage3():
+            return False
+        if "Diag/move_speed_mps" in self.series:
+            return True
+        return "sprint" in os.path.basename(self.path).lower()
+
     def stage_label(self) -> str:
         if self.is_stage3():
             return "阶段三 · 战术自对弈"
@@ -133,6 +140,8 @@ class ParsedLog:
             return "阶段二 · 功率精修"
         if self.is_stage2():
             return "阶段二 · 击球与发球"
+        if self.is_sprint_probe():
+            return "冲刺探底 · 5ms 极限移速"
         return "阶段一 · 敏捷移动"
 
 
@@ -221,6 +230,8 @@ _CN_TITLES: dict[str, str] = {
     "Diag/mech_power_w": "综合功耗 (W)",
     "Diag/idle_power_w": "待机功耗 (W)",
     "Diag/peak_speed_mps": "峰值移速 (m/s)",
+    "Diag/peak_speed_p90": "峰值移速 P90 (m/s)",
+    "Diag/move_speed_mps": "巡航移速 (m/s)",
     "Diag/chase_speed_mps": "追球移速 (m/s)",
     "Diag/head_vel_rms": "头部抖动 (rad/s)",
     "Diag/foot_impact_peak_bw": "落地冲击 (xBW)",
@@ -320,6 +331,17 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.80, "目标≤0.80", True)
         return None
 
+    if log.is_sprint_probe():
+        if key == "Diag/peak_speed_mps":
+            return (2.8, "≥2.8", False)
+        if key == "Diag/move_speed_mps":
+            return (2.2, "≥2.2", False)
+        if key == "Diag/peak_speed_p90":
+            return (3.2, "≥3.2", False)
+        if key == "Episode_Termination/fall":
+            return (0.05, "≤0.05", True)
+        return None
+
     lvl = int(round(log.latest("Curriculum/level") or 0.0))
     if key in ("Curriculum/ema_ready", "Loco/ready_rate"):
         return (0.90, "毕业≥0.90", False) if lvl >= 2 else (0.50, "L1→L2≥0.50", False)
@@ -379,6 +401,17 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "Mean reward",
             "Hit/contact_rate",
             "HitCur/receive_dist",
+        ]
+    elif log.is_sprint_probe():
+        keys = [
+            "Diag/peak_speed_mps",
+            "Diag/move_speed_mps",
+            "Diag/peak_speed_p90",
+            "Episode_Termination/fall",
+            "Mean reward",
+            "Diag/action_clip_rate",
+            "Episode_Reward/feet_air_time",
+            "Mean episode length",
         ]
     else:
         lvl = int(round(log.latest("Curriculum/level") or 0.0))
@@ -481,6 +514,17 @@ def diagnose_health(log: ParsedLog) -> list[str]:
                 f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}",
             ]
             notes.append("  ·  ".join(parts + alerts))
+    elif log.is_sprint_probe():
+        ep_len = log.latest("Mean episode length") or 0.0
+        air = log.latest("Episode_Reward/feet_air_time") or 0.0
+        std = log.latest("Mean action noise std") or 0.0
+        parts = [
+            "🏃 纯冲刺探底（PD全扭矩解锁）",
+            f"步长 {ep_len:.0f}/400",
+            f"腾空 {air:.2f}",
+            f"噪声 {std:.2f}",
+        ]
+        notes.append("  ·  ".join(parts + alerts))
     else:
         lvl = log.latest("Curriculum/level")
         air = log.latest("Episode_Reward/feet_air_time") or 0.0

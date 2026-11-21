@@ -178,6 +178,9 @@ class T1Be2eEnv(DirectRLEnv):
         self.track_count = torch.zeros(n, device=dev)
         self.clip_sum = torch.zeros(n, device=dev)
         self.clip_count = torch.zeros(n, device=dev)
+        self.loco_peak_speed_ep = torch.zeros(n, device=dev)
+        self.loco_move_speed_sum = torch.zeros(n, device=dev)
+        self.loco_move_speed_cnt = torch.zeros(n, device=dev)
         self._obs_cache: dict | None = None
         self._step_log: dict = {}
 
@@ -483,9 +486,13 @@ class T1Be2eEnv(DirectRLEnv):
         target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
         target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
 
-        face_net = torch.rand(n, device=dev) < lcfg.agile_face_net_prob
-        rand_yaw = (torch.rand(n, device=dev) * 2.0 - 1.0) * math.pi
-        target_yaw = torch.where(face_net, torch.zeros_like(rand_yaw), rand_yaw)
+        if lcfg.agile_face_travel:
+            delta = target - root
+            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
+        else:
+            face_net = torch.rand(n, device=dev) < lcfg.agile_face_net_prob
+            rand_yaw = (torch.rand(n, device=dev) * 2.0 - 1.0) * math.pi
+            target_yaw = torch.where(face_net, torch.zeros_like(rand_yaw), rand_yaw)
         self._issue_command(ids, target, target_yaw)
 
         if allow_retarget:
@@ -796,6 +803,11 @@ class T1Be2eEnv(DirectRLEnv):
             self.episode_sums[name] += val
         self.track_sum += upright_gate * track_narrow * moving_cmd.float()
         self.track_count += moving_cmd.float()
+        spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
+        self.loco_peak_speed_ep = torch.maximum(self.loco_peak_speed_ep, spd_xy)
+        far_move = (dist > 0.60) & (~self.fallen)
+        self.loco_move_speed_sum += spd_xy * far_move.float()
+        self.loco_move_speed_cnt += far_move.float()
         return reward
 
     # ================================================================== reset
@@ -906,6 +918,9 @@ class T1Be2eEnv(DirectRLEnv):
         self.track_count[env_ids] = 0.0
         self.clip_sum[env_ids] = 0.0
         self.clip_count[env_ids] = 0.0
+        self.loco_peak_speed_ep[env_ids] = 0.0
+        self.loco_move_speed_sum[env_ids] = 0.0
+        self.loco_move_speed_cnt[env_ids] = 0.0
 
         # Recoil env assignment
         lcfg = self.cfg.loco
@@ -971,6 +986,13 @@ class T1Be2eEnv(DirectRLEnv):
                 log[f"Subtask/{name}/racket_fail_rate"] = self.episode_racket_fail[ran][m].float().mean()
         counts = self.clip_count[ran].clamp_min(1.0)
         log["Diag/action_clip_rate"] = (self.clip_sum[ran] / counts).mean()
+        log["Diag/peak_speed_mps"] = self.loco_peak_speed_ep[ran].mean()
+        log["Diag/peak_speed_p90"] = torch.quantile(self.loco_peak_speed_ep[ran], 0.90)
+        has_mv = self.loco_move_speed_cnt[ran] > 0.5
+        if has_mv.any():
+            log["Diag/move_speed_mps"] = (
+                self.loco_move_speed_sum[ran][has_mv] / self.loco_move_speed_cnt[ran][has_mv]
+            ).mean()
 
         t_cnt = self.track_count[ran]
         has = t_cnt > 0

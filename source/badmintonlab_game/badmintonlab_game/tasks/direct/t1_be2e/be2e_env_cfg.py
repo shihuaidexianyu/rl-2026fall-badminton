@@ -134,6 +134,7 @@ class Be2eLocoTaskCfg:
     agile_retarget_prob: float = 0.30
     agile_retarget_delay_s: tuple[float, float] = (0.5, 1.2)
     agile_face_net_prob: float = 0.50
+    agile_face_travel: bool = False
     recoil_env_fraction: float = 0.50
     recoil_interval_s: tuple[float, float] = (1.5, 2.5)
     recoil_duration_s: tuple[float, float] = (0.15, 0.25)
@@ -276,6 +277,49 @@ class T1Be2eLocoFastEnvCfg(T1Be2eLocoEnvCfg):
                 solver_velocity_iteration_count=1,
             ),
         )
+
+
+@configclass
+class T1Be2eLocoSprintFastEnvCfg(T1Be2eLocoFastEnvCfg):
+    """Pure 5 ms sprint speed-ceiling probe: full PD torque overshoot, zero power penalty, 17 m open runway."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.num_envs = 32_768
+        self.action_target_overshoot_scale = 1.5  # match official eval-play clip=None (100% rated knee/ankle torque!)
+        self.curriculum.enabled = False
+        self.curriculum.start_level = self.curriculum.max_level  # official 10-40 ms delay from iter 0
+        self.curriculum.speed_caps = (
+            (0.85, 0.55, 0.45),
+            (2.0, 1.5, 1.3),
+            (4.5, 3.5, 3.0),
+        )
+        self.curriculum.fall_penalties = (-2.5, -4.0, -5.0)
+        self.loco.subtask_weights = (1.0, 0.0, 0.0)
+        self.loco.agile_bounds = (-18.0, -1.0, -6.0, 6.0)  # 17 m unobstructed runway clear of the net at x=0
+        self.loco.agile_distance = (6.0, 12.0)
+        self.loco.agile_retarget_prob = 0.0
+        self.loco.agile_face_travel = True
+        self.loco.recoil_env_fraction = 0.0
+
+        self.rewards.a_brake = 8.0
+        self.rewards.vel_track_narrow = 4.0
+        self.rewards.vel_track_wide = 2.0
+        self.rewards.vel_track_lin = 6.0
+        self.rewards.progress_best = 3.0
+        self.rewards.feet_air_time = 1.0
+        self.rewards.both_feet_air = 0.0
+        self.rewards.upright_tilt_full = 0.42  # allow aggressive ~24 deg forward sprint lean with 100% reward
+        self.rewards.upright_tilt_zero = 0.80
+        self.rewards.gravity_xy = -0.15
+        self.rewards.root_height = -0.05
+        self.rewards.torque = 0.0
+        self.rewards.action_oob = -0.1
+        self.rewards.action_rate_legs_scale = 20.0
+        self.rewards.clearance_band = (0.04, 0.30)
+        self.rewards.foot_slip = -0.02
+        self.rewards.arm_ready = 0.0
+        self.termination.max_tilt_rad = 1.15
 
 
 @configclass
