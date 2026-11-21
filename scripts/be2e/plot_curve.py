@@ -218,12 +218,12 @@ _CN_TITLES: dict[str, str] = {
     "Loco/deadline_stable_rate": "截止稳定率",
     "Loco/racket_fail_rate": "球拍触地违例率",
     "Diag/action_clip_rate": "动作裁剪率",
-    "Diag/mech_power_w": "综合有效功率 (W)",
-    "Diag/idle_power_w": "待机空闲功率 (W)",
-    "Diag/peak_speed_mps": "峰值冲刺移速 (m/s)",
-    "Diag/chase_speed_mps": "追球平均移速 (m/s)",
-    "Diag/head_vel_rms": "头部抖动 RMS (rad/s)",
-    "Diag/foot_impact_peak_bw": "落地冲击峰值 (倍体重)",
+    "Diag/mech_power_w": "综合功耗 (W)",
+    "Diag/idle_power_w": "待机功耗 (W)",
+    "Diag/peak_speed_mps": "峰值移速 (m/s)",
+    "Diag/chase_speed_mps": "追球移速 (m/s)",
+    "Diag/head_vel_rms": "头部抖动 (rad/s)",
+    "Diag/foot_impact_peak_bw": "落地冲击 (xBW)",
     "Episode_Reward/joint_power": "分相节能罚项",
     "Episode_Reward/chase_vel": "追球冲刺速度奖",
     "Episode_Reward/head_quiet": "头部云台锁罚项",
@@ -282,19 +282,19 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
         return None
     if log.is_stage2c_turbo():
         if key == "Diag/peak_speed_mps":
-            return (2.8, "目标≥2.8m/s", False)
+            return (2.8, "≥2.8", False)
         if key == "Diag/chase_speed_mps":
-            return (2.2, "目标≥2.2m/s", False)
+            return (2.2, "≥2.2", False)
         if key == "Diag/head_vel_rms":
-            return (0.5, "锁头≤0.5", True)
+            return (0.5, "≤0.5", True)
         if key == "Diag/idle_power_w":
-            return (150.0, "省电≤150W", True)
+            return (150.0, "≤150", True)
         if key == "Diag/foot_impact_peak_bw":
-            return (2.2, "减震≤2.2x", True)
+            return (2.2, "≤2.2", True)
         if key == "Hit/legal_return_rate":
-            return (0.80, "保持≥0.80", False)
+            return (0.80, "≥0.80", False)
         if key == "Hit/fall_rate":
-            return (0.04, "稳定≤0.04", True)
+            return (0.04, "≤0.04", True)
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":
@@ -421,80 +421,67 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         return ["⏳ 日志中尚未出现完整 iteration 输出（环境正在初始化）"]
     it = log.iters[-1]
 
+    # Compact alerts (appended cleanly onto the guardrail line without duplicating plotted charts)
+    alerts: list[str] = []
     kl_stop = log.latest("Mean kl_early_stop loss")
     if kl_stop is not None and kl_stop > 0.5 and it > 5:
-        notes.append(f"⚠️ KL 早停触发偏高 ({kl_stop:.2f})，可留意 actor_lr 适应情况")
+        alerts.append(f"⚠️ KL早停 {kl_stop:.0%}")
 
     clip = log.latest("Diag/action_clip_rate")
     if clip is not None and clip > 0.05:
-        notes.append(f"⚠️ 动作裁剪率偏高 ({clip:.1%} > 5%)，检查 action_oob 权重")
+        alerts.append(f"⚠️ 裁剪 {clip:.1%}")
 
     if log.is_stage3():
         in_sp = (log.latest("SP/phase_selfplay") or 0.0) > 0.5
-        wb = log.latest("SP/win_vs_base") or 0.0
-        wh = log.latest("SP/win_vs_hist") or 0.0
-        hits = log.latest("SP/mean_rally_hits") or 0.0
-        pool_n = int(round(log.latest("SP/pool_size") or 0.0))
-        phase_str = "PFSP 左脚踩右脚自对弈" if in_sp else "硬编码热身期"
-        notes.append(
-            f"🏸 {phase_str}：对基线胜率 {wb:.1%}/65% {'✅' if wb >= 0.65 else '⏳'} · "
-            f"对历史池 {wh:.1%} (快照 {pool_n}) · 平均拍数 {hits:.2f}"
-        )
+        srv_f = log.latest("SP/serve_fault_rate") or 0.0
+        phase_str = "PFSP 自对弈" if in_sp else "硬编码热身"
+        parts = [f"🏸 {phase_str}", f"开球违例 {srv_f:.1%} {'✅' if srv_f <= 0.05 else '⏳'}"]
+        notes.append("  ·  ".join(parts + alerts))
     elif log.is_stage2():
         lr = log.latest("Mean actor_lr loss")
         ev = log.latest("Mean critic_ev loss")
         kl = log.latest("Mean mean_kl loss")
         if lr is not None and lr == 0.0 and (kl is None or kl == 0.0):
-            notes.append(f"🧊 Critic 预热阶段（Actor 冻结中，当前 critic_ev={ev or 0.0:.2f}，目标 ≥0.85）")
+            alerts.insert(0, f"🧊 Critic预热 EV={ev or 0.0:.2f}/0.85")
         ret = log.latest("Hit/legal_return_rate") or 0.0
         srv = log.latest("Hit/serve_legal_rate") or 0.0
         hf = log.latest("Hit/serve_high_fault") or 0.0
         fl = log.latest("Hit/fall_rate") or 0.0
         err = log.latest("Hit/land_err_m") or 0.0
-        in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
+        dist = log.latest("HitCur/receive_dist") or 0.80
+        in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or dist > 0.50
         if log.is_stage2c_turbo():
-            pk_v = log.latest("Diag/peak_speed_mps") or 0.0
-            ch_v = log.latest("Diag/chase_speed_mps") or 0.0
-            hd_v = log.latest("Diag/head_vel_rms") or 0.0
-            id_w = log.latest("Diag/idle_power_w") or 0.0
-            imp_bw = log.latest("Diag/foot_impact_peak_bw") or 0.0
-            notes.append(
-                f"🚀 2C 极速弹性底盘：峰值移速 {pk_v:.2f}m/s · 追球 {ch_v:.2f}m/s · "
-                f"头抖 {hd_v:.2f}rad/s · 待机 {id_w:.0f}W · 落地冲击 {imp_bw:.2f}x体重"
-            )
-            notes.append(
-                f"🎯 精修守线：回球 {ret:.1%} · 发球 {srv:.1%} · 落点 {err:.2f}m≤0.80m {'✅' if err <= 0.80 else '⏳'} · "
-                f"跌倒 {fl:.1%}≤4% {'✅' if fl <= 0.04 else '⏳'}"
-            )
+            # Strictly metrics NOT already plotted in the 6 main charts (zero duplication!)
+            ral = log.latest("Hit/rally_legal_shots") or 0.0
+            parts = [
+                f"🛡️ 发球 {srv:.1%} {'✅' if srv >= 0.95 else '⏳'}",
+                f"落点 {err:.2f}m {'✅' if err <= 0.80 else '⏳'}",
+                f"跌倒 {fl:.1%} {'✅' if fl <= 0.04 else '⏳'}",
+                f"扩距 {dist:.2f}m",
+                f"多拍 {ral:.2f}",
+            ]
+            notes.append("  ·  ".join(parts + alerts))
         elif log.is_polish():
-            p_pts = log.series.get("Diag/mech_power_w", [])
-            cur_w = p_pts[-1][1] if p_pts else 0.0
-            # Use iter>=5 steady-state baseline (skip iter-0 partial-episode startup transient)
-            init_w = p_pts[min(5, len(p_pts) - 1)][1] if p_pts else cur_w
-            drop_pct = ((init_w - cur_w) / max(init_w, 1e-6)) * 100.0 if init_w > 0 else 0.0
-            jp = log.latest("Episode_Reward/joint_power") or 0.0
-            std_v = log.latest("Mean action noise std") or 0.0
-            notes.append(
-                f"⚡ 功率精修（1ms×20）：电机功耗 {cur_w:.1f}W（较起跑 {init_w:.0f}W 降 {drop_pct:+.1f}%）· "
-                f"joint_power={jp:.4f} · std={std_v:.2f}"
-            )
-            notes.append(
-                f"🎯 精修守线：回球 {ret:.1%} · 发球 {srv:.1%} · 落点 {err:.2f}m≤0.80m {'✅' if err <= 0.80 else '⏳'} · "
-                f"跌倒 {fl:.1%}≤4% {'✅' if fl <= 0.04 else '⏳'}"
-            )
+            parts = [
+                f"🛡️ 发球 {srv:.1%} {'✅' if srv >= 0.96 else '⏳'}",
+                f"超高 {hf:.1%} {'✅' if hf <= 0.01 else '⏳'}",
+            ]
+            notes.append("  ·  ".join(parts + alerts))
         elif not in_2b:
-            notes.append(
-                f"🎯 升级标准 2A→2B：回球 {ret:.1%}/70% {'✅' if ret >= 0.70 else '⏳'} · "
-                f"开球 {srv:.1%}/92% {'✅' if srv >= 0.92 else '⏳'} · "
-                f"超高 {hf:.1%}≤1% {'✅' if hf <= 0.01 else '⏳'} · "
-                f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}"
-            )
+            parts = [
+                f"🎯 2A→2B  回球 {ret:.1%}/70% {'✅' if ret >= 0.70 else '⏳'}",
+                f"开球 {srv:.1%}/92% {'✅' if srv >= 0.92 else '⏳'}",
+                f"超高 {hf:.1%} {'✅' if hf <= 0.01 else '⏳'}",
+                f"跌倒 {fl:.1%} {'✅' if fl <= 0.05 else '⏳'}",
+            ]
+            notes.append("  ·  ".join(parts + alerts))
         else:
-            dist = log.latest("HitCur/receive_dist") or 0.80
-            notes.append(
-                f"🎯 扩距标准 2B（当前 {dist:.2f}m）：回球 {ret:.1%}/72% {'✅' if ret >= 0.72 else '⏳'} · "
-                f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}"
-            )
+            parts = [
+                f"🎯 2B 扩距 {dist:.2f}m",
+                f"回球 {ret:.1%}/72% {'✅' if ret >= 0.72 else '⏳'}",
+                f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}",
+            ]
+            notes.append("  ·  ".join(parts + alerts))
     else:
         lvl = log.latest("Curriculum/level")
         air = log.latest("Episode_Reward/feet_air_time") or 0.0
@@ -507,40 +494,37 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         ema_fall = log.latest("Curriculum/ema_fall")
         racket = log.latest("Loco/racket_fail_rate") or 0.0
         if it >= 100 and air < 1e-4 and prog < 0.02:
-            notes.append("🚨 警告：检测到疑似「死站不动」局部最优（feet_air_time≈0, progress_best≈0）")
+            notes.append("🚨 疑似「死站不动」局部最优")
         elif it >= 150 and air < 0.005 and track < 0.02:
-            notes.append(
-                f"🚨 警告：检测到疑似「双脚贴地慢蹭」局部最优（feet_air_time={air:.4f}, progress={prog:.3f}, track={track:.3f}）"
-            )
+            notes.append(f"🚨 疑似「贴地慢蹭」（air={air:.4f}, prog={prog:.3f}）")
         elif it >= 80 and air > 0.05 and prog < 0.06 and track < 0.03:
-            notes.append("🚨 警告：检测到疑似「原地踏步」刷分（feet_air_time高，但前进进度与速度跟踪极低）")
+            notes.append("🚨 疑似「原地踏步」刷分")
         elif it >= 60 and (fall or 0.0) > 0.85 and track > 0.12 and (ep_len or 400.0) < 120.0:
-            notes.append("🚨 警告：检测到疑似「向前鱼跃扑倒」刷速度分（高跌倒率 + 短存活步数 + 高跟踪度）")
-        elif prog > 0.05 or air > 0.002:
-            notes.append(f"🏃 步态健康（feet_air_time={air:.3f}, progress_best={prog:.3f}, track={track:.3f}）")
-        else:
-            notes.append(f"🌱 冷启动探索中（iter={it}, track={track:.3f}, fall={(fall or 0.0):.1%}）")
+            notes.append("🚨 疑似「鱼跃扑倒」刷速度分")
         if lvl is not None:
             li = int(round(lvl))
             t_v = ema_track if ema_track is not None else track
             r_v = ema_ready if ema_ready is not None else (log.latest("Loco/ready_rate") or 0.0)
             f_v = ema_fall if ema_fall is not None else (fall or 0.0)
             if li == 0:
-                notes.append(
-                    f"🎯 升级标准 L0→L1：速度跟踪 {t_v:.3f}/0.50 {'✅' if t_v >= 0.50 else '⏳'} · "
-                    f"跌倒率 {f_v:.1%}≤12% {'✅' if f_v <= 0.12 else '⏳'}"
-                )
+                parts = [
+                    f"🎯 L0→L1  跟踪 {t_v:.2f}/0.50 {'✅' if t_v >= 0.50 else '⏳'}",
+                    f"跌倒 {f_v:.1%}≤12% {'✅' if f_v <= 0.12 else '⏳'}",
+                ]
             elif li == 1:
-                notes.append(
-                    f"🎯 升级标准 L1→L2：到点刹停 {r_v:.1%}/50.0% {'✅' if r_v >= 0.50 else '⏳'} · "
-                    f"跌倒率 {f_v:.1%}≤6.0% {'✅' if f_v <= 0.06 else '⏳'}"
-                )
+                parts = [
+                    f"🎯 L1→L2  刹停 {r_v:.1%}/50% {'✅' if r_v >= 0.50 else '⏳'}",
+                    f"跌倒 {f_v:.1%}≤6% {'✅' if f_v <= 0.06 else '⏳'}",
+                ]
             else:
-                notes.append(
-                    f"🏆 最高级 L2 毕业标准：刹停 {r_v:.1%}/90% {'✅' if r_v >= 0.90 else '⏳'} · "
-                    f"跌倒 {f_v:.1%}≤3% {'✅' if f_v <= 0.03 else '⏳'} · "
-                    f"球拍触地 {racket:.1%}≤1% {'✅' if racket <= 0.01 else '⏳'}"
-                )
+                parts = [
+                    f"🏆 L2 毕业  刹停 {r_v:.1%}/90% {'✅' if r_v >= 0.90 else '⏳'}",
+                    f"跌倒 {f_v:.1%}≤3% {'✅' if f_v <= 0.03 else '⏳'}",
+                    f"拍触地 {racket:.1%}≤1% {'✅' if racket <= 0.01 else '⏳'}",
+                ]
+            notes.append("  ·  ".join(parts + alerts))
+        elif alerts:
+            notes.append("  ·  ".join(alerts))
     return notes
 
 
@@ -628,25 +612,25 @@ def render_braille_box(
 
     cur_v = ys_raw[-1]
     dot = _paint("●", line_color, color)
+    delta = ys_raw[-1] - ys_raw[0]
+    sign = "+" if delta >= 0 else ""
+    improved = (delta <= 0) if lower_is_better else (delta >= 0)
+    delta_col = _GREEN if improved else _RED
+    delta_str = _paint(f"({sign}{_fmt(delta)})", delta_col, color) if len(ys_raw) > 1 else ""
     if threshold is not None:
         t_val, t_lbl, t_low = threshold
         met = (cur_v <= t_val) if t_low else (cur_v >= t_val)
-        tag = f"[{t_lbl}{' ✓' if met else ''}]"
+        tag = f"[{t_lbl}{'✓' if met else ''}]"
         tag_col = _GREEN if met else _YELLOW
         header = (
             f" {dot} {_paint(title, _WHITE, color)} "
             f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
-            f"{_paint(tag, tag_col, color)}"
+            f"{delta_str} {_paint(tag, tag_col, color)}"
         )
     else:
-        delta = ys_raw[-1] - ys_raw[0]
-        sign = "+" if delta >= 0 else ""
-        improved = (delta <= 0) if lower_is_better else (delta >= 0)
-        delta_col = _GREEN if improved else _RED
         header = (
-            f" {dot} {_paint(title, _WHITE, color)}  "
-            f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} "
-            f"{_paint(f'({sign}{_fmt(delta)})', delta_col, color)}"
+            f" {dot} {_paint(title, _WHITE, color)} "
+            f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} {delta_str}"
         )
 
     y_hi = _paint(f"{_fmt(y_max):>8} ┐", _DIM, color)
@@ -893,9 +877,14 @@ def format_hw_status_line(*, color: bool = True) -> str:
 
 
 def print_terminal_dashboard(
-    log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0, *, color: bool = True
+    log: ParsedLog,
+    panels: list[tuple[str, str]],
+    smooth: float = 0.0,
+    *,
+    color: bool = True,
+    show_table: bool = False,
 ) -> None:
-    """Print colored summary banner, progress bar, 2-column Braille plots, and milestone table."""
+    """Print clean zero-duplication summary header, live GPU/CPU bar, and 2-column Braille plots."""
     term_cols, term_rows = shutil.get_terminal_size((110, 44))
     cur_it = log.iters[-1] if log.iters else 0
     pct = (100.0 * cur_it / log.max_iters) if log.max_iters > 0 else 0.0
@@ -905,16 +894,16 @@ def print_terminal_dashboard(
     stage_label = log.stage_label()
     notes = diagnose_health(log)
 
-    rule_w = min(102, max(60, term_cols - 1))
+    rule_w = min(106, max(64, term_cols - 1))
     rule = _paint("━" * rule_w, _BORDER, color)
+    sps_txt = f"{log.latest_sps / 1000.0:.1f}k 步/s" if log.latest_sps >= 1000.0 else f"{log.latest_sps:.0f} 步/s"
+    dot = _paint(" · ", _DIM, color)
     print(rule)
     print(
-        f" {_paint('📊 ' + stage_label, _WHITE, color)} "
-        f"[{bar}] {_paint(f'{cur_it}/{log.max_iters} ({pct:.1f}%)', _BOLD + _CYAN, color)} "
-        f"{_paint('|', _DIM, color)} {_paint(f'{log.latest_sps:,.0f} 步/秒', _GREEN, color)} "
-        f"{_paint('|', _DIM, color)} {log.iter_time}/轮 "
-        f"{_paint('|', _DIM, color)} 已跑 {log.elapsed} "
-        f"{_paint('|', _DIM, color)} 剩 {log.eta}"
+        f" {_paint('📊 ' + stage_label, _WHITE, color)}  "
+        f"[{bar}] {_paint(f'{cur_it}/{log.max_iters} ({pct:.1f}%)', _BOLD + _CYAN, color)}"
+        f"{dot}{_paint(sps_txt, _GREEN, color)} ({log.iter_time}/轮)"
+        f"{dot}{log.elapsed} / 剩 {log.eta}"
     )
     print(format_hw_status_line(color=color))
     for note in notes:
@@ -932,11 +921,12 @@ def print_terminal_dashboard(
     if not log.iters:
         return
 
-    # Auto-fit Braille box height to terminal rows so top banner (progress + hardware + throughput) never scrolls off
+    # Auto-fit Braille box height to terminal rows (freed 8+ rows by omitting redundant table by default!)
     n_plot_rows = max(1, math.ceil(len(panels) / 2))
-    fixed_rows = 4 + len(notes) + (2 + len(panels)) + 3  # banner + hw strip + table + footer margin
+    table_rows = (2 + len(panels)) if show_table else 0
+    fixed_rows = 4 + len(notes) + table_rows + 2
     avail_per_row = (term_rows - fixed_rows) // n_plot_rows
-    box_h = max(4, min(7, avail_per_row - 3))
+    box_h = max(4, min(8, avail_per_row - 3))
     box_w = 38
     col_w = 54
     rendered = [
@@ -963,6 +953,9 @@ def print_terminal_dashboard(
             pad = max(2, col_w - _vis_width(l_txt))
             print(f"{l_txt}{' ' * pad}{r_txt}")
         print()
+
+    if not show_table:
+        return
 
     # Compact Chinese milestone table (up to 6 evenly spaced iterations)
     n_it = len(log.iters)
@@ -1188,6 +1181,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--html", nargs="?", const="AUTO", default=None, help="Save standalone SVG HTML (optional path)."
     )
+    parser.add_argument("--table", action="store_true", help="Also print historical milestone table below plots.")
     parser.add_argument("--no-color", action="store_true", help="Disable ANSI 256-color terminal styling.")
     args = parser.parse_args(argv)
     use_color = (not args.no_color) and (os.environ.get("NO_COLOR") is None)
@@ -1205,7 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
             panels = [(k, cn_title(k)) for k in keys]
         else:
             panels = default_panels(log)
-        print_terminal_dashboard(log, panels, smooth=args.term_smooth, color=use_color)
+        print_terminal_dashboard(log, panels, smooth=args.term_smooth, color=use_color, show_table=args.table)
         stem = os.path.splitext(log_path)[0]
         if args.png is not None:
             p_out = f"{stem}.png" if args.png == "AUTO" else args.png
@@ -1238,10 +1232,7 @@ def main(argv: list[str] | None = None) -> int:
                 with redirect_stdout(buf):
                     log_now = run_once()
                     ts = time.strftime("%H:%M:%S")
-                    footer = (
-                        f"吞吐 {log_now.latest_sps:,.0f} 步/秒 · 单轮 {log_now.iter_time} · 剩余 {log_now.eta}  "
-                        f"|  刷新 {ts} (每 {args.watch}s) · 按 q 退出"
-                    )
+                    footer = f"刷新 {ts} (每 {args.watch}s) · {os.path.basename(log_now.path)} · 按 q 退出"
                     print(f" {_paint(footer, _DIM, use_color)}")
                 frame = "\033[H" + "\033[K\n".join(buf.getvalue().splitlines()) + "\033[K\033[J"
                 sys.stdout.write(frame)
