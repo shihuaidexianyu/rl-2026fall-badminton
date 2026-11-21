@@ -338,6 +338,7 @@ def chase_velocity_reward(
     v_target: float = 3.4,
     radius_floor: float = 0.65,
     weight: float = 2.5,
+    turbo_boost: float = 0.0,
 ) -> torch.Tensor:
     """Signed sprint velocity projection toward incoming intercept anchor outside arm-reach radius.
 
@@ -350,6 +351,9 @@ def chase_velocity_reward(
     v_toward = (vel_xy * u).sum(dim=-1)
     far = active & (dist > radius_floor)
     scaled = (v_toward / max(v_target, 1e-3)).clamp(-0.5, 1.0)
+    if turbo_boost > 0.0:
+        turbo = ((v_toward - 1.4) / max(v_target - 1.4, 0.5)).clamp(0.0, 1.5).square()
+        scaled = scaled + float(turbo_boost) * turbo
     return weight * scaled * far.to(dtype=vel_xy.dtype)
 
 

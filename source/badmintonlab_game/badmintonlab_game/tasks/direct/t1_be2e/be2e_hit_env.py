@@ -859,7 +859,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         terms: dict[str, torch.Tensor] = {}
         vel_rew, track_narrow = RW.adaptive_vel_track(
-            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin
+            v_h,
+            v_ref,
+            cfg.vel_track_narrow,
+            cfg.vel_track_wide,
+            cfg.vel_track_lin,
+            subtract_zero_baseline=cfg.subtract_zero_baseline,
         )
         terms["vel_track"] = not_inc * vel_rew
         yaw_err_sq = (w_z - w_ref).square()
@@ -966,6 +971,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 v_target=hrcfg.chase_vel_target,
                 radius_floor=hrcfg.chase_vel_radius,
                 weight=hrcfg.chase_vel_weight,
+                turbo_boost=0.60 if self.hit_stage == "2c" else 0.0,
             )
         if hrcfg.chassis_smooth != 0.0:
             # Zero-cost inside exp during active sprint/swing so sprinting gets full +w (zero slow-down bias!)
@@ -1561,8 +1567,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist) or len(env_ids) == 0:
             return
         max_lvl = len(self._dist_table) - 1
-        delta = torch.where(success, torch.ones_like(env_ids), -torch.ones_like(env_ids))
-        self.env_dist_level[env_ids] = (self.env_dist_level[env_ids] + delta).clamp(0, max_lvl)
+        cur_lvl = self.env_dist_level[env_ids]
+        # In Stage 2C, gate expansion past level 2 (>2.6 m) on actual sprint speed >= 1.75 m/s
+        # so envs never get buried in 4.0 m misses before their legs accelerate out of the 1.5 m/s basin.
+        if self.hit_stage == "2c":
+            fast_enough = (cur_lvl < 2) | (self.peak_speed_ep[env_ids] >= 1.75)
+            up = success & fast_enough
+            delta = torch.where(up, torch.ones_like(env_ids), torch.where(success, torch.zeros_like(env_ids), -torch.ones_like(env_ids)))
+        else:
+            delta = torch.where(success, torch.ones_like(env_ids), -torch.ones_like(env_ids))
+        self.env_dist_level[env_ids] = (cur_lvl + delta).clamp(0, max_lvl)
 
     def _flush_curriculum_gpu(self) -> None:
         super()._flush_curriculum_gpu()

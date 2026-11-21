@@ -602,53 +602,61 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.hit.stage = "2c"
-        # Unlock full 100% rated motor torque on T1's 4 Hz soft-PD legs/arms (matching official eval-play clip=None!)
-        # Previously clamping q_target to soft_limits clipped Knee_Pitch 35% & Ankle_Pitch 22%, capping push-off!
+        # Unlock full 100% rated motor torque on T1's 4 Hz soft-PD legs/arms (proven 2.79 m/s / p90 2.96 m/s in sprint_probe_v2!)
         self.action_target_overshoot_scale = 1.5
-        self.rewards.action_oob = -0.2
+        self.rewards.action_oob = -0.1
 
-        # Balanced task mix + progressive per-env sprint distance expansion (2.4 -> 4.5 m) + 20% real 1 ms pool
-        self.hit.task_weights = (0.18, 0.08, 0.42, 0.32)
-        self.hit.receive_dist_start = 2.40
+        # 30% long-runway sprint HIT_LOCO + 70% serve/receive/rally + speed-gated 2.3 -> 4.5 m receive expansion
+        self.hit.task_weights = (0.30, 0.08, 0.36, 0.26)
+        self.loco.subtask_weights = (0.85, 0.15, 0.0)
+        self.loco.agile_distance = (2.5, 5.2)
+        self.loco.agile_face_travel = True
+        self.loco.agile_retarget_prob = 0.15
+        self.hit.receive_dist_start = 2.30
         self.hit.receive_dist_max = 4.50
-        self.hit.receive_flight_s_2b = (0.80, 1.45)
+        self.hit.receive_flight_s_2b = (0.85, 1.45)
         self.hit.receive_max_req_speed = 3.5
         self.hit.receive_min_time_margin = 0.22
         self.hit.receive_spawn_bounds = (-4.5, -2.0, -1.5, 1.5)
         self.hit.rally_recover_s = (0.70, 1.30)
         self.hit.pool_fraction = 0.20
         self.hit.ball_obs_noise_m = 0.015
-        self.hit.inflight_push_prob = 0.25
+        self.hit.inflight_push_prob = 0.20
 
-        # Progressive per-env curriculum climbs smoothly from 2.4 m to extreme 4.5 m sprints
+        # Speed-gated per-env curriculum climbs 2.3 -> 2.6 m on accuracy, then 3.0 -> 4.5 m as peak_speed >= 1.75 m/s
         self.hit_curriculum.enabled = True
         self.hit_curriculum.per_env_dist = True
-        self.hit_curriculum.dist_levels = (2.0, 2.4, 2.8, 3.2, 3.6, 4.0, 4.5)
+        self.hit_curriculum.dist_levels = (2.0, 2.3, 2.6, 3.0, 3.4, 3.9, 4.5)
 
-        # 1. Extreme sprint unlock (balanced HIT_LOCO return ~1:1 with HIT_RECEIVE; linear non-vanishing chase drive!)
+        # 1. Extreme sprint unlock (exact sprint_probe_v2 breakthrough recipe: subtract_zero_baseline + steep linear drive!)
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
-            (3.6, 2.8, 2.4),
+            (4.0, 3.2, 2.6),
         )
-        self.rewards.a_brake = 6.0
+        self.rewards.a_brake = 7.0
+        self.rewards.subtract_zero_baseline = True  # zero velocity reward at v=0 -> no standing/marching annuity!
         self.rewards.both_feet_air = 0.0  # allow true airborne sprint flight phase
-        self.rewards.action_rate_legs_scale = 16.0  # allow high-cadence hip/knee stride turnover
-        self.rewards.clearance_band = (0.05, 0.28)  # allow athletic knee lift
-        self.rewards.vel_track_narrow = 1.4
+        self.rewards.feet_air_time = 0.25
+        self.rewards.air_time_floor = 0.0
+        self.rewards.action_rate_legs_scale = 20.0  # allow high-cadence hip/knee stride turnover
+        self.rewards.clearance_band = (0.04, 0.30)  # allow athletic knee lift
+        self.rewards.foot_slip = -0.02
+        self.rewards.vel_track_narrow = 2.0
         self.rewards.vel_track_wide = 1.2
-        self.rewards.vel_track_lin = 1.8
-        self.rewards.progress_best = 1.4
-        self.rewards.arrive_speed_bonus = 2.2
-        self.hit_rewards.chase_progress_per_m = 4.0
-        self.hit_rewards.chase_vel_weight = 14.0
+        self.rewards.vel_track_lin = 4.5
+        self.rewards.progress_best = 2.2
+        self.rewards.arrive_speed_bonus = 3.0
+        self.hit_rewards.chase_progress_per_m = 4.5
+        self.hit_rewards.chase_vel_weight = 18.0
         self.hit_rewards.chase_vel_target = 3.4
-        self.hit_rewards.chase_vel_radius = 0.60
-        self.hit_rewards.sprint_grav_scale = 0.15  # allow aggressive forward sprint lean
+        self.hit_rewards.chase_vel_radius = 0.55
+        self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
-        self.hit_rewards.root_height_band = (0.52, 0.66)  # zero penalty inside elastic crouch band
+        self.rewards.root_height = -0.15
+        self.hit_rewards.root_height_band = (0.50, 0.68)  # 18 cm zero-penalty elastic crouch & push-off band
         self.hit_rewards.chassis_smooth = 0.18
         self.hit_rewards.foot_impact_soft = 0.18
         self.hit_rewards.foot_impact_bw_thresh = 2.8
@@ -665,4 +673,17 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.miss = -5.0
         self.hit_rewards.net_cross = 3.5
         self.hit_rewards.land_in = 5.0
-        self.hit_rewards.fall_2b = -8.0
+        self.hit_rewards.fall_2b = -6.0
+        self.termination.max_tilt_rad = 1.15
+
+
+@configclass
+class T1Be2eHit2CFastEnvCfg(T1Be2eHit2CEnvCfg):
+    """Stage 2C fast 500 Hz (2 ms x 10) turbo-sprint & elastic hitting (100% tunnel-free up to 18 m/s; 2.5x faster)."""
+
+    decimation = 10
+    sim: SimulationCfg = SimulationCfg(
+        dt=0.002,
+        render_interval=10,
+        physx=PhysxCfg(gpu_max_rigid_patch_count=2**23, gpu_max_rigid_contact_count=2**24),
+    )
