@@ -387,6 +387,12 @@ class Be2eHitRewardCfg:
     swing_post_high_s: float = 0.55
     swing_grav_low: float = 0.50
     swing_grav_high: float = 1.50
+    # Post-Phase-2 biomechanics energy-efficiency polish (0.0 in 2A/2B skill acquisition; enabled in 2BPolish & 2C)
+    joint_power: float = 0.0
+    joint_power_omega_ref: float = 8.0
+    joint_power_neg_scale: float = 0.25
+    joint_power_swing_arm_scale: float = 0.15
+    joint_power_idle_mult: float = 1.35
 
 
 @configclass
@@ -492,8 +498,20 @@ class T1Be2eHit2BFastEnvCfg(T1Be2eHit2BEnvCfg):
 
 
 @configclass
+class T1Be2eHit2BPolishEnvCfg(T1Be2eHit2BEnvCfg):
+    """Official 1 ms x 20 Sim2Sim polish + phase-aware joint mechanical power grace fine-tuning (pre-2C / pre-Stage 3)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.hit.stage = "2b"
+        self.hit.receive_dist_start = 2.80
+        self.hit_rewards.joint_power = -0.35
+        self.hit_curriculum.enabled = False
+
+
+@configclass
 class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
-    """Stage 2C: Stratified real self-play pool + in-flight pushes + ball observation noise."""
+    """Stage 2C: Stratified real self-play pool + in-flight pushes + ball obs noise + energy-efficient motion."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -502,4 +520,5 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.pool_fraction = 0.50  # 50% of receive/rally (= 40% of total when loco+serve=30% -> configurable)
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.35
+        self.hit_rewards.joint_power = -0.25
         self.hit_curriculum.enabled = False

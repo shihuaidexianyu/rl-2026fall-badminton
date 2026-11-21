@@ -168,6 +168,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.record_shots: bool = False
         self.shot_records: list[dict[str, float]] = []
 
+        # Phase-aware biomechanics motor power mask & Wattage telemetry
+        self.right_arm_mask = torch.tensor(
+            [jn.startswith("Right_Shoulder_") or jn.startswith("Right_Elbow_") for jn in self.joint_names],
+            dtype=torch.bool,
+            device=dev,
+        )
+        self.power_sum = torch.zeros(n, device=dev)
+        self.power_count = torch.zeros(n, device=dev)
+        self.last_mech_power_w = torch.zeros(n, device=dev)
+
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
         r = self.cfg.hit_rewards
@@ -863,6 +873,22 @@ class T1Be2eHitEnv(T1Be2eEnv):
         terms["root_height"] = cfg.root_height * (root[:, 2] - cfg.root_height_nominal).square()
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
         terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
+        norm_power, raw_watts = RW.phase_joint_power_cost(
+            data.applied_torque,
+            data.joint_vel,
+            self.rated_torque,
+            swing_mask=pre_swing | post_low,
+            right_arm_mask=self.right_arm_mask,
+            omega_ref=hrcfg.joint_power_omega_ref,
+            neg_work_scale=hrcfg.joint_power_neg_scale,
+            swing_arm_scale=hrcfg.joint_power_swing_arm_scale,
+            idle_non_racket_mult=hrcfg.joint_power_idle_mult,
+        )
+        self.last_mech_power_w = raw_watts
+        self.power_sum += raw_watts
+        self.power_count += 1.0
+        if hrcfg.joint_power != 0.0:
+            terms["joint_power"] = hrcfg.joint_power * norm_power
         dq = (self.q_target - self.prev_q_target) / dt
         terms["action_rate_legs"] = cfg.action_rate_legs * (
             dq[:, self.leg_ids] / cfg.action_rate_legs_scale
@@ -1236,6 +1262,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if len(ran) == 0:
             for val in self.episode_sums.values():
                 val[env_ids] = 0.0
+            self.power_sum[env_ids] = 0.0
+            self.power_count[env_ids] = 0.0
             return
         log = self._step_log
         for name, val in self.episode_sums.items():
@@ -1247,6 +1275,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         log["Episode_Termination/task_done"] = self.task_done[ran].float().mean()
         counts = self.clip_count[ran].clamp_min(1.0)
         log["Diag/action_clip_rate"] = (self.clip_sum[ran] / counts).mean()
+        p_counts = self.power_count[ran].clamp_min(1.0)
+        log["Diag/mech_power_w"] = (self.power_sum[ran] / p_counts).mean()
+        self.power_sum[env_ids] = 0.0
+        self.power_count[env_ids] = 0.0
 
         # Per-task & Stage 2 hitting diagnostics
         ht = self.hit_task[ran]

@@ -73,6 +73,8 @@ def _run_suite(
 
     rally_outcomes: list[tuple[int, bool]] = []
     completed_eps = 0
+    power_acc = 0.0
+    power_steps = 0
     for _ in range(max_steps):
         if fixed_arc_pair:
             half = n // 2
@@ -85,6 +87,8 @@ def _run_suite(
             pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
             pre_fell = base.fallen.clone()
             obs, _, dones, _ = vec_env.step(action)
+            power_acc += float(base.last_mech_power_w.mean().item())
+            power_steps += 1
         done_ids = dones.bool().nonzero(as_tuple=False).squeeze(-1)
         if len(done_ids) > 0:
             completed_eps += len(done_ids)
@@ -95,7 +99,8 @@ def _run_suite(
             break
 
     base.record_shots = False
-    return list(base.shot_records[:target_trials]), rally_outcomes[:target_trials]
+    mean_power_w = power_acc / max(power_steps, 1)
+    return list(base.shot_records[:target_trials]), rally_outcomes[:target_trials], mean_power_w
 
 
 def main():
@@ -119,14 +124,14 @@ def main():
     actor = runner.alg.policy.eval()
 
     # 1. Serve suite (1,024 trials)
-    srv_rec, _ = _run_suite(vec_env, actor, (0.0, 1.0, 0.0, 0.0), args.serve_trials, max_steps=900)
+    srv_rec, _, srv_w = _run_suite(vec_env, actor, (0.0, 1.0, 0.0, 0.0), args.serve_trials, max_steps=900)
     srv_n = max(len(srv_rec), 1)
     srv_legal = sum(r["legal_in"] for r in srv_rec) / srv_n
     srv_high = sum(r["high_serve_fault"] for r in srv_rec) / srv_n
     srv_fall = sum(r["fell"] for r in srv_rec) / srv_n
 
     # 2. Full-court holdout receive suite (2,048 trials, paired shot_arc = -0.8 vs +0.8)
-    rec_rec, _ = _run_suite(
+    rec_rec, _, rec_w = _run_suite(
         vec_env,
         actor,
         (0.0, 0.0, 1.0, 0.0),
@@ -157,7 +162,7 @@ def main():
     arc_sep = float((z_hi.median() - z_low.median()).item()) if (z_low.numel() > 0 and z_hi.numel() > 0) else 0.0
 
     # 3. 3-shot continuous rally suite (512 trials)
-    _, ral_out = _run_suite(
+    _, ral_out, ral_w = _run_suite(
         vec_env, actor, (0.0, 0.0, 0.0, 1.0), args.rally_trials, max_steps=1200, receive_dist=2.20, rally_shots=3
     )
     ral_n = max(len(ral_out), 1)
@@ -176,21 +181,28 @@ def main():
     gates["passed"] = all(gates.values())
     result = {
         "checkpoint": os.path.abspath(args.checkpoint),
-        "serve": {"trials": len(srv_rec), "legal_rate": srv_legal, "high_fault_rate": srv_high, "fall_rate": srv_fall},
+        "serve": {
+            "trials": len(srv_rec),
+            "legal_rate": srv_legal,
+            "high_fault_rate": srv_high,
+            "fall_rate": srv_fall,
+            "mean_power_w": srv_w,
+        },
         "receive": {
             "trials": len(rec_rec),
             "legal_rate": rec_legal,
             "median_land_err_m": med_err,
             "arc_net_z_sep_m": arc_sep,
             "fall_rate": rec_fall,
+            "mean_power_w": rec_w,
         },
-        "rally3": {"trials": len(ral_out), "three_shot_clean_rate": ral_3shot},
+        "rally3": {"trials": len(ral_out), "three_shot_clean_rate": ral_3shot, "mean_power_w": ral_w},
         "stage2_gate": gates,
     }
     print(
-        f"[Stage2] Serve(n={len(srv_rec)}): legal={srv_legal:.2%} high={srv_high:.2%} fall={srv_fall:.2%} | "
-        f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} med_err={med_err:.2f}m arc_sep={arc_sep:.2f}m fall={rec_fall:.2%} | "
-        f"Rally3(n={len(ral_out)}): clean3={ral_3shot:.2%} -> Stage2={'PASS' if gates['passed'] else 'FAIL'}",
+        f"[Stage2] Serve(n={len(srv_rec)}): legal={srv_legal:.2%} high={srv_high:.2%} fall={srv_fall:.2%} ({srv_w:.0f}W) | "
+        f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} med_err={med_err:.2f}m arc_sep={arc_sep:.2f}m fall={rec_fall:.2%} ({rec_w:.0f}W) | "
+        f"Rally3(n={len(ral_out)}): clean3={ral_3shot:.2%} ({ral_w:.0f}W) -> Stage2={'PASS' if gates['passed'] else 'FAIL'}",
         flush=True,
     )
     out = args.output or os.path.join(

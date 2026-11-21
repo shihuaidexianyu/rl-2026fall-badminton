@@ -50,6 +50,7 @@ from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import (  # noqa: E402
     T1Be2eHit2AFastEnvCfg,
     T1Be2eHit2BEnvCfg,
     T1Be2eHit2BFastEnvCfg,
+    T1Be2eHit2BPolishEnvCfg,
     T1Be2eHit2CEnvCfg,
 )
 from isaaclab.markers import VisualizationMarkers, VisualizationMarkersCfg  # noqa: E402
@@ -68,6 +69,7 @@ CFG_MAP = {
     "T1-Be2e-Hit2AFast-v0": T1Be2eHit2AFastEnvCfg,
     "T1-Be2e-Hit2B-v0": T1Be2eHit2BEnvCfg,
     "T1-Be2e-Hit2BFast-v0": T1Be2eHit2BFastEnvCfg,
+    "T1-Be2e-Hit2BPolish-v0": T1Be2eHit2BPolishEnvCfg,
     "T1-Be2e-Hit2C-v0": T1Be2eHit2CEnvCfg,
 }
 
@@ -529,13 +531,14 @@ def main() -> None:
                     status = "[发球下落] 引拍准备合法低位发球..." if kind == "serve" else "[来球逼近] 移动选位挥拍..."
                     st_col = (130, 215, 255)
 
+                power_w = float(base.last_mech_power_w[0].cpu())
                 extra_rally = f"  |  多拍进度: 第 {rally_idx + 1}/{len(sc['shots'])} 拍" if kind == "rally" else ""
                 lines = [
                     (sc["title"], F_TITLE, (255, 255, 255)),
                     (f"状态：{status}{extra_rally}", F_TEXT, st_col),
                     (
                         f"球速 {b_speed:4.1f} m/s  |  球高 {max(0.0, float(b_pos_w[2] - origin[2])):4.2f} m  |  "
-                        f"拍球距 {rb_dist:4.2f} m  |  目标落点 ({tgt_xy[0]:.1f}, {tgt_xy[1]:+.1f})",
+                        f"拍球距 {rb_dist:4.2f} m  |  电机功耗 {power_w:5.0f} W  |  目标 ({tgt_xy[0]:.1f}, {tgt_xy[1]:+.1f})",
                         F_TEXT,
                         (235, 235, 235),
                     ),

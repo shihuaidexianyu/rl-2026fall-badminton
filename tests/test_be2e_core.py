@@ -373,3 +373,39 @@ def test_triton_rk4_exact_parity_and_per_env_feeder():
         ok_t, nz_t = BF._net_clear_incoming(st, vl, dt=0.04, steps=50)
         ok_c, nz_c = BF._net_clear_incoming(st.cpu(), vl.cpu(), dt=0.04, steps=50)
         assert torch.equal(ok_t, ok_c.cuda()) and torch.allclose(nz_t, nz_c.cuda(), atol=1e-4)
+
+
+def test_phase_joint_power_cost_biomechanics():
+    # 4 joints: [knee (130 Nm), right_shoulder (38 Nm), right_elbow (38 Nm), head (7 Nm)]
+    rated = torch.tensor([130.0, 38.0, 38.0, 7.0])
+    right_arm = torch.tensor([False, True, True, False])
+
+    # 1. Positive mechanical work costs 4x more than negative braking work (neg_work_scale=0.25)
+    tau = torch.tensor([[65.0, 0.0, 0.0, 0.0], [65.0, 0.0, 0.0, 0.0]])
+    qd = torch.tensor([[4.0, 0.0, 0.0, 0.0], [-4.0, 0.0, 0.0, 0.0]])
+    swing = torch.tensor([False, False])
+    c, w = RW.phase_joint_power_cost(tau, qd, rated, swing, right_arm, neg_work_scale=0.25)
+    assert math.isclose(w[0].item(), 260.0, rel_tol=1e-5)
+    assert math.isclose(w[1].item(), 65.0, rel_tol=1e-5)
+    assert math.isclose(c[0].item() / c[1].item(), 4.0, rel_tol=1e-5)
+
+    # 2. Swing window relaxes right-arm power to 0.15x (preserves smash explosiveness) while idle non-racket is 1.35x
+    tau_arm = torch.tensor([[0.0, 19.0, 0.0, 0.0], [0.0, 19.0, 0.0, 0.0]])
+    qd_arm = torch.tensor([[0.0, 4.0, 0.0, 0.0], [0.0, 4.0, 0.0, 0.0]])
+    c_arm, _ = RW.phase_joint_power_cost(
+        tau_arm, qd_arm, rated, torch.tensor([True, False]), right_arm, swing_arm_scale=0.15
+    )
+    assert math.isclose(c_arm[0].item() / c_arm[1].item(), 0.15, rel_tol=1e-5)
+    tau_leg = torch.tensor([[65.0, 0.0, 0.0, 0.0], [65.0, 0.0, 0.0, 0.0]])
+    qd_leg = torch.tensor([[4.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]])
+    c_leg, _ = RW.phase_joint_power_cost(
+        tau_leg, qd_leg, rated, torch.tensor([True, False]), right_arm, idle_non_racket_mult=1.35
+    )
+    assert math.isclose(c_leg[1].item() / c_leg[0].item(), 1.35, rel_tol=1e-5)
+
+    # 3. Dimensionless normalization treats 50%-torque knee and 50%-torque head identically
+    tau_eq = torch.tensor([[65.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 3.5]])
+    qd_eq = torch.tensor([[4.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 4.0]])
+    c_eq, w_eq = RW.phase_joint_power_cost(tau_eq, qd_eq, rated, torch.tensor([False, False]), right_arm)
+    assert math.isclose(c_eq[0].item(), c_eq[1].item(), rel_tol=1e-5)
+    assert w_eq[0].item() > w_eq[1].item() * 15.0  # raw Watts reflect physical scale (260 W vs 14 W)

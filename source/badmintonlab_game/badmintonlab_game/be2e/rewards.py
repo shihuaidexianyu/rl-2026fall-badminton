@@ -248,3 +248,41 @@ def smooth_fall_clawback(
     decay = (1.0 - time_since_hit / window_s).clamp(0.0, 1.0)
     active = fell & has_contact & (time_since_hit >= 0.0) & (time_since_hit < window_s)
     return -c_max * decay * shot_paid.clamp(0.0, cap_paid) * active.float()
+
+
+def phase_joint_power_cost(
+    applied_torque: torch.Tensor,
+    joint_vel: torch.Tensor,
+    rated_torque: torch.Tensor,
+    swing_mask: torch.Tensor,
+    right_arm_mask: torch.Tensor,
+    *,
+    omega_ref: float = 8.0,
+    neg_work_scale: float = 0.25,
+    swing_arm_scale: float = 0.15,
+    idle_non_racket_mult: float = 1.35,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Phase-aware normalized mechanical power cost & total effective motor power in Watts.
+
+    * Positive mechanical work ``max(tau * qd, 0)`` is weighted 1.0x; eccentric/braking negative
+      work ``|min(tau * qd, 0)|`` is weighted ``neg_work_scale`` (default 0.25x).
+    * Per-joint normalization by ``rated_torque * omega_ref`` puts high-torque legs (130 N·m)
+      and light arms/head (7–38 N·m) on equal dimensionless footing.
+    * During the causal swing burst window (``swing_mask``), right-arm joints are relaxed to
+      ``swing_arm_scale`` (0.15x) so explosive smashes & deep clears stay uninhibited, while
+      non-racket joints outside swing receive ``idle_non_racket_mult`` (1.35x) to prune flailing.
+    Returns ``(normalized_power_cost (N,), raw_effective_watts (N,))``.
+    """
+    power = applied_torque * joint_vel
+    eff_power = power.clamp_min(0.0) + neg_work_scale * (-power).clamp_min(0.0)
+    raw_watts = eff_power.sum(dim=-1)
+
+    denom = (rated_torque.to(device=power.device, dtype=power.dtype).clamp_min(1.0) * omega_ref).unsqueeze(0)
+    norm_p = eff_power / denom
+
+    arm_m = right_arm_mask.to(device=power.device, dtype=power.dtype).unsqueeze(0)
+    in_sw = swing_mask.to(device=power.device, dtype=power.dtype).unsqueeze(-1)
+    w_arm = in_sw * swing_arm_scale + (1.0 - in_sw) * 1.0
+    w_other = in_sw * 1.0 + (1.0 - in_sw) * idle_non_racket_mult
+    weights = arm_m * w_arm + (1.0 - arm_m) * w_other
+    return (norm_p * weights).mean(dim=-1), raw_watts
