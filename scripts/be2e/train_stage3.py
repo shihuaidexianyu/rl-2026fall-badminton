@@ -46,6 +46,11 @@ parser.add_argument(
     default=0,
     help="If > 0, switch to pure 50 Hz (macro_steps=1) starting at this iter for eval-play parity.",
 )
+parser.add_argument(
+    "--init_weights",
+    default=None,
+    help="Warm-start Actor/Critic weights from a fast surrogate checkpoint (fresh optimizer, log_std, and real PFSP pool).",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=6)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -154,7 +159,21 @@ def main(env_cfg, agent_cfg):
         vec_env.set_live_policy(runner.alg.policy)
 
         pool_ckpt_path = os.path.join(log_dir, "pfsp_pool.pt")
-        if agent_cfg.resume:
+        if args_cli.init_weights and not agent_cfg.resume:
+            print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
+            payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
+            sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
+            ac_sd = {k: v for k, v in sd.items() if k.startswith(("actor.", "critic."))}
+            missing, unexpected = runner.alg.policy.load_state_dict(ac_sd, strict=False)
+            print(
+                f"[Stage3] Loaded {len(ac_sd)} tensors (kept fresh log_std; missing={missing}, unexpected={unexpected})",
+                flush=True,
+            )
+            # Moderate fresh exploration std so warm-started brain adapts smoothly to real 1 ms PhysX
+            runner.alg.policy.set_std_bounds(
+                [0.32, 0.32, 0.32, 0.25, 0.25], list(HL_MIN_STD), list(HL_MAX_STD), reset_log_std=True
+            )
+        elif agent_cfg.resume:
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
             print(f"[Stage3] Resuming high-level policy from: {path}", flush=True)
             runner.load(path)
