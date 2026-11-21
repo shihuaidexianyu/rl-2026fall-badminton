@@ -72,52 +72,79 @@ def _eval_matchup(
     vec_env.pool.in_selfplay = mode == "mirror"
     vec_env.set_live_policy(_DeterministicPolicyShim(hl_actor))
 
-    obs_td, _ = vec_env.reset()
-    vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
-    vec_env.pool.baseline_style.fill_(style_id)
-    vec_env.pool.learner_side.copy_(balanced_side)
+    # Unbiased full-cohort waves: wait for 100% of wave courts to finish 1 rally and index by env_id
+    outcomes_win: list[bool] = []
+    outcomes_decided: list[bool] = []
+    outcomes_hits: list[float] = []
+    outcomes_srv_flt: list[bool] = []
+    outcomes_dbl: list[bool] = []
+    outcomes_fall: list[bool] = []
 
-    wins = 0
-    decided = 0
-    rallies = 0
-    hits_sum = 0.0
-    serve_faults = 0
-    double_hits = 0
-    falls = 0
-
-    for _ in range(max_macro_steps):
+    while len(outcomes_hits) < target_rallies:
+        obs_td, _ = vec_env.reset()
         vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
         vec_env.pool.baseline_style.fill_(style_id)
         vec_env.pool.learner_side.copy_(balanced_side)
-        action = hl_actor(obs_td["policy"])
-        obs_td, rew, done, extras = vec_env.step(action)
-        done_ids = done.bool().nonzero(as_tuple=False).squeeze(-1)
-        if len(done_ids) > 0:
-            rallies += len(done_ids)
-            # Recover per-court outcome from learner reward sign (exclude timeouts)
-            tout = extras["time_outs"][done_ids].bool()
-            dec = ~tout
-            if dec.any():
-                dec_rew = rew[done_ids[dec]]
-                wins += int((dec_rew > 0.0).sum().item())
-                decided += int(dec.sum().item())
-            log = extras.get("log", {})
-            hits_sum += float(log.get("SP/mean_rally_hits", 0.0)) * len(done_ids)
-            serve_faults += int(round(float(log.get("SP/serve_fault_rate", 0.0)) * len(done_ids)))
-            double_hits += int(round(float(log.get("SP/double_hit_rate", 0.0)) * len(done_ids)))
-            falls += int(round(float(log.get("SP/self_fall_rate", 0.0)) * len(done_ids)))
-        if rallies >= target_rallies:
+
+        wave_done = torch.zeros(n, dtype=torch.bool, device=vec_env.device)
+        wave_win = [False] * n
+        wave_dec = [False] * n
+        wave_hits = [0.0] * n
+        wave_srv = [False] * n
+        wave_dbl = [False] * n
+        wave_fall = [False] * n
+
+        for _ in range(max_macro_steps):
+            vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
+            vec_env.pool.baseline_style.fill_(style_id)
+            vec_env.pool.learner_side.copy_(balanced_side)
+            action = hl_actor(obs_td["policy"])
+            obs_td, rew, done, extras = vec_env.step(action)
+            newly = done.bool() & (~wave_done)
+            if newly.any():
+                ds = vec_env.last_done_stats
+                ds_ids = ds["done_ids"].tolist() if ds else []
+                id_to_pos = {cid: pos for pos, cid in enumerate(ds_ids)}
+                ids = newly.nonzero(as_tuple=False).squeeze(-1).tolist()
+                tout = extras["time_outs"].bool()
+                for i in ids:
+                    wave_done[i] = True
+                    is_dec = not bool(tout[i].item())
+                    wave_dec[i] = is_dec
+                    wave_win[i] = bool(rew[i].item() > 0.0) if is_dec else False
+                    pos = id_to_pos.get(i, -1)
+                    if pos >= 0:
+                        wave_hits[i] = float(ds["hits"][pos].item())
+                        wave_srv[i] = bool(ds["serve_fault"][pos].item())
+                        wave_dbl[i] = bool(ds["double_hit"][pos].item())
+                        wave_fall[i] = bool(ds["fall"][pos].item())
+            if wave_done.all():
+                break
+
+        done_mask = wave_done.cpu().tolist()
+        for i in range(n):
+            if done_mask[i]:
+                outcomes_win.append(wave_win[i])
+                outcomes_decided.append(wave_dec[i])
+                outcomes_hits.append(wave_hits[i])
+                outcomes_srv_flt.append(wave_srv[i])
+                outcomes_dbl.append(wave_dbl[i])
+                outcomes_fall.append(wave_fall[i])
+        if not any(done_mask):
             break
 
-    denom = max(rallies, 1)
+    k = min(len(outcomes_hits), target_rallies)
+    decided = sum(outcomes_decided[:k])
+    wins = sum(w for w, d in zip(outcomes_win[:k], outcomes_decided[:k]) if d)
+    denom = max(k, 1)
     return {
-        "rallies": rallies,
+        "rallies": k,
         "decided": decided,
         "win_rate": wins / max(decided, 1),
-        "mean_rally_hits": hits_sum / denom,
-        "serve_legal_rate": 1.0 - serve_faults / denom,
-        "double_hit_rate": double_hits / denom,
-        "self_fall_rate": falls / denom,
+        "mean_rally_hits": sum(outcomes_hits[:k]) / denom,
+        "serve_legal_rate": 1.0 - sum(outcomes_srv_flt[:k]) / denom,
+        "double_hit_rate": sum(outcomes_dbl[:k]) / denom,
+        "self_fall_rate": sum(outcomes_fall[:k]) / denom,
         "macro_steps": macro_steps,
     }
 

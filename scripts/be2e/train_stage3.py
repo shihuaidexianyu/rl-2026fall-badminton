@@ -26,9 +26,9 @@ import cli_args  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2e-SelfPlay-v0")
 parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 2BPolish/2C low-level checkpoint.")
-parser.add_argument("--num_envs", type=int, default=4096, help="Number of parallel two-player badminton courts.")
+parser.add_argument("--num_envs", type=int, default=16384, help="Number of parallel two-player badminton courts.")
 parser.add_argument("--seed", type=int, default=42)
-parser.add_argument("--max_iterations", type=int, default=1500)
+parser.add_argument("--max_iterations", type=int, default=600)
 parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")
 parser.add_argument("--promote_win_rate", type=float, default=0.65, help="Baseline win rate to unlock self-play.")
 parser.add_argument("--min_warmup_rallies", type=int, default=30000)
@@ -98,7 +98,19 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
 def main(env_cfg, agent_cfg):
     agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
     env_cfg.scene.num_envs = args_cli.num_envs
-    if env_cfg.scene.num_envs >= 4096:
+    if env_cfg.scene.num_envs >= 16384:
+        env_cfg.sim.physx.gpu_max_rigid_patch_count = max(env_cfg.sim.physx.gpu_max_rigid_patch_count, 2**24)
+        env_cfg.sim.physx.gpu_max_rigid_contact_count = max(env_cfg.sim.physx.gpu_max_rigid_contact_count, 2**25)
+        env_cfg.sim.physx.gpu_found_lost_pairs_capacity = max(env_cfg.sim.physx.gpu_found_lost_pairs_capacity, 2**24)
+        env_cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity = max(
+            env_cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity, 2**25
+        )
+        env_cfg.sim.physx.gpu_total_aggregate_pairs_capacity = max(
+            env_cfg.sim.physx.gpu_total_aggregate_pairs_capacity, 2**24
+        )
+        env_cfg.sim.physx.gpu_collision_stack_size = max(env_cfg.sim.physx.gpu_collision_stack_size, 2**28)
+        env_cfg.sim.physx.gpu_heap_capacity = max(env_cfg.sim.physx.gpu_heap_capacity, 2**28)
+    elif env_cfg.scene.num_envs >= 4096:
         env_cfg.sim.physx.gpu_max_rigid_patch_count = max(env_cfg.sim.physx.gpu_max_rigid_patch_count, 2**23)
         env_cfg.sim.physx.gpu_max_rigid_contact_count = max(env_cfg.sim.physx.gpu_max_rigid_contact_count, 2**24)
     if args_cli.max_iterations is not None:

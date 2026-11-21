@@ -329,6 +329,9 @@ class PFSPOpponentPool:
             "ema_win_base": self.ema_win_base,
             "ema_win_hist": self.ema_win_hist,
             "ema_win_self": self.ema_win_self,
+            "ema_serve_fault": self.ema_serve_fault,
+            "ema_self_fall": self.ema_self_fall,
+            "ema_rally_hits": self.ema_rally_hits,
             "snapshots": [
                 {
                     "tag": s.tag,
@@ -347,6 +350,9 @@ class PFSPOpponentPool:
         self.ema_win_base = float(state.get("ema_win_base", 0.0))
         self.ema_win_hist = float(state.get("ema_win_hist", 0.5))
         self.ema_win_self = float(state.get("ema_win_self", 0.5))
+        self.ema_serve_fault = float(state.get("ema_serve_fault", 0.0))
+        self.ema_self_fall = float(state.get("ema_self_fall", 0.0))
+        self.ema_rally_hits = float(state.get("ema_rally_hits", 0.0))
         self.snapshots.clear()
         for item in state.get("snapshots", []):
             sd = item["state_dict"]

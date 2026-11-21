@@ -239,40 +239,50 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
     def _env_origins(self) -> torch.Tensor:
         return self.unwrapped.scene.env_origins
 
-    def _canonical_frames(
-        self, side: int
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute canonical 20 ms frames for ``side``: ``(self_f, opp_f, ball_f, ball_p, ball_v)``."""
+    def _canonical_frames_both(self) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        """Compute canonical 20 ms frames for both sides in one pass (no duplicate yaw/trig work)."""
         origins = self._env_origins()
-        r_self = self._robots[side].data
-        r_opp = self._robots[1 - side].data
+        r0 = self._robots[0].data
+        r1 = self._robots[1].data
         sh = self._shuttle.data
 
-        self_p = canonicalize_pos(r_self.root_pos_w - origins, side)
-        self_v = canonicalize_vel(r_self.root_lin_vel_w, side)
-        self_yaw = canonicalize_yaw(yaw_from_quat(r_self.root_quat_w), side)
+        p0 = r0.root_pos_w - origins
+        v0 = r0.root_lin_vel_w
+        y0 = yaw_from_quat(r0.root_quat_w)
+        p1 = r1.root_pos_w - origins
+        v1 = r1.root_lin_vel_w
+        y1 = yaw_from_quat(r1.root_quat_w)
+        bp = sh.root_pos_w - origins
+        bv = sh.root_lin_vel_w
 
-        opp_p = canonicalize_pos(r_opp.root_pos_w - origins, side)
-        opp_v = canonicalize_vel(r_opp.root_lin_vel_w, side)
-        opp_yaw = canonicalize_yaw(yaw_from_quat(r_opp.root_quat_w), side)
+        # Side 0 canonical frames
+        f_r0_s0 = pack_agent_frame_7d(p0, v0, wrap_to_pi(y0), r0.projected_gravity_b)
+        f_r1_s0 = pack_agent_frame_7d(p1, v1, wrap_to_pi(y1), r1.projected_gravity_b)
+        f_b_s0 = pack_ball_frame_6d(bp, bv)
 
-        ball_p = canonicalize_pos(sh.root_pos_w - origins, side)
-        ball_v = canonicalize_vel(sh.root_lin_vel_w, side)
+        # Side 1 = exact 180-deg Z-rotation of (x, y, cos, sin, vx, vy), keeping z & tilt unchanged
+        neg7 = torch.tensor((-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, 1.0), device=self.device, dtype=f_r0_s0.dtype)
+        neg6 = torch.tensor((-1.0, -1.0, 1.0, -1.0, -1.0, 1.0), device=self.device, dtype=f_b_s0.dtype)
+        f_r1_s1 = f_r1_s0 * neg7
+        f_r0_s1 = f_r0_s0 * neg7
+        f_b_s1 = f_b_s0 * neg6
+        return (f_r0_s0, f_r1_s0, f_b_s0), (f_r1_s1, f_r0_s1, f_b_s1)
 
-        self_f = pack_agent_frame_7d(self_p, self_v, self_yaw, r_self.projected_gravity_b)
-        opp_f = pack_agent_frame_7d(opp_p, opp_v, opp_yaw, r_opp.projected_gravity_b)
-        ball_f = pack_ball_frame_6d(ball_p, ball_v)
-        return self_f, opp_f, ball_f, ball_p, ball_v
-
-    def _compute_side_ball_and_hl(
+    def _compute_side_ball_only(
         self, side: int
-    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], tuple[torch.Tensor, ...]]:
         origins = self._env_origins()
         sh = self._shuttle.data
         ball_p = canonicalize_pos(sh.root_pos_w - origins, side)
         ball_v = canonicalize_vel(sh.root_lin_vel_w, side)
         flags = BS.compute_ball_flags(ball_p, ball_v)
         preview = BS.preview_ball_trajectory_fast(ball_p, ball_v)
+        return ball_p, ball_v, preview, flags
+
+    def _compute_side_ball_and_hl(
+        self, side: int
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], tuple[torch.Tensor, ...], torch.Tensor]:
+        ball_p, ball_v, preview, flags = self._compute_side_ball_only(side)
         hl_obs = build_stage3_hl_obs(self._tactical_hist[side], preview, *flags)
         return ball_p, ball_v, preview, flags, hl_obs
 
@@ -340,13 +350,14 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         if len(court_ids) == 0:
             return
         self.pool.assign_on_reset(court_ids)
+        frames_both = self._canonical_frames_both()
         for side in (0, 1):
             robot = self._robots[side]
             q_rel = robot.data.joint_pos[court_ids] - self._contracts[side].default_q
             zeros_a = torch.zeros_like(q_rel)
             self._a_sent[side][court_ids] = 0.0
             self._proprio_hist[side].reset(court_ids, q_rel, zeros_a)
-            self_f, opp_f, ball_f, _, _ = self._canonical_frames(side)
+            self_f, opp_f, ball_f = frames_both[side]
             self._tactical_hist[side].reset(court_ids, self_f[court_ids], opp_f[court_ids], ball_f[court_ids])
         self._prev_u_hl[court_ids] = 0.0
         self._has_prev_hl[court_ids] = False
@@ -495,29 +506,33 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             origins = self._env_origins()
             prev_ball_x = self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]
 
-            # 1. Build 216-dim low-level obs & run frozen Stage 2 Actor for both players
-            a_sent_sides: list[torch.Tensor] = []
+            # 1. Build 216-dim low-level obs & run frozen Stage 2 Actor for both players in ONE batched forward pass
             with torch.no_grad():
+                ll_obs_pair: list[torch.Tensor] = []
                 for side in (0, 1):
-                    bp, bv, prev, flags, _ = self._compute_side_ball_and_hl(side)
+                    bp, bv, prev, flags = self._compute_side_ball_only(side)
                     ll_obs = self._build_low_level_obs(
                         side, targets[side][0], targets[side][1], targets[side][2], bp, bv, prev, flags[0], flags[1]
                     )
                     # Push pre-step (q_t, a_sent_{t-1}) before updating a_sent_t -> exact Stage 2 parity!
                     q_rel_pre = self._robots[side].data.joint_pos - self._contracts[side].default_q
                     self._proprio_hist[side].push(q_rel_pre, self._a_sent[side])
-                    a_raw_ll = self.low_level_actor(ll_obs)
-                    _, a_sent_ll, _ = self._contracts[side](a_raw_ll)
-                    self._a_sent[side].copy_(a_sent_ll)
-                    a_sent_sides.append(a_sent_ll)
+                    ll_obs_pair.append(ll_obs)
+                a_raw_both = self.low_level_actor(torch.cat(ll_obs_pair, dim=0))
+                a_raw_0, a_raw_1 = a_raw_both.split(self.court_count, dim=0)
+                _, a_sent_0, _ = self._contracts[0](a_raw_0)
+                _, a_sent_1, _ = self._contracts[1](a_raw_1)
+                self._a_sent[0].copy_(a_sent_0)
+                self._a_sent[1].copy_(a_sent_1)
 
             # 2. Step DualAgentBadmintonEnv (defer_reset=True keeps resolved courts frozen until macro boundary)
-            env_action = torch.cat((a_sent_sides[0], a_sent_sides[1]), dim=-1)
+            env_action = torch.cat((a_sent_0, a_sent_1), dim=-1)
             _, _, terminated, truncated, _ = self.env.step(env_action)
 
             # 3. Push 20 ms high-level tactical history on EVERY 50 Hz step (only for still-active courts)
+            frames_both = self._canonical_frames_both()
             for side in (0, 1):
-                self_f, opp_f, ball_f, _, _ = self._canonical_frames(side)
+                self_f, opp_f, ball_f = frames_both[side]
                 self._tactical_hist[side].push(self_f, opp_f, ball_f, active_mask=still_active)
 
             # 4. Accumulate rewards strictly for courts not yet latched as done
@@ -577,23 +592,41 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self._rally_step_count += 1
         self.episode_length_buf += 1
 
-        # Build pre-reset observations (needed by TerminalBootstrapPPO for truncated timeouts!)
-        pre_reset_obs_td = self._refresh_hl_obs()
+        # Extract strictly on-policy learner rewards, dones, and timeouts BEFORE reset re-randomizes learner_side!
+        learner_rew = self._extract_learner_tensor(rew_sides)
+        done_2 = macro_done.unsqueeze(-1).expand(-1, 2)
+        tout_2 = macro_timeout.unsqueeze(-1).expand(-1, 2)
+        learner_done = self._extract_learner_tensor(done_2).long()
+        learner_tout = self._extract_learner_tensor(tout_2)
+        self.episode_length_buf[learner_done.bool()] = 0
 
         # Synchronous macro-step boundary reset & telemetry logging
-        extras: dict[str, Any] = {}
+        extras: dict[str, Any] = {"time_outs": learner_tout}
         log: dict[str, Any] = {}
         done_ids = macro_done.nonzero(as_tuple=False).squeeze(-1)
+        self.last_done_stats: dict[str, torch.Tensor] = {}
 
         if len(done_ids) > 0:
             if macro_timeout.any():
+                # Build pre-reset observations ONLY when truncated timeouts need TerminalBootstrapPPO bootstrapping
+                pre_reset_obs_td = self._refresh_hl_obs()
                 extras["terminal_obs"] = {k: v.clone() for k, v in pre_reset_obs_td.items()}
 
             # Collect rally diagnostics BEFORE resetting DualAgentBadmintonEnv
             total_hits = base.hit_count[done_ids].sum(dim=-1).float()
+            srv_flt = base.serve_height_fault[done_ids]
+            dbl_flt = base.double_hit_fault[done_ids]
+            fall_any = self._fall_penalized[done_ids].any(dim=-1)
+            self.last_done_stats = {
+                "done_ids": done_ids,
+                "hits": total_hits,
+                "serve_fault": srv_flt,
+                "double_hit": dbl_flt,
+                "fall": fall_any,
+            }
             log["SP/mean_rally_hits"] = total_hits.mean()
-            log["SP/serve_fault_rate"] = base.serve_height_fault[done_ids].float().mean()
-            log["SP/double_hit_rate"] = base.double_hit_fault[done_ids].float().mean()
+            log["SP/serve_fault_rate"] = srv_flt.float().mean()
+            log["SP/double_hit_rate"] = dbl_flt.float().mean()
             log["SP/net_fault_rate"] = base.net_fault[done_ids].float().mean()
             log["SP/out_fault_rate"] = base.out_fault[done_ids].float().mean()
             log["SP/timeout_rate"] = macro_timeout[done_ids].float().mean()
@@ -612,25 +645,17 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             )
 
             # Reset underlying physics courts + wrapper buffers cleanly at macro boundary
-            if hasattr(base, "recorder_manager"):
+            has_rec = hasattr(base, "recorder_manager") and getattr(base, "_has_recorders", True)
+            if has_rec:
                 base.recorder_manager.record_pre_reset(done_ids)
             base._reset_idx(done_ids)
-            if hasattr(base, "recorder_manager"):
+            if has_rec:
                 base.recorder_manager.record_post_reset(done_ids)
             self._reset_wrapper_buffers(done_ids)
 
             obs_td = self._refresh_hl_obs()
         else:
-            obs_td = pre_reset_obs_td
-
-        # Extract strictly on-policy learner rewards, dones, and timeouts
-        learner_rew = self._extract_learner_tensor(rew_sides)
-        done_2 = macro_done.unsqueeze(-1).expand(-1, 2)
-        tout_2 = macro_timeout.unsqueeze(-1).expand(-1, 2)
-        learner_done = self._extract_learner_tensor(done_2).long()
-        learner_tout = self._extract_learner_tensor(tout_2)
-        self.episode_length_buf[learner_done.bool()] = 0
-        extras["time_outs"] = learner_tout
+            obs_td = self._refresh_hl_obs()
 
         # Always report PFSP & cadence metrics
         log["SP/phase_selfplay"] = torch.tensor(float(self.pool.in_selfplay), device=self.device)

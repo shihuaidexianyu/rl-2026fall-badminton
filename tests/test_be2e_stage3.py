@@ -416,6 +416,30 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert bool(extras["time_outs"][1].item()) is True and bool(extras["time_outs"][0].item()) is False
     assert "terminal_obs" in extras
 
+    # Regression test: terminal win/loss rewards MUST use pre-reset learner_side on ALL resolving courts
+    # (never clobbered by assign_on_reset re-randomizing learner_side!)
+    mock_all = _MockDualEnv(n)
+    orig_step = mock_all.step
+
+    def _resolve_all_step(action: torch.Tensor):
+        out = orig_step(action)
+        if mock_all.substep_calls == 2:
+            mock_all.rally_resolved[:] = True
+            mock_all.rally_loser[:] = 1  # side 0 wins on EVERY court!
+            mock_all.hit_count[:, 0] = 2
+            return out[0], out[1], mock_all.rally_resolved.clone(), torch.zeros(n, dtype=torch.bool), out[4]
+        return out
+
+    mock_all.step = _resolve_all_step
+    vec_all = SelfPlayHierarchicalVecEnv(mock_all, ll_actor, selfplay_cfg=sp_cfg)
+    # Assign half learner=0 (win -> +1.0) and half learner=1 (lose -> -1.0)
+    expected_side = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
+    vec_all.pool.learner_side.copy_(expected_side)
+    _, rew_all, done_all, _ = vec_all.step(torch.zeros((n, 5)))
+    expected_rew = torch.tensor([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0])
+    assert done_all.bool().all()
+    assert torch.allclose(rew_all, expected_rew, atol=1e-5)
+
     # Plug straight into Be2eActorCritic (76->256->256->5) + Be2ePPO for a full rollout & update
     ac = Be2eActorCritic(
         obs=next_obs,
@@ -496,3 +520,44 @@ def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):
     assert all(not p.requires_grad for p in loaded.parameters())
     with torch.inference_mode():
         assert torch.allclose(ac.actor(dummy_obs["policy"]), loaded(dummy_obs["policy"]), atol=1e-6)
+
+
+def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
+    from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv
+
+    torch.manual_seed(123)
+    cfg = FastSelfPlayCfg(num_courts=64, initial_phase="auto", min_warmup_rallies=5000)
+    env = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu")
+    obs = env.get_observations()
+    assert obs["policy"].shape == (64, OL.HL_DIM) and torch.isfinite(obs["policy"]).all()
+
+    # Step 25 macro-steps (5 seconds of real-time badminton) and confirm rallies resolve with real physics
+    rallies = 0
+    hits_seen = 0.0
+    for _ in range(25):
+        obs, rew, dones, extras = env.step(torch.zeros((64, 5)))
+        assert torch.isfinite(obs["policy"]).all() and torch.isfinite(rew).all()
+        if dones.any():
+            rallies += int(dones.sum().item())
+            hits_seen += float(extras["log"].get("SP/mean_rally_hits", 0.0)) * int(dones.sum().item())
+    assert rallies > 10 and hits_seen / max(rallies, 1) >= 1.5
+
+    # Verify full PPO rollout + update compatibility
+    ac = Be2eActorCritic(
+        obs=obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=5,
+        actor_hidden_dims=(64, 64),
+        critic_hidden_dims=(64, 64),
+    )
+    ppo = Be2ePPO(ac, num_learning_epochs=2, num_mini_batches=2, device="cpu")
+    ppo.init_storage("rl", 64, 4, obs, [5])
+    cur = obs
+    for _ in range(4):
+        act = ppo.act(cur)
+        cur, r, d, ex = env.step(act)
+        ppo.process_env_step(cur, r, d, ex)
+    ppo.compute_returns(cur)
+    stats = ppo.update()
+    assert all(math.isfinite(v) for v in stats.values())
+

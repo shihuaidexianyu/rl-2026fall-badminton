@@ -7,9 +7,122 @@ from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import ManagerBasedRLEnv
 from isaaclab.managers import RewardManager
 from isaaclab.sensors import ContactSensor
-from isaaclab.utils.math import quat_apply_inverse
 
-from badmintonlab_game.assets.court import is_net_fault, is_out_of_bounds
+
+@torch.jit.script
+def _fused_dual_shuttle_force_b(
+    vel_w: torch.Tensor,
+    quat_w: torch.Tensor,
+    drag_k: float,
+    mass_g: float,
+) -> torch.Tensor:
+    """Fused shuttle drag + gravity rotated into shuttle body frame (zero intermediate allocations)."""
+    speed = torch.sqrt(vel_w[:, 0] * vel_w[:, 0] + vel_w[:, 1] * vel_w[:, 1] + vel_w[:, 2] * vel_w[:, 2])
+    c = -drag_k * speed
+    fx = c * vel_w[:, 0]
+    fy = c * vel_w[:, 1]
+    fz = c * vel_w[:, 2] + mass_g
+    # Inverse quaternion rotation q^{-1} * (0, f) * q where q = (w, x, y, z)
+    qw = quat_w[:, 0]
+    qx = -quat_w[:, 1]
+    qy = -quat_w[:, 2]
+    qz = -quat_w[:, 3]
+    tx = 2.0 * (qy * fz - qz * fy)
+    ty = 2.0 * (qz * fx - qx * fz)
+    tz = 2.0 * (qx * fy - qy * fx)
+    bx = fx + qw * tx + (qy * tz - qz * ty)
+    by = fy + qw * ty + (qz * tx - qx * tz)
+    bz = fz + qw * tz + (qx * ty - qy * tx)
+    return torch.stack((bx, by, bz), dim=-1).unsqueeze(1)
+
+
+@torch.jit.script
+def _fused_dual_substep_events(
+    shuttle_pos_w: torch.Tensor,
+    prev_shuttle_pos_w: torch.Tensor,
+    env_origins: torch.Tensor,
+    f0_w: torch.Tensor,
+    f1_w: torch.Tensor,
+    in_contact: torch.Tensor,
+    shuttle_landed: torch.Tensor,
+    rally_resolved: torch.Tensor,
+    rally_just_resolved: torch.Tensor,
+    rally_loser: torch.Tensor,
+    last_hitter: torch.Tensor,
+    next_hitter: torch.Tensor,
+    just_hit: torch.Tensor,
+    hit_count: torch.Tensor,
+    outgoing_eval_step: torch.Tensor,
+    ep_len_plus2: torch.Tensor,
+    double_hit_fault: torch.Tensor,
+    serve_height_fault: torch.Tensor,
+    net_fault: torch.Tensor,
+    out_fault: torch.Tensor,
+    landing_h: float,
+    hit_thresh: float,
+    max_serve_h: float,
+    net_x: float,
+    net_center_h: float,
+    net_edge_h: float,
+    doubles_half_w: float,
+    half_len: float,
+    bounds_half_w: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused 1 ms substep landing, contact edge detection, and net/out adjudication (exact eval-play parity)."""
+    local = shuttle_pos_w - env_origins
+    prev_local = prev_shuttle_pos_w - env_origins
+    local_z = local[:, 2]
+    shuttle_landed.logical_or_(local_z <= landing_h)
+
+    c0 = torch.linalg.norm(f0_w, dim=-1).flatten(1).amax(dim=1) > hit_thresh
+    c1 = torch.linalg.norm(f1_w, dim=-1).flatten(1).amax(dim=1) > hit_thresh
+    new0 = c0 & (~in_contact[:, 0])
+    new1 = c1 & (~in_contact[:, 1])
+    in_contact[:, 0].copy_(c0)
+    in_contact[:, 1].copy_(c1)
+
+    # Side 0 then Side 1 (exact sequential order matching official eval-play)
+    for side in range(2):
+        new_c = new0 if side == 0 else new1
+        hit = new_c & (~rally_resolved)
+        wrong_turn = hit & (next_hitter != side)
+        high_serve = hit & (last_hitter < 0) & (local_z > max_serve_h)
+        fault = wrong_turn | high_serve
+        double_hit_fault.logical_or_(wrong_turn)
+        serve_height_fault.logical_or_(high_serve)
+        rally_loser = torch.where(fault, side, rally_loser)
+        rally_just_resolved.logical_or_(fault)
+        rally_resolved.logical_or_(fault)
+        valid = hit & (~rally_resolved)
+        just_hit[:, side].logical_or_(valid)
+        hit_count[:, side].add_(valid.long())
+        last_hitter = torch.where(valid, side, last_hitter)
+        next_hitter = torch.where(valid, 1 - side, next_hitter)
+        outgoing_eval_step[:, side] = torch.where(valid, ep_len_plus2, outgoing_eval_step[:, side])
+
+    # Single-pass net crossing & out-of-bounds adjudication (matches assets/court.py bit-for-bit)
+    dx_prev = prev_local[:, 0] - net_x
+    dx_curr = local[:, 0] - net_x
+    crossed_x = ((dx_prev < 0.0) & (dx_curr >= 0.0)) | ((dx_prev > 0.0) & (dx_curr <= 0.0))
+    dx = local[:, 0] - prev_local[:, 0]
+    safe_dx = torch.where(dx.abs() > 1e-8, dx, 1.0)
+    t = ((net_x - prev_local[:, 0]) / safe_dx).clamp(0.0, 1.0)
+    y_cross = prev_local[:, 1] + t * (local[:, 1] - prev_local[:, 1])
+    z_cross = prev_local[:, 2] + t * (local[:, 2] - prev_local[:, 2])
+    ay_cross = y_cross.abs()
+    h_net = net_center_h + (net_edge_h - net_center_h) * (ay_cross / max(doubles_half_w, 1e-6)).clamp(max=1.0)
+    nf = crossed_x & (ay_cross <= doubles_half_w) & (z_cross < h_net) & (~rally_resolved)
+    of = ((local[:, 0].abs() > half_len) | (local[:, 1].abs() > bounds_half_w)) & (~rally_resolved) & (last_hitter >= 0)
+    net_fault.logical_or_(nf)
+    out_fault.logical_or_(of)
+    newly_resolved = (~rally_resolved) & (nf | of | shuttle_landed)
+    fault_with_hitter = (nf | of) & (last_hitter >= 0)
+    landing_loser = (local[:, 0] >= 0.0).long()
+    loser = torch.where(fault_with_hitter, last_hitter, landing_loser)
+    rally_loser = torch.where(newly_resolved, loser, rally_loser)
+    rally_just_resolved.logical_or_(newly_resolved)
+    rally_resolved.logical_or_(newly_resolved)
+    return rally_loser, last_hitter, next_hitter
 
 
 class DualAgentBadmintonEnv(ManagerBasedRLEnv):
@@ -23,6 +136,7 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         n = self.num_envs
 
         self.single_agent_action_dim = self.action_manager.get_term("player_0").action_dim
+        self.reward_buf = torch.zeros(n, device=self.device)
         self.agent_reward_buf = torch.zeros((n, 2), device=self.device)
         self.just_hit = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
         self.initial_hitter = torch.zeros(n, dtype=torch.long, device=self.device)
@@ -67,8 +181,24 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.player_1_reward_manager = RewardManager(cfg.player_1_rewards, self)
         self._drag_k = float(cfg.shuttle_drag_k)
         self._mass = float(cfg.shuttle_mass)
+        self._mass_g = float(cfg.shuttle_mass) * float(cfg.gravity_z)
         self._g_vec = torch.tensor((0.0, 0.0, float(cfg.gravity_z)), device=self.device)
+        self._zero_shuttle_t = torch.zeros((n, 1, 3), device=self.device)
         self.defer_reset: bool = bool(getattr(cfg, "defer_reset", False))
+        self.skip_manager_obs_rew: bool = bool(getattr(cfg, "skip_manager_obs_rew", False))
+        self._has_recorders: bool = bool(getattr(self.recorder_manager, "active_terms", None))
+        self._landing_h: float = float(cfg.shuttle_landing_detection_height)
+        self._hit_thresh: float = float(cfg.hit_contact_threshold)
+        self._max_serve_h: float = float(getattr(cfg, "max_serve_height", 1.15))
+        court = cfg.court
+        self._net_x: float = float(court.net_x)
+        self._net_center_h: float = float(court.net_center_height)
+        self._net_edge_h: float = float(court.net_edge_height)
+        self._doubles_half_w: float = float(court.doubles_half_width)
+        self._half_len: float = float(court.half_length)
+        self._bounds_half_w: float = float(
+            court.singles_half_width if court.use_singles_bounds else court.doubles_half_width
+        )
         for sensor_name in ("racket_contact_0", "racket_contact_1"):
             history_len = int(getattr(self.cfg.scene, sensor_name).history_length)
             if history_len != int(self.cfg.decimation):
@@ -83,24 +213,72 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.action_manager.process_action(action.to(self.device))
         self.just_hit.zero_()
         self.rally_just_resolved.zero_()
-        self.recorder_manager.record_pre_step()
+        if self._has_recorders:
+            self.recorder_manager.record_pre_step()
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
+        ep_len_plus2 = self.episode_length_buf + 2
+        c0_data = self._contacts[0].data
+        c1_data = self._contacts[1].data
+        origins = self.scene.env_origins
+        sh_data = self._shuttle.data
         for _ in range(self.cfg.decimation):
             self._sim_step_counter += 1
             self.action_manager.apply_action()
             self._apply_shuttle_forces()
             self.scene.write_data_to_sim()
             self.sim.step(render=False)
-            self.recorder_manager.record_post_physics_decimation_step()
+            if self._has_recorders:
+                self.recorder_manager.record_post_physics_decimation_step()
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and rendering:
                 self.sim.render()
             self.scene.update(dt=self.physics_dt)
-            self._detect_landing()
-            self._update_hits_substep()
-            self._update_rally_result_substep()
+            self.prev_shuttle_pos_w.copy_(self.curr_shuttle_pos_w)
+            self.curr_shuttle_pos_w.copy_(sh_data.root_pos_w)
+            self.rally_loser, self.last_hitter, self.next_hitter = _fused_dual_substep_events(
+                self.curr_shuttle_pos_w,
+                self.prev_shuttle_pos_w,
+                origins,
+                c0_data.force_matrix_w,
+                c1_data.force_matrix_w,
+                self._in_contact,
+                self.shuttle_landed,
+                self.rally_resolved,
+                self.rally_just_resolved,
+                self.rally_loser,
+                self.last_hitter,
+                self.next_hitter,
+                self.just_hit,
+                self.hit_count,
+                self.outgoing_eval_step,
+                ep_len_plus2,
+                self.double_hit_fault,
+                self.serve_height_fault,
+                self.net_fault,
+                self.out_fault,
+                self._landing_h,
+                self._hit_thresh,
+                self._max_serve_h,
+                self._net_x,
+                self._net_center_h,
+                self._net_edge_h,
+                self._doubles_half_w,
+                self._half_len,
+                self._bounds_half_w,
+            )
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
+        if self.skip_manager_obs_rew:
+            # Fast hierarchical wrapper path: wrapper computes its own obs/rewards and handles deferred resets
+            self.reset_terminated = self.rally_resolved
+            self.reset_time_outs = self.episode_length_buf >= self.max_episode_length
+            self.reset_buf = self.reset_terminated | self.reset_time_outs
+            if not self.defer_reset:
+                reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
+                if len(reset_ids) > 0:
+                    self._reset_idx(reset_ids)
+            return {}, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
+
         self._update_hits_post_step()
         self._update_approach_state()
         self._update_return_history()
@@ -125,48 +303,15 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
 
     def _apply_shuttle_forces(self):
         """Apply aerodynamic drag and gravity to the shuttlecock via public permanent_wrench_composer."""
-        velocity = self._shuttle.data.root_lin_vel_w
-        force = -self._drag_k * torch.linalg.norm(velocity, dim=-1, keepdim=True) * velocity + self._mass * self._g_vec
-        force_b = quat_apply_inverse(self._shuttle.data.root_quat_w, force)
+        force_b = _fused_dual_shuttle_force_b(
+            self._shuttle.data.root_lin_vel_w,
+            self._shuttle.data.root_quat_w,
+            self._drag_k,
+            self._mass_g,
+        )
         self._shuttle.permanent_wrench_composer.set_forces_and_torques(
-            forces=force_b.unsqueeze(1), torques=torch.zeros_like(force_b).unsqueeze(1), is_global=False
+            forces=force_b, torques=self._zero_shuttle_t, is_global=False
         )
-
-    def _detect_landing(self):
-        """Latch landed flag from the shuttlecock height inside each 1 ms substep."""
-        local_z = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
-        self.shuttle_landed |= local_z <= self.cfg.shuttle_landing_detection_height
-
-    def _update_hits_substep(self):
-        """Official eval-play 1 ms edge-contact detection with double-hit and serve-height faults."""
-        contacts = torch.stack(
-            [
-                torch.linalg.norm(contact.data.force_matrix_w, dim=-1).flatten(1).amax(dim=1)
-                > self.cfg.hit_contact_threshold
-                for contact in self._contacts
-            ],
-            dim=1,
-        )
-        new_contacts = contacts & ~self._in_contact
-        self._in_contact.copy_(contacts)
-        height = self._shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
-        max_serve_h = float(getattr(self.cfg, "max_serve_height", 1.15))
-        for side in range(2):
-            hit = new_contacts[:, side] & ~self.rally_resolved
-            wrong_turn = hit & (self.next_hitter != side)
-            high_serve = hit & (self.last_hitter < 0) & (height > max_serve_h)
-            fault = wrong_turn | high_serve
-            self.double_hit_fault |= wrong_turn
-            self.serve_height_fault |= high_serve
-            self.rally_loser = torch.where(fault, torch.full_like(self.rally_loser, side), self.rally_loser)
-            self.rally_just_resolved |= fault
-            self.rally_resolved |= fault
-            valid = hit & ~self.rally_resolved
-            self.just_hit[:, side] |= valid
-            self.hit_count[:, side] += valid.long()
-            self.last_hitter = torch.where(valid, torch.full_like(self.last_hitter, side), self.last_hitter)
-            self.next_hitter = torch.where(valid, torch.full_like(self.next_hitter, 1 - side), self.next_hitter)
-            self.outgoing_eval_step[valid, side] = self.episode_length_buf[valid] + 2
 
     def _update_hits_post_step(self):
         """Update agent states and return-history bookkeeping once per 50 Hz policy step."""
@@ -185,24 +330,6 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.return_opportunity_slot[ready_ids, side] = slots
                 self.return_opportunity_pending[ready_ids, side] = True
                 self.return_hit_pending[ready_ids, side] = False
-
-    def _update_rally_result_substep(self):
-        """Resolve a rally exclusively from shuttlecock events per 1 ms substep (matching eval-play)."""
-        self.prev_shuttle_pos_w.copy_(self.curr_shuttle_pos_w)
-        self.curr_shuttle_pos_w.copy_(self._shuttle.data.root_pos_w)
-        local = self.curr_shuttle_pos_w - self.scene.env_origins
-        prev_local = self.prev_shuttle_pos_w - self.scene.env_origins
-        net_fault = is_net_fault(prev_local, local, self.cfg.court) & ~self.rally_resolved
-        out_fault = is_out_of_bounds(local, self.cfg.court) & ~self.rally_resolved & (self.last_hitter >= 0)
-        self.net_fault |= net_fault
-        self.out_fault |= out_fault
-        newly_resolved = ~self.rally_resolved & (net_fault | out_fault | self.shuttle_landed)
-        fault_with_hitter = (net_fault | out_fault) & (self.last_hitter >= 0)
-        landing_loser = (local[:, 0] >= 0.0).long()
-        loser = torch.where(fault_with_hitter, self.last_hitter, landing_loser)
-        self.rally_loser = torch.where(newly_resolved, loser, self.rally_loser)
-        self.rally_just_resolved |= newly_resolved
-        self.rally_resolved |= newly_resolved
 
     def _update_approach_state(self) -> None:
         """Track minimum racket distance while a READY agent receives the shuttlecock."""

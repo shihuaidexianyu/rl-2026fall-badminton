@@ -55,6 +55,7 @@ class T1Be2eSelfPlayEnvCfg(DualAgentBadmintonEnvCfg):
     """Official 1 ms x 20 dual-agent court tuned for Stage 3 tactical self-play with frozen Stage 2 chassis."""
 
     defer_reset: bool = True
+    skip_manager_obs_rew: bool = True
     selfplay: Be2eSelfPlayCfg = Be2eSelfPlayCfg()
 
     def __post_init__(self):
@@ -70,14 +71,44 @@ class T1Be2eSelfPlayEnvCfg(DualAgentBadmintonEnvCfg):
             math.pi + EVENTS_CFG_SPAWN_YAW[0],
             math.pi + EVENTS_CFG_SPAWN_YAW[1],
         )
+        # Drop unused ground-contact sensors (Stage 3 uses only racket-shuttle sensors; cuts PhysX sensor updates in half)
+        self.scene.racket_ground_contact_0 = None
+        self.scene.racket_ground_contact_1 = None
+        self.rewards.racket_ground = None
+        self.player_1_rewards.racket_ground = None
+        # Drop non-colliding visual court cuboids in headless training (preserves exact net_collider & net_posts physics)
+        for attr in (
+            "court_floor",
+            "court_baseline_pos",
+            "court_baseline_neg",
+            "court_doubles_sideline_pos",
+            "court_doubles_sideline_neg",
+            "court_singles_sideline_pos",
+            "court_singles_sideline_neg",
+            "court_net_line",
+            "court_short_service_pos",
+            "court_short_service_neg",
+            "court_long_service_pos",
+            "court_long_service_neg",
+            "court_center_line_pos",
+            "court_center_line_neg",
+            "net",
+        ):
+            if hasattr(self.scene, attr):
+                delattr(self.scene, attr)
         # Share shuttle physics & visual materials across all cloned courts (unlocks high env counts)
         self.scene.shuttle.spawn.physics_material_path = "/World/PhysicsMaterials/shuttle_sp"
         self.scene.shuttle.spawn.visual_material_path = "/World/Looks/shuttle_sp"
-        # Tuned for 98 GB RTX PRO 6000: 4,096 dual-robot courts (= 8,192 T1 robots, ~18 GB VRAM)
-        self.scene.num_envs = 4096
+        # Tuned for 98 GB RTX PRO 6000: measured optimal knee at 16,384 dual-robot courts (32,768 robots, ~22 GB VRAM)
+        self.scene.num_envs = 16384
         self.sim.physx = sim_utils.PhysxCfg(
-            gpu_max_rigid_patch_count=2**23,
-            gpu_max_rigid_contact_count=2**24,
+            gpu_max_rigid_patch_count=2**24,
+            gpu_max_rigid_contact_count=2**25,
+            gpu_found_lost_pairs_capacity=2**24,
+            gpu_found_lost_aggregate_pairs_capacity=2**25,
+            gpu_total_aggregate_pairs_capacity=2**24,
+            gpu_collision_stack_size=2**28,
+            gpu_heap_capacity=2**28,
         )
 
 
@@ -105,7 +136,7 @@ class Be2eTacticalPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     clip_param: float = 0.2
     entropy_coef: float = 0.005
     num_learning_epochs: int = 8
-    num_mini_batches: int = 16
+    num_mini_batches: int = 32
     learning_rate: float = 3.0e-4
     critic_learning_rate: float = 5.0e-4
     schedule: str = "adaptive"
@@ -125,9 +156,9 @@ class Be2eTacticalPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
 @configclass
 class Be2eTacticalPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     logger: str = "console"
-    num_steps_per_env = 32
-    max_iterations = 1500
-    save_interval = 100
+    num_steps_per_env = 16
+    max_iterations = 600
+    save_interval = 50
     experiment_name = "t1_be2e_selfplay"
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     clip_actions = None  # decode_tactical_action applies smooth tanh bounds; PPO scores raw Gaussian actions
