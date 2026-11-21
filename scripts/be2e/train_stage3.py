@@ -31,7 +31,7 @@ parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--max_iterations", type=int, default=1500)
 parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")
 parser.add_argument("--promote_win_rate", type=float, default=0.65, help="Baseline win rate to unlock self-play.")
-parser.add_argument("--min_warmup_rallies", type=int, default=2000)
+parser.add_argument("--min_warmup_rallies", type=int, default=30000)
 parser.add_argument("--archive_interval", type=int, default=100, help="Snapshot interval (iters) in self-play.")
 parser.add_argument("--both_sides_selfplay", action="store_true", help="Use 1.5N layout (requires --phase selfplay).")
 parser.add_argument(

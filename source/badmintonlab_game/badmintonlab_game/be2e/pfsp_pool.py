@@ -52,7 +52,10 @@ class PFSPOpponentPool:
         *,
         initial_phase: str = "auto",
         promote_win_rate: float = 0.65,
-        min_warmup_rallies: int = 2000,
+        min_warmup_rallies: int = 30000,
+        promote_max_serve_fault: float = 0.02,
+        promote_max_fall_rate: float = 0.05,
+        promote_min_rally_hits: float = 3.0,
         frac_self: float = 0.50,
         frac_hist: float = 0.30,
         frac_base: float = 0.20,
@@ -79,6 +82,9 @@ class PFSPOpponentPool:
 
         self.promote_win_rate = float(promote_win_rate)
         self.min_warmup_rallies = int(min_warmup_rallies)
+        self.promote_max_serve_fault = float(promote_max_serve_fault)
+        self.promote_max_fall_rate = float(promote_max_fall_rate)
+        self.promote_min_rally_hits = float(promote_min_rally_hits)
         self.frac_self = float(frac_self)
         self.frac_hist = float(frac_hist)
         self.frac_base = float(frac_base)
@@ -114,6 +120,9 @@ class PFSPOpponentPool:
         self.ema_win_base: float = 0.0
         self.ema_win_hist: float = 0.5
         self.ema_win_self: float = 0.5
+        self.ema_serve_fault: float = 0.0
+        self.ema_self_fall: float = 0.0
+        self.ema_rally_hits: float = 0.0
         self._refresh_match_types()
 
     def _refresh_match_types(self) -> None:
@@ -191,6 +200,10 @@ class PFSPOpponentPool:
         winner_side: torch.Tensor,
         actor_for_promotion: nn.Sequential | None = None,
         iteration: int = 0,
+        *,
+        serve_fault_rate: float | None = None,
+        self_fall_rate: float | None = None,
+        mean_rally_hits: float | None = None,
     ) -> bool:
         """Update per-partition and per-snapshot win-rate EMAs; returns True if warmup just promoted."""
         valid = winner_side >= 0
@@ -200,6 +213,29 @@ class PFSPOpponentPool:
         w_side = winner_side[valid]
         mtype = self.match_type[c_ids]
         learner_won = (w_side == self.learner_side[c_ids]).float()
+
+        # Quality guard EMAs (prevent promoting on serve-cheese or kamikaze-fall exploits)
+        n_v = len(c_ids)
+        a_q = 1.0 - (1.0 - self.ema_alpha) ** max(n_v / 32.0, 1.0)
+        first_batch = self.warmup_rallies == 0 and not self.in_selfplay
+        if serve_fault_rate is not None:
+            self.ema_serve_fault = (
+                float(serve_fault_rate)
+                if first_batch
+                else self.ema_serve_fault + a_q * (float(serve_fault_rate) - self.ema_serve_fault)
+            )
+        if self_fall_rate is not None:
+            self.ema_self_fall = (
+                float(self_fall_rate)
+                if first_batch
+                else self.ema_self_fall + a_q * (float(self_fall_rate) - self.ema_self_fall)
+            )
+        if mean_rally_hits is not None:
+            self.ema_rally_hits = (
+                float(mean_rally_hits)
+                if first_batch
+                else self.ema_rally_hits + a_q * (float(mean_rally_hits) - self.ema_rally_hits)
+            )
 
         # 1. Baseline outcomes
         base_m = mtype == MATCH_BASE
@@ -242,11 +278,17 @@ class PFSPOpponentPool:
             self.ema_win_self += a * (rate - self.ema_win_self)
 
         # 4. Automatic Stage A (warmup) -> Stage B (PFSP self-play) promotion
+        quality_ok = (
+            self.ema_serve_fault <= self.promote_max_serve_fault
+            and self.ema_self_fall <= self.promote_max_fall_rate
+            and (self.ema_rally_hits == 0.0 or self.ema_rally_hits >= self.promote_min_rally_hits)
+        )
         if (
             not self.in_selfplay
             and self.auto_promote
             and self.warmup_rallies >= self.min_warmup_rallies
             and self.ema_win_base >= self.promote_win_rate
+            and quality_ok
         ):
             self.in_selfplay = True
             if actor_for_promotion is not None:
@@ -260,8 +302,9 @@ class PFSPOpponentPool:
                 )
             print(
                 f"[PFSP] Auto-promoted warmup -> selfplay! "
-                f"(win_vs_base={self.ema_win_base:.3f} >= {self.promote_win_rate:.2f} "
-                f"over {self.warmup_rallies} rallies, snapshots={len(self.snapshots)})",
+                f"(win_vs_base={self.ema_win_base:.3f} >= {self.promote_win_rate:.2f}, "
+                f"hits={self.ema_rally_hits:.2f}, srv_flt={self.ema_serve_fault:.3f}, "
+                f"fall={self.ema_self_fall:.3f} over {self.warmup_rallies} rallies, snapshots={len(self.snapshots)})",
                 flush=True,
             )
             return True

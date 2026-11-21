@@ -36,7 +36,10 @@ class Be2eSelfPlayCfg:
     # Two-stage warmup (100% hardcoded baseline) -> PFSP self-play progression
     initial_phase: str = "auto"  # "auto" | "warmup" | "selfplay"
     promote_win_rate: float = 0.65
-    min_warmup_rallies: int = 2000
+    min_warmup_rallies: int = 30000  # ~15-20 steady iterations at 4,096 courts
+    promote_max_serve_fault: float = 0.02
+    promote_max_fall_rate: float = 0.05
+    promote_min_rally_hits: float = 3.0
     frac_self: float = 0.50
     frac_hist: float = 0.30
     frac_base: float = 0.20

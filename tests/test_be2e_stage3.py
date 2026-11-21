@@ -241,10 +241,30 @@ def test_pfsp_pool_warmup_promotion_and_priority():
     assert not pool.record_outcomes(ids, win_half, actor_for_promotion=dummy_actor, iteration=1)
     assert not pool.in_selfplay
 
-    # 2. Next 40 rallies at 100% win rate -> crosses min_warmup_rallies & 65% -> promotes!
+    # 2. High win rate with bad quality (too many falls) must NOT promote!
+    assert not pool.record_outcomes(
+        ids,
+        pool.learner_side.clone(),
+        actor_for_promotion=dummy_actor,
+        iteration=2,
+        serve_fault_rate=0.0,
+        self_fall_rate=0.25,
+        mean_rally_hits=4.0,
+    )
+    assert not pool.in_selfplay
+
+    # 3. Clean quality + >= 65% win rate over >= 40 rallies -> promotes!
     promoted = False
-    for it in (2, 3, 4):
-        promoted |= pool.record_outcomes(ids, pool.learner_side.clone(), actor_for_promotion=dummy_actor, iteration=it)
+    for it in (3, 4, 5, 6, 7):
+        promoted |= pool.record_outcomes(
+            ids,
+            pool.learner_side.clone(),
+            actor_for_promotion=dummy_actor,
+            iteration=it,
+            serve_fault_rate=0.005,
+            self_fall_rate=0.01,
+            mean_rally_hits=4.2,
+        )
     assert promoted and pool.in_selfplay
     assert len(pool.snapshots) == 1
     assert (pool.match_type[: pool.n_self] == MATCH_SELF).all()

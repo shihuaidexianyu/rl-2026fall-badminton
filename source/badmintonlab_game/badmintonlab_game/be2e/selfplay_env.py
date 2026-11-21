@@ -121,7 +121,10 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 self.device,
                 initial_phase=str(getattr(sp, "initial_phase", "auto")),
                 promote_win_rate=float(getattr(sp, "promote_win_rate", 0.65)),
-                min_warmup_rallies=int(getattr(sp, "min_warmup_rallies", 2000)),
+                min_warmup_rallies=int(getattr(sp, "min_warmup_rallies", 30000)),
+                promote_max_serve_fault=float(getattr(sp, "promote_max_serve_fault", 0.02)),
+                promote_max_fall_rate=float(getattr(sp, "promote_max_fall_rate", 0.05)),
+                promote_min_rally_hits=float(getattr(sp, "promote_min_rally_hits", 3.0)),
                 frac_self=float(getattr(sp, "frac_self", 0.50)),
                 frac_hist=float(getattr(sp, "frac_hist", 0.30)),
                 frac_base=float(getattr(sp, "frac_base", 0.20)),
@@ -603,6 +606,9 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 macro_winner[done_ids],
                 actor_for_promotion=actor_promo,
                 iteration=self.current_iteration,
+                serve_fault_rate=float(log["SP/serve_fault_rate"].item()),
+                self_fall_rate=float(log["SP/self_fall_rate"].item()),
+                mean_rally_hits=float(log["SP/mean_rally_hits"].item()),
             )
 
             # Reset underlying physics courts + wrapper buffers cleanly at macro boundary
