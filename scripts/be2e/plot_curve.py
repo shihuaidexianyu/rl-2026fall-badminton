@@ -68,7 +68,7 @@ _PANEL_COLORS = (
     "\033[38;5;177m",  # 丁香紫（抬脚腾空）
     "\033[38;5;80m",  # 青绿（存活步数）
 )
-_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall", "power_w")
+_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall", "power_w", "head_vel", "foot_impact")
 
 
 def _paint(text: str, code: str, color: bool) -> str:
@@ -287,10 +287,8 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (2.2, "≥2.2", False)
         if key == "Diag/head_vel_rms":
             return (0.5, "≤0.5", True)
-        if key == "Diag/idle_power_w":
-            return (150.0, "≤150", True)
         if key == "Diag/foot_impact_peak_bw":
-            return (2.2, "≤2.2", True)
+            return (2.8, "≤2.8", True)
         if key == "Hit/legal_return_rate":
             return (0.80, "≥0.80", False)
         if key == "Hit/fall_rate":
@@ -354,11 +352,11 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "Diag/peak_speed_mps",
             "Diag/chase_speed_mps",
             "Hit/legal_return_rate",
-            "Diag/head_vel_rms",
-            "Diag/idle_power_w",
-            "Diag/foot_impact_peak_bw",
-            "Hit/rally_legal_shots",
             "Hit/fall_rate",
+            "Diag/foot_impact_peak_bw",
+            "Diag/head_vel_rms",
+            "Hit/rally_legal_shots",
+            "Mean reward",
         ]
     elif log.is_polish():
         keys = [
@@ -453,10 +451,11 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         if log.is_stage2c_turbo():
             # Strictly metrics NOT already plotted in the 6 main charts (zero duplication!)
             ral = log.latest("Hit/rally_legal_shots") or 0.0
+            miss = log.latest("Hit/miss_rate") or 0.0
             parts = [
                 f"🛡️ 发球 {srv:.1%} {'✅' if srv >= 0.95 else '⏳'}",
                 f"落点 {err:.2f}m {'✅' if err <= 0.80 else '⏳'}",
-                f"跌倒 {fl:.1%} {'✅' if fl <= 0.04 else '⏳'}",
+                f"漏球 {miss:.1%}",
                 f"扩距 {dist:.2f}m",
                 f"多拍 {ral:.2f}",
             ]
