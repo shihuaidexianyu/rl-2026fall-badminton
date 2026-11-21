@@ -11,7 +11,7 @@ import math
 from collections.abc import Sequence
 
 import torch
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_from_euler_xyz
+from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
 
 from badmintonlab_game.assets.court import net_height_at_y
 from badmintonlab_game.be2e import ball_feeder as BF
@@ -49,12 +49,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
         n, dev = self.num_envs, self.device
         hcfg = self.cfg.hit
 
-        # Stage / automatic curriculum state
+        # Stage / automatic curriculum state (including per-env adaptive receive-distance levels)
+        ccfg = self.cfg.hit_curriculum
         self.hit_stage = hcfg.stage.lower()  # "2a", "2b", "2c"
         self.in_2b_plus = self.hit_stage in ("2b", "2c")
         self.bridge_scale = 0.0 if self.in_2b_plus else 1.0
         self.bridge_anneal_step = 0
         self.cur_receive_dist = float(hcfg.receive_dist_start)
+        self._dist_table = torch.tensor(ccfg.dist_levels, device=dev, dtype=torch.float)
+        init_lvl = int(torch.argmin((self._dist_table - self.cur_receive_dist).abs()).item())
+        self.env_dist_level = torch.full((n,), init_lvl, dtype=torch.long, device=dev)
+        self._hit_cur_buf = torch.zeros(7, device=dev)  # [rec_ok, rec_n, srv_ok, srv_n, srv_hi, fall_n, hit_n]
         self.ema_return = 0.0
         self.ema_serve = 0.0
         self.ema_serve_high = 0.0
@@ -193,14 +198,21 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._ball_cache = None
 
     def _apply_shuttle_forces(self) -> None:
+        """Apply official quadratic aerodynamic drag + gravity in body frame (matches eval-play dual_agent_env).
+
+        Must rotate force_w into body frame with ``quat_apply_inverse`` and pass ``is_global=False``
+        because Isaac Lab 2.3.2's ``permanent_wrench_composer`` caches link quaternions on step 0
+        and never refreshes them when ``is_global=True`` (which would corrupt forces on spinning shuttles).
+        """
         vel = self.shuttle.data.root_lin_vel_w
         force_w = (
             -self.cfg.shuttle_drag_k * vel.norm(dim=-1, keepdim=True) * vel + self.cfg.shuttle_mass * self._g_vec
         ) * self.ball_active.unsqueeze(-1)
+        force_b = quat_apply_inverse(self.shuttle.data.root_quat_w, force_w)
         self.shuttle.permanent_wrench_composer.set_forces_and_torques(
-            forces=force_w.unsqueeze(1),
+            forces=force_b.unsqueeze(1),
             torques=self._zero_shuttle_t,
-            is_global=True,
+            is_global=False,
         )
 
     def _record_substep(self, k: int) -> None:
@@ -452,7 +464,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         if need.any():
             r_ids = need.nonzero(as_tuple=False).squeeze(-1)
-            sub_prev = BS.preview_ball_trajectory(obs_pos[r_ids], obs_vel[r_ids])
+            sub_prev = BS.preview_ball_trajectory_fast(obs_pos[r_ids], obs_vel[r_ids])
             for k, val in sub_prev.items():
                 pc[k][r_ids] = val
             self._prev_dirty[r_ids] = False
@@ -504,11 +516,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
             robot_xy = self._root_local()[syn_ids, :2]
             flight_r = hcfg.receive_flight_s_2b if self.in_2b_plus else hcfg.receive_flight_s_2a
             height_r = hcfg.receive_height_2b if self.in_2b_plus else hcfg.receive_height_2a
+            ccfg = self.cfg.hit_curriculum
+            use_per_env = self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist
+            dist_max_env = self._dist_table[self.env_dist_level[syn_ids]] if use_per_env else None
             feed = BF.sample_incoming_feed(
                 robot_xy=robot_xy,
                 dist_range=(0.0, self.cur_receive_dist),
                 flight_time_range=flight_r,
                 hit_height_range=height_r,
+                dist_max_per_env=dist_max_env,
             )
             start[syn_mask] = feed["start"]
             vel[syn_mask] = feed["velocity"]
@@ -547,20 +563,21 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.fed[ids] = True
             self._ball_cache = None
 
-        # 3. Optional Stage 2C in-flight trunk push
-        due_push = self.ball_active & (~self.has_contact) & (self.clock >= self.inflight_push_t - eps)
-        if due_push.any():
-            ids = due_push.nonzero(as_tuple=False).squeeze(-1)
-            m = len(ids)
-            mag = hcfg.inflight_push_vel[0] + torch.rand(m, device=self.device) * (
-                hcfg.inflight_push_vel[1] - hcfg.inflight_push_vel[0]
-            )
-            ang = torch.rand(m, device=self.device) * (2.0 * math.pi)
-            vel = self.robot.data.root_vel_w[ids].clone()
-            vel[:, 0] += mag * ang.cos()
-            vel[:, 1] += mag * ang.sin()
-            self.robot.write_root_velocity_to_sim(vel, env_ids=ids)
-            self.inflight_push_t[ids] = math.inf
+        # 3. Optional Stage 2C in-flight trunk push (skip sync entirely when disabled)
+        if hcfg.inflight_push_prob > 0.0:
+            due_push = self.ball_active & (~self.has_contact) & (self.clock >= self.inflight_push_t - eps)
+            if due_push.any():
+                ids = due_push.nonzero(as_tuple=False).squeeze(-1)
+                m = len(ids)
+                mag = hcfg.inflight_push_vel[0] + torch.rand(m, device=self.device) * (
+                    hcfg.inflight_push_vel[1] - hcfg.inflight_push_vel[0]
+                )
+                ang = torch.rand(m, device=self.device) * (2.0 * math.pi)
+                vel = self.robot.data.root_vel_w[ids].clone()
+                vel[:, 0] += mag * ang.cos()
+                vel[:, 1] += mag * ang.sin()
+                self.robot.write_root_velocity_to_sim(vel, env_ids=ids)
+                self.inflight_push_t[ids] = math.inf
 
         # 4. Compute substep-exact min sweet-spot-to-ball distance inside hitting window (1 ms / 2 ms precision)
         rec_b = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)  # (d+1, N, 3)
@@ -614,8 +631,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if chain_due.any():
             ids = chain_due.nonzero(as_tuple=False).squeeze(-1)
             self._record_completed_shots(ids)
+            legal_c = self.has_landed_in[ids] & (~self.fault[ids])
+            self._update_per_env_dist(ids, legal_c & (~self.fallen[ids]))
             self.rally_shots_done[ids] += 1
-            self.rally_legal_shots[ids] += (self.has_landed_in[ids] & (~self.fault[ids])).long()
+            self.rally_legal_shots[ids] += legal_c.long()
             self.rally_next_feed_t[ids] = math.inf
             start, vel = self._sample_receive_and_target(ids)
             self.launch_ball(ids, start, vel, is_serve=False)
@@ -936,7 +955,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             ids = due_40.nonzero(as_tuple=False).squeeze(-1)
             bp = bstate["ball_pos"][ids]
             bv = bstate["ball_vel"][ids]
-            pred = BS.preview_ball_trajectory(bp, bv)
+            pred = BS.preview_ball_trajectory_fast(bp, bv)
             if self.bridge_scale > 0.0:
                 op = self.bridge_scale * RW.out_progress_reward(
                     self.hit_x[ids],
@@ -1257,28 +1276,64 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
             srv_m = self.hit_task[h_ids] == HIT_SERVE
             rec_m = (self.hit_task[h_ids] == HIT_RECEIVE) | (self.hit_task[h_ids] == HIT_RALLY)
-            srv_rate = float(legal_in[srv_m].float().mean().item()) if srv_m.any() else None
-            srv_high = float(self.high_serve_fault[h_ids][srv_m].float().mean().item()) if srv_m.any() else None
-            rec_rate = float(legal_in[rec_m].float().mean().item()) if rec_m.any() else None
-            hit_fall = float(self.fallen[h_ids].float().mean().item())
-            if srv_rate is not None:
-                log["Hit/serve_legal_rate"] = torch.tensor(srv_rate)
-                log["Hit/serve_high_fault"] = torch.tensor(srv_high)
-            if rec_rate is not None:
-                log["Hit/receive_legal_rate"] = torch.tensor(rec_rate)
+            legal_f = legal_in.float()
+            hit_fell_f = self.fallen[h_ids].float()
+            # Accumulate curriculum counters purely on GPU (flushed once every 24 steps -> zero per-step .item() sync)
+            if srv_m.any():
+                srv_legal_t = legal_f[srv_m]
+                srv_hi_t = self.high_serve_fault[h_ids][srv_m].float()
+                log["Hit/serve_legal_rate"] = srv_legal_t.mean()
+                log["Hit/serve_high_fault"] = srv_hi_t.mean()
+                self._hit_cur_buf[2] += srv_legal_t.sum()
+                self._hit_cur_buf[3] += float(srv_legal_t.numel())
+                self._hit_cur_buf[4] += srv_hi_t.sum()
+            if rec_m.any():
+                rec_ids = h_ids[rec_m]
+                rec_legal_t = legal_f[rec_m]
+                log["Hit/receive_legal_rate"] = rec_legal_t.mean()
+                self._hit_cur_buf[0] += rec_legal_t.sum()
+                self._hit_cur_buf[1] += float(rec_legal_t.numel())
+                self._update_per_env_dist(rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]))
+            self._hit_cur_buf[5] += hit_fell_f.sum()
+            self._hit_cur_buf[6] += float(len(h_ids))
             ral_m = self.hit_task[h_ids] == HIT_RALLY
             if ral_m.any():
                 total_ral = self.rally_legal_shots[h_ids][ral_m] + legal_in[ral_m].long()
                 log["Hit/rally_legal_shots"] = total_ral.float().mean()
 
-            self._advance_hit_curriculum(rec_rate, srv_rate, srv_high, hit_fall, len(h_ids))
-
+        ccfg = self.cfg.hit_curriculum
+        if self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
+            env_d = self._dist_table[self.env_dist_level]
+            log["HitCur/receive_dist"] = env_d.mean()
+            log["HitCur/receive_dist_p90"] = torch.quantile(env_d, 0.90)
+        else:
+            log["HitCur/receive_dist"] = torch.tensor(self.cur_receive_dist)
         log["HitCur/in_2b_plus"] = torch.tensor(float(self.in_2b_plus))
         log["HitCur/bridge_scale"] = torch.tensor(self.bridge_scale)
-        log["HitCur/receive_dist"] = torch.tensor(self.cur_receive_dist)
         log["HitCur/ema_return"] = torch.tensor(self.ema_return)
         log["HitCur/ema_serve"] = torch.tensor(self.ema_serve)
         log["HitCur/ema_hit_fall"] = torch.tensor(self.ema_hit_fall)
+
+    def _update_per_env_dist(self, env_ids: torch.Tensor, success: torch.Tensor) -> None:
+        """Per-environment adaptive receive-distance level up (+1 on clean legal return) / down (-1 on error)."""
+        ccfg = self.cfg.hit_curriculum
+        if not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist) or len(env_ids) == 0:
+            return
+        max_lvl = len(self._dist_table) - 1
+        delta = torch.where(success, torch.ones_like(env_ids), -torch.ones_like(env_ids))
+        self.env_dist_level[env_ids] = (self.env_dist_level[env_ids] + delta).clamp(0, max_lvl)
+
+    def _flush_curriculum_gpu(self) -> None:
+        super()._flush_curriculum_gpu()
+        vals = self._hit_cur_buf.tolist()
+        self._hit_cur_buf.zero_()
+        rec_ok, rec_n, srv_ok, srv_n, srv_hi, fall_n, hit_n = vals
+        if hit_n > 0.5:
+            rec_rate = rec_ok / rec_n if rec_n > 0.5 else None
+            srv_rate = srv_ok / srv_n if srv_n > 0.5 else None
+            srv_high = srv_hi / srv_n if srv_n > 0.5 else None
+            hit_fall = fall_n / hit_n
+            self._advance_hit_curriculum(rec_rate, srv_rate, srv_high, hit_fall, int(round(hit_n)))
 
     def _advance_hit_curriculum(
         self,
@@ -1321,7 +1376,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 )
             return
 
-        # In 2B: automatically expand receive distance up to 2.80 m
+        # In 2B: global fallback expansion (when per_env_dist=False); when per_env_dist=True,
+        # each env independently climbs/descends _dist_table on every completed receive/rally shot.
+        if ccfg.per_env_dist:
+            self.cur_receive_dist = float(self._dist_table[self.env_dist_level].mean().item())
+            return
         hcfg = self.cfg.hit
         if (
             self.cur_receive_dist < hcfg.receive_dist_max - 1e-6

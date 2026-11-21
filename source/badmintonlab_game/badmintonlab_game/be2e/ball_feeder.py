@@ -10,12 +10,13 @@ import math
 
 import torch
 
+from . import ball_triton as BT
 from .ball_state import (
     COURT_HALF_LEN,
     SINGLES_HALF_W,
     _rk4_step,
     net_height_at_y,
-    preview_ball_trajectory,
+    preview_ball_trajectory_fast,
 )
 
 # Official static-drop serve coordinates in canonical court frame (eval-play exact match)
@@ -34,6 +35,9 @@ def flight_position(start: torch.Tensor, vel: torch.Tensor, time: torch.Tensor, 
     """Shuttle position ``(N, 3)`` after per-row ``time (N,)`` under exact official drag + gravity."""
     if time.numel() == 0:
         return start.clone()
+    if start.is_cuda and start.dtype == torch.float32 and BT.HAS_TRITON and dt >= 0.039:
+        # Covers up to 64 * dt (>= 2.56 s) in a single fused Triton kernel with zero CPU-GPU sync.
+        return BT.triton_flight_position(start, vel, time, dt=dt, max_steps=64)
     p = start.clone()
     v = vel.clone()
     steps = int(math.ceil(float(time.max().item()) / dt))
@@ -91,6 +95,8 @@ def _net_clear_incoming(
     start: torch.Tensor, vel: torch.Tensor, dt: float = 0.04, steps: int = 50
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Check whether incoming shots (+x -> -x) clear the net plane ``x = 0`` above ``h_net(y)``."""
+    if start.is_cuda and start.dtype == torch.float32 and BT.HAS_TRITON:
+        return BT.triton_net_clear_incoming(start, vel, dt=dt, steps=steps)
     p = start.clone()
     v = vel.clone()
     n = p.shape[0]
@@ -118,10 +124,13 @@ def sample_incoming_feed(
     launch_region: tuple[float, float, float, float, float] = DEFAULT_LAUNCH_REGION,
     target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35),
     max_req_move_speed: float = 2.6,
+    dist_max_per_env: torch.Tensor | None = None,
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
 
+    When ``dist_max_per_env (N,)`` is provided (per-env curriculum), radial distance is
+    sampled uniformly in ``[dist_range[0], dist_max_per_env[i]]`` for each environment.
     Returns dict with ``start (N, 3)``, ``velocity (N, 3)``, ``target (N, 3)``,
     ``flight_time (N,)``, ``residual (N,)``.
     """
@@ -135,7 +144,12 @@ def sample_incoming_feed(
         return lo + (hi - lo) * torch.rand(n, device=dev, generator=generator)
 
     angle = uni(-math.pi, math.pi)
-    dist = uni(dist_range[0], dist_range[1])
+    if dist_max_per_env is not None:
+        lo_d = float(dist_range[0])
+        hi_d = dist_max_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(lo_d)
+        dist = lo_d + (hi_d - lo_d) * torch.rand(n, device=dev, generator=generator)
+    else:
+        dist = uni(dist_range[0], dist_range[1])
     tx = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1])
     ty = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3])
     tz = uni(hit_height_range[0], hit_height_range[1])
@@ -223,7 +237,7 @@ class StratifiedBallPool:
             vel[flip, 1] = -vel[flip, 1]
 
         # Preview incoming trajectories to filter legal own-half landings & build 3x3x3 strata
-        prev = preview_ball_trajectory(pos, vel)
+        prev = preview_ball_trajectory_fast(pos, vel)
         valid = prev["land_in_my"] & (prev["t_land"] >= 0.45) & (prev["t_land"] <= 2.8)
         if not valid.any():
             raise ValueError("StratifiedBallPool received zero valid own-half incoming shots.")

@@ -67,6 +67,15 @@ class T1Be2eSceneCfg(InteractiveSceneCfg):
         self.robot.spawn = dataclasses.replace(
             self.robot.spawn, merge_fixed_joints=False, func=spawn_urdf_with_racket_material
         )
+        # Share shuttle physics/visual materials globally across all cloned envs (unlocks >65,535 PhysX material cap)
+        self.shuttle = dataclasses.replace(
+            self.shuttle,
+            spawn=dataclasses.replace(
+                self.shuttle.spawn,
+                physics_material_path="/World/PhysicsMaterials/shuttle",
+                visual_material_path="/World/Looks/shuttle",
+            ),
+        )
 
 
 @configclass
@@ -394,7 +403,9 @@ class Be2eHitCurriculumCfg:
     promote_2b_min_shots: int = 20000
     # Bridge annealing duration once in 2B (in control steps; 300 iters x 24 = 7200 steps)
     bridge_anneal_steps: int = 7200
-    # 2B automatic distance expansion
+    # 2B automatic distance expansion (per-env adaptive levels eliminate global cliff drops)
+    per_env_dist: bool = True
+    dist_levels: tuple[float, ...] = (0.45, 0.80, 1.15, 1.50, 1.85, 2.20, 2.55, 2.80)
     expand_return: float = 0.72
     expand_fall: float = 0.05
     expand_min_shots: int = 12000
@@ -453,7 +464,7 @@ class T1Be2eHit2BEnvCfg(T1Be2eHitEnvCfg):
         super().__post_init__()
         self.hit.stage = "2b"
         self.hit.task_weights = (0.20, 0.10, 0.38, 0.32)
-        self.hit.receive_dist_start = 0.80
+        self.hit.receive_dist_start = 0.45
 
 
 @configclass

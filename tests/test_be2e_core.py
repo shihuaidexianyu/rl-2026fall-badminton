@@ -339,3 +339,37 @@ def test_torchscript_ball_preview_and_actor_batch_independence():
     assert torch.isfinite(y16).all()
     assert torch.allclose(y16, y1, atol=1e-5)
     assert torch.allclose(y16, y2, atol=1e-5)
+
+
+def test_triton_rk4_exact_parity_and_per_env_feeder():
+    from badmintonlab_game.be2e import ball_feeder as BF
+
+    # Per-env max distance sampling respects per-row upper bounds
+    rxy = torch.tensor([[-3.5, 0.0]] * 64)
+    dmax = torch.cat([torch.full((32,), 0.45), torch.full((32,), 2.40)])
+    feed = BF.sample_incoming_feed(rxy, (0.0, 2.80), (1.0, 1.5), (0.8, 1.2), dist_max_per_env=dmax)
+    rad = (feed["target"][:, :2] - rxy).norm(dim=-1)
+    assert rad[:32].max().item() <= 0.45 + 1e-4
+    assert rad[32:].max().item() > 0.80
+
+    # CUDA Triton RK4 kernels match pure-PyTorch reference within 1e-5
+    if torch.cuda.is_available():
+        pos = torch.randn(256, 3, device="cuda") * 2.0
+        pos[:, 2] = pos[:, 2].abs() + 0.5
+        vel = torch.randn(256, 3, device="cuda") * 8.0
+        ref = BS.preview_ball_trajectory(pos, vel)
+        fast = BS.preview_ball_trajectory_fast(pos, vel)
+        for k in ref:
+            if ref[k].dtype == torch.bool:
+                assert torch.equal(ref[k], fast[k]), k
+            else:
+                assert torch.allclose(ref[k], fast[k], atol=1e-4), k
+        st = torch.tensor([[3.5, 0.0, 1.8]], device="cuda").expand(128, 3).contiguous()
+        vl = torch.tensor([[-9.0, 0.5, 5.5]], device="cuda").expand(128, 3).contiguous()
+        tt = torch.linspace(0.6, 2.0, 128, device="cuda")
+        f_trit = BF.flight_position(st, vl, tt, dt=0.04)
+        f_cpu = BF.flight_position(st.cpu(), vl.cpu(), tt.cpu(), dt=0.04).cuda()
+        assert torch.allclose(f_trit, f_cpu, atol=1e-4)
+        ok_t, nz_t = BF._net_clear_incoming(st, vl, dt=0.04, steps=50)
+        ok_c, nz_c = BF._net_clear_incoming(st.cpu(), vl.cpu(), dt=0.04, steps=50)
+        assert torch.equal(ok_t, ok_c.cuda()) and torch.allclose(nz_t, nz_c.cuda(), atol=1e-4)

@@ -10,7 +10,7 @@ import torch
 from isaaclab.assets import Articulation, RigidObject
 from isaaclab.envs import DirectRLEnv
 from isaaclab.sensors import ContactSensor
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_from_euler_xyz
+from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
 
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 from badmintonlab_game.be2e import obs_layout as OL
@@ -326,15 +326,18 @@ class T1Be2eEnv(DirectRLEnv):
             self.recoil_torques[:, 1] = 0.0
 
             active = (self.recoil_env & (self.clock < self.recoil_end_t)).float().view(-1, 1, 1)
+            recoil_q = self.robot.data.body_link_quat_w[:, self.recoil_body_ids]
+            f_body = quat_apply_inverse(recoil_q, self.recoil_forces * active)
+            t_body = quat_apply_inverse(recoil_q, self.recoil_torques * active)
             self.robot.permanent_wrench_composer.set_forces_and_torques(
-                forces=self.recoil_forces * active,
-                torques=self.recoil_torques * active,
+                forces=f_body,
+                torques=t_body,
                 body_ids=self.recoil_body_ids,
-                is_global=True,
+                is_global=False,
             )
 
         push_scale = self._level_push_scale()
-        if push_scale > 0.0:
+        if push_scale > 0.0 and self.cfg.loco.subtask_weights[SUBTASK_STAND] > 0.0:
             due = (self.subtask == SUBTASK_STAND) & (self.clock >= self.push_next_t)
             if due.any():
                 ids = due.nonzero(as_tuple=False).squeeze(-1)
@@ -861,7 +864,7 @@ class T1Be2eEnv(DirectRLEnv):
             torques=self.recoil_torques[env_ids],
             body_ids=self.recoil_body_ids,
             env_ids=env_ids,
-            is_global=True,
+            is_global=False,
         )
 
     def _park_ball(self, env_ids: torch.Tensor):
