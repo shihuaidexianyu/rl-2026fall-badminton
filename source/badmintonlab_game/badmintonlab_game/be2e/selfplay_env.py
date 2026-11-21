@@ -102,6 +102,11 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self.action_smooth_coef = float(getattr(sp, "action_smooth_coef", -0.02))
         self.action_sat_coef = float(getattr(sp, "action_sat_coef", -0.002))
         self.action_sat_margin = float(getattr(sp, "action_sat_margin", 2.2))
+        raw_srv_min = getattr(sp, "serve_min_x", None)
+        self.serve_min_x: float | None = float(raw_srv_min) if raw_srv_min is not None and float(raw_srv_min) > 0.0 else None
+        self.enforce_short_service_line = bool(getattr(sp, "enforce_short_service_line", False))
+        self.short_service_line_x = float(getattr(sp, "short_service_line_x", 1.98))
+        self._sem_is_serve_idx = OL.HL_SLICES["semantics"].start + 1
         self.both_sides_selfplay = bool(getattr(sp, "both_sides_selfplay", False))
 
         # Force deferred reset on the underlying DualAgentBadmintonEnv so macro-steps stay synchronized
@@ -182,6 +187,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self._prev_u_hl = torch.zeros((self.court_count, 2, self.num_actions), device=self.device)
         self._has_prev_hl = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         self._fall_penalized = torch.zeros((self.court_count, 2), dtype=torch.bool, device=self.device)
+        self._short_serve_fault = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         self._cross_count = torch.zeros((self.court_count, 2), dtype=torch.long, device=self.device)
         self._rally_step_count = torch.zeros(self.court_count, dtype=torch.long, device=self.device)
         self._hl_obs_sides = [
@@ -377,6 +383,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self._prev_u_hl[court_ids] = 0.0
         self._has_prev_hl[court_ids] = False
         self._fall_penalized[court_ids] = False
+        self._short_serve_fault[court_ids] = False
         self._cross_count[court_ids] = 0
         self._rally_step_count[court_ids] = 0
 
@@ -445,6 +452,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                         opp_obs[m_base],
                         style_ids=self.pool.baseline_style[b_courts],
                         tie_sign=self.pool.tie_sign[b_courts],
+                        serve_min_x=self.serve_min_x,
                     )
                 # 2. Historical PFSP snapshots
                 m_hist = mtype == MATCH_HIST
@@ -463,6 +471,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                             opp_obs[m_self],
                             style_ids=self.pool.baseline_style[s_courts],
                             tie_sign=self.pool.tie_sign[s_courts],
+                            serve_min_x=self.serve_min_x,
                         )
             both[opp_court_ids, opp_sides] = opp_act
 
@@ -485,8 +494,10 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         raw_p0, raw_p1 = self._route_hl_actions(actions)
 
         # Decode bounded 5D tactical commands for both sides (held constant across the macro-step)
-        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0)
-        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1)
+        is_srv0 = self._hl_obs_sides[0][:, self._sem_is_serve_idx] > 0.5
+        is_srv1 = self._hl_obs_sides[1][:, self._sem_is_serve_idx] > 0.5
+        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0, is_serve=is_srv0, serve_min_x=self.serve_min_x)
+        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1, is_serve=is_srv1, serve_min_x=self.serve_min_x)
         u_now = torch.stack((u0, u1), dim=1)  # (N, 2, 5)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
@@ -593,6 +604,22 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 loser = base.rally_loser
                 valid_res = newly_term & (loser >= 0) & (loser <= 1)
                 if valid_res.any():
+                    if self.enforce_short_service_line:
+                        ball_x_abs = (self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]).abs()
+                        total_hits_now = base.hit_count.sum(dim=-1)
+                        short_srv = (
+                            valid_res
+                            & (total_hits_now == 1)
+                            & (base.last_hitter >= 0)
+                            & (loser != base.last_hitter)
+                            & (~base.net_fault)
+                            & (~base.out_fault)
+                            & (~base.serve_height_fault)
+                            & (~base.double_hit_fault)
+                            & (ball_x_abs < self.short_service_line_x)
+                        )
+                        self._short_serve_fault |= short_srv
+                        loser = torch.where(short_srv, base.last_hitter, loser)
                     win_side = 1 - loser
                     macro_winner = torch.where(valid_res, win_side, macro_winner)
                     for side in (0, 1):
@@ -630,17 +657,20 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             # Collect rally diagnostics BEFORE resetting DualAgentBadmintonEnv
             total_hits = base.hit_count[done_ids].sum(dim=-1).float()
             srv_flt = base.serve_height_fault[done_ids]
+            short_srv_flt = self._short_serve_fault[done_ids]
             dbl_flt = base.double_hit_fault[done_ids]
             fall_any = self._fall_penalized[done_ids].any(dim=-1)
             self.last_done_stats = {
                 "done_ids": done_ids,
                 "hits": total_hits,
                 "serve_fault": srv_flt,
+                "short_serve_fault": short_srv_flt,
                 "double_hit": dbl_flt,
                 "fall": fall_any,
             }
             log["SP/mean_rally_hits"] = total_hits.mean()
             log["SP/serve_fault_rate"] = srv_flt.float().mean()
+            log["SP/short_serve_fault_rate"] = short_srv_flt.float().mean()
             log["SP/double_hit_rate"] = dbl_flt.float().mean()
             log["SP/net_fault_rate"] = base.net_fault[done_ids].float().mean()
             log["SP/out_fault_rate"] = base.out_fault[done_ids].float().mean()

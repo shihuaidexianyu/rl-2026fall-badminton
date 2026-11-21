@@ -33,6 +33,11 @@ class Be2eSelfPlayCfg:
     action_sat_coef: float = -0.002
     action_sat_margin: float = 2.2
 
+    # BWF short-service-line policy training rule (branch: be2e-bwf-serve; HL policy only, LL untouched)
+    serve_min_x: float | None = 2.30
+    enforce_short_service_line: bool = True
+    short_service_line_x: float = 1.98
+
     # Two-stage warmup (100% hardcoded baseline) -> PFSP self-play progression
     initial_phase: str = "auto"  # "auto" | "warmup" | "selfplay"
     promote_win_rate: float = 0.65

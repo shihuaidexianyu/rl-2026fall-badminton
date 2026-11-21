@@ -97,6 +97,9 @@ class FastSelfPlayCfg:
     action_smooth_coef: float = -0.02
     action_sat_coef: float = -0.002
     action_sat_margin: float = 2.2
+    serve_min_x: float | None = 2.30
+    enforce_short_service_line: bool = True
+    short_service_line_x: float = 1.98
     initial_phase: str = "auto"
     promote_win_rate: float = 0.65
     min_warmup_rallies: int = 30000
@@ -273,6 +276,11 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.action_smooth_coef = float(self.sp_cfg.action_smooth_coef)
         self.action_sat_coef = float(self.sp_cfg.action_sat_coef)
         self.action_sat_margin = float(self.sp_cfg.action_sat_margin)
+        raw_srv_min = getattr(self.sp_cfg, "serve_min_x", None)
+        self.serve_min_x: float | None = float(raw_srv_min) if raw_srv_min is not None and float(raw_srv_min) > 0.0 else None
+        self.enforce_short_service_line = bool(getattr(self.sp_cfg, "enforce_short_service_line", False))
+        self.short_service_line_x = float(getattr(self.sp_cfg, "short_service_line_x", 1.98))
+        self._sem_is_serve_idx = OL.HL_SLICES["semantics"].start + 1
         self.both_sides_selfplay = bool(self.sp_cfg.both_sides_selfplay)
 
         self.baseline = (baseline or RuleTacticalBaseline()).to(self.device).eval()
@@ -327,6 +335,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.rally_resolved = torch.zeros(n, dtype=torch.bool, device=dev)
         self.rally_loser = torch.full((n,), -1, dtype=torch.long, device=dev)
         self.serve_height_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.short_serve_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.net_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.out_fault = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -485,6 +494,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.rally_resolved[court_ids] = False
         self.rally_loser[court_ids] = -1
         self.serve_height_fault[court_ids] = False
+        self.short_serve_fault[court_ids] = False
         self.double_hit_fault[court_ids] = False
         self.net_fault[court_ids] = False
         self.out_fault[court_ids] = False
@@ -573,6 +583,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
                         opp_obs[m_base],
                         style_ids=self.pool.baseline_style[b_courts],
                         tie_sign=self.pool.tie_sign[b_courts],
+                        serve_min_x=self.serve_min_x,
                     )
                 m_hist = mtype == MATCH_HIST
                 if m_hist.any():
@@ -589,6 +600,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
                             opp_obs[m_self],
                             style_ids=self.pool.baseline_style[s_courts],
                             tie_sign=self.pool.tie_sign[s_courts],
+                            serve_min_x=self.serve_min_x,
                         )
             both[opp_court_ids, opp_sides] = opp_act
         return both[:, 0], both[:, 1]
@@ -733,8 +745,10 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
     def step(self, actions: torch.Tensor):
         raw_p0, raw_p1 = self._route_hl_actions(actions)
-        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0)
-        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1)
+        is_srv0 = self._hl_obs_sides[0][:, self._sem_is_serve_idx] > 0.5
+        is_srv1 = self._hl_obs_sides[1][:, self._sem_is_serve_idx] > 0.5
+        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0, is_serve=is_srv0, serve_min_x=self.serve_min_x)
+        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1, is_serve=is_srv1, serve_min_x=self.serve_min_x)
         u_now = torch.stack((u0, u1), dim=1)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
@@ -850,13 +864,30 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             newly_term = still_active & self.rally_resolved
             newly_tout = still_active & (~newly_term) & (self.sim_step >= self.max_sim_steps)
             if newly_term.any():
-                valid = newly_term & (self.rally_loser >= 0) & (self.rally_loser <= 1)
+                loser = self.rally_loser
+                valid = newly_term & (loser >= 0) & (loser <= 1)
                 if valid.any():
-                    win_side = 1 - self.rally_loser
+                    if self.enforce_short_service_line:
+                        total_hits_now = self.hit_count.sum(dim=-1)
+                        short_srv = (
+                            valid
+                            & (total_hits_now == 1)
+                            & (self.last_hitter >= 0)
+                            & (loser != self.last_hitter)
+                            & (~self.net_fault)
+                            & (~self.out_fault)
+                            & (~self.serve_height_fault)
+                            & (~self.double_hit_fault)
+                            & (self.ball_pos[:, 0].abs() < self.short_service_line_x)
+                        )
+                        self.short_serve_fault |= short_srv
+                        loser = torch.where(short_srv, self.last_hitter, loser)
+                        self.rally_loser = torch.where(short_srv, loser, self.rally_loser)
+                    win_side = 1 - loser
                     macro_winner = torch.where(valid, win_side, macro_winner)
                     for side in (0, 1):
                         won = valid & (win_side == side)
-                        lost = valid & (self.rally_loser == side)
+                        lost = valid & (loser == side)
                         rew_sides[:, side] += self.win_reward * (won.float() - lost.float())
             macro_timeout |= newly_tout
             macro_done |= newly_term | newly_tout
@@ -883,17 +914,20 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
             total_hits = self.hit_count[done_ids].sum(dim=-1).float()
             srv_flt = self.serve_height_fault[done_ids]
+            short_srv_flt = self.short_serve_fault[done_ids]
             dbl_flt = self.double_hit_fault[done_ids]
             fall_any = self._fall_penalized[done_ids].any(dim=-1)
             self.last_done_stats = {
                 "done_ids": done_ids,
                 "hits": total_hits,
                 "serve_fault": srv_flt,
+                "short_serve_fault": short_srv_flt,
                 "double_hit": dbl_flt,
                 "fall": fall_any,
             }
             log["SP/mean_rally_hits"] = total_hits.mean()
             log["SP/serve_fault_rate"] = srv_flt.float().mean()
+            log["SP/short_serve_fault_rate"] = short_srv_flt.float().mean()
             log["SP/double_hit_rate"] = dbl_flt.float().mean()
             log["SP/net_fault_rate"] = self.net_fault[done_ids].float().mean()
             log["SP/out_fault_rate"] = self.out_fault[done_ids].float().mean()

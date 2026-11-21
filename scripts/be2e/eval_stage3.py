@@ -24,6 +24,17 @@ parser.add_argument("--high_level_checkpoint", required=True)
 parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument("--rallies_per_suite", type=int, default=200)
 parser.add_argument("--macro_steps", type=int, default=10, help="Decision cadence for baseline duels (10=5Hz, 1=50Hz).")
+parser.add_argument(
+    "--serve_min_x",
+    type=float,
+    default=2.30,
+    help="Minimum opponent-half x (m) for opening serve targets when > 0 (<=0 disables).",
+)
+parser.add_argument(
+    "--no_short_serve_line",
+    action="store_true",
+    help="Disable BWF short-service-line (< 1.98m) serve fault adjudication during evaluation.",
+)
 parser.add_argument("--seed", type=int, default=123)
 parser.add_argument("--output", default=None)
 AppLauncher.add_app_launcher_args(parser)
@@ -77,6 +88,7 @@ def _eval_matchup(
     outcomes_decided: list[bool] = []
     outcomes_hits: list[float] = []
     outcomes_srv_flt: list[bool] = []
+    outcomes_short_srv: list[bool] = []
     outcomes_dbl: list[bool] = []
     outcomes_fall: list[bool] = []
 
@@ -91,6 +103,7 @@ def _eval_matchup(
         wave_dec = [False] * n
         wave_hits = [0.0] * n
         wave_srv = [False] * n
+        wave_short_srv = [False] * n
         wave_dbl = [False] * n
         wave_fall = [False] * n
 
@@ -116,6 +129,8 @@ def _eval_matchup(
                     if pos >= 0:
                         wave_hits[i] = float(ds["hits"][pos].item())
                         wave_srv[i] = bool(ds["serve_fault"][pos].item())
+                        if "short_serve_fault" in ds:
+                            wave_short_srv[i] = bool(ds["short_serve_fault"][pos].item())
                         wave_dbl[i] = bool(ds["double_hit"][pos].item())
                         wave_fall[i] = bool(ds["fall"][pos].item())
             if wave_done.all():
@@ -128,6 +143,7 @@ def _eval_matchup(
                 outcomes_decided.append(wave_dec[i])
                 outcomes_hits.append(wave_hits[i])
                 outcomes_srv_flt.append(wave_srv[i])
+                outcomes_short_srv.append(wave_short_srv[i])
                 outcomes_dbl.append(wave_dbl[i])
                 outcomes_fall.append(wave_fall[i])
         if not any(done_mask):
@@ -143,6 +159,7 @@ def _eval_matchup(
         "win_rate": wins / max(decided, 1),
         "mean_rally_hits": sum(outcomes_hits[:k]) / denom,
         "serve_legal_rate": 1.0 - sum(outcomes_srv_flt[:k]) / denom,
+        "short_serve_fault_rate": sum(outcomes_short_srv[:k]) / denom,
         "double_hit_rate": sum(outcomes_dbl[:k]) / denom,
         "self_fall_rate": sum(outcomes_fall[:k]) / denom,
         "macro_steps": macro_steps,
@@ -159,6 +176,8 @@ def main():
     env_cfg.selfplay.self_fall_penalty = 0.0
     env_cfg.selfplay.action_smooth_coef = 0.0
     env_cfg.selfplay.action_sat_coef = 0.0
+    env_cfg.selfplay.serve_min_x = args.serve_min_x if args.serve_min_x > 0.0 else None
+    env_cfg.selfplay.enforce_short_service_line = not args.no_short_serve_line
 
     low_level = load_frozen_actor_mlp(
         args.low_level_checkpoint,
@@ -191,7 +210,7 @@ def main():
         print(
             f"[Stage3] vs {name:19s} ({args.macro_steps*20}ms): "
             f"win={res['win_rate']:.2%} (n={res['decided']}) hits={res['mean_rally_hits']:.2f} "
-            f"srv_ok={res['serve_legal_rate']:.2%}",
+            f"srv_ok={res['serve_legal_rate']:.2%} short_flt={res['short_serve_fault_rate']:.2%}",
             flush=True,
         )
 
@@ -207,7 +226,7 @@ def main():
     print(
         f"[Stage3] Mirror 50Hz (20ms): rallies={mirror_50hz['rallies']} "
         f"hits={mirror_50hz['mean_rally_hits']:.2f} srv_ok={mirror_50hz['serve_legal_rate']:.2%} "
-        f"double_hit={mirror_50hz['double_hit_rate']:.2%}",
+        f"short_flt={mirror_50hz['short_serve_fault_rate']:.2%} double_hit={mirror_50hz['double_hit_rate']:.2%}",
         flush=True,
     )
 

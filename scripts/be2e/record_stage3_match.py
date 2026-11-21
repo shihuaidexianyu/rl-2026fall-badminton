@@ -25,9 +25,21 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 2 1 ms low-level model_*.pt.")
-parser.add_argument("--high_level_checkpoint", required=True, help="Stage 3 high-level tactical model_*.pt.")
+parser.add_argument("--high_level_checkpoint", required=True, help="Stage 3 high-level tactical model_*.pt (P0, and P1 if p1 omitted).")
+parser.add_argument("--high_level_checkpoint_p1", default=None, help="Optional separate Stage 3 checkpoint for P1 (cross-generation duel).")
 parser.add_argument("--target_points", type=int, default=11, help="Points required to win the match.")
 parser.add_argument("--macro_steps", type=int, default=10, help="Low-level 50 Hz steps per tactical decision (10=5Hz, 1=50Hz).")
+parser.add_argument(
+    "--serve_min_x",
+    type=float,
+    default=2.30,
+    help="Minimum opponent-half x (m) for opening serve targets when > 0 (<=0 disables).",
+)
+parser.add_argument(
+    "--no_short_serve_line",
+    action="store_true",
+    help="Disable BWF short-service-line (< 1.98m) serve fault adjudication.",
+)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--tag", default="Stage3 Iter50 · 1ms PhysX 镜像自对弈")
 parser.add_argument("--cam_eye", type=float, nargs=3, default=(0.0, -12.0, 5.2), help="Courtside elevated camera eye (x y z).")
@@ -51,6 +63,7 @@ from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
 from badmintonlab_game.be2e.action_contract import TRAIN_ACTION_SCALE, Be2eActionContract  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import _quat_rotate_x, _resolve_official_scale  # noqa: E402
 from badmintonlab_game.be2e.tactical import (  # noqa: E402
+    SHORT_SERVICE_LINE_X,
     TacticalHistory,
     build_stage3_hl_obs,
     canonicalize_pos,
@@ -213,9 +226,19 @@ def main() -> None:
     ll_actor = load_frozen_actor_mlp(
         args.low_level_checkpoint, device=dev, expected_in_dim=OL.ACTOR_DIM, expected_out_dim=NUM_JOINTS
     )
-    hl_actor = load_frozen_actor_mlp(
+    hl_actor_p0 = load_frozen_actor_mlp(
         args.high_level_checkpoint, device=dev, expected_in_dim=OL.HL_DIM, expected_out_dim=OL.HL_ACT_DIM
     )
+    hl_actor_p1 = (
+        load_frozen_actor_mlp(
+            args.high_level_checkpoint_p1, device=dev, expected_in_dim=OL.HL_DIM, expected_out_dim=OL.HL_ACT_DIM
+        )
+        if args.high_level_checkpoint_p1
+        else hl_actor_p0
+    )
+    hl_actors = (hl_actor_p0, hl_actor_p1)
+    serve_min_x = args.serve_min_x if args.serve_min_x > 0.0 else None
+    enforce_short_srv = not args.no_short_serve_line
 
     raw_env = gym.make("T1-Be2e-SelfPlay-v0", cfg=cfg, render_mode="rgb_array")
     base = raw_env.unwrapped
@@ -381,9 +404,11 @@ def main() -> None:
                 # Refresh 5 Hz (or configured cadence) tactical decisions
                 if step_i % args.macro_steps == 0:
                     for side in (0, 1):
-                        _, _, _, _, hl_obs = _ball_and_hl(side)
-                        a_raw_hl = hl_actor(hl_obs)
-                        tgt, arc, home, _ = decode_tactical_action(a_raw_hl)
+                        _, _, _, flags_hl, hl_obs = _ball_and_hl(side)
+                        a_raw_hl = hl_actors[side](hl_obs)
+                        tgt, arc, home, _ = decode_tactical_action(
+                            a_raw_hl, is_serve=flags_hl[1], serve_min_x=serve_min_x
+                        )
                         cmds[side] = (tgt, arc, home)
 
                 # Step 50 Hz frozen Stage 2 low-level chassis for both players
@@ -435,8 +460,27 @@ def main() -> None:
                 if resolved_step < 0 and (bool(base.rally_resolved[0].item()) or bool(terminated[0].item())):
                     loser = int(base.rally_loser[0].item())
                     if loser in (0, 1):
-                        winner = 1 - loser
-                        reason = _fault_reason_cn(base, winner)
+                        last_h = int(base.last_hitter[0].item())
+                        ball_x_abs = abs(float(bp_w[0].item() - base.scene.env_origins[0, 0].item()))
+                        short_srv_flt = (
+                            enforce_short_srv
+                            and hits == 1
+                            and last_h in (0, 1)
+                            and loser != last_h
+                            and not bool(base.serve_height_fault[0].item())
+                            and not bool(base.double_hit_fault[0].item())
+                            and not bool(base.net_fault[0].item())
+                            and not bool(base.out_fault[0].item())
+                            and ball_x_abs < SHORT_SERVICE_LINE_X
+                        )
+                        if short_srv_flt:
+                            loser = last_h
+                            loser_cn = "蓝方 P0" if loser == 0 else "红方 P1"
+                            winner = 1 - loser
+                            reason = f"{loser_cn}发球不过前发球线违例"
+                        else:
+                            winner = 1 - loser
+                            reason = _fault_reason_cn(base, winner)
                         resolved_step = step_i
                 elif resolved_step < 0 and bool(truncated[0].item()):
                     resolved_step = step_i

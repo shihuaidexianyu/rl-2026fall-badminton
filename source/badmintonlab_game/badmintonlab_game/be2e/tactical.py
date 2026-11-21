@@ -22,6 +22,10 @@ SHOT_ARC_RANGE: tuple[float, float] = (-1.0, 1.0)
 HOME_X_RANGE: tuple[float, float] = (-5.2, -1.5)
 HOME_Y_RANGE: tuple[float, float] = (-1.6, 1.6)
 
+# Official BWF short service line (matching assets/court.py) and default safe serve target lower bound
+SHORT_SERVICE_LINE_X: float = 1.98
+DEFAULT_SERVE_MIN_X: float = 2.30
+
 # Affine centers & half-spans for smooth tanh mapping: val = center + half_span * tanh(a_raw)
 _CENTER = (
     0.5 * (TARGET_X_RANGE[0] + TARGET_X_RANGE[1]),  # 3.50
@@ -44,14 +48,28 @@ HL_MIN_STD: tuple[float, ...] = (0.05, 0.05, 0.05, 0.05, 0.05)
 HL_MAX_STD: tuple[float, ...] = (1.00, 1.00, 1.00, 0.85, 0.85)
 
 
-def decode_tactical_action(a_raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def decode_tactical_action(
+    a_raw: torch.Tensor,
+    *,
+    is_serve: torch.Tensor | None = None,
+    serve_min_x: float | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Map raw unbounded 5D tactical actions ``a_raw (N, 5)`` through ``tanh`` into legal court commands.
 
     Returns ``(target_landing_xy (N, 2), shot_arc (N,), home_pos_xy (N, 2), u_tanh (N, 5))``.
     At ``a_raw == 0``, defaults cleanly to center-court ``target=(3.5, 0)``, ``arc=0``, ``home=(-3.35, 0)``.
+    When ``serve_min_x`` and ``is_serve`` are provided, opening serves smoothly remap ``target_x``
+    into ``[serve_min_x, TARGET_X_RANGE[1]]`` while normal rally shots keep the full ``[0.8, 6.2]`` range.
     """
     u = torch.tanh(a_raw)
     tx = _CENTER[0] + _HALF_SPAN[0] * u[:, 0]
+    if serve_min_x is not None and is_serve is not None:
+        srv_lo = float(serve_min_x)
+        if srv_lo >= TARGET_X_RANGE[1]:
+            raise ValueError(f"serve_min_x ({srv_lo}) must be < TARGET_X_RANGE[1] ({TARGET_X_RANGE[1]})")
+        c_srv = 0.5 * (srv_lo + TARGET_X_RANGE[1])
+        h_srv = 0.5 * (TARGET_X_RANGE[1] - srv_lo)
+        tx = torch.where(is_serve.bool(), c_srv + h_srv * u[:, 0], tx)
     ty = _CENTER[1] + _HALF_SPAN[1] * u[:, 1]
     arc = _CENTER[2] + _HALF_SPAN[2] * u[:, 2]
     hx = _CENTER[3] + _HALF_SPAN[3] * u[:, 3]
@@ -64,11 +82,21 @@ def encode_tactical_action(
     shot_arc: torch.Tensor,
     home_pos_xy: torch.Tensor,
     *,
+    is_serve: torch.Tensor | None = None,
+    serve_min_x: float | None = None,
     eps: float = 1e-4,
 ) -> torch.Tensor:
     """Inverse of :func:`decode_tactical_action` returning pre-tanh ``a_raw (N, 5)``."""
     lim = 1.0 - eps
     u0 = ((target_landing_xy[:, 0] - _CENTER[0]) / _HALF_SPAN[0]).clamp(-lim, lim)
+    if serve_min_x is not None and is_serve is not None:
+        srv_lo = float(serve_min_x)
+        if srv_lo >= TARGET_X_RANGE[1]:
+            raise ValueError(f"serve_min_x ({srv_lo}) must be < TARGET_X_RANGE[1] ({TARGET_X_RANGE[1]})")
+        c_srv = 0.5 * (srv_lo + TARGET_X_RANGE[1])
+        h_srv = 0.5 * (TARGET_X_RANGE[1] - srv_lo)
+        u0_srv = ((target_landing_xy[:, 0] - c_srv) / h_srv).clamp(-lim, lim)
+        u0 = torch.where(is_serve.bool(), u0_srv, u0)
     u1 = ((target_landing_xy[:, 1] - _CENTER[1]) / _HALF_SPAN[1]).clamp(-lim, lim)
     u2 = ((shot_arc - _CENTER[2]) / _HALF_SPAN[2]).clamp(-lim, lim)
     u3 = ((home_pos_xy[:, 0] - _CENTER[3]) / _HALF_SPAN[3]).clamp(-lim, lim)

@@ -53,6 +53,17 @@ parser.add_argument(
     default=None,
     help="Warm-start Actor/Critic weights from a fast surrogate checkpoint (fresh optimizer, log_std, and real PFSP pool).",
 )
+parser.add_argument(
+    "--serve_min_x",
+    type=float,
+    default=2.30,
+    help="Minimum opponent-half x (m) for opening serve targets when > 0 (default 2.30 clears 1.98m white line; <=0 disables).",
+)
+parser.add_argument(
+    "--no_short_serve_line",
+    action="store_true",
+    help="Disable BWF short-service-line (< 1.98m) serve fault adjudication during Stage 3 policy training.",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=6)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
@@ -131,6 +142,8 @@ def main(env_cfg, agent_cfg):
     env_cfg.selfplay.min_warmup_rallies = args_cli.min_warmup_rallies
     env_cfg.selfplay.archive_interval = args_cli.archive_interval
     env_cfg.selfplay.both_sides_selfplay = args_cli.both_sides_selfplay
+    env_cfg.selfplay.serve_min_x = args_cli.serve_min_x if args_cli.serve_min_x > 0.0 else None
+    env_cfg.selfplay.enforce_short_service_line = not args_cli.no_short_serve_line
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{agent_cfg.run_name}" if agent_cfg.run_name else "")
@@ -139,7 +152,8 @@ def main(env_cfg, agent_cfg):
 
     print(
         f"[Stage3] task={args_cli.task} courts={env_cfg.scene.num_envs} phase={args_cli.phase} "
-        f"promote_wr={args_cli.promote_win_rate:.2f} low_level={args_cli.low_level_checkpoint}",
+        f"promote_wr={args_cli.promote_win_rate:.2f} serve_min_x={env_cfg.selfplay.serve_min_x} "
+        f"short_srv_line={env_cfg.selfplay.enforce_short_service_line} low_level={args_cli.low_level_checkpoint}",
         flush=True,
     )
     print(f"[Stage3] Logging experiment in: {log_dir}", flush=True)

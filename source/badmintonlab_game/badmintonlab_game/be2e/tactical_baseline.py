@@ -228,7 +228,12 @@ class RuleTacticalBaseline(nn.Module):
         hl_obs: torch.Tensor,
         style_ids: torch.Tensor | int = STYLE_CORNERS,
         tie_sign: torch.Tensor | None = None,
+        serve_min_x: float | None = None,
     ) -> torch.Tensor:
         """Return pre-tanh 5D action tensor matching ``decode_tactical_action``."""
         tgt, arc, home = self.act_commands(hl_obs, style_ids=style_ids, tie_sign=tie_sign)
-        return encode_tactical_action(tgt, arc, home)
+        is_serve = hl_obs[:, self._s_sem][:, 1] > 0.5
+        if serve_min_x is not None:
+            tgt = tgt.clone()
+            tgt[:, 0] = torch.where(is_serve, tgt[:, 0].clamp(min=float(serve_min_x)), tgt[:, 0])
+        return encode_tactical_action(tgt, arc, home, is_serve=is_serve, serve_min_x=serve_min_x)

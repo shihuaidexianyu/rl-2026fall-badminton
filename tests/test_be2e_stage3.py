@@ -580,3 +580,76 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     stats = ppo.update()
     assert all(math.isfinite(v) for v in stats.values())
 
+
+def test_bwf_short_service_line_decode_and_adjudication():
+    # 1. Smooth serve-only target_x remap leaves rally shots untouched and keeps serves >= serve_min_x
+    raw = torch.tensor([[-10.0, 0.0, 0.0, 0.0, 0.0], [-10.0, 0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0, 0.0]])
+    is_srv = torch.tensor([True, False, True, True])
+    tgt, arc, home, _ = TAC.decode_tactical_action(raw, is_serve=is_srv, serve_min_x=2.30)
+    assert math.isclose(tgt[0, 0].item(), 2.30, abs_tol=1e-4)  # extreme negative serve clamps cleanly at 2.30m
+    assert math.isclose(tgt[1, 0].item(), 0.80, abs_tol=1e-4)  # non-serve drop keeps full 0.80m net range!
+    assert math.isclose(tgt[2, 0].item(), 4.25, abs_tol=1e-4)  # zero-action serve centers mid service-box (2.3+6.2)/2
+    assert math.isclose(tgt[3, 0].item(), 6.20, abs_tol=1e-4)
+
+    # Exact encode <-> decode roundtrip with mixed serve/rally batch & RuleTacticalBaseline parity
+    raw_in = torch.randn((8, 5)) * 0.7
+    srv_mask = torch.tensor([True, False, True, False, True, True, False, False])
+    t2, a2, h2, _ = TAC.decode_tactical_action(raw_in, is_serve=srv_mask, serve_min_x=2.30)
+    raw_rt = TAC.encode_tactical_action(t2, a2, h2, is_serve=srv_mask, serve_min_x=2.30)
+    assert torch.allclose(raw_in, raw_rt, atol=1e-4)
+
+    base = RuleTacticalBaseline()
+    obs = torch.zeros((4, OL.HL_DIM))
+    obs[:, OL.HL_SLICES["semantics"].start + 1] = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    cmd_t, cmd_a, cmd_h = base.act_commands(obs, style_ids=STYLE_CORNERS)
+    raw_b = base.act_raw(obs, style_ids=STYLE_CORNERS, serve_min_x=2.30)
+    dec_t, dec_a, dec_h, _ = TAC.decode_tactical_action(raw_b, is_serve=obs[:, OL.HL_SLICES["semantics"].start + 1] > 0.5, serve_min_x=2.30)
+    assert torch.allclose(cmd_t, dec_t, atol=1e-3)
+    assert torch.allclose(cmd_a, dec_a, atol=1e-3)
+    assert torch.allclose(cmd_h, dec_h, atol=1e-3)
+
+    # 2. Short-service-line adjudication flips point to receiver ONLY on 1-hit serve landing in |x| < 1.98m
+    mock = _MockDualEnv(4)
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (32, 32))
+    sp_cfg = SimpleNamespace(
+        macro_steps=4,
+        macro_steps_min=4,
+        macro_steps_max=4,
+        win_reward=1.0,
+        self_fall_penalty=0.0,
+        early_cross_bonus=0.0,
+        action_smooth_coef=0.0,
+        action_sat_coef=0.0,
+        serve_min_x=2.30,
+        enforce_short_service_line=True,
+        short_service_line_x=1.98,
+        initial_phase="auto",
+        promote_win_rate=0.65,
+        min_warmup_rallies=100,
+        both_sides_selfplay=False,
+    )
+
+    def _custom_step(action: torch.Tensor):
+        mock.substep_calls += 1
+        if mock.substep_calls == 2:
+            # Court 0: 1-hit serve by side 0 lands SHORT at x=+1.40m -> short-serve fault -> side 0 LOSES (-1)
+            # Court 1: 1-hit serve by side 0 lands LEGAL at x=+2.60m -> side 0 WINS (+1)
+            # Court 2: 2-hit rally drop by side 0 lands at x=+1.10m -> legal net drop -> side 0 WINS (+1)
+            # Court 3: 1-hit serve by side 1 lands SHORT at x=-1.20m -> side 1 LOSES -> side 0 WINS (+1)
+            mock._shuttle.data.root_pos_w[:, 0] = torch.tensor([1.40, 2.60, 1.10, -1.20])
+            mock.rally_resolved[:] = True
+            mock.rally_loser[:] = torch.tensor([1, 1, 1, 0])
+            mock.last_hitter[:] = torch.tensor([0, 0, 0, 1])
+            mock.hit_count[:, 0] = torch.tensor([1, 1, 1, 0])
+            mock.hit_count[:, 1] = torch.tensor([0, 0, 1, 1])
+        return {}, torch.zeros(4), mock.rally_resolved.clone(), torch.zeros(4, dtype=torch.bool), {}
+
+    mock.step = _custom_step
+    vec = SelfPlayHierarchicalVecEnv(mock, ll_actor, selfplay_cfg=sp_cfg)
+    vec.pool.learner_side.zero_()  # learner = side 0 on all 4 courts
+    _, rew, dones, extras = vec.step(torch.zeros((4, 5)))
+    assert dones.bool().all()
+    assert torch.allclose(rew, torch.tensor([-1.0, 1.0, 1.0, 1.0]), atol=1e-5)
+    assert math.isclose(extras["log"]["SP/short_serve_fault_rate"].item(), 0.5, abs_tol=1e-5)
+
+
