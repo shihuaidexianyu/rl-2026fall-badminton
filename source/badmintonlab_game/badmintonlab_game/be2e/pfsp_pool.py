@@ -374,7 +374,6 @@ class PFSPOpponentPool:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.in_selfplay = bool(state.get("in_selfplay", self.in_selfplay))
         self.warmup_rallies = int(state.get("warmup_rallies", 0))
-        self.last_archive_iter = int(state.get("last_archive_iter", 0))
         self.ema_win_base = float(state.get("ema_win_base", 0.0))
         self.ema_win_hist = float(state.get("ema_win_hist", 0.5))
         self.ema_win_self = float(state.get("ema_win_self", 0.5))
@@ -402,4 +401,7 @@ class PFSPOpponentPool:
                     games=int(item.get("games", 0)),
                 )
             )
+        self.last_archive_iter = int(
+            state.get("last_archive_iter", max((s.iteration for s in self.snapshots), default=0))
+        )
         self._refresh_match_types()
