@@ -392,6 +392,8 @@ class Be2eHitRewardCfg:
     joint_power_omega_ref: float = 8.0
     joint_power_neg_scale: float = 0.25
     joint_power_swing_arm_scale: float = 0.15
+    joint_power_swing_other_scale: float = 0.50
+    joint_power_chase_leg_scale: float = 0.35
     joint_power_idle_mult: float = 1.35
 
 
@@ -505,8 +507,9 @@ class T1Be2eHit2BPolishEnvCfg(T1Be2eHit2BEnvCfg):
         super().__post_init__()
         self.hit.stage = "2b"
         self.hit.receive_dist_start = 2.80
-        # Calibrated to ~5% of episode return (-1.1 / ep at 250 W baseline): strong grace gradient without timid swings
-        self.hit_rewards.joint_power = -4.5
+        # Gentle 3-phase grace polish: legs relaxed to 0.35x during chase, right arm 0.15x during swing,
+        # idle/recovery 1.35x -> prunes flailing & tremor without ever slowing down sprints or hits.
+        self.hit_rewards.joint_power = -1.2
         self.hit_rewards.miss = -4.0
         self.hit_rewards.net_cross = 3.0
         self.hit_rewards.land_in = 4.5
@@ -524,5 +527,5 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.pool_fraction = 0.50  # 50% of receive/rally (= 40% of total when loco+serve=30% -> configurable)
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.35
-        self.hit_rewards.joint_power = -2.5
+        self.hit_rewards.joint_power = -0.8
         self.hit_curriculum.enabled = False

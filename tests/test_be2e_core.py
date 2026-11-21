@@ -409,3 +409,18 @@ def test_phase_joint_power_cost_biomechanics():
     c_eq, w_eq = RW.phase_joint_power_cost(tau_eq, qd_eq, rated, torch.tensor([False, False]), right_arm)
     assert math.isclose(c_eq[0].item(), c_eq[1].item(), rel_tol=1e-5)
     assert w_eq[0].item() > w_eq[1].item() * 15.0  # raw Watts reflect physical scale (260 W vs 14 W)
+
+    # 4. Three-phase chase_mask relaxes sprinting legs to 0.35x while idle legs stay 1.35x
+    leg_mask = torch.tensor([True, False, False, False])
+    c_chase, _ = RW.phase_joint_power_cost(
+        tau_leg,
+        qd_leg,
+        rated,
+        torch.tensor([False, False]),
+        right_arm,
+        chase_mask=torch.tensor([True, False]),
+        leg_mask=leg_mask,
+        chase_leg_scale=0.35,
+        idle_non_racket_mult=1.35,
+    )
+    assert math.isclose(c_chase[0].item() / c_chase[1].item(), 0.35 / 1.35, rel_tol=1e-5)

@@ -921,9 +921,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     use_color = (not args.no_color) and (os.environ.get("NO_COLOR") is None)
 
-    log_path = args.log or find_latest_log()
-
     def run_once() -> ParsedLog:
+        log_path = args.log or find_latest_log()
         log = parse_console_log(log_path)
         if args.list:
             print(f"Available metrics in {log_path} ({len(log.series)} keys):")

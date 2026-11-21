@@ -257,20 +257,28 @@ def phase_joint_power_cost(
     swing_mask: torch.Tensor,
     right_arm_mask: torch.Tensor,
     *,
+    chase_mask: torch.Tensor | None = None,
+    leg_mask: torch.Tensor | None = None,
     omega_ref: float = 8.0,
     neg_work_scale: float = 0.25,
     swing_arm_scale: float = 0.15,
+    swing_other_scale: float = 0.50,
+    chase_leg_scale: float = 0.35,
     idle_non_racket_mult: float = 1.35,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Phase-aware normalized mechanical power cost & total effective motor power in Watts.
+    """Three-phase normalized mechanical power cost & total effective motor power in Watts.
 
     * Positive mechanical work ``max(tau * qd, 0)`` is weighted 1.0x; eccentric/braking negative
       work ``|min(tau * qd, 0)|`` is weighted ``neg_work_scale`` (default 0.25x).
     * Per-joint normalization by ``rated_torque * omega_ref`` puts high-torque legs (130 N·m)
       and light arms/head (7–38 N·m) on equal dimensionless footing.
-    * During the causal swing burst window (``swing_mask``), right-arm joints are relaxed to
-      ``swing_arm_scale`` (0.15x) so explosive smashes & deep clears stay uninhibited, while
-      non-racket joints outside swing receive ``idle_non_racket_mult`` (1.35x) to prune flailing.
+    * Three causal phases ("work hard when needed, stay effortless otherwise"):
+      1. **Swing burst** (``swing_mask``): right arm relaxed to ``swing_arm_scale`` (0.15x) and
+         legs/torso to ``swing_other_scale`` (0.50x) to preserve explosive swings & kinetic transfer.
+      2. **Active chase/sprint** (``chase_mask``): leg joints relaxed to ``chase_leg_scale`` (0.35x)
+         so full-court sprinting stays uninhibited while upper body stays tidy (1.0x).
+      3. **Idle / recovery / stance**: non-racket joints penalized at ``idle_non_racket_mult`` (1.35x)
+         and right arm at 1.0x to prune wasted twitching and flailing.
     Returns ``(normalized_power_cost (N,), raw_effective_watts (N,))``.
     """
     power = applied_torque * joint_vel
@@ -282,7 +290,17 @@ def phase_joint_power_cost(
 
     arm_m = right_arm_mask.to(device=power.device, dtype=power.dtype).unsqueeze(0)
     in_sw = swing_mask.to(device=power.device, dtype=power.dtype).unsqueeze(-1)
-    w_arm = in_sw * swing_arm_scale + (1.0 - in_sw) * 1.0
-    w_other = in_sw * 1.0 + (1.0 - in_sw) * idle_non_racket_mult
-    weights = arm_m * w_arm + (1.0 - arm_m) * w_other
+    if chase_mask is not None and leg_mask is not None:
+        in_ch = (chase_mask & (~swing_mask)).to(device=power.device, dtype=power.dtype).unsqueeze(-1)
+        in_idle = (1.0 - in_sw) * (1.0 - in_ch)
+        leg_m = leg_mask.to(device=power.device, dtype=power.dtype).unsqueeze(0)
+        other_m = (1.0 - arm_m - leg_m).clamp_min(0.0)
+        w_arm = in_sw * swing_arm_scale + (1.0 - in_sw) * 1.0
+        w_leg = in_sw * swing_other_scale + in_ch * chase_leg_scale + in_idle * idle_non_racket_mult
+        w_other = in_sw * swing_other_scale + in_ch * 1.0 + in_idle * idle_non_racket_mult
+        weights = arm_m * w_arm + leg_m * w_leg + other_m * w_other
+    else:
+        w_arm = in_sw * swing_arm_scale + (1.0 - in_sw) * 1.0
+        w_other = in_sw * 1.0 + (1.0 - in_sw) * idle_non_racket_mult
+        weights = arm_m * w_arm + (1.0 - arm_m) * w_other
     return (norm_p * weights).mean(dim=-1), raw_watts

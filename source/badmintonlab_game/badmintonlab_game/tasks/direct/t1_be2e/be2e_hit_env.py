@@ -168,12 +168,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.record_shots: bool = False
         self.shot_records: list[dict[str, float]] = []
 
-        # Phase-aware biomechanics motor power mask & Wattage telemetry
+        # Phase-aware biomechanics motor power masks & Wattage telemetry
         self.right_arm_mask = torch.tensor(
             [jn.startswith("Right_Shoulder_") or jn.startswith("Right_Elbow_") for jn in self.joint_names],
             dtype=torch.bool,
             device=dev,
         )
+        self.leg_mask = torch.zeros(len(self.joint_names), dtype=torch.bool, device=dev)
+        self.leg_mask[self.leg_ids] = True
         self.power_sum = torch.zeros(n, device=dev)
         self.power_count = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
@@ -879,9 +881,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.rated_torque,
             swing_mask=pre_swing | post_low,
             right_arm_mask=self.right_arm_mask,
+            chase_mask=ball_inc,
+            leg_mask=self.leg_mask,
             omega_ref=hrcfg.joint_power_omega_ref,
             neg_work_scale=hrcfg.joint_power_neg_scale,
             swing_arm_scale=hrcfg.joint_power_swing_arm_scale,
+            swing_other_scale=hrcfg.joint_power_swing_other_scale,
+            chase_leg_scale=hrcfg.joint_power_chase_leg_scale,
             idle_non_racket_mult=hrcfg.joint_power_idle_mult,
         )
         self.last_mech_power_w = raw_watts
