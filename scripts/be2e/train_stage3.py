@@ -26,7 +26,7 @@ import cli_args  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2e-SelfPlay-v0")
 parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 2BPolish/2C low-level checkpoint.")
-parser.add_argument("--num_envs", type=int, default=2048, help="Number of parallel two-player badminton courts.")
+parser.add_argument("--num_envs", type=int, default=4096, help="Number of parallel two-player badminton courts.")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--max_iterations", type=int, default=1500)
 parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")

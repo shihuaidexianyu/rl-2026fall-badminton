@@ -20,7 +20,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--output", default="logs/pools/pool_2c.pt")
 parser.add_argument("--target_shots", type=int, default=200000)
-parser.add_argument("--num_envs", type=int, default=4096)
+parser.add_argument("--num_envs", type=int, default=16384)
 parser.add_argument("--max_steps", type=int, default=4000)
 parser.add_argument("--seed", type=int, default=77)
 AppLauncher.add_app_launcher_args(parser)

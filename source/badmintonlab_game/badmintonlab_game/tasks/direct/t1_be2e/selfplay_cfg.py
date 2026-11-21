@@ -70,10 +70,11 @@ class T1Be2eSelfPlayEnvCfg(DualAgentBadmintonEnvCfg):
         # Share shuttle physics & visual materials across all cloned courts (unlocks high env counts)
         self.scene.shuttle.spawn.physics_material_path = "/World/PhysicsMaterials/shuttle_sp"
         self.scene.shuttle.spawn.visual_material_path = "/World/Looks/shuttle_sp"
-        # Ensure generous PhysX contact/patch pools for 2,048–4,096 dual-robot courts
+        # Tuned for 98 GB RTX PRO 6000: 4,096 dual-robot courts (= 8,192 T1 robots, ~18 GB VRAM)
+        self.scene.num_envs = 4096
         self.sim.physx = sim_utils.PhysxCfg(
-            gpu_max_rigid_patch_count=2**22,
-            gpu_max_rigid_contact_count=2**23,
+            gpu_max_rigid_patch_count=2**23,
+            gpu_max_rigid_contact_count=2**24,
         )
 
 
@@ -100,7 +101,7 @@ class Be2eTacticalPPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     use_clipped_value_loss: bool = True
     clip_param: float = 0.2
     entropy_coef: float = 0.005
-    num_learning_epochs: int = 6
+    num_learning_epochs: int = 8
     num_mini_batches: int = 16
     learning_rate: float = 3.0e-4
     critic_learning_rate: float = 5.0e-4

@@ -43,18 +43,31 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
 
 @configclass
 class Be2eHitPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
-    """Stage 2 transfer PPO: Critic EV>=0.85 unfreeze (<=30 iters) + 15-iter Actor warmup + KL<=0.04."""
+    """Stage 2 transfer PPO tuned for 98 GB RTX PRO 6000 (32k envs x 24 steps, 8 epochs x 32 MB)."""
 
     entropy_coef: float = 0.0015
+    num_learning_epochs: int = 8
+    num_mini_batches: int = 32
     learning_rate: float = 1.0e-4
     critic_learning_rate: float = 3.0e-4
-    desired_kl: float = 0.012
+    desired_kl: float = 0.015
     max_kl: float = 0.04
     max_actor_lr: float = 1.0e-3
     critic_unfreeze_ev: float = 0.85
     critic_warmup_max_iterations: int = 30
     critic_unfreeze_patience: int = 2
     actor_warmup_iterations: int = 15
+
+
+@configclass
+class Be2eHitPolishPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
+    """Stage 2B 1 ms Sim2Sim + 3-phase motor-power grace polish PPO (low entropy for crisp sweet-spot control)."""
+
+    entropy_coef: float = 0.0002
+    desired_kl: float = 0.012
+    max_kl: float = 0.030
+    critic_warmup_max_iterations: int = 20
+    actor_warmup_iterations: int = 10
 
 
 @configclass
@@ -76,3 +89,10 @@ class Be2eHitPPORunnerCfg(Be2eLocoPPORunnerCfg):
     save_interval = 100
     experiment_name = "t1_be2e_hit"
     algorithm = Be2eHitPPOAlgorithmCfg()
+
+
+@configclass
+class Be2eHitPolishPPORunnerCfg(Be2eHitPPORunnerCfg):
+    max_iterations = 500
+    save_interval = 100
+    algorithm = Be2eHitPolishPPOAlgorithmCfg()

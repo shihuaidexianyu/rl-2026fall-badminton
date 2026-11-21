@@ -21,7 +21,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--output", default=None)
-parser.add_argument("--num_envs", type=int, default=512)
+parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--serve_trials", type=int, default=1024)
 parser.add_argument("--receive_trials", type=int, default=2048)
 parser.add_argument("--rally_trials", type=int, default=512)

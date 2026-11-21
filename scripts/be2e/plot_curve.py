@@ -394,7 +394,8 @@ def diagnose_health(log: ParsedLog) -> list[str]:
     elif log.is_stage2():
         lr = log.latest("Mean actor_lr loss")
         ev = log.latest("Mean critic_ev loss")
-        if lr is not None and lr == 0.0:
+        kl = log.latest("Mean mean_kl loss")
+        if lr is not None and lr == 0.0 and (kl is None or kl == 0.0):
             notes.append(f"🧊 Critic 预热阶段（Actor 冻结中，当前 critic_ev={ev or 0.0:.2f}，目标 ≥0.85）")
         ret = log.latest("Hit/legal_return_rate") or 0.0
         srv = log.latest("Hit/serve_legal_rate") or 0.0

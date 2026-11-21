@@ -11,7 +11,7 @@ import math
 from collections.abc import Sequence
 
 import torch
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
+from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_from_euler_xyz
 
 from badmintonlab_game.assets.court import net_height_at_y
 from badmintonlab_game.be2e import ball_feeder as BF
@@ -37,6 +37,27 @@ from .be2e_env_cfg import (
     HIT_TASK_NAMES,
     T1Be2eHitEnvCfg,
 )
+
+
+@torch.jit.script
+def _fused_shuttle_force_b(
+    vel: torch.Tensor,
+    quat: torch.Tensor,
+    active: torch.Tensor,
+    drag_k: float,
+    mg_z: float,
+) -> torch.Tensor:
+    """Fused quadratic drag + gravity + world->body quaternion rotation (saves ~10 CUDA launches per 1 ms substep)."""
+    speed = torch.linalg.norm(vel, dim=-1, keepdim=True)
+    act = active.to(vel.dtype).unsqueeze(-1)
+    fx = -drag_k * speed[:, 0] * vel[:, 0]
+    fy = -drag_k * speed[:, 0] * vel[:, 1]
+    fz = -drag_k * speed[:, 0] * vel[:, 2] + mg_z
+    force_w = torch.stack((fx, fy, fz), dim=-1) * act
+    q_w = quat[:, 0:1]
+    q_xyz = quat[:, 1:4]
+    t = 2.0 * torch.cross(q_xyz, force_w, dim=-1)
+    return (force_w - q_w * t + torch.cross(q_xyz, t, dim=-1)).unsqueeze(1)
 
 
 class T1Be2eHitEnv(T1Be2eEnv):
@@ -212,17 +233,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
     def _apply_shuttle_forces(self) -> None:
         """Apply official quadratic aerodynamic drag + gravity in body frame (matches eval-play dual_agent_env).
 
-        Must rotate force_w into body frame with ``quat_apply_inverse`` and pass ``is_global=False``
-        because Isaac Lab 2.3.2's ``permanent_wrench_composer`` caches link quaternions on step 0
-        and never refreshes them when ``is_global=True`` (which would corrupt forces on spinning shuttles).
+        Must rotate force_w into body frame with ``is_global=False`` because Isaac Lab 2.3.2's
+        ``permanent_wrench_composer`` caches link quaternions on step 0 and never refreshes them
+        when ``is_global=True`` (which would corrupt forces on spinning shuttles).
         """
-        vel = self.shuttle.data.root_lin_vel_w
-        force_w = (
-            -self.cfg.shuttle_drag_k * vel.norm(dim=-1, keepdim=True) * vel + self.cfg.shuttle_mass * self._g_vec
-        ) * self.ball_active.unsqueeze(-1)
-        force_b = quat_apply_inverse(self.shuttle.data.root_quat_w, force_w)
+        force_b = _fused_shuttle_force_b(
+            self.shuttle.data.root_lin_vel_w,
+            self.shuttle.data.root_quat_w,
+            self.ball_active,
+            float(self.cfg.shuttle_drag_k),
+            float(self.cfg.shuttle_mass * self.cfg.gravity_z),
+        )
         self.shuttle.permanent_wrench_composer.set_forces_and_torques(
-            forces=force_b.unsqueeze(1),
+            forces=force_b,
             torques=self._zero_shuttle_t,
             is_global=False,
         )

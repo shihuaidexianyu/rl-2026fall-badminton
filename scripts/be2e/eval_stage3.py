@@ -21,7 +21,7 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--low_level_checkpoint", required=True)
 parser.add_argument("--high_level_checkpoint", required=True)
-parser.add_argument("--num_envs", type=int, default=128)
+parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument("--rallies_per_suite", type=int, default=200)
 parser.add_argument("--macro_steps", type=int, default=10, help="Decision cadence for baseline duels (10=5Hz, 1=50Hz).")
 parser.add_argument("--seed", type=int, default=123)
