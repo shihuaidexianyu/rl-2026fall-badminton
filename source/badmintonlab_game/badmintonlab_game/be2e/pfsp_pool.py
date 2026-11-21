@@ -117,6 +117,7 @@ class PFSPOpponentPool:
         # Historical snapshot archive & telemetry EMAs
         self.snapshots: list[ArchivedOpponent] = []
         self.warmup_rallies: int = 0
+        self.last_archive_iter: int = 0
         self.ema_win_base: float = 0.0
         self.ema_win_hist: float = 0.5
         self.ema_win_self: float = 0.5
@@ -191,8 +192,33 @@ class PFSPOpponentPool:
             self.hist_slot = torch.where(self.hist_slot == evict_idx, torch.zeros_like(self.hist_slot), self.hist_slot)
             self.hist_slot = torch.where(self.hist_slot > evict_idx, self.hist_slot - 1, self.hist_slot)
         self.snapshots.append(entry)
+        self.last_archive_iter = int(iteration)
         self._refresh_match_types()
         return entry
+
+    def maybe_archive_snapshot(
+        self,
+        actor_mlp: nn.Sequential,
+        iteration: int,
+        *,
+        min_interval: int = 8,
+        max_interval: int = 25,
+        win_rate_thresh: float = 0.65,
+    ) -> tuple[ArchivedOpponent | None, str]:
+        """Adaptive PFSP snapshot archiving: archive as soon as learner beats historical pool or hits fallback cap."""
+        if not self.in_selfplay or iteration <= 0:
+            return None, ""
+        gap = int(iteration) - int(self.last_archive_iter)
+        if win_rate_thresh > 0.0 and gap >= max(1, int(min_interval)) and self.ema_win_hist >= float(win_rate_thresh):
+            entry = self.add_snapshot(actor_mlp, iteration=iteration)
+            # Reset ema_win_hist slightly toward 0.5 so consecutive archives wait for fresh dominance
+            self.ema_win_hist = 0.5
+            return entry, f"win_hist>={win_rate_thresh:.2f} (gap={gap})"
+        if max_interval > 0 and gap >= int(max_interval):
+            entry = self.add_snapshot(actor_mlp, iteration=iteration)
+            self.ema_win_hist = 0.5
+            return entry, f"periodic (gap={gap})"
+        return None, ""
 
     def record_outcomes(
         self,
@@ -326,6 +352,7 @@ class PFSPOpponentPool:
         return {
             "in_selfplay": self.in_selfplay,
             "warmup_rallies": self.warmup_rallies,
+            "last_archive_iter": self.last_archive_iter,
             "ema_win_base": self.ema_win_base,
             "ema_win_hist": self.ema_win_hist,
             "ema_win_self": self.ema_win_self,
@@ -347,6 +374,7 @@ class PFSPOpponentPool:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.in_selfplay = bool(state.get("in_selfplay", self.in_selfplay))
         self.warmup_rallies = int(state.get("warmup_rallies", 0))
+        self.last_archive_iter = int(state.get("last_archive_iter", 0))
         self.ema_win_base = float(state.get("ema_win_base", 0.0))
         self.ema_win_hist = float(state.get("ema_win_hist", 0.5))
         self.ema_win_self = float(state.get("ema_win_self", 0.5))

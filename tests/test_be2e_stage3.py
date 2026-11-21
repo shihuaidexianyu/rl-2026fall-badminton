@@ -293,6 +293,17 @@ def test_pfsp_pool_warmup_promotion_and_priority():
     assert pool2.in_selfplay and len(pool2.snapshots) == 2
     assert math.isclose(pool2.snapshots[1].ema_learner_win, 0.20, rel_tol=1e-6)
 
+    # 5. Adaptive win-rate archiving respects cooldown and triggers on win_vs_hist >= thresh or fallback
+    pool2.last_archive_iter = 100
+    pool2.ema_win_hist = 0.72
+    entry, _ = pool2.maybe_archive_snapshot(dummy_actor, iteration=105, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    assert entry is None  # inside 8-iter cooldown
+    entry, reason = pool2.maybe_archive_snapshot(dummy_actor, iteration=108, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    assert entry is not None and "win_hist" in reason and pool2.last_archive_iter == 108
+    assert math.isclose(pool2.ema_win_hist, 0.5, rel_tol=1e-6)
+    entry2, reason2 = pool2.maybe_archive_snapshot(dummy_actor, iteration=133, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    assert entry2 is not None and "periodic" in reason2 and pool2.last_archive_iter == 133
+
 
 class _MockRobot:
     def __init__(self, n: int, side: int):

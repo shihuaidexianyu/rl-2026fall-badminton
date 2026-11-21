@@ -217,15 +217,30 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self.macro_steps_min = max(1, int(min_steps))
         self.macro_steps_max = max(self.macro_steps_min, int(max_steps))
 
-    def on_iteration_end(self, iteration: int, policy: Any, *, archive_interval: int = 100) -> None:
-        """Update iteration counter and periodically archive a frozen Actor snapshot into the PFSP pool."""
+    def on_iteration_end(
+        self,
+        iteration: int,
+        policy: Any,
+        *,
+        archive_interval: int = 25,
+        archive_min_interval: int = 8,
+        archive_win_rate: float = 0.65,
+    ) -> None:
+        """Update iteration counter and archive a frozen Actor snapshot when beating pool or at fallback cap."""
         self.current_iteration = int(iteration)
         self.live_policy = policy
-        if self.pool.in_selfplay and archive_interval > 0 and iteration > 0 and iteration % archive_interval == 0:
-            entry = self.pool.add_snapshot(policy.actor, iteration=iteration)
+        win_h_before = self.pool.ema_win_hist
+        entry, reason = self.pool.maybe_archive_snapshot(
+            policy.actor,
+            iteration=iteration,
+            min_interval=archive_min_interval,
+            max_interval=archive_interval,
+            win_rate_thresh=archive_win_rate,
+        )
+        if entry is not None:
             print(
-                f"[PFSP] Archived snapshot '{entry.tag}' (pool_size={len(self.pool.snapshots)}, "
-                f"win_base={self.pool.ema_win_base:.3f}, win_hist={self.pool.ema_win_hist:.3f})",
+                f"[PFSP] Archived snapshot '{entry.tag}' [{reason}] (pool_size={len(self.pool.snapshots)}, "
+                f"win_base={self.pool.ema_win_base:.3f}, win_hist={win_h_before:.3f})",
                 flush=True,
             )
 

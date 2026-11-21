@@ -253,6 +253,8 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
     if log.is_stage3():
         if key == "SP/win_vs_base":
             return (0.65, "晋级/门禁≥0.65", False)
+        if key == "SP/win_vs_hist":
+            return (0.65, "新档≥0.65", False)
         if key == "SP/mean_rally_hits":
             return (4.0, "多拍≥4.0", False)
         if key == "SP/serve_fault_rate":

@@ -43,7 +43,9 @@ class Be2eSelfPlayCfg:
     frac_self: float = 0.50
     frac_hist: float = 0.30
     frac_base: float = 0.20
-    archive_interval: int = 100
+    archive_interval: int = 25
+    archive_min_interval: int = 8
+    archive_win_rate: float = 0.65
     max_snapshots: int = 20
     pfsp_power: float = 2.0
     pfsp_floor: float = 0.05
@@ -158,7 +160,7 @@ class Be2eTacticalPPORunnerCfg(RslRlOnPolicyRunnerCfg):
     logger: str = "console"
     num_steps_per_env = 16
     max_iterations = 600
-    save_interval = 50
+    save_interval = 25
     experiment_name = "t1_be2e_selfplay"
     obs_groups = {"policy": ["policy"], "critic": ["critic"]}
     clip_actions = None  # decode_tactical_action applies smooth tanh bounds; PPO scores raw Gaussian actions

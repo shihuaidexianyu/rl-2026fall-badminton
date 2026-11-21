@@ -32,7 +32,9 @@ parser.add_argument("--max_iterations", type=int, default=600)
 parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")
 parser.add_argument("--promote_win_rate", type=float, default=0.65, help="Baseline win rate to unlock self-play.")
 parser.add_argument("--min_warmup_rallies", type=int, default=30000)
-parser.add_argument("--archive_interval", type=int, default=100, help="Snapshot interval (iters) in self-play.")
+parser.add_argument("--archive_interval", type=int, default=25, help="Fallback max snapshot interval (iters) in self-play.")
+parser.add_argument("--archive_min_interval", type=int, default=8, help="Minimum cooldown iters between adaptive PFSP archives.")
+parser.add_argument("--archive_win_rate", type=float, default=0.65, help="Archive new PFSP snapshot once win_vs_hist >= this.")
 parser.add_argument("--both_sides_selfplay", action="store_true", help="Use 1.5N layout (requires --phase selfplay).")
 parser.add_argument(
     "--jitter_start_iter",
@@ -194,7 +196,13 @@ def main(env_cfg, agent_cfg):
         def hooked_update():
             res = orig_update()
             it = int(runner.current_learning_iteration) + 1
-            vec_env.on_iteration_end(it, runner.alg.policy, archive_interval=args_cli.archive_interval)
+            vec_env.on_iteration_end(
+                it,
+                runner.alg.policy,
+                archive_interval=args_cli.archive_interval,
+                archive_min_interval=args_cli.archive_min_interval,
+                archive_win_rate=args_cli.archive_win_rate,
+            )
             if args_cli.fine50hz_start_iter > 0 and it >= args_cli.fine50hz_start_iter:
                 vec_env.set_macro_steps_range(1, 1)
             elif args_cli.jitter_start_iter > 0 and it >= args_cli.jitter_start_iter:
