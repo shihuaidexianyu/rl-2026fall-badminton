@@ -81,7 +81,7 @@ def main():
                 ids = ready.nonzero(as_tuple=False).squeeze(-1)
                 bp = base.shuttle.data.root_pos_w[ids] - base.scene.env_origins[ids]
                 bv = base.shuttle.data.root_lin_vel_w[ids]
-                pred = BS.preview_ball_trajectory(bp, bv)
+                pred = BS.preview_ball_trajectory_fast(bp, bv)
                 ok = pred["land_in_opp"] & (bv[:, 0] > 1.0)
                 if ok.any():
                     pos_chunks.append(bp[ok].cpu())
@@ -121,3 +121,4 @@ if __name__ == "__main__":
         sys.stderr.flush()
         os._exit(1)
     app.close()
+    os._exit(0)

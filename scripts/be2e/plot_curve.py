@@ -108,8 +108,16 @@ class ParsedLog:
         base = os.path.basename(self.path).lower()
         return ("s2" in base) or ("hit" in base)
 
-    def is_polish(self) -> bool:
+    def is_stage2c_turbo(self) -> bool:
         if not self.is_stage2():
+            return False
+        if "Diag/peak_speed_mps" in self.series or "Episode_Reward/chase_vel" in self.series:
+            return True
+        base = os.path.basename(self.path).lower()
+        return ("s2c" in base) or ("turbo" in base)
+
+    def is_polish(self) -> bool:
+        if not self.is_stage2() or self.is_stage2c_turbo():
             return False
         if "Episode_Reward/joint_power" in self.series:
             return True
@@ -118,6 +126,8 @@ class ParsedLog:
     def stage_label(self) -> str:
         if self.is_stage3():
             return "阶段三 · 战术自对弈"
+        if self.is_stage2c_turbo():
+            return "阶段二C · 极速弹性底盘"
         if self.is_polish():
             return "阶段二 · 功率精修"
         if self.is_stage2():
@@ -207,8 +217,17 @@ _CN_TITLES: dict[str, str] = {
     "Loco/deadline_stable_rate": "截止稳定率",
     "Loco/racket_fail_rate": "球拍触地违例率",
     "Diag/action_clip_rate": "动作裁剪率",
-    "Diag/mech_power_w": "电机有效功率 (W)",
-    "Episode_Reward/joint_power": "功率优雅度罚项",
+    "Diag/mech_power_w": "综合有效功率 (W)",
+    "Diag/idle_power_w": "待机空闲功率 (W)",
+    "Diag/peak_speed_mps": "峰值冲刺移速 (m/s)",
+    "Diag/chase_speed_mps": "追球平均移速 (m/s)",
+    "Diag/head_vel_rms": "头部抖动 RMS (rad/s)",
+    "Diag/foot_impact_peak_bw": "落地冲击峰值 (倍体重)",
+    "Episode_Reward/joint_power": "分相节能罚项",
+    "Episode_Reward/chase_vel": "追球冲刺速度奖",
+    "Episode_Reward/head_quiet": "头部云台锁罚项",
+    "Episode_Reward/foot_impact_soft": "膝踝落地减震罚项",
+    "Episode_Reward/arm_elastic_damp": "手臂弹性减震罚项",
     "Curriculum/level": "当前课程等级",
     "Curriculum/ema_track": "速度跟踪 (升级EMA)",
     "Curriculum/ema_ready": "到点刹停 (升级EMA)",
@@ -259,6 +278,22 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (4.0, "多拍≥4.0", False)
         if key == "SP/serve_fault_rate":
             return (0.05, "违例≤0.05", True)
+        return None
+    if log.is_stage2c_turbo():
+        if key == "Diag/peak_speed_mps":
+            return (2.8, "目标≥2.8m/s", False)
+        if key == "Diag/chase_speed_mps":
+            return (2.2, "目标≥2.2m/s", False)
+        if key == "Diag/head_vel_rms":
+            return (0.5, "锁头≤0.5", True)
+        if key == "Diag/idle_power_w":
+            return (150.0, "省电≤150W", True)
+        if key == "Diag/foot_impact_peak_bw":
+            return (2.2, "减震≤2.2x", True)
+        if key == "Hit/legal_return_rate":
+            return (0.80, "保持≥0.80", False)
+        if key == "Hit/fall_rate":
+            return (0.04, "稳定≤0.04", True)
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":
@@ -312,6 +347,17 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "SP/self_fall_rate",
             "Mean reward",
             "SP/pool_size",
+        ]
+    elif log.is_stage2c_turbo():
+        keys = [
+            "Diag/peak_speed_mps",
+            "Diag/chase_speed_mps",
+            "Hit/legal_return_rate",
+            "Diag/head_vel_rms",
+            "Diag/idle_power_w",
+            "Diag/foot_impact_peak_bw",
+            "Hit/rally_legal_shots",
+            "Hit/fall_rate",
         ]
     elif log.is_polish():
         keys = [
@@ -405,7 +451,21 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         fl = log.latest("Hit/fall_rate") or 0.0
         err = log.latest("Hit/land_err_m") or 0.0
         in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or (log.latest("HitCur/receive_dist") or 0.45) > 0.50
-        if log.is_polish():
+        if log.is_stage2c_turbo():
+            pk_v = log.latest("Diag/peak_speed_mps") or 0.0
+            ch_v = log.latest("Diag/chase_speed_mps") or 0.0
+            hd_v = log.latest("Diag/head_vel_rms") or 0.0
+            id_w = log.latest("Diag/idle_power_w") or 0.0
+            imp_bw = log.latest("Diag/foot_impact_peak_bw") or 0.0
+            notes.append(
+                f"🚀 2C 极速弹性底盘：峰值移速 {pk_v:.2f}m/s · 追球 {ch_v:.2f}m/s · "
+                f"头抖 {hd_v:.2f}rad/s · 待机 {id_w:.0f}W · 落地冲击 {imp_bw:.2f}x体重"
+            )
+            notes.append(
+                f"🎯 精修守线：回球 {ret:.1%} · 发球 {srv:.1%} · 落点 {err:.2f}m≤0.80m {'✅' if err <= 0.80 else '⏳'} · "
+                f"跌倒 {fl:.1%}≤4% {'✅' if fl <= 0.04 else '⏳'}"
+            )
+        elif log.is_polish():
             p_pts = log.series.get("Diag/mech_power_w", [])
             cur_w = p_pts[-1][1] if p_pts else 0.0
             # Use iter>=5 steady-state baseline (skip iter-0 partial-episode startup transient)
