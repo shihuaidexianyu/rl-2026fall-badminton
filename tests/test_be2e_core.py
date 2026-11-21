@@ -454,11 +454,17 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     assert math.isclose(hc[0].item(), 0.05**2, rel_tol=1e-5)
     assert math.isclose(hc[4].item(), 0.05**2, rel_tol=1e-5)
 
-    # 3. Soft foot impact excess is strictly zero for elastic strides <= 1.85 BW and positive for hard stomps
-    forces = torch.tensor([[150.0, 180.0], [400.0, 0.0]])  # robot weight = 300 N -> [0.5, 0.6] vs [1.33, 0]
-    imp = RW.foot_impact_soft_cost(forces, robot_weight=100.0, bw_thresh=1.85)
-    assert imp[0].item() == 0.0  # 1.5 and 1.8 <= 1.85 BW
-    assert math.isclose(imp[1].item(), (4.0 - 1.85) ** 2, rel_tol=1e-5)
+    # 3. Soft foot impact excess is strictly zero for elastic strides <= 2.5 BW and clamped on extreme spikes
+    forces = torch.tensor([[150.0, 240.0], [450.0, 0.0], [2000.0, 0.0]])
+    imp = RW.foot_impact_soft_cost(forces, robot_weight=100.0, bw_thresh=2.5, max_excess=5.0)
+    assert imp[0].item() == 0.0  # 1.5 and 2.4 <= 2.5 BW
+    assert math.isclose(imp[1].item(), (4.5 - 2.5) ** 2, rel_tol=1e-5)
+    assert math.isclose(imp[2].item(), 25.0, rel_tol=1e-5)  # clamped at max_excess=5.0
+
+    # 4. Positive Gaussian elastic reward stays strictly in (0, weight] (zero suicide incentive!)
+    pos_r = RW.positive_elastic_reward(torch.tensor([0.0, 1.0, 100.0]), weight=0.45, scale=1.0)
+    assert math.isclose(pos_r[0].item(), 0.45, rel_tol=1e-5)
+    assert 0.0 < pos_r[1].item() < 0.45 and pos_r[2].item() >= 0.0
 
     # 4. Elastic joint acceleration damping & head gimbal lock
     qd_now = torch.tensor([[4.0, 0.0], [0.0, 0.0]])

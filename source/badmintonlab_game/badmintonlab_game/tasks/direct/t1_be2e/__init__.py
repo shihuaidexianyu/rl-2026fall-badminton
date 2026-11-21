@@ -28,7 +28,7 @@ _TASKS = (
         "be2e_env_cfg:T1Be2eHit2BPolishEnvCfg",
         "agents:Be2eHitPolishPPORunnerCfg",
     ),
-    ("T1-Be2e-Hit2C-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2CEnvCfg", "agents:Be2eHitPPORunnerCfg"),
+    ("T1-Be2e-Hit2C-v0", "be2e_hit_env:T1Be2eHitEnv", "be2e_env_cfg:T1Be2eHit2CEnvCfg", "agents:Be2eHit2CPPORunnerCfg"),
     (
         "T1-Be2e-SelfPlay-v0",
         "badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env:DualAgentBadmintonEnv",

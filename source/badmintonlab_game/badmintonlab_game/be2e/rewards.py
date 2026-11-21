@@ -371,15 +371,16 @@ def foot_impact_soft_cost(
     foot_normal_force: torch.Tensor,
     robot_weight: float,
     *,
-    bw_thresh: float = 1.85,
+    bw_thresh: float = 2.5,
+    max_excess: float = 5.0,
 ) -> torch.Tensor:
-    """Soft landing impact excess penalty above ``bw_thresh`` body-weights per foot.
+    """Clamped soft landing impact excess above ``bw_thresh`` body-weights per foot.
 
-    Zero cost for compliant elastic strides (<= 1.85x BW), smoothly penalizes stiff-legged
-    stomping force spikes (3-5x BW) to drive eccentric knee/ankle shock absorption.
+    Zero cost for compliant elastic strides (<= 2.5x BW), smoothly penalizes stiff-legged
+    stomping force spikes while clamping 1 ms PhysX numerical peaks so gradients stay bounded.
     """
     bw = foot_normal_force / max(float(robot_weight), 1.0)
-    excess = (bw - float(bw_thresh)).clamp_min(0.0)
+    excess = (bw - float(bw_thresh)).clamp(0.0, float(max_excess))
     return excess.square().sum(dim=-1)
 
 
@@ -408,13 +409,22 @@ def head_gimbal_cost(
     qd_head: torch.Tensor,
     dq_head: torch.Tensor,
     *,
-    pos_weight: float = 1.0,
-    vel_weight: float = 0.15,
-    rate_weight: float = 0.15,
+    pos_weight: float = 2.0,
+    vel_weight: float = 0.35,
+    rate_weight: float = 0.25,
     rate_scale: float = 4.0,
 ) -> torch.Tensor:
-    """Dedicated head gimbal lock eliminating random high-speed head servo jitter."""
+    """Dedicated head gimbal error (used inside positive exp(-cost) reward for zero suicide bias)."""
     pos_term = pos_weight * q_head_rel.square().sum(dim=-1)
     vel_term = vel_weight * qd_head.square().sum(dim=-1)
     rate_term = rate_weight * (dq_head / max(float(rate_scale), 1e-3)).square().sum(dim=-1)
     return pos_term + vel_term + rate_term
+
+
+def positive_elastic_reward(cost: torch.Tensor, weight: float, scale: float = 1.0) -> torch.Tensor:
+    """Strictly positive bounded Gaussian reward ``weight * exp(-cost / scale)`` in ``(0, weight]``.
+
+    Preserves the exact same physical optimum (``cost -> 0``) as a negative penalty while
+    mathematically eliminating suicide-diving incentives during long multi-shot rallies.
+    """
+    return float(weight) * torch.exp(-cost.clamp_min(0.0) / max(float(scale), 1e-6))

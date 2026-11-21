@@ -96,3 +96,21 @@ class Be2eHitPolishPPORunnerCfg(Be2eHitPPORunnerCfg):
     max_iterations = 500
     save_interval = 100
     algorithm = Be2eHitPolishPPOAlgorithmCfg()
+
+
+@configclass
+class Be2eHit2CPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
+    """Stage 2C Turbo-Elastic fine-tuning PPO (moderate entropy prevents ankle/head std blowup)."""
+
+    entropy_coef: float = 0.0005
+    desired_kl: float = 0.015
+    max_kl: float = 0.035
+    critic_warmup_max_iterations: int = 20
+    actor_warmup_iterations: int = 10
+
+
+@configclass
+class Be2eHit2CPPORunnerCfg(Be2eHitPPORunnerCfg):
+    max_iterations = 500
+    save_interval = 100
+    algorithm = Be2eHit2CPPOAlgorithmCfg()

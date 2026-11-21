@@ -968,13 +968,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 weight=hrcfg.chase_vel_weight,
             )
         if hrcfg.chassis_smooth != 0.0:
-            terms["chassis_smooth"] = hrcfg.chassis_smooth * RW.tank_chassis_stability_cost(
+            cs_cost = RW.tank_chassis_stability_cost(
                 data.root_lin_vel_w,
                 data.root_ang_vel_b,
                 swing_mask=swing_mask,
                 vz_weight=hrcfg.chassis_smooth_vz,
                 ang_xy_weight=hrcfg.chassis_smooth_ang_xy,
                 swing_scale=hrcfg.chassis_smooth_swing_scale,
+            )
+            terms["chassis_smooth"] = (
+                RW.positive_elastic_reward(cs_cost, hrcfg.chassis_smooth, scale=0.8)
+                if hrcfg.chassis_smooth > 0.0
+                else hrcfg.chassis_smooth * cs_cost
             )
         dq = (self.q_target - self.prev_q_target) / dt
         terms["action_rate_legs"] = cfg.action_rate_legs * (
@@ -988,17 +993,27 @@ class T1Be2eHitEnv(T1Be2eEnv):
         slip = (foot_vel[..., :2].norm(dim=-1) / cfg.foot_slip_scale).square()
         terms["foot_slip"] = cfg.foot_slip * (slip * loaded).sum(-1) / loaded.sum(-1).clamp_min(1)
         if hrcfg.foot_impact_soft != 0.0:
-            terms["foot_impact_soft"] = hrcfg.foot_impact_soft * RW.foot_impact_soft_cost(
+            fi_cost = RW.foot_impact_soft_cost(
                 normal_force, self.robot_weight, bw_thresh=hrcfg.foot_impact_bw_thresh
+            )
+            terms["foot_impact_soft"] = (
+                RW.positive_elastic_reward(fi_cost, hrcfg.foot_impact_soft, scale=3.0)
+                if hrcfg.foot_impact_soft > 0.0
+                else hrcfg.foot_impact_soft * fi_cost
             )
         if hrcfg.knee_ankle_smooth != 0.0 and len(self.knee_ankle_ids) > 0:
             ka_mult = torch.where(sprint_mask | swing_mask, torch.full_like(dt_hit, 0.35), torch.ones_like(dt_hit))
-            terms["knee_ankle_smooth"] = hrcfg.knee_ankle_smooth * RW.elastic_joint_damp_cost(
+            ka_cost = RW.elastic_joint_damp_cost(
                 data.joint_vel[:, self.knee_ankle_ids],
                 self.prev_qd[:, self.knee_ankle_ids],
                 dt,
                 acc_scale=hrcfg.knee_ankle_acc_scale,
                 phase_mult=ka_mult,
+            )
+            terms["knee_ankle_smooth"] = (
+                RW.positive_elastic_reward(ka_cost, hrcfg.knee_ankle_smooth, scale=0.6)
+                if hrcfg.knee_ankle_smooth > 0.0
+                else hrcfg.knee_ankle_smooth * ka_cost
             )
         if hrcfg.arm_elastic_damp != 0.0:
             r_arm_mult = torch.ones_like(dt_hit)
@@ -1023,11 +1038,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 vel_weight=hrcfg.arm_damp_vel_weight * 1.25,
                 phase_mult=l_arm_mult,
             )
-            terms["arm_elastic_damp"] = hrcfg.arm_elastic_damp * (0.5 * r_arm_c + 0.5 * l_arm_c)
+            arm_cost = 0.5 * r_arm_c + 0.5 * l_arm_c
+            terms["arm_elastic_damp"] = (
+                RW.positive_elastic_reward(arm_cost, hrcfg.arm_elastic_damp, scale=0.6)
+                if hrcfg.arm_elastic_damp > 0.0
+                else hrcfg.arm_elastic_damp * arm_cost
+            )
         if hrcfg.head_quiet != 0.0 and len(self.head_ids) > 0:
             q_head_rel = data.joint_pos[:, self.head_ids] - self.contract.default_q[self.head_ids]
-            terms["head_quiet"] = hrcfg.head_quiet * RW.head_gimbal_cost(
-                q_head_rel, data.joint_vel[:, self.head_ids], dq[:, self.head_ids]
+            h_cost = RW.head_gimbal_cost(q_head_rel, data.joint_vel[:, self.head_ids], dq[:, self.head_ids])
+            terms["head_quiet"] = (
+                RW.positive_elastic_reward(h_cost, hrcfg.head_quiet, scale=1.0)
+                if hrcfg.head_quiet > 0.0
+                else hrcfg.head_quiet * h_cost
             )
         terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().sum(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()

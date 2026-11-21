@@ -41,7 +41,13 @@ parser.add_argument(
     "--boost_leg_std",
     type=float,
     default=0.0,
-    help="If > 0 on --init_checkpoint, raise Hip/Knee/Ankle/Waist exploration std to at least this value.",
+    help="If > 0 on --init_checkpoint, raise Hip/Knee/Waist exploration std to at least this value (keeps ankles crisp).",
+)
+parser.add_argument(
+    "--clamp_head_std",
+    type=float,
+    default=0.0,
+    help="If > 0 on --init_checkpoint, cap AAHead_yaw/Head_pitch exploration std at this value for smooth gimbal lock.",
 )
 parser.add_argument(
     "--pool_path",
@@ -161,12 +167,23 @@ def main(env_cfg, agent_cfg):
                 boosted = []
                 with torch.no_grad():
                     for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if any(k in jname for k in ("_Hip_", "_Knee_", "_Ankle_")) or jname == "Waist":
+                        if any(k in jname for k in ("_Hip_", "_Knee_")) or jname == "Waist":
                             old_s = float(runner.alg.policy.log_std[idx].exp().item())
                             if runner.alg.policy.log_std[idx].item() < target_log_s:
                                 runner.alg.policy.log_std[idx] = target_log_s
                                 boosted.append(f"{jname}:{old_s:.2f}->{args_cli.boost_leg_std:.2f}")
-                print(f"[INFO] Boosted leg/waist exploration std: {', '.join(boosted) or 'none'}")
+                print(f"[INFO] Boosted hip/knee/waist exploration std: {', '.join(boosted) or 'none'}")
+            if args_cli.clamp_head_std > 0.0:
+                cap_log_s = math.log(args_cli.clamp_head_std)
+                capped = []
+                with torch.no_grad():
+                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
+                        if "Head" in jname:
+                            old_s = float(runner.alg.policy.log_std[idx].exp().item())
+                            if runner.alg.policy.log_std[idx].item() > cap_log_s:
+                                runner.alg.policy.log_std[idx] = cap_log_s
+                                capped.append(f"{jname}:{old_s:.2f}->{args_cli.clamp_head_std:.2f}")
+                print(f"[INFO] Capped head exploration std: {', '.join(capped) or 'none'}")
             runner.alg.policy.clamp_log_std_()
             runner.current_learning_iteration = 0
 
