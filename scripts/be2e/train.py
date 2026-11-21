@@ -50,6 +50,11 @@ parser.add_argument(
     help="If > 0 on --init_checkpoint, cap AAHead_yaw/Head_pitch exploration std at this value for smooth gimbal lock.",
 )
 parser.add_argument(
+    "--reset_finetune_std",
+    action="store_true",
+    help="On --init_checkpoint, reset per-joint std to crisp athletic fine-tune profile (hip/knee/waist 0.22, ankle 0.14, arm 0.15, head 0.04).",
+)
+parser.add_argument(
     "--pool_path",
     default=None,
     help="Optional Stage 2C StratifiedBallPool .pt path override (sets env_cfg.hit.pool_path).",
@@ -151,6 +156,21 @@ def main(env_cfg, agent_cfg):
                         w0[:, sl].zero_()
                         zeroed += sl.stop - sl.start
                 print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
+            if args_cli.reset_finetune_std:
+                with torch.no_grad():
+                    summary = []
+                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
+                        if "Head" in jname:
+                            tgt_s = 0.04
+                        elif "_Ankle_" in jname:
+                            tgt_s = 0.14
+                        elif "Shoulder" in jname or "Elbow" in jname:
+                            tgt_s = 0.15
+                        else:
+                            tgt_s = 0.22
+                        runner.alg.policy.log_std[idx] = math.log(tgt_s)
+                        summary.append(f"{jname}={tgt_s:.2f}")
+                print(f"[INFO] Reset crisp athletic fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})")
             if args_cli.boost_arm_std > 0.0:
                 target_log_s = math.log(args_cli.boost_arm_std)
                 boosted = []

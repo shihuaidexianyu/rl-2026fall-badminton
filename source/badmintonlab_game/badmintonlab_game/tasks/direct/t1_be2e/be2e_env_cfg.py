@@ -585,8 +585,8 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.rewards.vel_track_lin = 1.4
         self.rewards.progress_best = 1.6
         self.rewards.arrive_speed_bonus = 3.0
-        self.hit_rewards.chase_progress_per_m = 2.5
-        self.hit_rewards.chase_vel_weight = 5.5
+        self.hit_rewards.chase_progress_per_m = 2.8
+        self.hit_rewards.chase_vel_weight = 8.0
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.chase_vel_radius = 0.60
         self.hit_rewards.sprint_grav_scale = 0.25  # allow 20-25 deg forward lean during explosive acceleration
@@ -594,21 +594,21 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
 
         # 2. Positive-Gaussian elastic shock-absorption (knee/ankle suspension + arm follow-through + CoM glide)
         self.hit_rewards.root_height_band = (0.53, 0.65)  # zero penalty inside elastic crouch band
-        self.hit_rewards.chassis_smooth = 0.30  # POSITIVE exp(-cost) smooth CoM & trunk glide
-        self.hit_rewards.foot_impact_soft = 0.30  # POSITIVE exp(-impact_excess) soft knee/ankle landing
+        self.hit_rewards.chassis_smooth = 0.35  # POSITIVE exp(-cost) smooth CoM & trunk glide
+        self.hit_rewards.foot_impact_soft = 0.35  # POSITIVE exp(-impact_excess) soft knee/ankle landing
         self.hit_rewards.foot_impact_bw_thresh = 2.5
-        self.hit_rewards.knee_ankle_smooth = 0.25  # POSITIVE exp(-jerk) compliant knee/ankle cushioning
-        self.hit_rewards.arm_elastic_damp = 0.35  # POSITIVE exp(-arm_jerk) shock-absorbing arm follow-through
+        self.hit_rewards.knee_ankle_smooth = 0.30  # POSITIVE exp(-jerk) compliant knee/ankle cushioning
+        self.hit_rewards.arm_elastic_damp = 0.40  # POSITIVE exp(-arm_jerk) shock-absorbing arm follow-through
         self.hit_rewards.arm_damp_swing_scale = 0.08  # preserve 100% explosive smash whip
         self.rewards.torque = -0.03  # ultra-light copper loss breaks static stiffness without capping sprint burst
 
         # 3. Gentle phase-decoupled idle power saving (0.0x on legs during sprint & recovery!) + POSITIVE head gimbal
-        self.hit_rewards.joint_power = -0.35
+        self.hit_rewards.joint_power = -0.40
         self.hit_rewards.joint_power_chase_leg_scale = 0.0
         self.hit_rewards.joint_power_swing_arm_scale = 0.08
         self.hit_rewards.joint_power_swing_other_scale = 0.15
-        self.hit_rewards.joint_power_idle_mult = 1.60
-        self.hit_rewards.head_quiet = 0.45  # POSITIVE exp(-head_cost) gimbal lock (zero noise-tax suicide!)
+        self.hit_rewards.joint_power_idle_mult = 1.65
+        self.hit_rewards.head_quiet = 0.85  # POSITIVE exp(-head_cost) gimbal lock (strong zero-suicide signal)
 
         # Dominant shot & anti-fall incentives
         self.hit_rewards.miss = -4.0

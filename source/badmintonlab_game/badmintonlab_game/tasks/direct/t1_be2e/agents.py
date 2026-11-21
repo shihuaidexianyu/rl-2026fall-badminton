@@ -100,13 +100,18 @@ class Be2eHitPolishPPORunnerCfg(Be2eHitPPORunnerCfg):
 
 @configclass
 class Be2eHit2CPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
-    """Stage 2C Turbo-Elastic fine-tuning PPO (moderate entropy prevents ankle/head std blowup)."""
+    """Stage 2C Turbo-Elastic fine-tuning PPO (32 mega-batches/iter keeps actor_lr ~3e-4 without KL choking)."""
 
-    entropy_coef: float = 0.0005
-    desired_kl: float = 0.015
-    max_kl: float = 0.035
-    critic_warmup_max_iterations: int = 20
-    actor_warmup_iterations: int = 10
+    entropy_coef: float = 0.0001
+    num_learning_epochs: int = 4
+    num_mini_batches: int = 8  # 98,304 samples/batch x 32 steps/iter -> 6-8x faster effective policy updates!
+    learning_rate: float = 3.0e-4
+    critic_learning_rate: float = 5.0e-4
+    desired_kl: float = 0.020
+    max_kl: float = 0.050
+    max_actor_lr: float = 1.0e-3
+    critic_warmup_max_iterations: int = 15
+    actor_warmup_iterations: int = 6
 
 
 @configclass
