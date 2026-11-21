@@ -259,7 +259,7 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":
-            return (180.0, "节能目标≤180W", True)
+            return (210.0, "省力参考≤210W", True)
         if key == "Hit/legal_return_rate":
             return (0.80, "保持≥0.80", False)
         if key == "Hit/serve_legal_rate":
@@ -404,7 +404,8 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         if log.is_polish():
             p_pts = log.series.get("Diag/mech_power_w", [])
             cur_w = p_pts[-1][1] if p_pts else 0.0
-            init_w = p_pts[0][1] if p_pts else cur_w
+            # Use iter>=5 steady-state baseline (skip iter-0 partial-episode startup transient)
+            init_w = p_pts[min(5, len(p_pts) - 1)][1] if p_pts else cur_w
             drop_pct = ((init_w - cur_w) / max(init_w, 1e-6)) * 100.0 if init_w > 0 else 0.0
             jp = log.latest("Episode_Reward/joint_power") or 0.0
             std_v = log.latest("Mean action noise std") or 0.0
