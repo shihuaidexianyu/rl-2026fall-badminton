@@ -396,6 +396,11 @@ class Be2eHitRewardCfg:
     joint_power_swing_other_scale: float = 0.50
     joint_power_chase_leg_scale: float = 0.35
     joint_power_idle_mult: float = 1.35
+    # Tank-turret chassis stability (0.0 in 2A/2B; enabled in 2C alongside copper torque & joint_power)
+    chassis_smooth: float = 0.0
+    chassis_smooth_vz: float = 1.0
+    chassis_smooth_ang_xy: float = 0.5
+    chassis_smooth_swing_scale: float = 0.25
 
 
 @configclass
@@ -519,7 +524,7 @@ class T1Be2eHit2BPolishEnvCfg(T1Be2eHit2BEnvCfg):
 
 @configclass
 class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
-    """Stage 2C: Stratified real self-play pool + in-flight pushes + ball obs noise + energy-efficient motion."""
+    """Stage 2C: Stratified real-match pool + in-flight pushes + ball obs noise + supple tank-stabilized chassis."""
 
     def __post_init__(self):
         super().__post_init__()
@@ -528,5 +533,10 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.pool_fraction = 0.50  # 50% of receive/rally (= 40% of total when loco+serve=30% -> configurable)
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.35
+        # Three-way antagonistic grace balance:
+        # 1) joint_power (-0.8): prunes wasted tremor; 2) copper torque (-0.15): breaks locked static stiffness;
+        # 3) chassis_smooth (-0.25): stabilizes CoM bounce & trunk sway via compliant knee/ankle suspension.
         self.hit_rewards.joint_power = -0.8
+        self.rewards.torque = -0.15
+        self.hit_rewards.chassis_smooth = -0.25
         self.hit_curriculum.enabled = False

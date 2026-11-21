@@ -918,6 +918,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.power_count += 1.0
         if hrcfg.joint_power != 0.0:
             terms["joint_power"] = hrcfg.joint_power * norm_power
+        if hrcfg.chassis_smooth != 0.0:
+            terms["chassis_smooth"] = hrcfg.chassis_smooth * RW.tank_chassis_stability_cost(
+                data.root_lin_vel_w,
+                data.root_ang_vel_b,
+                swing_mask=pre_swing | post_low,
+                vz_weight=hrcfg.chassis_smooth_vz,
+                ang_xy_weight=hrcfg.chassis_smooth_ang_xy,
+                swing_scale=hrcfg.chassis_smooth_swing_scale,
+            )
         dq = (self.q_target - self.prev_q_target) / dt
         terms["action_rate_legs"] = cfg.action_rate_legs * (
             dq[:, self.leg_ids] / cfg.action_rate_legs_scale

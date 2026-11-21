@@ -304,3 +304,26 @@ def phase_joint_power_cost(
         w_other = in_sw * 1.0 + (1.0 - in_sw) * idle_non_racket_mult
         weights = arm_m * w_arm + (1.0 - arm_m) * w_other
     return (norm_p * weights).mean(dim=-1), raw_watts
+
+
+def tank_chassis_stability_cost(
+    root_lin_vel_w: torch.Tensor,
+    root_ang_vel_b: torch.Tensor,
+    swing_mask: torch.Tensor,
+    *,
+    vz_weight: float = 1.0,
+    ang_xy_weight: float = 0.5,
+    swing_scale: float = 0.25,
+) -> torch.Tensor:
+    """Tank-turret chassis stability cost encouraging compliant leg suspension & smooth CoM glide.
+
+    Penalizes vertical CoM bounce (``v_z^2``) and trunk roll/pitch rocking (``wx^2 + wy^2``)
+    outside the swing burst window, counterbalancing pure mechanical-power locking and driving
+    knee/ankle shock absorption while keeping the upper torso level.
+    """
+    vz_sq = root_lin_vel_w[:, 2].square()
+    ang_xy_sq = root_ang_vel_b[:, :2].square().sum(dim=-1)
+    raw = vz_weight * vz_sq + ang_xy_weight * ang_xy_sq
+    in_sw = swing_mask.to(device=raw.device, dtype=raw.dtype)
+    mult = in_sw * swing_scale + (1.0 - in_sw) * 1.0
+    return raw * mult

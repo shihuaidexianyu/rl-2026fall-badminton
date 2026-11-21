@@ -424,3 +424,13 @@ def test_phase_joint_power_cost_biomechanics():
         idle_non_racket_mult=1.35,
     )
     assert math.isclose(c_chase[0].item() / c_chase[1].item(), 0.35 / 1.35, rel_tol=1e-5)
+
+
+def test_tank_chassis_stability_cost():
+    # Row 0: non-swing with vz=0.5 & roll_vel=1.0 -> 1.0*0.25 + 0.5*1.0 = 0.75
+    # Row 1: same motion inside swing window -> relaxed to 0.25x = 0.1875
+    v_w = torch.tensor([[1.2, -0.8, 0.5], [1.2, -0.8, 0.5]])
+    w_b = torch.tensor([[1.0, 0.0, 2.5], [1.0, 0.0, 2.5]])  # yaw rate wz=2.5 must NOT be penalized
+    c = RW.tank_chassis_stability_cost(v_w, w_b, swing_mask=torch.tensor([False, True]))
+    assert math.isclose(c[0].item(), 0.75, rel_tol=1e-5)
+    assert math.isclose(c[1].item(), 0.75 * 0.25, rel_tol=1e-5)
