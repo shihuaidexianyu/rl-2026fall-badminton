@@ -15,7 +15,7 @@ from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
-from badmintonlab_game.be2e.action_contract import Be2eActionContract
+from badmintonlab_game.be2e.action_contract import Be2eActionContract, action_overshoot_mask
 from badmintonlab_game.be2e.obs_layout import ProprioHistory
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
@@ -72,6 +72,8 @@ class T1Be2eEnv(DirectRLEnv):
             limits[:, 0],
             limits[:, 1],
             train_scale=self.cfg.train_action_scale,
+            target_overshoot_scale=self.cfg.action_target_overshoot_scale,
+            overshoot_mask=action_overshoot_mask(self.joint_names),
         )
         self.leg_ids = self._joint_ids(LEG_WAIST_REGEX)
         self.arm_ids = self._joint_ids(ARM_REGEX)
@@ -222,8 +224,8 @@ class T1Be2eEnv(DirectRLEnv):
         self.a_sent = a_sent
         self.robot.set_joint_position_target(q_target)
 
-        # Track clipping diagnostic
-        clipped = ((q_raw > self.contract.soft_upper) | (q_raw < self.contract.soft_lower)).float().mean(dim=-1)
+        # Track clipping diagnostic against active action target envelope
+        clipped = ((q_raw > self.contract.target_upper) | (q_raw < self.contract.target_lower)).float().mean(dim=-1)
         self.clip_sum += clipped
         self.clip_count += 1.0
 

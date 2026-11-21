@@ -181,6 +181,18 @@ def test_action_contract_roundtrip_and_oob_penalty():
     assert torch.allclose(default_q + official_scale * a_sent2, q_t2, atol=1e-6)
     assert math.isclose(contract.oob_penalty(q_raw2, q_t2)[0].item(), 23 * 0.4**2, rel_tol=1e-5)
 
+    # PD torque-overshoot mode (matching official eval-play clip=None): legs/arms pass through, Head stays clamped
+    names = ["AAHead_yaw", "Head_pitch"] + [f"Joint_{i}" for i in range(21)]
+    mask = AC.action_overshoot_mask(names)
+    c_over = AC.Be2eActionContract(
+        default_q, official_scale, soft_lo, soft_hi, train_scale=0.5, target_overshoot_scale=1.5, overshoot_mask=mask
+    )
+    q_t3, a_sent3, q_raw3 = c_over(a_out)  # dq = +1.0 rad
+    assert torch.allclose(q_t3[:, :2], soft_hi[:2].expand(4, 2), atol=1e-6)  # Head stays clamped to soft_hi
+    assert torch.allclose(q_t3[:, 2:], q_raw3[:, 2:], atol=1e-6)  # non-Head passes through for full PD torque!
+    assert torch.allclose(default_q + official_scale * a_sent3, q_t3, atol=1e-6)
+    assert math.isclose(c_over.oob_penalty(q_raw3, q_t3)[0].item(), 2 * 0.4**2, rel_tol=1e-5)
+
 
 def test_rewards_anti_hacking_properties():
     # 1. Monotonic best-distance progress cannot be hacked by oscillating back and forth

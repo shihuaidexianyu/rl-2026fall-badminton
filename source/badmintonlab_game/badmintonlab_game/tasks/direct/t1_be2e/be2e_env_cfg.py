@@ -224,6 +224,7 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
     state_space = CRITIC_DIM
 
     train_action_scale: float = 0.5
+    action_target_overshoot_scale: float = 0.0  # >0 unlocks PD torque overshoot (matching official eval-play clip=None)
     delay_s: tuple[float, float] = ACTUATOR_DELAY_S
     gravity_z: float = -9.81
     shuttle_mass: float = 0.00519
@@ -552,9 +553,14 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         self.hit.stage = "2c"
-        # Progressive per-env sprint distance expansion (2.8 -> 4.5 m) + 35% stratified real 1 ms match pool
-        self.hit.task_weights = (0.22, 0.08, 0.38, 0.32)
-        self.hit.receive_dist_start = 2.80
+        # Unlock full 100% rated motor torque on T1's 4 Hz soft-PD legs/arms (matching official eval-play clip=None!)
+        # Previously clamping q_target to soft_limits clipped Knee_Pitch 35% & Ankle_Pitch 22%, capping push-off!
+        self.action_target_overshoot_scale = 1.5
+        self.rewards.action_oob = -0.2
+
+        # Balanced task mix + progressive per-env sprint distance expansion (2.4 -> 4.5 m) + 20% real 1 ms pool
+        self.hit.task_weights = (0.18, 0.08, 0.42, 0.32)
+        self.hit.receive_dist_start = 2.40
         self.hit.receive_dist_max = 4.50
         self.hit.receive_flight_s_2b = (0.80, 1.45)
         self.hit.receive_max_req_speed = 3.5
@@ -565,28 +571,28 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.25
 
-        # Progressive per-env curriculum climbs smoothly from comfortable 2.8 m to extreme 4.5 m sprints
+        # Progressive per-env curriculum climbs smoothly from 2.4 m to extreme 4.5 m sprints
         self.hit_curriculum.enabled = True
         self.hit_curriculum.per_env_dist = True
         self.hit_curriculum.dist_levels = (2.0, 2.4, 2.8, 3.2, 3.6, 4.0, 4.5)
 
-        # 1. Extreme sprint unlock (overwhelming #1 movement drive: zero smoothness bribe during sprints!)
+        # 1. Extreme sprint unlock (balanced HIT_LOCO return ~1:1 with HIT_RECEIVE; linear non-vanishing chase drive!)
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
-            (3.8, 3.0, 2.5),
+            (3.6, 2.8, 2.4),
         )
         self.rewards.a_brake = 6.0
         self.rewards.both_feet_air = 0.0  # allow true airborne sprint flight phase
         self.rewards.action_rate_legs_scale = 16.0  # allow high-cadence hip/knee stride turnover
         self.rewards.clearance_band = (0.05, 0.28)  # allow athletic knee lift
-        self.rewards.vel_track_narrow = 4.0
-        self.rewards.vel_track_wide = 1.5
-        self.rewards.vel_track_lin = 2.5
-        self.rewards.progress_best = 2.2
-        self.rewards.arrive_speed_bonus = 4.5
-        self.hit_rewards.chase_progress_per_m = 3.5
-        self.hit_rewards.chase_vel_weight = 12.0
+        self.rewards.vel_track_narrow = 1.4
+        self.rewards.vel_track_wide = 1.2
+        self.rewards.vel_track_lin = 1.8
+        self.rewards.progress_best = 1.4
+        self.rewards.arrive_speed_bonus = 2.2
+        self.hit_rewards.chase_progress_per_m = 4.0
+        self.hit_rewards.chase_vel_weight = 14.0
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.chase_vel_radius = 0.60
         self.hit_rewards.sprint_grav_scale = 0.15  # allow aggressive forward sprint lean
@@ -607,7 +613,7 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
 
         # Dominant shot & anti-miss incentives (sprinting to save far balls is massively rewarded!)
-        self.hit_rewards.miss = -6.0
+        self.hit_rewards.miss = -5.0
         self.hit_rewards.net_cross = 3.5
         self.hit_rewards.land_in = 5.0
         self.hit_rewards.fall_2b = -8.0

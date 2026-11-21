@@ -46,8 +46,22 @@ def per_joint_std_bounds(joint_names: Sequence[str]) -> tuple[list[float], list[
     return init_std, min_std, max_std
 
 
+def action_overshoot_mask(joint_names: Sequence[str]) -> list[bool]:
+    """Return per-joint mask enabling PD torque-overshoot targets (all non-Head joints)."""
+    return ["Head" not in name for name in joint_names]
+
+
 class Be2eActionContract:
-    """Maps uniform-radian policy actions to clipped joint targets and official ``a_sent``."""
+    """Maps uniform-radian policy actions to joint targets and official ``a_sent``.
+
+    Official ``eval-play`` uses ``JointPositionActionCfg(clip=None, scale=T1_ACTION_SCALE)`` where
+    ``T1_ACTION_SCALE = 0.5 * effort_limit / stiffness`` so policies can command ``q_target``
+    past physical joint limits to drive Booster T1's soft 4 Hz over-damped PD actuators at full
+    rated motor torque (e.g. knee extension push-off ``q_target < 0`` and ankle toe-off ``> 0.35``).
+    Setting ``target_overshoot_scale > 0`` expands the target clamp to
+    ``[soft_lower - margin, soft_upper + margin]`` with ``margin = scale * official_scale`` on
+    enabled joints while preserving ``soft_lower``/``soft_upper`` for physical ``q_actual`` checks.
+    """
 
     def __init__(
         self,
@@ -56,6 +70,8 @@ class Be2eActionContract:
         soft_lower: torch.Tensor,
         soft_upper: torch.Tensor,
         train_scale: float = TRAIN_ACTION_SCALE,
+        target_overshoot_scale: float = 0.0,
+        overshoot_mask: torch.Tensor | Sequence[bool] | None = None,
     ):
         for name, val in (
             ("default_q", default_q),
@@ -73,6 +89,16 @@ class Be2eActionContract:
         self.soft_lower = soft_lower
         self.soft_upper = soft_upper
         self.train_scale = float(train_scale)
+        self.target_overshoot_scale = float(max(0.0, target_overshoot_scale))
+        if overshoot_mask is None:
+            self.overshoot_mask = torch.ones_like(soft_lower, dtype=torch.bool)
+        else:
+            self.overshoot_mask = torch.as_tensor(overshoot_mask, device=soft_lower.device, dtype=torch.bool)
+            if self.overshoot_mask.shape != soft_lower.shape:
+                raise ValueError(f"overshoot_mask shape {tuple(self.overshoot_mask.shape)} != {tuple(soft_lower.shape)}")
+        margin = self.target_overshoot_scale * self.official_scale * self.overshoot_mask.to(dtype=soft_lower.dtype)
+        self.target_lower = self.soft_lower - margin
+        self.target_upper = self.soft_upper + margin
 
     def to(self, device) -> Be2eActionContract:
         return Be2eActionContract(
@@ -81,13 +107,15 @@ class Be2eActionContract:
             self.soft_lower.to(device),
             self.soft_upper.to(device),
             train_scale=self.train_scale,
+            target_overshoot_scale=self.target_overshoot_scale,
+            overshoot_mask=self.overshoot_mask.to(device),
         )
 
     def raw_joint_target(self, a_raw: torch.Tensor) -> torch.Tensor:
         return self.default_q + self.train_scale * a_raw
 
     def clip_joint_target(self, q_raw: torch.Tensor) -> torch.Tensor:
-        return torch.maximum(torch.minimum(q_raw, self.soft_upper), self.soft_lower)
+        return torch.maximum(torch.minimum(q_raw, self.target_upper), self.target_lower)
 
     def official_sent_action(self, q_target: torch.Tensor) -> torch.Tensor:
         """``a_sent`` such that ``q_default + T1_ACTION_SCALE * a_sent == q_target``."""

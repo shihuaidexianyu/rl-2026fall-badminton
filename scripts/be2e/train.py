@@ -163,11 +163,11 @@ def main(env_cfg, agent_cfg):
                         if "Head" in jname:
                             tgt_s = 0.10  # 2.5x calmer than 0.25 without 1/(2*sigma^2) KL explosion on Adam warmup!
                         elif "_Ankle_" in jname:
-                            tgt_s = 0.14
+                            tgt_s = 0.20  # room to explore unlocked PD torque overshoot past +0.29 rad!
                         elif "Shoulder" in jname or "Elbow" in jname:
                             tgt_s = 0.15
                         else:
-                            tgt_s = 0.22
+                            tgt_s = 0.28  # athletic hip/knee/waist stride & knee-extension push-off exploration
                         runner.alg.policy.log_std[idx] = math.log(tgt_s)
                         summary.append(f"{jname}={tgt_s:.2f}")
                 print(f"[INFO] Reset crisp athletic fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})")
