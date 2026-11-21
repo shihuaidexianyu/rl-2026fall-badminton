@@ -27,6 +27,7 @@ import os
 import re
 import select
 import shutil
+import subprocess
 import sys
 import termios
 import time
@@ -693,6 +694,204 @@ def render_braille_box(
     return lines
 
 
+_HW_CPU_PREV: tuple[str, float, float, float] | None = None
+
+
+def _read_cgroup_cpu() -> tuple[float, float] | None:
+    """Return ``(usage_sec, quota_cores)`` from cgroup v2 when available."""
+    try:
+        usage_usec: float | None = None
+        with open("/sys/fs/cgroup/cpu.stat", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("usage_usec "):
+                    usage_usec = float(line.split()[1])
+                    break
+        if usage_usec is None:
+            return None
+        quota_cores = float(os.cpu_count() or 1)
+        try:
+            with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as f:
+                parts = f.read().strip().split()
+                if len(parts) == 2 and parts[0] != "max":
+                    quota_cores = max(0.1, float(parts[0]) / max(float(parts[1]), 1.0))
+        except OSError:
+            pass
+        return usage_usec * 1e-6, quota_cores
+    except OSError:
+        return None
+
+
+def _read_proc_cpu() -> tuple[float, float] | None:
+    """Return ``(busy_jiffies, total_jiffies)`` from ``/proc/stat``."""
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            parts = f.readline().split()
+        if len(parts) < 5 or parts[0] != "cpu":
+            return None
+        vals = [float(x) for x in parts[1:9]]
+        total = sum(vals)
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0.0)
+        return total - idle, total
+    except OSError:
+        return None
+
+
+def _sample_ram_gb() -> tuple[float, float] | None:
+    """Return ``(used_gb, total_gb)`` using cgroup v2 limit when present, else ``/proc/meminfo``."""
+    try:
+        with open("/sys/fs/cgroup/memory.current", encoding="utf-8") as f:
+            cur_b = float(f.read().strip())
+        with open("/sys/fs/cgroup/memory.max", encoding="utf-8") as f:
+            raw_max = f.read().strip()
+        if raw_max != "max":
+            max_b = float(raw_max)
+            if max_b > 0:
+                return cur_b / (1024.0**3), max_b / (1024.0**3)
+    except (OSError, ValueError):
+        pass
+    try:
+        mem: dict[str, float] = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                k, _, rest = line.partition(":")
+                if k in ("MemTotal", "MemAvailable"):
+                    mem[k] = float(rest.split()[0])
+        if "MemTotal" in mem and "MemAvailable" in mem and mem["MemTotal"] > 0:
+            tot_gb = mem["MemTotal"] / (1024.0**2)
+            used_gb = (mem["MemTotal"] - mem["MemAvailable"]) / (1024.0**2)
+            return used_gb, tot_gb
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _sample_gpu_stats() -> list[dict[str, float]]:
+    """Query local NVIDIA GPUs via ``nvidia-smi`` (zero Python dependency, ~20 ms)."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "--query-gpu=utilization.gpu,memory.used,memory.total,temperature.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
+            stderr=subprocess.DEVNULL,
+            timeout=1.5,
+            text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    gpus: list[dict[str, float]] = []
+    for line in out.strip().splitlines():
+        cols = [c.strip() for c in line.split(",")]
+        if len(cols) < 4:
+            continue
+
+        def _f(idx: int) -> float:
+            try:
+                return float(cols[idx])
+            except (IndexError, ValueError):
+                return 0.0
+
+        mem_used_mib = _f(1)
+        mem_tot_mib = max(_f(2), 1.0)
+        gpus.append(
+            {
+                "util": _f(0),
+                "mem_used_gb": mem_used_mib / 1024.0,
+                "mem_tot_gb": mem_tot_mib / 1024.0,
+                "mem_pct": 100.0 * mem_used_mib / mem_tot_mib,
+                "temp": _f(3),
+                "power_w": _f(4),
+                "power_lim_w": _f(5),
+            }
+        )
+    return gpus
+
+
+def _sample_hw_telemetry() -> tuple[list[dict[str, float]], tuple[float, float, float] | None, tuple[float, float] | None]:
+    """Collect GPU, real-time CPU (overlapped with nvidia-smi latency), and RAM metrics."""
+    global _HW_CPU_PREV
+    now0 = time.monotonic()
+    cg0 = _read_cgroup_cpu()
+    pr0 = None if cg0 is not None else _read_proc_cpu()
+    if _HW_CPU_PREV is None:
+        if cg0 is not None:
+            _HW_CPU_PREV = ("cg", now0, cg0[0], cg0[1])
+        elif pr0 is not None:
+            _HW_CPU_PREV = ("proc", now0, pr0[0], pr0[1])
+
+    gpus = _sample_gpu_stats()
+    ram = _sample_ram_gb()
+
+    # Ensure >= 0.12 s elapsed for accurate one-shot CPU sampling (zero extra wait in --watch mode)
+    if _HW_CPU_PREV is not None and (time.monotonic() - _HW_CPU_PREV[1]) < 0.12:
+        time.sleep(max(0.0, 0.12 - (time.monotonic() - _HW_CPU_PREV[1])))
+
+    cpu_info: tuple[float, float, float] | None = None
+    now1 = time.monotonic()
+    if _HW_CPU_PREV is not None and _HW_CPU_PREV[0] == "cg":
+        cg1 = _read_cgroup_cpu()
+        if cg1 is not None:
+            dt = max(now1 - _HW_CPU_PREV[1], 1e-4)
+            cores_used = max(0.0, (cg1[0] - _HW_CPU_PREV[2]) / dt)
+            quota = cg1[1]
+            cpu_pct = min(100.0, 100.0 * cores_used / max(quota, 0.1))
+            cpu_info = (cpu_pct, cores_used, quota)
+            _HW_CPU_PREV = ("cg", now1, cg1[0], quota)
+    elif _HW_CPU_PREV is not None and _HW_CPU_PREV[0] == "proc":
+        pr1 = _read_proc_cpu()
+        if pr1 is not None:
+            dtot = max(pr1[1] - _HW_CPU_PREV[3], 1e-4)
+            dbusy = max(0.0, pr1[0] - _HW_CPU_PREV[2])
+            ncpu = float(os.cpu_count() or 1)
+            cpu_pct = min(100.0, 100.0 * dbusy / dtot)
+            cpu_info = (cpu_pct, ncpu * cpu_pct / 100.0, ncpu)
+            _HW_CPU_PREV = ("proc", now1, pr1[0], pr1[1])
+    return gpus, cpu_info, ram
+
+
+def format_hw_status_line(*, color: bool = True) -> str:
+    """Build a compact colorized GPU / VRAM / CPU / RAM live status line."""
+    gpus, cpu_info, ram = _sample_hw_telemetry()
+    sep = f" {_paint('|', _DIM, color)} "
+    parts: list[str] = []
+
+    if gpus:
+        g = gpus[0]
+        u = g["util"]
+        u_col = _GREEN if u >= 60.0 else (_YELLOW if u >= 20.0 else _RED)
+        bw = 8
+        bf = int(round(bw * min(max(u / 100.0, 0.0), 1.0)))
+        gbar = _paint("█" * bf, u_col, color) + _paint("░" * (bw - bf), _DIM, color)
+        m_pct = g["mem_pct"]
+        m_col = _GREEN if m_pct < 75.0 else (_YELLOW if m_pct < 90.0 else _RED)
+        gpu_tag = "GPU" if len(gpus) == 1 else "GPU0"
+        mem_txt = f"{g['mem_used_gb']:.1f}/{g['mem_tot_gb']:.1f}GB ({m_pct:.0f}%)"
+        parts.append(f"{_paint('🖥️ ' + gpu_tag, _WHITE, color)} {_paint(f'{u:3.0f}%', _BOLD + u_col, color)} [{gbar}]")
+        parts.append(f"显存 {_paint(mem_txt, m_col, color)}")
+        if g["power_w"] > 0.0:
+            p_txt = f"{g['temp']:.0f}°C {g['power_w']:.0f}W"
+            parts.append(_paint(p_txt, _CYAN, color))
+        elif g["temp"] > 0.0:
+            parts.append(_paint(f"{g['temp']:.0f}°C", _CYAN, color))
+    else:
+        parts.append(_paint("🖥️ GPU 不可用", _DIM, color))
+
+    if cpu_info is not None:
+        cpct, cused, cquota = cpu_info
+        c_col = _GREEN if cpct < 75.0 else (_YELLOW if cpct < 90.0 else _RED)
+        q_str = f"{cquota:.0f}" if abs(cquota - round(cquota)) < 0.05 else f"{cquota:.1f}"
+        parts.append(f"CPU {_paint(f'{cpct:3.0f}% ({cused:.1f}/{q_str}核)', c_col, color)}")
+
+    if ram is not None:
+        r_used, r_tot = ram
+        r_pct = 100.0 * r_used / max(r_tot, 1e-3)
+        r_col = _GREEN if r_pct < 80.0 else (_YELLOW if r_pct < 92.0 else _RED)
+        parts.append(f"内存 {_paint(f'{r_used:.1f}/{r_tot:.0f}GB ({r_pct:.0f}%)', r_col, color)}")
+
+    return " " + sep.join(parts)
+
+
 def print_terminal_dashboard(
     log: ParsedLog, panels: list[tuple[str, str]], smooth: float = 0.0, *, color: bool = True
 ) -> None:
@@ -717,6 +916,7 @@ def print_terminal_dashboard(
         f"{_paint('|', _DIM, color)} 已跑 {log.elapsed} "
         f"{_paint('|', _DIM, color)} 剩 {log.eta}"
     )
+    print(format_hw_status_line(color=color))
     for note in notes:
         if note.startswith("🚨"):
             c = _BOLD + _RED
@@ -732,9 +932,9 @@ def print_terminal_dashboard(
     if not log.iters:
         return
 
-    # Auto-fit Braille box height to terminal rows so top banner (progress + throughput) never scrolls off-screen
+    # Auto-fit Braille box height to terminal rows so top banner (progress + hardware + throughput) never scrolls off
     n_plot_rows = max(1, math.ceil(len(panels) / 2))
-    fixed_rows = 3 + len(notes) + (2 + len(panels)) + 3  # banner + table + footer margin
+    fixed_rows = 4 + len(notes) + (2 + len(panels)) + 3  # banner + hw strip + table + footer margin
     avail_per_row = (term_rows - fixed_rows) // n_plot_rows
     box_h = max(4, min(7, avail_per_row - 3))
     box_w = 38
