@@ -25,6 +25,12 @@ parser.add_argument("--output", default="outputs/videos/be2e_s2_hit_demo.mp4", h
 parser.add_argument("--tag", default="be2e_s2b", help="Short label shown in the HUD.")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--receive_dist", type=float, default=0.45, help="Receive distance for multi-rally scenario.")
+parser.add_argument(
+    "--suite",
+    choices=("near", "fullcourt"),
+    default="near",
+    help="Scenario suite: 'near' (0.3-0.5 m) or 'fullcourt' (1.5-2.2 m full-court running & multi-rally).",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -217,6 +223,78 @@ SCENARIOS = [
     },
 ]
 
+FULLCOURT_SCENARIOS = [
+    {
+        "title": "1/6 官方静态下落发球 · 目标后场大角",
+        "kind": "serve",
+        "robot_xy": (-2.85, -0.55),
+        "robot_yaw": 0.0,
+        "target_xy": (5.2, -1.4),
+        "arc": 0.4,
+        "max_s": 3.6,
+    },
+    {
+        "title": "2/6 右后场 1.8m 奔跑救球 · 斜线精准落点",
+        "kind": "receive",
+        "robot_xy": (-3.20, 0.40),
+        "robot_yaw": 0.0,
+        "ball_start": (3.6, 0.9, 1.9),
+        "ball_hit": (-4.60, -0.70, 1.05),
+        "flight_s": 1.45,
+        "target_xy": (2.4, 1.5),
+        "arc": -0.2,
+        "max_s": 4.6,
+    },
+    {
+        "title": "3/6 网前 1.9m 冲刺低球挑高远 (0.75m -> 后场)",
+        "kind": "receive",
+        "robot_xy": (-3.60, -0.50),
+        "robot_yaw": 0.0,
+        "ball_start": (2.6, -0.5, 1.7),
+        "ball_hit": (-1.80, 0.10, 0.75),
+        "flight_s": 1.45,
+        "target_xy": (5.3, -1.2),
+        "arc": 0.75,
+        "max_s": 4.8,
+    },
+    {
+        "title": "4/6 左侧 1.7m 横移高位截击 (1.35m · 低平直线)",
+        "kind": "receive",
+        "robot_xy": (-3.40, -0.80),
+        "robot_yaw": 0.0,
+        "ball_start": (3.8, -0.4, 2.0),
+        "ball_hit": (-3.20, 0.90, 1.35),
+        "flight_s": 1.40,
+        "target_xy": (4.6, 1.4),
+        "arc": -0.45,
+        "max_s": 4.5,
+    },
+    {
+        "title": "5/6 超远 2.2m 后场退防反拉 (满场极限救球)",
+        "kind": "receive",
+        "robot_xy": (-2.80, 0.0),
+        "robot_yaw": 0.0,
+        "ball_start": (3.2, 0.4, 1.8),
+        "ball_hit": (-5.00, -0.30, 1.10),
+        "flight_s": 1.60,
+        "target_xy": (4.8, 1.0),
+        "arc": 0.5,
+        "max_s": 4.8,
+    },
+    {
+        "title": "6/6 全场连续 3 拍多拍调动 (奔跑回防连击)",
+        "kind": "rally",
+        "robot_xy": (-3.40, 0.0),
+        "robot_yaw": 0.0,
+        "shots": [
+            {"ball_start": (3.5, 0.6, 1.9), "ball_hit": (-4.20, -0.85, 1.05), "flight_s": 1.35, "target_xy": (4.6, -1.0), "arc": 0.35},
+            {"ball_start": (3.4, -0.8, 1.8), "ball_hit": (-2.30, 0.55, 0.88), "flight_s": 1.40, "target_xy": (4.8, 1.2), "arc": 0.45},
+            {"ball_start": (3.6, 0.5, 1.9), "ball_hit": (-4.10, 0.65, 1.18), "flight_s": 1.35, "target_xy": (3.4, -1.4), "arc": -0.15},
+        ],
+        "max_s": 11.2,
+    },
+]
+
 
 def main() -> None:
     cfg_cls = CFG_MAP.get(args.task, T1Be2eHit2BFastEnvCfg)
@@ -291,7 +369,8 @@ def main() -> None:
         summary: list[dict] = []
         warmed = False
 
-        for sc in SCENARIOS:
+        scenarios = FULLCOURT_SCENARIOS if args.suite == "fullcourt" else SCENARIOS
+        for sc in scenarios:
             vec_env.reset()
             base.shot_records.clear()
             base.in_2b_plus = True

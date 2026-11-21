@@ -60,47 +60,69 @@ def _run_suite(
     base.cur_receive_dist = float(receive_dist)
     base.cfg.hit.rally_max_shots = (rally_shots, rally_shots)
     base.cfg.hit.moving_start_prob_2b = 0.0
-    base.shot_records.clear()
-    base.record_shots = True
 
-    obs, _ = vec_env.reset()
     n = base.num_envs
-    if fixed_arc_pair:
-        # Pair first half with shot_arc = -0.8 (flat/fast) and second half with +0.8 (high clear)
-        half = n // 2
-        base.shot_arc[:half] = -0.8
-        base.shot_arc[half:] = 0.8
-
+    num_waves = max(1, (target_trials + n - 1) // n)
+    shot_records_out: list[dict[str, float]] = []
     rally_outcomes: list[tuple[int, bool]] = []
-    completed_eps = 0
     power_acc = 0.0
     power_steps = 0
-    for _ in range(max_steps):
+
+    for _ in range(num_waves):
+        base.record_shots = False
+        obs, _ = vec_env.reset()
+        base.shot_records.clear()
+        base.record_shots = True
         if fixed_arc_pair:
+            # Pair first half with shot_arc = -0.8 (flat/fast) and second half with +0.8 (high clear)
             half = n // 2
             base.shot_arc[:half] = -0.8
             base.shot_arc[half:] = 0.8
-        with torch.no_grad():
-            action = actor.act_inference(obs)
-            # Snapshot rally state right before auto-reset
-            pre_legal = base.rally_legal_shots.clone()
-            pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
-            pre_fell = base.fallen.clone()
-            obs, _, dones, _ = vec_env.step(action)
-            power_acc += float(base.last_mech_power_w.mean().item())
-            power_steps += 1
-        done_ids = dones.bool().nonzero(as_tuple=False).squeeze(-1)
-        if len(done_ids) > 0:
-            completed_eps += len(done_ids)
-            for i in done_ids.tolist():
-                total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
-                rally_outcomes.append((total_legal, bool(pre_fell[i].item())))
-        if completed_eps >= target_trials:
-            break
+
+        # Wait for EVERY env in the cohort to finish its 1st episode -> zero fast-failure survivorship bias!
+        wave_done = torch.zeros(n, dtype=torch.bool, device=base.device)
+        seen_shot_envs: set[int] = set()
+        rec_cursor = 0
+
+        for _ in range(max_steps):
+            if fixed_arc_pair:
+                half = n // 2
+                base.shot_arc[:half] = -0.8
+                base.shot_arc[half:] = 0.8
+            with torch.no_grad():
+                action = actor.act_inference(obs)
+                pre_legal = base.rally_legal_shots.clone()
+                pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
+                pre_fell = base.fallen.clone()
+                obs, _, dones, _ = vec_env.step(action)
+                active_mask = ~wave_done
+                if active_mask.any():
+                    power_acc += float(base.last_mech_power_w[active_mask].mean().item())
+                    power_steps += 1
+
+            # Capture each env's first-episode shot records only
+            while rec_cursor < len(base.shot_records):
+                rec = base.shot_records[rec_cursor]
+                rec_cursor += 1
+                eid = int(rec.get("env_id", -1))
+                if eid < 0 or eid not in seen_shot_envs:
+                    shot_records_out.append(rec)
+                    if eid >= 0:
+                        seen_shot_envs.add(eid)
+
+            new_done = dones.bool() & (~wave_done)
+            done_ids = new_done.nonzero(as_tuple=False).squeeze(-1)
+            if len(done_ids) > 0:
+                for i in done_ids.tolist():
+                    total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
+                    rally_outcomes.append((total_legal, bool(pre_fell[i].item())))
+                wave_done[done_ids] = True
+            if wave_done.all():
+                break
 
     base.record_shots = False
     mean_power_w = power_acc / max(power_steps, 1)
-    return list(base.shot_records[:target_trials]), rally_outcomes[:target_trials], mean_power_w
+    return shot_records_out[:target_trials], rally_outcomes[:target_trials], mean_power_w
 
 
 def main():
@@ -111,7 +133,7 @@ def main():
     env_cfg.hit_curriculum.enabled = False
     env_cfg.hit.ball_obs_noise_m = 0.0
     env_cfg.hit.inflight_push_prob = 0.0
-    env_cfg.episode_length_s = 12.0
+    env_cfg.episode_length_s = 16.0
 
     agent_cfg = Be2eHitPPORunnerCfg()
     agent_cfg.seed = args.seed
@@ -141,8 +163,14 @@ def main():
         fixed_arc_pair=True,
     )
     rec_n = max(len(rec_rec), 1)
+    rec_contact = sum(r["contact"] for r in rec_rec) / rec_n
+    rec_net = sum(r["net_cross"] for r in rec_rec) / rec_n
     rec_legal = sum(r["legal_in"] for r in rec_rec) / rec_n
     rec_fall = sum(r["fell"] for r in rec_rec) / rec_n
+    rec_lo = [r["legal_in"] for r in rec_rec if r["shot_arc"] < 0.0]
+    rec_hi = [r["legal_in"] for r in rec_rec if r["shot_arc"] > 0.0]
+    rec_lo_legal = sum(rec_lo) / max(len(rec_lo), 1)
+    rec_hi_legal = sum(rec_hi) / max(len(rec_hi), 1)
     errs = torch.tensor([r["land_err"] for r in rec_rec if r["legal_in"] > 0.5 and r["land_err"] == r["land_err"]])
     med_err = float(errs.median().item()) if errs.numel() > 0 else float("inf")
     z_low = torch.tensor(
@@ -190,7 +218,11 @@ def main():
         },
         "receive": {
             "trials": len(rec_rec),
+            "contact_rate": rec_contact,
+            "net_cross_rate": rec_net,
             "legal_rate": rec_legal,
+            "arc_low_legal_rate": rec_lo_legal,
+            "arc_high_legal_rate": rec_hi_legal,
             "median_land_err_m": med_err,
             "arc_net_z_sep_m": arc_sep,
             "fall_rate": rec_fall,
@@ -201,7 +233,8 @@ def main():
     }
     print(
         f"[Stage2] Serve(n={len(srv_rec)}): legal={srv_legal:.2%} high={srv_high:.2%} fall={srv_fall:.2%} ({srv_w:.0f}W) | "
-        f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} med_err={med_err:.2f}m arc_sep={arc_sep:.2f}m fall={rec_fall:.2%} ({rec_w:.0f}W) | "
+        f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} [cnt={rec_contact:.1%} net={rec_net:.1%} lo={rec_lo_legal:.1%} hi={rec_hi_legal:.1%}] "
+        f"med_err={med_err:.2f}m arc_sep={arc_sep:.2f}m fall={rec_fall:.2%} ({rec_w:.0f}W) | "
         f"Rally3(n={len(ral_out)}): clean3={ral_3shot:.2%} ({ral_w:.0f}W) -> Stage2={'PASS' if gates['passed'] else 'FAIL'}",
         flush=True,
     )

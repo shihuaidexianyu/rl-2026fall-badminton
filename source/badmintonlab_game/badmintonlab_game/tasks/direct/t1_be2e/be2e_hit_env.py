@@ -1243,6 +1243,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         for j, i in enumerate(ids.tolist()):
             self.shot_records.append(
                 {
+                    "env_id": float(i),
                     "task": float(self.hit_task[i].item()),
                     "contact": float(self.has_contact[i].item()),
                     "sweet": float(self.sweet_hit[i].item()),
