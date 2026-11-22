@@ -8,8 +8,14 @@ import pytest
 import torch
 from badmintonlab_game.be2e.stage3_checkpoint import (
     POOL_STATE_KEY,
+    TRAINING_STATE_KEY,
     load_stage3_pool,
     save_stage3_checkpoint,
+)
+from badmintonlab_game.be2e.stage3_schedule import (
+    capture_training_state,
+    prepare_first_rollout,
+    scheduled_macro_steps,
 )
 
 
@@ -74,3 +80,63 @@ def test_iteration_mismatch_and_failed_publication_are_rejected(tmp_path):
         save_stage3_checkpoint(str(unpublished), fail_save, {"tag": "incomplete"})
     assert not unpublished.exists()
     assert not list(tmp_path.glob(".stage3_*"))
+
+
+class _RuntimeVecEnv:
+    def __init__(self) -> None:
+        self.current_iteration = 0
+        self.macro_steps_min = 10
+        self.macro_steps_max = 10
+
+    def set_macro_steps_range(self, minimum: int, maximum: int) -> None:
+        self.macro_steps_min = max(1, int(minimum))
+        self.macro_steps_max = max(self.macro_steps_min, int(maximum))
+
+
+def _prepare(env: _RuntimeVecEnv, iteration: int, state=None) -> tuple[int, int]:
+    return prepare_first_rollout(
+        env,
+        next_iteration=iteration,
+        training_state=state,
+        jitter_start_iter=380,
+        fine50hz_start_iter=450,
+        base_macro_steps=10,
+    )
+
+
+def test_resume_restores_shaping_iteration_and_macro_boundaries_before_rollout(tmp_path):
+    env = _RuntimeVecEnv()
+    env.set_macro_steps_range(1, 10)  # hooked update 379 has already prepared rollout 380
+    state = capture_training_state(env, completed_iteration=379)
+    model = tmp_path / "model_379.pt"
+    save_stage3_checkpoint(str(model), _save_model(379), {"tag": "pool-379"}, state)
+    payload = torch.load(model, map_location="cpu", weights_only=False)
+    assert payload[TRAINING_STATE_KEY] == state
+
+    resumed = _RuntimeVecEnv()
+    assert _prepare(resumed, 380, payload[TRAINING_STATE_KEY]) == (1, 10)
+    assert resumed.current_iteration == 380  # early-cross shaping never restarts at iteration zero
+
+    env.set_macro_steps_range(1, 1)
+    fine_state = capture_training_state(env, completed_iteration=449)
+    assert _prepare(resumed, 450, fine_state) == (1, 1)
+    assert resumed.current_iteration == 450
+
+    # Legacy checkpoints reconstruct the same next-rollout schedule from model_N + 1.
+    assert _prepare(resumed, 379, None) == (10, 10)
+    assert _prepare(resumed, 380, None) == (1, 10)
+    assert _prepare(resumed, 450, None) == (1, 1)
+    assert scheduled_macro_steps(500, jitter_start_iter=380, fine50hz_start_iter=450, base_macro_steps=10) == (1, 1)
+
+    with pytest.raises(ValueError, match="expected 379"):
+        _prepare(resumed, 380, capture_training_state(env, completed_iteration=450))
+
+
+def test_runtime_state_must_match_the_model_being_saved(tmp_path):
+    env = _RuntimeVecEnv()
+    model = tmp_path / "model_8.pt"
+    with pytest.raises(ValueError, match="does not belong"):
+        save_stage3_checkpoint(
+            str(model), _save_model(8), {"tag": "pool-8"}, capture_training_state(env, completed_iteration=7)
+        )
+    assert not model.exists()

@@ -72,7 +72,16 @@ import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
-from badmintonlab_game.be2e.stage3_checkpoint import load_stage3_pool, save_stage3_checkpoint  # noqa: E402
+from badmintonlab_game.be2e.stage3_checkpoint import (  # noqa: E402
+    TRAINING_STATE_KEY,
+    load_stage3_pool,
+    save_stage3_checkpoint,
+)
+from badmintonlab_game.be2e.stage3_schedule import (  # noqa: E402
+    capture_training_state,
+    prepare_first_rollout,
+    scheduled_macro_steps,
+)
 from badmintonlab_game.be2e.tactical import (  # noqa: E402
     HL_INIT_STD,
     HL_MAX_STD,
@@ -167,6 +176,7 @@ def main(env_cfg, agent_cfg):
         )
         vec_env.set_live_policy(runner.alg.policy)
 
+        resume_training_state = None
         if args_cli.init_weights and not agent_cfg.resume:
             print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
             payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
@@ -192,6 +202,9 @@ def main(env_cfg, agent_cfg):
                 path, model_payload, legacy_pool_warmstart=args_cli.legacy_pool_warmstart
             )
             vec_env.pool.load_state_dict(pool_state)
+            resume_training_state = model_payload.get(TRAINING_STATE_KEY)
+            runner.current_learning_iteration += 1  # model_N is complete; the next update is N+1
+            vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
             print(
                 f"[Stage3] Restored PFSP pool from {pool_source} "
                 f"(warmstart={pool_warmstart}, in_selfplay={vec_env.pool.in_selfplay}, "
@@ -199,12 +212,26 @@ def main(env_cfg, agent_cfg):
                 flush=True,
             )
 
+        initial_macro = prepare_first_rollout(
+            vec_env,
+            next_iteration=int(runner.current_learning_iteration),
+            training_state=resume_training_state,
+            jitter_start_iter=args_cli.jitter_start_iter,
+            fine50hz_start_iter=args_cli.fine50hz_start_iter,
+            base_macro_steps=env_cfg.selfplay.macro_steps,
+        )
+        print(
+            f"[Stage3] First rollout iteration={runner.current_learning_iteration} "
+            f"macro_steps={initial_macro[0]}..{initial_macro[1]}",
+            flush=True,
+        )
+
         # Hook PFSP snapshot archiving, 5->50 Hz jitter schedule, and PFSP pool checkpointing
         orig_update = runner.alg.update
 
         def hooked_update():
             res = orig_update()
-            it = int(runner.current_learning_iteration) + 1
+            it = int(runner.current_learning_iteration)
             vec_env.on_iteration_end(
                 it,
                 runner.alg.policy,
@@ -212,10 +239,16 @@ def main(env_cfg, agent_cfg):
                 archive_min_interval=args_cli.archive_min_interval,
                 archive_win_rate=args_cli.archive_win_rate,
             )
-            if args_cli.fine50hz_start_iter > 0 and it >= args_cli.fine50hz_start_iter:
-                vec_env.set_macro_steps_range(1, 1)
-            elif args_cli.jitter_start_iter > 0 and it >= args_cli.jitter_start_iter:
-                vec_env.set_macro_steps_range(1, env_cfg.selfplay.macro_steps)
+            next_iteration = it + 1
+            vec_env.current_iteration = next_iteration
+            vec_env.set_macro_steps_range(
+                *scheduled_macro_steps(
+                    next_iteration,
+                    jitter_start_iter=args_cli.jitter_start_iter,
+                    fine50hz_start_iter=args_cli.fine50hz_start_iter,
+                    base_macro_steps=env_cfg.selfplay.macro_steps,
+                )
+            )
             return res
 
         runner.alg.update = hooked_update
@@ -223,7 +256,12 @@ def main(env_cfg, agent_cfg):
         orig_save = runner.save
 
         def save_with_pool(path, infos=None):
-            save_stage3_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), vec_env.pool.state_dict())
+            save_stage3_checkpoint(
+                path,
+                lambda temporary: orig_save(temporary, infos=infos),
+                vec_env.pool.state_dict(),
+                capture_training_state(vec_env, int(runner.current_learning_iteration)),
+            )
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 
         runner.save = save_with_pool

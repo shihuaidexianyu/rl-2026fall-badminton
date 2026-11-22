@@ -11,6 +11,7 @@ from typing import Any
 import torch
 
 POOL_STATE_KEY = "pfsp_pool_state_dict"
+TRAINING_STATE_KEY = "stage3_training_state"
 
 
 def _checkpoint_iteration(path: str, payload: dict[str, Any]) -> int:
@@ -23,7 +24,12 @@ def _checkpoint_iteration(path: str, payload: dict[str, Any]) -> int:
     return iteration
 
 
-def save_stage3_checkpoint(path: str, save_model: Callable[[str], None], pool_state: dict[str, Any]) -> int:
+def save_stage3_checkpoint(
+    path: str,
+    save_model: Callable[[str], None],
+    pool_state: dict[str, Any],
+    training_state: dict[str, Any] | None = None,
+) -> int:
     """Embed the pool in one atomically published model and write an iteration-specific sidecar.
 
     The embedded copy is authoritative, so a crash between the two atomic publications can never pair
@@ -39,6 +45,10 @@ def save_stage3_checkpoint(path: str, save_model: Callable[[str], None], pool_st
         payload = torch.load(temporary, map_location="cpu", weights_only=False)
         iteration = _checkpoint_iteration(path, payload)
         payload[POOL_STATE_KEY] = pool_state
+        if training_state is not None:
+            if int(training_state.get("completed_iteration", -1)) != iteration:
+                raise ValueError("Stage 3 runtime state does not belong to the model being saved")
+            payload[TRAINING_STATE_KEY] = training_state
         torch.save(payload, temporary)
         os.replace(temporary, path)
 

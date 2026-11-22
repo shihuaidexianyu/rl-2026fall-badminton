@@ -22,7 +22,16 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rsl_rl"))
 from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
-from badmintonlab_game.be2e.stage3_checkpoint import load_stage3_pool, save_stage3_checkpoint  # noqa: E402
+from badmintonlab_game.be2e.stage3_checkpoint import (  # noqa: E402
+    TRAINING_STATE_KEY,
+    load_stage3_pool,
+    save_stage3_checkpoint,
+)
+from badmintonlab_game.be2e.stage3_schedule import (  # noqa: E402
+    capture_training_state,
+    prepare_first_rollout,
+    scheduled_macro_steps,
+)
 from badmintonlab_game.be2e.tactical import HL_INIT_STD, HL_MAX_STD, HL_MIN_STD  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 
@@ -149,6 +158,7 @@ def main() -> None:
     )
     vec_env.set_live_policy(runner.alg.policy)
 
+    resume_training_state = None
     if args.resume and args.checkpoint:
         print(f"[Stage3-Fast] Resuming from: {args.checkpoint}", flush=True)
         runner.load(args.checkpoint)
@@ -157,18 +167,41 @@ def main() -> None:
             args.checkpoint, model_payload, legacy_pool_warmstart=args.legacy_pool_warmstart
         )
         vec_env.pool.load_state_dict(pool_state)
+        resume_training_state = model_payload.get(TRAINING_STATE_KEY)
+        runner.current_learning_iteration += 1  # model_N is complete; the next update is N+1
+        vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
         print(f"[Stage3-Fast] Restored pool from {pool_source} (warmstart={pool_warmstart})", flush=True)
+
+    initial_macro = prepare_first_rollout(
+        vec_env,
+        next_iteration=int(runner.current_learning_iteration),
+        training_state=resume_training_state,
+        jitter_start_iter=args.jitter_start_iter,
+        fine50hz_start_iter=args.fine50hz_start_iter,
+        base_macro_steps=sp_cfg.macro_steps,
+    )
+    print(
+        f"[Stage3-Fast] First rollout iteration={runner.current_learning_iteration} "
+        f"macro_steps={initial_macro[0]}..{initial_macro[1]}",
+        flush=True,
+    )
 
     orig_update = runner.alg.update
 
     def hooked_update():
         res = orig_update()
-        it = int(runner.current_learning_iteration) + 1
+        it = int(runner.current_learning_iteration)
         vec_env.on_iteration_end(it, runner.alg.policy, archive_interval=args.archive_interval)
-        if args.fine50hz_start_iter > 0 and it >= args.fine50hz_start_iter:
-            vec_env.set_macro_steps_range(1, 1)
-        elif args.jitter_start_iter > 0 and it >= args.jitter_start_iter:
-            vec_env.set_macro_steps_range(1, sp_cfg.macro_steps)
+        next_iteration = it + 1
+        vec_env.current_iteration = next_iteration
+        vec_env.set_macro_steps_range(
+            *scheduled_macro_steps(
+                next_iteration,
+                jitter_start_iter=args.jitter_start_iter,
+                fine50hz_start_iter=args.fine50hz_start_iter,
+                base_macro_steps=sp_cfg.macro_steps,
+            )
+        )
         return res
 
     runner.alg.update = hooked_update
@@ -176,7 +209,12 @@ def main() -> None:
     orig_save = runner.save
 
     def save_with_pool(path, infos=None):
-        save_stage3_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), vec_env.pool.state_dict())
+        save_stage3_checkpoint(
+            path,
+            lambda temporary: orig_save(temporary, infos=infos),
+            vec_env.pool.state_dict(),
+            capture_training_state(vec_env, int(runner.current_learning_iteration)),
+        )
         _prune_old_checkpoints(log_dir, args.keep_checkpoints)
 
     runner.save = save_with_pool
