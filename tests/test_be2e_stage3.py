@@ -418,6 +418,42 @@ def test_pfsp_pool_eviction_skips_slots_in_live_use():
     assert torch.equal(pool.hist_slot, slot_before)
 
 
+def test_pfsp_pool_zero_rally_hits_does_not_bypass_quality_gate():
+    """A learner that genuinely never touches the shuttle must NOT auto-promote to self-play.
+
+    ema_rally_hits is seeded straight from the first real mean_rally_hits batch (see `first_batch`
+    in record_outcomes), so it is never a "not measured yet" sentinel once outcomes are being
+    recorded at all -- an EMA fed all-zero mean_rally_hits converges to, and stays at, exactly 0.0.
+    The promotion quality gate must therefore treat ema_rally_hits == 0.0 as "zero valid rallies",
+    the serve-cheese/kamikaze-fall exploit case it exists to block, not as a free pass.
+    """
+    pool = PFSPOpponentPool(
+        20,
+        "cpu",
+        initial_phase="warmup",
+        min_warmup_rallies=40,
+        promote_win_rate=0.65,
+        promote_min_rally_hits=1.5,
+        ema_alpha=0.25,
+    )
+    dummy_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    ids = torch.arange(20)
+    promoted = False
+    for it in range(1, 6):
+        # 100% win rate, clean serve/fall quality, but zero contacts on every rally.
+        promoted |= pool.record_outcomes(
+            ids,
+            pool.learner_side.clone(),
+            actor_for_promotion=dummy_actor,
+            iteration=it,
+            serve_fault_rate=0.0,
+            self_fall_rate=0.0,
+            mean_rally_hits=0.0,
+        )
+    assert pool.ema_rally_hits == 0.0
+    assert not promoted and not pool.in_selfplay
+
+
 class _MockRobot:
     def __init__(self, n: int, side: int):
         self.joint_names = [f"Joint_{i}" for i in range(NUM_JOINTS)]

@@ -332,7 +332,7 @@ class PFSPOpponentPool:
         quality_ok = (
             self.ema_serve_fault <= self.promote_max_serve_fault
             and self.ema_self_fall <= self.promote_max_fall_rate
-            and (self.ema_rally_hits == 0.0 or self.ema_rally_hits >= self.promote_min_rally_hits)
+            and self.ema_rally_hits >= self.promote_min_rally_hits
         )
         if (
             not self.in_selfplay
