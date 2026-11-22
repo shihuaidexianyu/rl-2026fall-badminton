@@ -17,6 +17,7 @@ from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.action_contract import Be2eActionContract, action_overshoot_mask
 from badmintonlab_game.be2e.obs_layout import ProprioHistory
+from badmintonlab_game.be2e.termination import episode_end_flags
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 from badmintonlab_game.skill.kinematics import T1Kinematics, grounded_root_height
@@ -253,10 +254,10 @@ class T1Be2eEnv(DirectRLEnv):
         self._detect_falls()
         self._update_task()
         self.reward_buf = self._compute_rewards()
-        self.reset_terminated[:] = self.fallen
-        self.reset_time_outs[:] = (
-            (self.episode_length_buf >= self.max_episode_length - 1) | self.task_done
-        ) & ~self.fallen
+        external_timeout = self.episode_length_buf >= self.max_episode_length - 1
+        terminated, time_outs = episode_end_flags(self.fallen, self.task_done, external_timeout)
+        self.reset_terminated.copy_(terminated)
+        self.reset_time_outs.copy_(time_outs)
         self.reset_buf = self.reset_terminated | self.reset_time_outs
 
         obs = self._compute_obs()

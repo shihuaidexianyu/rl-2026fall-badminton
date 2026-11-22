@@ -11,6 +11,7 @@ from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.ppo import Be2ePPO
+from badmintonlab_game.be2e.termination import episode_end_flags
 from tensordict import TensorDict
 
 
@@ -255,6 +256,38 @@ def test_rewards_anti_hacking_properties():
     assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0
     assert math.isclose(vel_r[2].item() + vel_r[3].item(), 0.0, abs_tol=1e-5)  # +0.25 / -0.25 sway cancels to 0!
     assert vel_r[4].item() > 4.0  # standing still on v_ref=0 pays full hold score
+
+
+def test_task_completion_is_terminal_but_external_timeout_bootstraps():
+    fallen = torch.tensor([False, False, False, True, True])
+    task_done = torch.tensor([True, False, True, False, True])
+    external = torch.tensor([False, True, True, True, False])
+    terminated, time_outs = episode_end_flags(fallen, task_done, external)
+    assert terminated.tolist() == [True, False, True, True, True]
+    assert time_outs.tolist() == [False, True, False, False, False]
+
+    # Scalar PPO path: the task-completion reward is unchanged, while the external-timeout reward
+    # receives exactly gamma * V(terminal_obs). This guards the semantics consumed by Be2eVecEnv.
+    obs = TensorDict({"policy": torch.randn(2, 216), "critic": torch.randn(2, 240)}, batch_size=[2])
+    policy = Be2eActorCritic(
+        obs=obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=4,
+        actor_hidden_dims=(32, 32),
+        critic_hidden_dims=(32, 32),
+    )
+    ppo = Be2ePPO(policy=policy, num_learning_epochs=1, num_mini_batches=1, device="cpu")
+    ppo.init_storage("rl", 2, 1, obs, (4,))
+    ppo.act(obs)
+    term, tout = episode_end_flags(
+        torch.tensor([False, False]), torch.tensor([True, False]), torch.tensor([False, True])
+    )
+    with torch.no_grad():
+        expected_bootstrap = ppo.gamma * policy.evaluate(obs[1:2]).squeeze(-1)[0]
+    raw_rewards = torch.tensor([2.0, 3.0])
+    ppo.process_env_step(obs, raw_rewards, term.long(), {"time_outs": tout, "terminal_obs": obs})
+    stored = ppo.storage.rewards[0, :, 0]
+    assert torch.allclose(stored, torch.tensor([2.0, 3.0 + expected_bootstrap]))
 
 
 def test_be2e_actor_critic_and_ppo_lifecycle():
