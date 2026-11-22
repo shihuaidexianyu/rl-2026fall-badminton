@@ -339,6 +339,14 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             torch.zeros((n, OL.HL_DIM), device=dev),
             torch.zeros((n, OL.HL_DIM), device=dev),
         ]
+        # Per-court latch of the HL obs taken on the exact substep a court's rally timed out mid-macro-step.
+        # See the identical field / _latch_timeout_obs() in selfplay_env.py for the full rationale: without
+        # this, terminal_obs would be read once, globally, after the whole n_sub-step loop -- by which point
+        # still-active courts have kept advancing, so observation staleness would depend on macro-step length.
+        self._tout_latched_obs_sides = [
+            torch.zeros((n, OL.HL_DIM), device=dev),
+            torch.zeros((n, OL.HL_DIM), device=dev),
+        ]
         self._prev_u_hl = torch.zeros((n, 2, self.num_actions), device=dev)
         self._has_prev_hl = torch.zeros(n, dtype=torch.bool, device=dev)
         self._fall_penalized = torch.zeros((n, 2), dtype=torch.bool, device=dev)
@@ -516,7 +524,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         rest_learner = per_side[rest_ids, self.pool.learner_side[rest_ids]]
         return torch.cat((p0_self, p1_self, rest_learner), dim=0)
 
-    def _refresh_hl_obs(self) -> TensorDict:
+    def _compute_hl_obs_both(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute the current (side 0, side 1) HL obs from the proxy env's live ball/history state."""
         bp0 = self.ball_pos
         bv0 = self.ball_vel
         bp1 = torch.stack((-bp0[:, 0], -bp0[:, 1], bp0[:, 2]), dim=-1)
@@ -528,14 +537,40 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         prev1 = {k: v[n:] for k, v in prev_both.items()}
         f0 = BS.compute_ball_flags(bp0, bv0)
         f1 = BS.compute_ball_flags(bp1, bv1)
-        self._hl_obs_sides[0] = build_stage3_hl_obs(self._tactical_hist[0], prev0, *f0)
-        self._hl_obs_sides[1] = build_stage3_hl_obs(self._tactical_hist[1], prev1, *f1)
+        hl0 = build_stage3_hl_obs(self._tactical_hist[0], prev0, *f0)
+        hl1 = build_stage3_hl_obs(self._tactical_hist[1], prev1, *f1)
+        return hl0, hl1
+
+    def _refresh_hl_obs(self) -> TensorDict:
+        self._hl_obs_sides[0], self._hl_obs_sides[1] = self._compute_hl_obs_both()
         obs_learner = self._extract_learner_tensor(
             torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1)
         )
         td = TensorDict({"policy": obs_learner, "critic": obs_learner}, batch_size=[self.num_envs])
         self._cached_learner_obs = td
         return td
+
+    def _latch_timeout_obs(self, newly_tout: torch.Tensor) -> None:
+        """Snapshot the HL obs for exactly the courts newly timed out on the CURRENT substep.
+
+        See selfplay_env.py's identical method for the rationale: this must run inside the macro-step
+        substep loop, right after ``newly_tout`` is computed, so a timed-out court's bootstrap
+        observation reflects the proxy sim state at the instant it timed out, not after the remaining
+        (randomized-length) substeps of the macro-step have moved the ball/opponent further.
+        """
+        if not newly_tout.any():
+            return
+        hl0, hl1 = self._compute_hl_obs_both()
+        mask = newly_tout.unsqueeze(-1)
+        self._tout_latched_obs_sides[0] = torch.where(mask, hl0, self._tout_latched_obs_sides[0])
+        self._tout_latched_obs_sides[1] = torch.where(mask, hl1, self._tout_latched_obs_sides[1])
+
+    def _terminal_obs_from_latch(self) -> dict[str, torch.Tensor]:
+        """Build the ``extras["terminal_obs"]`` dict from the per-substep timeout latch."""
+        obs_learner = self._extract_learner_tensor(
+            torch.stack((self._tout_latched_obs_sides[0], self._tout_latched_obs_sides[1]), dim=1)
+        )
+        return {"policy": obs_learner.clone(), "critic": obs_learner.clone()}
 
     def _route_hl_actions(self, learner_actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if learner_actions.shape != (self.num_envs, self.num_actions):
@@ -861,6 +896,9 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             self.sim_step += still_active.long()
             newly_term = still_active & self.rally_resolved
             newly_tout = still_active & (~newly_term) & (self.sim_step >= self.max_sim_steps)
+            # Snapshot the HL obs for courts timing out on THIS substep, before any later substep in
+            # this macro-step moves the proxy sim state further (see _latch_timeout_obs docstring).
+            self._latch_timeout_obs(newly_tout)
             if newly_term.any():
                 valid = newly_term & (self.rally_loser >= 0) & (self.rally_loser <= 1)
                 if valid.any():
@@ -890,8 +928,9 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
         if len(done_ids) > 0:
             if macro_timeout.any():
-                pre_td = self._refresh_hl_obs()
-                extras["terminal_obs"] = {k: v.clone() for k, v in pre_td.items()}
+                # Built from the per-substep timeout latch, not a fresh _compute_hl_obs_both() here --
+                # see _latch_timeout_obs() for why a post-loop read would be macro-step-length-dependent.
+                extras["terminal_obs"] = self._terminal_obs_from_latch()
 
             total_hits = self.hit_count[done_ids].sum(dim=-1).float()
             srv_flt = self.serve_height_fault[done_ids]

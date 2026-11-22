@@ -193,6 +193,16 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             torch.zeros((self.court_count, OL.HL_DIM), device=self.device),
             torch.zeros((self.court_count, OL.HL_DIM), device=self.device),
         ]
+        # Per-court latch of the HL obs taken on the exact substep a court's rally timed out mid-macro-step
+        # (see _refresh_hl_obs_for / the newly_tout handling in step()). Without this, terminal_obs for a
+        # TerminalBootstrapPPO-bootstrapped timeout would be read once, globally, AFTER the whole n_sub-step
+        # loop finishes -- by which point still-active courts (and the just-latched court's own opponent)
+        # have kept moving, so the observation staleness depends on how many substeps were left in the
+        # macro-step when the timeout actually happened (itself randomized via macro_steps_min/max).
+        self._tout_latched_obs_sides = [
+            torch.zeros((self.court_count, OL.HL_DIM), device=self.device),
+            torch.zeros((self.court_count, OL.HL_DIM), device=self.device),
+        ]
 
         # Schedule & diagnostics state
         self.current_iteration: int = 0
@@ -395,6 +405,28 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         td = TensorDict({"policy": obs_learner, "critic": obs_learner}, batch_size=[self.num_envs])
         self._cached_learner_obs = td
         return td
+
+    def _latch_timeout_obs(self, newly_tout: torch.Tensor) -> None:
+        """Snapshot the HL obs for exactly the courts newly timed out on the CURRENT substep.
+
+        Called from inside the macro-step substep loop, immediately after ``newly_tout`` is computed,
+        so each timed-out court's bootstrap observation reflects the sim state at the instant it timed
+        out rather than the state after the rest of the (randomized-length) macro-step has elapsed.
+        """
+        if not newly_tout.any():
+            return
+        for side in (0, 1):
+            _, _, _, _, hl_obs = self._compute_side_ball_and_hl(side)
+            self._tout_latched_obs_sides[side] = torch.where(
+                newly_tout.unsqueeze(-1), hl_obs, self._tout_latched_obs_sides[side]
+            )
+
+    def _terminal_obs_from_latch(self) -> dict[str, torch.Tensor]:
+        """Build the ``extras["terminal_obs"]`` dict from the per-substep timeout latch."""
+        obs_learner = self._extract_learner_tensor(
+            torch.stack((self._tout_latched_obs_sides[0], self._tout_latched_obs_sides[1]), dim=1)
+        )
+        return {"policy": obs_learner.clone(), "critic": obs_learner.clone()}
 
     # ------------------------------------------------------------------ Strict On-Policy learner routing
     def _extract_learner_tensor(self, per_side: torch.Tensor) -> torch.Tensor:
@@ -603,6 +635,10 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             newly_tout = still_active & (~newly_term) & truncated
             newly_done = newly_term | newly_tout
 
+            # Snapshot the HL obs for courts timing out on THIS substep, before any later substep in
+            # this macro-step moves the sim state further (see _latch_timeout_obs docstring).
+            self._latch_timeout_obs(newly_tout)
+
             if newly_term.any():
                 loser = base.rally_loser
                 valid_res = newly_term & (loser >= 0) & (loser <= 1)
@@ -637,9 +673,12 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
 
         if len(done_ids) > 0:
             if macro_timeout.any():
-                # Build pre-reset observations ONLY when truncated timeouts need TerminalBootstrapPPO bootstrapping
-                pre_reset_obs_td = self._refresh_hl_obs()
-                extras["terminal_obs"] = {k: v.clone() for k, v in pre_reset_obs_td.items()}
+                # Build pre-reset observations from the per-substep timeout latch, NOT a fresh
+                # _refresh_hl_obs() here -- by this point every still-active court (and the opponent
+                # of a court that timed out early in the loop) has kept advancing for the remaining
+                # substeps of this macro-step, so a fresh read would be stale by an amount that
+                # depends on macro_steps_min/max jitter. See _latch_timeout_obs().
+                extras["terminal_obs"] = self._terminal_obs_from_latch()
 
             # Collect rally diagnostics BEFORE resetting DualAgentBadmintonEnv
             total_hits = base.hit_count[done_ids].sum(dim=-1).float()
