@@ -1,12 +1,14 @@
 """Frozen deterministic Stage 2 acceptance gate evaluator (plan_ac.md §5.3).
 
-Evaluates a single ``T1-Be2e-Hit2B-v0`` environment across all three Stage 2 suites
-without re-instantiating USD stages:
+Evaluates one explicitly selected 1 ms task across all three Stage 2 suites without re-instantiating USD:
   1. Official static-drop serve (1,024 trials, EventsCfg golden spawn + +-0.20 m / +-0.15 rad jitter)
   2. Full-court holdout receive (2,048 trials, 0-2.5 m move, paired shot_arc = -0.8 vs +0.8)
   3. 3-shot continuous rally (512 trials, consecutive 3-shot legal & no-fall rate)
 
-    python scripts/be2e/eval_stage2.py --headless --checkpoint logs/rsl_rl/t1_be2e_hit/<run>/model_N.pt
+    python scripts/be2e/eval_stage2.py --headless --task T1-Be2e-Hit2B-v0 \
+      --checkpoint logs/rsl_rl/t1_be2e_hit/<run>/model_N.pt
+
+The task must match the checkpoint's trained action/reward contract (2B, 2B-Polish, or 2C).
 """
 
 from __future__ import annotations
@@ -18,7 +20,10 @@ import sys
 
 from isaaclab.app import AppLauncher
 
+STAGE2_TASKS = ("T1-Be2e-Hit2B-v0", "T1-Be2e-Hit2BPolish-v0", "T1-Be2e-Hit2C-v0")
+
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--task", required=True, choices=STAGE2_TASKS, help="1 ms task contract used for training.")
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--output", default=None)
 parser.add_argument("--num_envs", type=int, default=1024)
@@ -36,11 +41,30 @@ import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
-from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHitPPORunnerCfg  # noqa: E402
-from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2BEnvCfg  # noqa: E402
+from badmintonlab_game.tasks.direct.t1_be2e.agents import (  # noqa: E402
+    Be2eHit2CPPORunnerCfg,
+    Be2eHitPolishPPORunnerCfg,
+    Be2eHitPPORunnerCfg,
+)
+from badmintonlab_game.tasks.direct.t1_be2e.hit_cfg import (  # noqa: E402
+    T1Be2eHit2BEnvCfg,
+    T1Be2eHit2BPolishEnvCfg,
+    T1Be2eHit2CEnvCfg,
+)
 from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 install_be2e_ppo_classes()
+
+TASK_ENV_CFGS = {
+    "T1-Be2e-Hit2B-v0": T1Be2eHit2BEnvCfg,
+    "T1-Be2e-Hit2BPolish-v0": T1Be2eHit2BPolishEnvCfg,
+    "T1-Be2e-Hit2C-v0": T1Be2eHit2CEnvCfg,
+}
+TASK_AGENT_CFGS = {
+    "T1-Be2e-Hit2B-v0": Be2eHitPPORunnerCfg,
+    "T1-Be2e-Hit2BPolish-v0": Be2eHitPolishPPORunnerCfg,
+    "T1-Be2e-Hit2C-v0": Be2eHit2CPPORunnerCfg,
+}
 
 
 def _run_suite(
@@ -167,18 +191,20 @@ def _run_suite(
 
 def main():
     torch.manual_seed(args.seed)
-    env_cfg = T1Be2eHit2BEnvCfg()
+    env_cfg = TASK_ENV_CFGS[args.task]()
     env_cfg.scene.num_envs = args.num_envs
     env_cfg.seed = args.seed
     env_cfg.hit_curriculum.enabled = False
+    env_cfg.hit_curriculum.use_skill_ladder = False
+    env_cfg.hit.pool_fraction = 0.0
     env_cfg.hit.ball_obs_noise_m = 0.0
     env_cfg.hit.inflight_push_prob = 0.0
     env_cfg.episode_length_s = 16.0
 
-    agent_cfg = Be2eHitPPORunnerCfg()
+    agent_cfg = TASK_AGENT_CFGS[args.task]()
     agent_cfg.seed = args.seed
 
-    vec_env = Be2eVecEnv(gym.make("T1-Be2e-Hit2B-v0", cfg=env_cfg))
+    vec_env = Be2eVecEnv(gym.make(args.task, cfg=env_cfg))
     runner = OnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=None, device=vec_env.device)
     init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names)
     runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
@@ -248,6 +274,7 @@ def main():
     }
     gates["passed"] = all(gates.values())
     result = {
+        "task": args.task,
         "checkpoint": os.path.abspath(args.checkpoint),
         "serve": {
             "trials": len(srv_rec),
