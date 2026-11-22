@@ -74,7 +74,9 @@ def _eval_matchup(
 
     # Unbiased full-cohort waves: wait for 100% of wave courts to finish 1 rally and index by env_id
     outcomes_win: list[bool] = []
+    outcomes_finished: list[bool] = []
     outcomes_decided: list[bool] = []
+    outcomes_timeout: list[bool] = []
     outcomes_hits: list[float] = []
     outcomes_srv_flt: list[bool] = []
     outcomes_dbl: list[bool] = []
@@ -91,6 +93,7 @@ def _eval_matchup(
         wave_done = torch.zeros(n, dtype=torch.bool, device=vec_env.device)
         wave_win = [False] * n
         wave_dec = [False] * n
+        wave_tout = [False] * n
         wave_hits = [0.0] * n
         wave_srv = [False] * n
         wave_dbl = [False] * n
@@ -105,7 +108,7 @@ def _eval_matchup(
             # routing, and outcome bookkeeping all refer to the same learner side on EVERY macro-step.
             obs_td = vec_env._refresh_hl_obs()
             action = hl_actor(obs_td["policy"])
-            obs_td, rew, done, extras = vec_env.step(action)
+            obs_td, _, done, extras = vec_env.step(action)
             newly = done.bool() & (~wave_done)
             if newly.any():
                 ds = vec_env.last_done_stats
@@ -117,36 +120,53 @@ def _eval_matchup(
                     wave_done[i] = True
                     is_dec = not bool(tout[i].item())
                     wave_dec[i] = is_dec
-                    wave_win[i] = bool(rew[i].item() > 0.0) if is_dec else False
+                    wave_tout[i] = not is_dec
                     pos = id_to_pos.get(i, -1)
-                    if pos >= 0:
-                        wave_hits[i] = float(ds["hits"][pos].item())
-                        wave_srv[i] = bool(ds["serve_fault"][pos].item())
-                        wave_dbl[i] = bool(ds["double_hit"][pos].item())
-                        wave_fall[i] = bool(ds["fall"][pos].item())
+                    if pos < 0:
+                        raise RuntimeError(f"Stage 3: done court {i} is missing from last_done_stats")
+                    winner = int(ds["winner"][pos].item())
+                    learner_side = int(ds["learner_side"][pos].item())
+                    # Rewards also contain shaping and are not a source of match truth. Use the
+                    # latched pre-reset winner and opening learner side; timeouts/invalid winners
+                    # remain non-wins and are counted in the all-trial denominator below.
+                    wave_win[i] = is_dec and winner in (0, 1) and winner == learner_side
+                    wave_hits[i] = float(ds["hits"][pos].item())
+                    wave_srv[i] = bool(ds["serve_fault"][pos].item())
+                    wave_dbl[i] = bool(ds["double_hit"][pos].item())
+                    wave_fall[i] = bool(ds["fall"][pos].item())
             if wave_done.all():
                 break
 
+        # Every scheduled first episode contributes exactly one trial, including courts that exhaust
+        # max_macro_steps without finishing. Previously only done courts were appended, so an unfinished
+        # or early-failed slot disappeared and a later wave could replace it in the acceptance sample.
         done_mask = wave_done.cpu().tolist()
         for i in range(n):
-            if done_mask[i]:
-                outcomes_win.append(wave_win[i])
-                outcomes_decided.append(wave_dec[i])
-                outcomes_hits.append(wave_hits[i])
-                outcomes_srv_flt.append(wave_srv[i])
-                outcomes_dbl.append(wave_dbl[i])
-                outcomes_fall.append(wave_fall[i])
-        if not any(done_mask):
-            break
+            outcomes_win.append(wave_win[i])
+            outcomes_finished.append(done_mask[i])
+            outcomes_decided.append(wave_dec[i])
+            outcomes_timeout.append(wave_tout[i])
+            outcomes_hits.append(wave_hits[i])
+            outcomes_srv_flt.append(wave_srv[i])
+            outcomes_dbl.append(wave_dbl[i])
+            outcomes_fall.append(wave_fall[i])
 
     k = min(len(outcomes_hits), target_rallies)
+    finished = sum(outcomes_finished[:k])
     decided = sum(outcomes_decided[:k])
-    wins = sum(w for w, d in zip(outcomes_win[:k], outcomes_decided[:k]) if d)
+    timeouts = sum(outcomes_timeout[:k])
+    unfinished = k - finished
+    wins = sum(outcomes_win[:k])
     denom = max(k, 1)
     return {
         "rallies": k,
+        "finished": finished,
         "decided": decided,
-        "win_rate": wins / max(decided, 1),
+        "timeouts": timeouts,
+        "unfinished": unfinished,
+        "win_rate": wins / denom,
+        "decided_win_rate": wins / max(decided, 1),
+        "timeout_rate": timeouts / denom,
         "mean_rally_hits": sum(outcomes_hits[:k]) / denom,
         "serve_legal_rate": 1.0 - sum(outcomes_srv_flt[:k]) / denom,
         "double_hit_rate": sum(outcomes_dbl[:k]) / denom,
@@ -196,7 +216,8 @@ def main():
         styles_res[name] = res
         print(
             f"[Stage3] vs {name:19s} ({args.macro_steps*20}ms): "
-            f"win={res['win_rate']:.2%} (n={res['decided']}) hits={res['mean_rally_hits']:.2f} "
+            f"win={res['win_rate']:.2%} (n={res['rallies']}, decided={res['decided']}, "
+            f"timeout={res['timeouts']}, unfinished={res['unfinished']}) hits={res['mean_rally_hits']:.2f} "
             f"srv_ok={res['serve_legal_rate']:.2%}",
             flush=True,
         )

@@ -687,6 +687,9 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             fall_any = self._fall_penalized[done_ids].any(dim=-1)
             self.last_done_stats = {
                 "done_ids": done_ids,
+                "winner": macro_winner[done_ids],
+                "learner_side": self.pool.learner_side[done_ids],
+                "timeout": macro_timeout[done_ids],
                 "hits": total_hits,
                 "serve_fault": srv_flt,
                 "double_hit": dbl_flt,

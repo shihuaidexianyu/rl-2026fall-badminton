@@ -569,8 +569,8 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert vec.num_envs == n and vec.num_actions == OL.HL_ACT_DIM
     mock.reset_calls.clear()
 
-    # Force learner onto side 0 for court 0 so we know court 0 should get +1.0 win reward
-    vec.pool.learner_side[0] = 0
+    # Force learner onto side 0 on every court so the latched outcome mapping is deterministic.
+    vec.pool.learner_side[:] = 0
     obs = vec.get_observations()
     assert obs["policy"].shape == (n, OL.HL_DIM)
 
@@ -583,6 +583,12 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert dones[0].item() == 1 and dones[1].item() == 1 and dones[2].item() == 0
     assert bool(extras["time_outs"][1].item()) is True and bool(extras["time_outs"][0].item()) is False
     assert "terminal_obs" in extras
+    # Acceptance must use latched match facts, not reward signs or post-reset learner_side values.
+    done_stats = vec.last_done_stats
+    assert done_stats["done_ids"].tolist() == [0, 1]
+    assert done_stats["winner"].tolist() == [0, -1]
+    assert done_stats["learner_side"].tolist() == [0, 0]
+    assert done_stats["timeout"].tolist() == [False, True]
 
     # Verify high-level intercept_gate actually masks ball_incoming sent to low-level actor on opponent shots
     seen_ll_obs: list[torch.Tensor] = []
