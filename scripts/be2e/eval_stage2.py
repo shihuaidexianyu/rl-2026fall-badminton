@@ -53,8 +53,8 @@ def _run_suite(
     receive_dist: float = 2.50,
     fixed_arc_pair: bool = False,
     rally_shots: int = 3,
-) -> tuple[list[dict[str, float]], list[tuple[int, bool, bool]], float]:
-    """Run one frozen suite; return (first-shot records, (legal, fell, finished) trials, mean watts)."""
+) -> tuple[list[dict[str, float]], list[tuple[int, bool, bool, bool]], float]:
+    """Return first-shot records, (legal, fell, finished, task_done) rally trials, and mean watts."""
     base = vec_env.unwrapped
     base.hit_task_weights = torch.tensor(weights, device=base.device, dtype=torch.float)
     base.cur_receive_dist = float(receive_dist)
@@ -98,7 +98,8 @@ def _run_suite(
         wave_done = ~selected_mask
         wave_episode_ids = base.episode_id.clone()
         wave_shots: list[dict[str, float] | None] = [None] * n
-        wave_rallies: list[tuple[int, bool, bool] | None] = [None] * n
+        wave_episode_records: list[list[dict[str, float]]] = [[] for _ in range(n)]
+        wave_rallies: list[tuple[int, bool, bool, bool] | None] = [None] * n
         rec_cursor = 0
 
         for _ in range(max_steps):
@@ -108,15 +109,7 @@ def _run_suite(
                 base.shot_arc[half:] = 0.8
             with torch.no_grad():
                 action = actor.act_inference(obs)
-                pre_legal = base.rally_legal_shots.clone()
-                pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
                 obs, _, dones, _ = vec_env.step(action)
-                # NOTE: base.fallen is read AFTER step(), not before. _reset_idx() (called inside step()
-                # for envs whose rally just ended) does not clear self.fallen, so this still reflects the
-                # physics state of the terminal step itself -- a fall that happens on the very step that
-                # also triggers `dones` is correctly counted. Reading it before step() (the old code) missed
-                # exactly that case, since self.fallen is recomputed fresh every physics step.
-                post_fell = base.fallen.clone()
                 active_mask = ~wave_done
                 if active_mask.any():
                     power_acc += float(base.last_mech_power_w[active_mask].mean().item())
@@ -128,19 +121,14 @@ def _run_suite(
                 rec = base.shot_records[rec_cursor]
                 rec_cursor += 1
                 eid = int(rec.get("env_id", -1))
-                if (
-                    0 <= eid < n
-                    and wave_shots[eid] is None
-                    and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item())
-                ):
-                    wave_shots[eid] = rec
+                if 0 <= eid < n and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item()):
+                    wave_episode_records[eid].append(rec)
+                    if wave_shots[eid] is None:
+                        wave_shots[eid] = rec
 
             new_done = dones.bool() & (~wave_done)
             done_ids = new_done.nonzero(as_tuple=False).squeeze(-1)
             if len(done_ids) > 0:
-                for i in done_ids.tolist():
-                    total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
-                    wave_rallies[i] = (total_legal, bool(post_fell[i].item()), True)
                 wave_done[done_ids] = True
             if wave_done.all():
                 break
@@ -153,21 +141,22 @@ def _run_suite(
             rec = base.shot_records[rec_cursor]
             rec_cursor += 1
             eid = int(rec.get("env_id", -1))
-            if (
-                0 <= eid < n
-                and wave_shots[eid] is None
-                and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item())
-            ):
-                wave_shots[eid] = rec
-        for i in unfinished_ids.tolist():
-            current_legal = int(base.rally_legal_shots[i].item()) + int(
-                ((base.has_landed_in[i] | base.landed_in_final[i]) & (~base.fault[i])).item()
-            )
-            wave_rallies[i] = (current_legal, bool(base.fallen[i].item()), False)
+            if 0 <= eid < n and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item()):
+                wave_episode_records[eid].append(rec)
+                if wave_shots[eid] is None:
+                    wave_shots[eid] = rec
 
         for i in selected_ids.tolist():
-            if wave_shots[i] is None or wave_rallies[i] is None:
+            records = wave_episode_records[i]
+            if not records or wave_shots[i] is None:
                 raise RuntimeError(f"Stage 2: env {i} has no result for first episode {wave_episode_ids[i].item()}")
+            total_legal = sum(int(rec["legal_in"] > 0.5) for rec in records)
+            fell = any(rec["fell"] > 0.5 for rec in records)
+            finished = any(rec["finished"] > 0.5 for rec in records)
+            task_done = any(rec.get("task_done", 0.0) > 0.5 for rec in records)
+            if bool(wave_done[i].item()) != finished:
+                raise RuntimeError(f"Stage 2: done/finished mismatch for env {i}, episode {wave_episode_ids[i].item()}")
+            wave_rallies[i] = (total_legal, fell, finished, task_done)
             shot_records_out.append(wave_shots[i])
             rally_outcomes.append(wave_rallies[i])
 
@@ -245,7 +234,7 @@ def main():
         vec_env, actor, (0.0, 0.0, 0.0, 1.0), args.rally_trials, max_steps=1200, receive_dist=2.20, rally_shots=3
     )
     ral_n = max(len(ral_out), 1)
-    ral_3shot = sum(1 for (cnt, fell, finished) in ral_out if finished and cnt >= 3 and not fell) / ral_n
+    ral_3shot = sum(1 for (cnt, fell, _, task_done) in ral_out if task_done and cnt >= 3 and not fell) / ral_n
 
     gates = {
         "serve_legal_96": srv_legal >= 0.96,
