@@ -501,6 +501,9 @@ class _MockDualEnv:
         self.rally_resolved = torch.zeros(n, dtype=torch.bool)
         self.rally_loser = torch.full((n,), -1, dtype=torch.long)
         self.hit_count = torch.zeros((n, 2), dtype=torch.long)
+        self.initial_hitter = torch.zeros(n, dtype=torch.long)
+        self.serve_contact = torch.zeros((n, 2), dtype=torch.bool)
+        self.serve_legal = torch.zeros((n, 2), dtype=torch.bool)
         self.last_hitter = torch.full((n,), -1, dtype=torch.long)
         self.net_fault = torch.zeros(n, dtype=torch.bool)
         self.out_fault = torch.zeros(n, dtype=torch.bool)
@@ -522,6 +525,8 @@ class _MockDualEnv:
         self.rally_resolved[env_ids] = False
         self.rally_loser[env_ids] = -1
         self.hit_count[env_ids] = 0
+        self.serve_contact[env_ids] = False
+        self.serve_legal[env_ids] = False
 
     def step(self, action: torch.Tensor):
         assert action.shape == (self.num_envs, 2 * NUM_JOINTS)
@@ -531,6 +536,8 @@ class _MockDualEnv:
             self.rally_resolved[0] = True
             self.rally_loser[0] = 1
             self.hit_count[0, 0] = 2
+            self.serve_contact[0, 0] = True
+            self.serve_legal[0, 0] = True
         # Simulate court 1 timing out on substep 7
         truncated = torch.zeros(self.num_envs, dtype=torch.bool)
         if self.substep_calls == 7:
@@ -589,6 +596,22 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert done_stats["winner"].tolist() == [0, -1]
     assert done_stats["learner_side"].tolist() == [0, 0]
     assert done_stats["timeout"].tolist() == [False, True]
+    assert done_stats["serve_contact"].tolist() == [True, False]
+    assert done_stats["serve_legal"].tolist() == [True, False]
+    assert done_stats["learner_fall"].tolist() == [False, False]
+    assert math.isclose(extras["log"]["SP/serve_fault_rate"].item(), 0.5, abs_tol=1e-6)
+    assert math.isclose(extras["log"]["SP/serve_contact_rate"].item(), 0.5, abs_tol=1e-6)
+
+    # Zero reward coefficient must disable only the penalty, never fall-event collection.
+    zero_fall_cfg = SimpleNamespace(**(vars(sp_cfg) | {"self_fall_penalty": 0.0}))
+    fall_mock = _MockDualEnv(2)
+    fall_mock._robots[0].data.root_pos_w[:, 2] = 0.20
+    fall_vec = SelfPlayHierarchicalVecEnv(fall_mock, ll_actor, selfplay_cfg=zero_fall_cfg)
+    fall_vec.pool.learner_side[:] = 0
+    _, zero_fall_rew, _, _ = fall_vec.step(torch.zeros((2, OL.HL_ACT_DIM)))
+    assert math.isclose(zero_fall_rew[0].item(), 1.0, abs_tol=1e-5)
+    assert fall_vec.last_done_stats["fall"].tolist() == [True, True]
+    assert fall_vec.last_done_stats["learner_fall"].tolist() == [True, True]
 
     # Verify high-level intercept_gate actually masks ball_incoming sent to low-level actor on opponent shots
     seen_ll_obs: list[torch.Tensor] = []

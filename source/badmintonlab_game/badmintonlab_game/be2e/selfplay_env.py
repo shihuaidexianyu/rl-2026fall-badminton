@@ -616,19 +616,20 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                     rew_sides[:, side] += cross_bonus * legal_cross.float()
                     self._cross_count[:, side] += legal_cross.long()
 
-            # (b) One-shot self-fall penalty (does NOT terminate rally, matching official eval-play rules)
-            if self.self_fall_penalty != 0.0:
-                for side in (0, 1):
-                    rdata = self._robots[side].data
-                    h_rel = rdata.root_pos_w[:, 2] - origins[:, 2]
-                    tilt = torch.acos((-rdata.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-                    fell = (
-                        still_active
-                        & (~self._fall_penalized[:, side])
-                        & ((h_rel < self.fall_height_thresh) | (tilt > self.fall_tilt_rad))
-                    )
-                    rew_sides[:, side] += self.self_fall_penalty * fell.float()
-                    self._fall_penalized[:, side] |= fell
+            # (b) One-shot self-fall event. Detection is ALWAYS enabled for acceptance/training metrics;
+            # self_fall_penalty controls only the reward, never whether the fall is observed. Falling
+            # does NOT terminate the rally, matching official eval-play rules.
+            for side in (0, 1):
+                rdata = self._robots[side].data
+                h_rel = rdata.root_pos_w[:, 2] - origins[:, 2]
+                tilt = torch.acos((-rdata.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+                fell = (
+                    still_active
+                    & (~self._fall_penalized[:, side])
+                    & ((h_rel < self.fall_height_thresh) | (tilt > self.fall_tilt_rad))
+                )
+                rew_sides[:, side] += self.self_fall_penalty * fell.float()
+                self._fall_penalized[:, side] |= fell
 
             # (c) Latch terminal rally outcome on first substep it resolves (never double-counted!)
             newly_term = still_active & (base.rally_resolved | terminated)
@@ -680,28 +681,44 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 # depends on macro_steps_min/max jitter. See _latch_timeout_obs().
                 extras["terminal_obs"] = self._terminal_obs_from_latch()
 
-            # Collect rally diagnostics BEFORE resetting DualAgentBadmintonEnv
+            # Collect rally diagnostics BEFORE resetting DualAgentBadmintonEnv. Serve legality is a
+            # completed opening-shot event (valid return or in-bounds receiver-half landing), not
+            # merely the absence of a high-serve fault.
             total_hits = base.hit_count[done_ids].sum(dim=-1).float()
             srv_flt = base.serve_height_fault[done_ids]
             dbl_flt = base.double_hit_fault[done_ids]
-            fall_any = self._fall_penalized[done_ids].any(dim=-1)
+            server = base.initial_hitter[done_ids]
+            srv_contact = base.serve_contact[done_ids, server]
+            srv_legal = base.serve_legal[done_ids, server]
+            learner_sides = self.pool.learner_side[done_ids]
+            fall_sides = self._fall_penalized[done_ids]
+            fall_any = fall_sides.any(dim=-1)
+            rows = torch.arange(len(done_ids), device=self.device)
+            learner_fall = fall_sides[rows, learner_sides]
             self.last_done_stats = {
                 "done_ids": done_ids,
                 "winner": macro_winner[done_ids],
-                "learner_side": self.pool.learner_side[done_ids],
+                "learner_side": learner_sides,
                 "timeout": macro_timeout[done_ids],
                 "hits": total_hits,
+                "server": server,
+                "serve_contact": srv_contact,
+                "serve_legal": srv_legal,
                 "serve_fault": srv_flt,
                 "double_hit": dbl_flt,
                 "fall": fall_any,
+                "learner_fall": learner_fall,
             }
             log["SP/mean_rally_hits"] = total_hits.mean()
-            log["SP/serve_fault_rate"] = srv_flt.float().mean()
+            log["SP/serve_fault_rate"] = (~srv_legal).float().mean()
+            log["SP/serve_height_fault_rate"] = srv_flt.float().mean()
+            log["SP/serve_contact_rate"] = srv_contact.float().mean()
             log["SP/double_hit_rate"] = dbl_flt.float().mean()
             log["SP/net_fault_rate"] = base.net_fault[done_ids].float().mean()
             log["SP/out_fault_rate"] = base.out_fault[done_ids].float().mean()
             log["SP/timeout_rate"] = macro_timeout[done_ids].float().mean()
-            log["SP/self_fall_rate"] = self._fall_penalized[done_ids].float().mean()
+            log["SP/self_fall_rate"] = fall_sides.float().mean()
+            log["SP/learner_self_fall_rate"] = learner_fall.float().mean()
 
             # Update PFSP win-rate EMAs & check automatic warmup -> self-play promotion!
             actor_promo = self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None

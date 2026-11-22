@@ -50,6 +50,9 @@ def _fused_dual_substep_events(
     rally_loser: torch.Tensor,
     last_hitter: torch.Tensor,
     next_hitter: torch.Tensor,
+    initial_hitter: torch.Tensor,
+    serve_contact: torch.Tensor,
+    serve_legal: torch.Tensor,
     just_hit: torch.Tensor,
     hit_count: torch.Tensor,
     outgoing_eval_step: torch.Tensor,
@@ -85,6 +88,9 @@ def _fused_dual_substep_events(
     for side in range(2):
         new_c = new0 if side == 0 else new1
         hit = new_c & (~rally_resolved)
+        # Physical opening contact is recorded even when it is high or on the wrong turn. This is
+        # deliberately independent of hit_count, which contains only valid contacts.
+        serve_contact[:, side].logical_or_(hit & (last_hitter < 0))
         wrong_turn = hit & (next_hitter != side)
         high_serve = hit & (last_hitter < 0) & (local_z > max_serve_h)
         fault = wrong_turn | high_serve
@@ -94,6 +100,10 @@ def _fused_dual_substep_events(
         rally_just_resolved.logical_or_(fault)
         rally_resolved.logical_or_(fault)
         valid = hit & (~rally_resolved)
+        # A valid first return proves that the opening serve crossed into playable territory. Later
+        # valid hits cannot set this because both per-side hit counts have advanced by then.
+        serve_return = valid & (initial_hitter != side) & (hit_count[:, 1 - side] == 1) & (hit_count[:, side] == 0)
+        serve_legal[:, 1 - side].logical_or_(serve_return)
         just_hit[:, side].logical_or_(valid)
         hit_count[:, side].add_(valid.long())
         last_hitter = torch.where(valid, side, last_hitter)
@@ -122,6 +132,21 @@ def _fused_dual_substep_events(
     rally_loser = torch.where(newly_resolved, loser, rally_loser)
     rally_just_resolved.logical_or_(newly_resolved)
     rally_resolved.logical_or_(newly_resolved)
+    # If the receiver does not make a valid return, an opening serve is legal only when its own
+    # terminal event is an in-bounds landing on the receiver's half. Net/out faults, a landing on
+    # the server's half, and a still-unresolved serve at timeout all remain illegal/incomplete.
+    for side in range(2):
+        opening_landed_in = (
+            newly_resolved
+            & shuttle_landed
+            & (~nf)
+            & (~of)
+            & (initial_hitter == side)
+            & (hit_count[:, side] == 1)
+            & (hit_count[:, 1 - side] == 0)
+            & (rally_loser == 1 - side)
+        )
+        serve_legal[:, side].logical_or_(opening_landed_in)
     return rally_loser, last_hitter, next_hitter
 
 
@@ -148,6 +173,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.rally_loser = torch.full((n,), -1, dtype=torch.long, device=self.device)
         self._in_contact = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
         self.serve_height_fault = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.serve_contact = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
+        self.serve_legal = torch.zeros((n, 2), dtype=torch.bool, device=self.device)
         self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.shuttle_landed = torch.zeros(n, dtype=torch.bool, device=self.device)
         self.prev_shuttle_pos_w = torch.zeros((n, 3), device=self.device)
@@ -247,6 +274,9 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
                 self.rally_loser,
                 self.last_hitter,
                 self.next_hitter,
+                self.initial_hitter,
+                self.serve_contact,
+                self.serve_legal,
                 self.just_hit,
                 self.hit_count,
                 self.outgoing_eval_step,
@@ -433,6 +463,8 @@ class DualAgentBadmintonEnv(ManagerBasedRLEnv):
         self.rally_loser[env_ids] = -1
         self._in_contact[env_ids] = False
         self.serve_height_fault[env_ids] = False
+        self.serve_contact[env_ids] = False
+        self.serve_legal[env_ids] = False
         self.double_hit_fault[env_ids] = False
         self.shuttle_landed[env_ids] = False
         self.net_fault[env_ids] = False

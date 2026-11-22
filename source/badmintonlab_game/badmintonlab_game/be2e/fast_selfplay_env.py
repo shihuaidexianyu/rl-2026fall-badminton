@@ -328,6 +328,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.rally_resolved = torch.zeros(n, dtype=torch.bool, device=dev)
         self.rally_loser = torch.full((n,), -1, dtype=torch.long, device=dev)
         self.serve_height_fault = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.serve_contact = torch.zeros((n, 2), dtype=torch.bool, device=dev)
+        self.serve_legal = torch.zeros((n, 2), dtype=torch.bool, device=dev)
         self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.net_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.out_fault = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -494,6 +496,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.rally_resolved[court_ids] = False
         self.rally_loser[court_ids] = -1
         self.serve_height_fault[court_ids] = False
+        self.serve_contact[court_ids] = False
+        self.serve_legal[court_ids] = False
         self.double_hit_fault[court_ids] = False
         self.net_fault[court_ids] = False
         self.out_fault[court_ids] = False
@@ -675,6 +679,9 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.shot_attempted[c_ids, side] = True
 
         srv_c = is_srv[c_ids]
+        # Proxy serve candidates always make physical contact (including a high-serve fault); keep
+        # this event separate from the later valid-hit update so zero-contact rallies remain visible.
+        self.serve_contact[c_ids[srv_c], side] = True
         d_c = d_xy[c_ids]
         spd_c = torch.linalg.norm(self.player_vel[c_ids, side], dim=-1)
         z_c = bz[c_ids]
@@ -753,6 +760,13 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
         self.ball_vel[h_ids] = v_out_w
         self.player_rec[h_ids, side] = ch.recover_duration_s
+        serve_return = (
+            (~srv_h)
+            & (self.initial_hitter[h_ids] != side)
+            & (self.hit_count[h_ids, 1 - side] == 1)
+            & (self.hit_count[h_ids, side] == 0)
+        )
+        self.serve_legal[h_ids[serve_return], 1 - side] = True
         self.hit_count[h_ids, side] += 1
         self.last_hitter[h_ids] = side
         self.next_hitter[h_ids] = 1 - side
@@ -870,6 +884,16 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             phys_res = still_active & newly_phys
             self.rally_loser = torch.where(phys_res, loser_phys, self.rally_loser)
             self.rally_resolved |= phys_res
+            opening_landing = phys_res & (self.ball_pos[:, 2] <= 0.03) & (~nf) & (~of)
+            for side in (0, 1):
+                serve_landed_in = (
+                    opening_landing
+                    & (self.initial_hitter == side)
+                    & (self.hit_count[:, side] == 1)
+                    & (self.hit_count[:, 1 - side] == 0)
+                    & (self.rally_loser == 1 - side)
+                )
+                self.serve_legal[serve_landed_in, side] = True
 
             # 5. Optional early-training net-cross shaping (annealed to 0)
             if cross_bonus > 0.0:
@@ -935,21 +959,36 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             total_hits = self.hit_count[done_ids].sum(dim=-1).float()
             srv_flt = self.serve_height_fault[done_ids]
             dbl_flt = self.double_hit_fault[done_ids]
-            fall_any = self._fall_penalized[done_ids].any(dim=-1)
+            server = self.initial_hitter[done_ids]
+            srv_contact = self.serve_contact[done_ids, server]
+            srv_legal = self.serve_legal[done_ids, server]
+            learner_sides = self.pool.learner_side[done_ids]
+            fall_sides = self._fall_penalized[done_ids]
+            fall_any = fall_sides.any(dim=-1)
+            rows = torch.arange(len(done_ids), device=self.device)
+            learner_fall = fall_sides[rows, learner_sides]
             self.last_done_stats = {
                 "done_ids": done_ids,
+                "learner_side": learner_sides,
                 "hits": total_hits,
+                "server": server,
+                "serve_contact": srv_contact,
+                "serve_legal": srv_legal,
                 "serve_fault": srv_flt,
                 "double_hit": dbl_flt,
                 "fall": fall_any,
+                "learner_fall": learner_fall,
             }
             log["SP/mean_rally_hits"] = total_hits.mean()
-            log["SP/serve_fault_rate"] = srv_flt.float().mean()
+            log["SP/serve_fault_rate"] = (~srv_legal).float().mean()
+            log["SP/serve_height_fault_rate"] = srv_flt.float().mean()
+            log["SP/serve_contact_rate"] = srv_contact.float().mean()
             log["SP/double_hit_rate"] = dbl_flt.float().mean()
             log["SP/net_fault_rate"] = self.net_fault[done_ids].float().mean()
             log["SP/out_fault_rate"] = self.out_fault[done_ids].float().mean()
             log["SP/timeout_rate"] = macro_timeout[done_ids].float().mean()
-            log["SP/self_fall_rate"] = self._fall_penalized[done_ids].float().mean()
+            log["SP/self_fall_rate"] = fall_sides.float().mean()
+            log["SP/learner_self_fall_rate"] = learner_fall.float().mean()
 
             actor_promo = self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
             self.pool.record_outcomes(

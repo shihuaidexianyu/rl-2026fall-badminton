@@ -66,6 +66,7 @@ def _eval_matchup(
     max_macro_steps: int = 800,
 ) -> dict[str, float]:
     n = vec_env.court_count
+    base = vec_env.unwrapped
     balanced_side = torch.arange(n, device=vec_env.device) % 2
     vec_env.set_macro_steps_range(macro_steps, macro_steps)
     vec_env.pool.auto_promote = False
@@ -79,8 +80,13 @@ def _eval_matchup(
     outcomes_timeout: list[bool] = []
     outcomes_hits: list[float] = []
     outcomes_srv_flt: list[bool] = []
+    outcomes_srv_contact: list[bool] = []
+    outcomes_srv_legal: list[bool] = []
+    outcomes_server: list[int] = []
+    outcomes_learner_side: list[int] = []
     outcomes_dbl: list[bool] = []
     outcomes_fall: list[bool] = []
+    outcomes_learner_fall: list[bool] = []
 
     while len(outcomes_hits) < target_rallies:
         vec_env.reset()
@@ -96,8 +102,13 @@ def _eval_matchup(
         wave_tout = [False] * n
         wave_hits = [0.0] * n
         wave_srv = [False] * n
+        wave_srv_contact = [False] * n
+        wave_srv_legal = [False] * n
+        wave_server = base.initial_hitter.cpu().tolist()
+        wave_learner = balanced_side.cpu().tolist()
         wave_dbl = [False] * n
         wave_fall = [False] * n
+        wave_learner_fall = [False] * n
 
         for _ in range(max_macro_steps):
             vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
@@ -131,11 +142,29 @@ def _eval_matchup(
                     # remain non-wins and are counted in the all-trial denominator below.
                     wave_win[i] = is_dec and winner in (0, 1) and winner == learner_side
                     wave_hits[i] = float(ds["hits"][pos].item())
+                    wave_server[i] = int(ds["server"][pos].item())
+                    wave_srv_contact[i] = bool(ds["serve_contact"][pos].item())
+                    wave_srv_legal[i] = bool(ds["serve_legal"][pos].item())
                     wave_srv[i] = bool(ds["serve_fault"][pos].item())
                     wave_dbl[i] = bool(ds["double_hit"][pos].item())
                     wave_fall[i] = bool(ds["fall"][pos].item())
+                    wave_learner_fall[i] = bool(ds["learner_fall"][pos].item())
             if wave_done.all():
                 break
+
+        # Courts still active at the budget boundary have not been reset, so their sticky opening-serve
+        # and fall events (and current hit count) are exact first-episode facts. Preserve those facts
+        # instead of treating every unfinished trial as if nothing had happened.
+        for i in (~wave_done).nonzero(as_tuple=False).squeeze(-1).tolist():
+            server = wave_server[i]
+            learner = wave_learner[i]
+            wave_hits[i] = float(base.hit_count[i].sum().item())
+            wave_srv_contact[i] = bool(base.serve_contact[i, server].item())
+            wave_srv_legal[i] = bool(base.serve_legal[i, server].item())
+            wave_srv[i] = bool(base.serve_height_fault[i].item())
+            wave_dbl[i] = bool(base.double_hit_fault[i].item())
+            wave_fall[i] = bool(vec_env._fall_penalized[i].any().item())
+            wave_learner_fall[i] = bool(vec_env._fall_penalized[i, learner].item())
 
         # Every scheduled first episode contributes exactly one trial, including courts that exhaust
         # max_macro_steps without finishing. Previously only done courts were appended, so an unfinished
@@ -148,8 +177,13 @@ def _eval_matchup(
             outcomes_timeout.append(wave_tout[i])
             outcomes_hits.append(wave_hits[i])
             outcomes_srv_flt.append(wave_srv[i])
+            outcomes_srv_contact.append(wave_srv_contact[i])
+            outcomes_srv_legal.append(wave_srv_legal[i])
+            outcomes_server.append(wave_server[i])
+            outcomes_learner_side.append(wave_learner[i])
             outcomes_dbl.append(wave_dbl[i])
             outcomes_fall.append(wave_fall[i])
+            outcomes_learner_fall.append(wave_learner_fall[i])
 
     k = min(len(outcomes_hits), target_rallies)
     finished = sum(outcomes_finished[:k])
@@ -158,6 +192,11 @@ def _eval_matchup(
     unfinished = k - finished
     wins = sum(outcomes_win[:k])
     denom = max(k, 1)
+    legal_serves = sum(outcomes_srv_legal[:k])
+    serve_contacts = sum(outcomes_srv_contact[:k])
+    learner_serve_ids = [i for i in range(k) if outcomes_server[i] == outcomes_learner_side[i]]
+    learner_serve_n = len(learner_serve_ids)
+    learner_legal_serves = sum(outcomes_srv_legal[i] for i in learner_serve_ids)
     return {
         "rallies": k,
         "finished": finished,
@@ -168,9 +207,20 @@ def _eval_matchup(
         "decided_win_rate": wins / max(decided, 1),
         "timeout_rate": timeouts / denom,
         "mean_rally_hits": sum(outcomes_hits[:k]) / denom,
-        "serve_legal_rate": 1.0 - sum(outcomes_srv_flt[:k]) / denom,
+        # Both players use the same policy in mirror mode, so the gated metric covers ALL opening
+        # serve opportunities. The learner-side-only breakdown is reported separately for baseline
+        # matchups, where the opponent is not the learned policy.
+        "serve_opportunities": k,
+        "serve_contacts": serve_contacts,
+        "legal_serves": legal_serves,
+        "serve_contact_rate": serve_contacts / denom,
+        "serve_legal_rate": legal_serves / denom,
+        "serve_high_fault_rate": sum(outcomes_srv_flt[:k]) / denom,
+        "learner_serve_opportunities": learner_serve_n,
+        "learner_serve_legal_rate": learner_legal_serves / max(learner_serve_n, 1),
         "double_hit_rate": sum(outcomes_dbl[:k]) / denom,
-        "self_fall_rate": sum(outcomes_fall[:k]) / denom,
+        "any_fall_rate": sum(outcomes_fall[:k]) / denom,
+        "learner_fall_rate": sum(outcomes_learner_fall[:k]) / denom,
         "macro_steps": macro_steps,
     }
 
@@ -218,7 +268,7 @@ def main():
             f"[Stage3] vs {name:19s} ({args.macro_steps*20}ms): "
             f"win={res['win_rate']:.2%} (n={res['rallies']}, decided={res['decided']}, "
             f"timeout={res['timeouts']}, unfinished={res['unfinished']}) hits={res['mean_rally_hits']:.2f} "
-            f"srv_ok={res['serve_legal_rate']:.2%}",
+            f"srv_ok={res['serve_legal_rate']:.2%} (contact={res['serve_contact_rate']:.2%})",
             flush=True,
         )
 
@@ -234,6 +284,7 @@ def main():
     print(
         f"[Stage3] Mirror 50Hz (20ms): rallies={mirror_50hz['rallies']} "
         f"hits={mirror_50hz['mean_rally_hits']:.2f} srv_ok={mirror_50hz['serve_legal_rate']:.2%} "
+        f"(contact={mirror_50hz['serve_contact_rate']:.2%}) "
         f"double_hit={mirror_50hz['double_hit_rate']:.2%}",
         flush=True,
     )
