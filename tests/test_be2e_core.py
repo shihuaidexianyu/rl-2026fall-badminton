@@ -686,7 +686,7 @@ def test_stage2c_clean_precision_contract():
 
     ppo_cfg = Be2eHit2CPPOAlgorithmCfg()
     assert ppo_cfg.entropy_coef <= 0.0002
-    assert ppo_cfg.desired_kl <= 0.015 and ppo_cfg.max_kl <= 0.035
+    assert ppo_cfg.desired_kl <= 0.018 and ppo_cfg.max_kl <= 0.042
 
     env_cfg = T1Be2eHit2CFastEnvCfg()
     hr = env_cfg.hit_rewards

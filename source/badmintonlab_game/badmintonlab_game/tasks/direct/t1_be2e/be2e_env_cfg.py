@@ -696,18 +696,18 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.rewards.a_brake = 7.0
         self.rewards.subtract_zero_baseline = True  # zero velocity reward at v=0 -> no standing/marching annuity!
         self.rewards.both_feet_air = 0.0  # allow true airborne sprint flight phase
-        self.rewards.feet_air_time = 0.10
+        self.rewards.feet_air_time = 0.15
         self.rewards.air_time_floor = 0.0
         self.rewards.action_rate_legs_scale = 20.0  # allow high-cadence hip/knee stride turnover
         self.rewards.clearance_band = (0.04, 0.30)  # allow athletic knee lift
         self.rewards.foot_slip = -0.02
-        self.rewards.vel_track_narrow = 1.0
-        self.rewards.vel_track_wide = 0.5
-        self.rewards.vel_track_lin = 2.0
-        self.rewards.progress_best = 1.0
-        self.rewards.arrive_speed_bonus = 1.5
-        self.hit_rewards.chase_progress_per_m = 1.0
-        self.hit_rewards.chase_vel_weight = 2.5
+        self.rewards.vel_track_narrow = 1.5
+        self.rewards.vel_track_wide = 0.7
+        self.rewards.vel_track_lin = 3.5
+        self.rewards.progress_best = 1.8
+        self.rewards.arrive_speed_bonus = 2.0
+        self.hit_rewards.chase_progress_per_m = 2.0
+        self.hit_rewards.chase_vel_weight = 4.8
         self.hit_rewards.chase_vel_target = 3.4
         # Nearest-side forehand/backhand striking stance anchor: stay 30 cm behind & 50 cm left (forehand)
         # or 35 cm right (backhand) of the shuttle — saves running distance AND opens T1's 10x larger forehand!
@@ -719,10 +719,11 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_vel_radius = 0.55
         self.hit_rewards.chase_turn_boost = 0.0  # OFF: never spin back to net like a track sprinter!
         self.hit_rewards.chase_turn_radius = 1.05
-        self.hit_rewards.face_net_chase_weight = -1.5  # free +/-60 deg shoulder-open band, smooth penalty past 60 deg
-        self.hit_rewards.face_net_free_yaw_rad = 1.05
+        # Allow full +/-90 deg lateral cross-over badminton sprint footwork; strictly penalize >90 deg back-to-net!
+        self.hit_rewards.face_net_chase_weight = -1.0
+        self.hit_rewards.face_net_free_yaw_rad = 1.57
         self.hit_rewards.clean_stroke_bonus = 2.0  # mild posture tiebreaker for un-jammed forehand/backhand strikes
-        self.hit_rewards.sprint_grav_scale = 0.12  # athletic forward/lateral lean without wild tipping
+        self.hit_rewards.sprint_grav_scale = 0.08  # athletic sprint acceleration lean
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # Strictly contact-coupled airborne jump-smash (ZERO unconditional pre-hit bunny-hop bribes!)

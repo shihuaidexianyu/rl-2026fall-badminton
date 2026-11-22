@@ -323,7 +323,7 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
         if key == "Hit/forehand_rate":
             return (0.55, "≥0.55", False)
         if key == "Hit/face_net_yaw_deg":
-            return (55.0, "≤55°", True)
+            return (75.0, "≤75°", True)
         if key == "Jump/rate_smash":
             return (0.50, "≥0.50", False)
         if key == "Jump/height_cm":

@@ -144,10 +144,12 @@ def main(env_cfg, agent_cfg):
             for jname in vec_env.unwrapped.joint_names:
                 if "Head" in jname:
                     max_s.append(0.10)
-                elif "Shoulder" in jname or "Elbow" in jname or "_Ankle_" in jname:
+                elif "Shoulder" in jname or "Elbow" in jname:
                     max_s.append(0.28)
+                elif "_Ankle_" in jname:
+                    max_s.append(0.32)
                 else:
-                    max_s.append(0.38)
+                    max_s.append(0.45)
             print(f"[INFO] Applied precision max_std bounds (mean cap={sum(max_s) / len(max_s):.3f})")
         runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=not agent_cfg.resume)
 
@@ -179,9 +181,9 @@ def main(env_cfg, agent_cfg):
                         elif "Shoulder" in jname or "Elbow" in jname:
                             tgt_s = 0.15
                         elif "_Ankle_" in jname:
-                            tgt_s = 0.16
+                            tgt_s = 0.20
                         else:
-                            tgt_s = 0.22
+                            tgt_s = 0.28
                         runner.alg.policy.log_std[idx] = math.log(tgt_s)
                 print(
                     f"[INFO] Reset crisp precision fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})"
