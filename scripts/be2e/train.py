@@ -45,6 +45,11 @@ parser.add_argument(
     help="With --init_checkpoint, also inherit the source Actor log_std instead of the selected profile's init std.",
 )
 parser.add_argument(
+    "--source_eval_report",
+    default=None,
+    help="Optional previous-stage evaluation JSON to bind to this run's launch metadata.",
+)
+parser.add_argument(
     "--pool_path",
     default=None,
     help="Optional Stage 2C StratifiedBallPool .pt path override (sets env_cfg.hit.pool_path).",
@@ -57,6 +62,7 @@ parser.add_argument(
 )
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
+raw_argv = sys.argv.copy()
 args_cli, hydra_args = parser.parse_known_args()
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
@@ -72,6 +78,7 @@ from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
     load_actor_transfer,
     save_low_level_checkpoint,
 )
+from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import make_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
@@ -145,8 +152,10 @@ def main(env_cfg, agent_cfg):
             f"(mean init={sum(init_s) / len(init_s):.3f}, mean cap={sum(max_s) / len(max_s):.3f})"
         )
 
+        resume_checkpoint = None
         if agent_cfg.resume:
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
+            resume_checkpoint = path
             print(f"[INFO] Resuming (weights + SplitOptimizer) from: {path}")
             runner.load(path)
             apply_resume_std_override(
@@ -221,6 +230,23 @@ def main(env_cfg, agent_cfg):
 
         runner.save = save_and_prune
 
+        launch_metadata = build_launch_metadata(
+            resolved_args=vars(args_cli),
+            raw_argv=raw_argv,
+            hydra_args=hydra_args,
+            seed=agent_cfg.seed,
+            source_checkpoints={"actor_init": args_cli.init_checkpoint, "resume": resume_checkpoint},
+            source_eval_report=args_cli.source_eval_report,
+            low_level_contract=low_level_contract,
+            extra={
+                "task": args_cli.task,
+                "std_profile_argument": args_cli.std_profile,
+                "inherit_init_log_std": args_cli.inherit_init_log_std,
+                "training_state_resume": bool(agent_cfg.resume),
+            },
+        )
+        launch_path = write_launch_yaml(log_dir, launch_metadata)
+        print(f"[INFO] Launch metadata: {launch_path}")
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
         runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)

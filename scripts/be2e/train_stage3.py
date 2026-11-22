@@ -59,6 +59,16 @@ parser.add_argument(
     default=None,
     help="Warm-start Actor/Critic weights from a fast surrogate checkpoint (fresh optimizer, log_std, and real PFSP pool).",
 )
+parser.add_argument(
+    "--source_eval_report",
+    default=None,
+    help="Optional Stage 2 evaluation JSON to bind to this run's launch metadata.",
+)
+parser.add_argument(
+    "--gate_override_reason",
+    default=None,
+    help="Required when promotion acceptance gates differ from their defaults; recorded in params/launch.yaml.",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=6)
 parser.add_argument(
     "--legacy_pool_warmstart",
@@ -67,6 +77,7 @@ parser.add_argument(
 )
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
+raw_argv = sys.argv.copy()
 args_cli, hydra_args = parser.parse_known_args()
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
@@ -76,6 +87,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
+from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
@@ -191,6 +203,7 @@ def main(env_cfg, agent_cfg):
         vec_env.set_live_policy(runner.alg.policy)
 
         resume_training_state = None
+        resume_checkpoint = None
         if args_cli.init_weights and not agent_cfg.resume:
             print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
             payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
@@ -209,6 +222,7 @@ def main(env_cfg, agent_cfg):
             )
         elif agent_cfg.resume:
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
+            resume_checkpoint = path
             print(f"[Stage3] Resuming high-level policy from: {path}", flush=True)
             runner.load(path)
             model_payload = torch.load(path, map_location="cpu", weights_only=False)
@@ -280,6 +294,33 @@ def main(env_cfg, agent_cfg):
 
         runner.save = save_with_pool
 
+        launch_metadata = build_launch_metadata(
+            resolved_args=vars(args_cli),
+            raw_argv=raw_argv,
+            hydra_args=hydra_args,
+            seed=agent_cfg.seed,
+            source_checkpoints={
+                "low_level": args_cli.low_level_checkpoint,
+                "high_level_init": args_cli.init_weights,
+                "resume": resume_checkpoint,
+            },
+            source_eval_report=args_cli.source_eval_report,
+            low_level_contract=ll_contract,
+            gate_values={
+                "promote_win_rate": args_cli.promote_win_rate,
+                "min_warmup_rallies": args_cli.min_warmup_rallies,
+            },
+            gate_defaults={"promote_win_rate": 0.65, "min_warmup_rallies": 30000},
+            gate_override_reason=args_cli.gate_override_reason,
+            extra={
+                "task": args_cli.task,
+                "phase": args_cli.phase,
+                "jitter_start_iter": args_cli.jitter_start_iter,
+                "fine50hz_start_iter": args_cli.fine50hz_start_iter,
+            },
+        )
+        launch_path = write_launch_yaml(log_dir, launch_metadata)
+        print(f"[Stage3] Launch metadata: {launch_path}", flush=True)
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
         # Keep init_at_random_ep_len=False so every rally starts cleanly from opening serve

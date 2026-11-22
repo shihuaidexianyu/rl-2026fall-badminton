@@ -21,6 +21,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rsl_rl"))
 from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv  # noqa: E402
+from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.stage3_checkpoint import (  # noqa: E402
     TRAINING_STATE_KEY,
@@ -124,12 +125,23 @@ def main() -> None:
     parser.add_argument("--fine50hz_start_iter", type=int, default=450)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint", default=None)
+    parser.add_argument(
+        "--source_eval_report",
+        default=None,
+        help="Optional previous-stage evaluation JSON to bind to this run's launch metadata.",
+    )
+    parser.add_argument(
+        "--gate_override_reason",
+        default=None,
+        help="Required when promotion acceptance gates differ from their defaults; recorded in params/launch.yaml.",
+    )
     parser.add_argument("--keep_checkpoints", type=int, default=8)
     parser.add_argument(
         "--legacy_pool_warmstart",
         action="store_true",
         help="Explicitly warm-start from an unversioned shared pfsp_pool.pt when resuming an old model.",
     )
+    raw_argv = sys.argv.copy()
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -218,6 +230,24 @@ def main() -> None:
         _prune_old_checkpoints(log_dir, args.keep_checkpoints)
 
     runner.save = save_with_pool
+    launch_metadata = build_launch_metadata(
+        resolved_args=vars(args),
+        raw_argv=raw_argv,
+        seed=args.seed,
+        source_checkpoints={"resume": args.checkpoint if args.resume else None},
+        source_eval_report=args.source_eval_report,
+        gate_values={"promote_win_rate": args.promote_win_rate, "min_warmup_rallies": args.min_warmup_rallies},
+        gate_defaults={"promote_win_rate": 0.65, "min_warmup_rallies": 80000},
+        gate_override_reason=args.gate_override_reason,
+        extra={
+            "environment": "fast_surrogate",
+            "phase": args.phase,
+            "jitter_start_iter": args.jitter_start_iter,
+            "fine50hz_start_iter": args.fine50hz_start_iter,
+        },
+    )
+    launch_path = write_launch_yaml(log_dir, launch_metadata)
+    print(f"[Stage3-Fast] Launch metadata: {launch_path}", flush=True)
     runner.learn(num_learning_iterations=args.max_iterations, init_at_random_ep_len=False)
 
 
