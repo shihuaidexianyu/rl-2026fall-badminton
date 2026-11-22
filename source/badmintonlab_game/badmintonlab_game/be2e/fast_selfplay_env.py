@@ -258,7 +258,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         self.ch_cfg = chassis or SurrogateChassisCfg()
         self.device = torch.device(device)
         self.court_count = int(self.sp_cfg.num_courts)
-        self.num_actions = OL.HL_ACT_DIM  # 5
+        self.num_actions = OL.HL_ACT_DIM  # 6
         self.dt = float(self.sp_cfg.dt)
         self.max_sim_steps = max(1, int(round(self.sp_cfg.episode_length_s / self.dt)))
 
@@ -292,6 +292,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             max_snapshots=self.sp_cfg.max_snapshots,
             pfsp_power=self.sp_cfg.pfsp_power,
             pfsp_floor=self.sp_cfg.pfsp_floor,
+            actor_out_dim=self.num_actions,
         )
         if self.both_sides_selfplay and not self.pool.in_selfplay:
             raise ValueError("both_sides_selfplay=True requires initial_phase='selfplay'")

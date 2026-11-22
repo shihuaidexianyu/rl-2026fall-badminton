@@ -323,6 +323,26 @@ def test_pfsp_pool_warmup_promotion_and_priority():
     assert entry2 is not None and "periodic" in reason2 and pool2.last_archive_iter == 133
 
 
+def test_pfsp_pool_actor_out_dim_matches_tactical_contract():
+    """Default actor_out_dim must track the live 6D tactical contract, not a stale width."""
+    pool = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2)
+    assert pool.actor_out_dim == OL.HL_ACT_DIM
+    actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    pool.add_snapshot(actor, iteration=1)
+    pool.assign_on_reset(torch.arange(10))
+    out = pool.act_historical(torch.randn(10, OL.HL_DIM), pool.hist_slot)
+    assert out.shape == (10, OL.HL_ACT_DIM)
+
+    # A mismatched-width actor must fail loudly at archive time, not corrupt act_historical later.
+    pool5 = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", actor_out_dim=5)
+    bad_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    try:
+        pool5.add_snapshot(bad_actor, iteration=1)
+        raise AssertionError("expected ValueError for mismatched actor_out_dim")
+    except ValueError:
+        pass
+
+
 class _MockRobot:
     def __init__(self, n: int, side: int):
         self.joint_names = [f"Joint_{i}" for i in range(NUM_JOINTS)]

@@ -23,6 +23,7 @@ import torch
 import torch.nn as nn
 
 from .network import build_ln_mlp
+from .obs_layout import HL_ACT_DIM
 from .tactical import infer_ln_mlp_hidden_dims
 from .tactical_baseline import NUM_BASELINE_STYLES
 
@@ -64,7 +65,7 @@ class PFSPOpponentPool:
         pfsp_floor: float = 0.05,
         ema_alpha: float = 0.05,
         actor_in_dim: int = 76,
-        actor_out_dim: int = 5,
+        actor_out_dim: int = HL_ACT_DIM,
         actor_hidden_dims: tuple[int, ...] = (256, 256),
         activation: str = "elu",
     ) -> None:
@@ -172,6 +173,14 @@ class PFSPOpponentPool:
 
     def add_snapshot(self, actor_mlp: nn.Sequential, iteration: int, tag: str | None = None) -> ArchivedOpponent:
         """Freeze a deep copy of the current Actor MLP and insert it into the PFSP pool."""
+        last_linear = next((m for m in reversed(list(actor_mlp.modules())) if isinstance(m, nn.Linear)), None)
+        if last_linear is not None and int(last_linear.out_features) != self.actor_out_dim:
+            raise ValueError(
+                f"PFSPOpponentPool.add_snapshot: actor output dim {last_linear.out_features} does not match "
+                f"pool actor_out_dim={self.actor_out_dim}. act_historical() would silently write a "
+                f"mismatched-width action into the opponent action buffer. Construct the pool with the "
+                f"correct actor_out_dim (e.g. obs_layout.HL_ACT_DIM) for this tactical contract version."
+            )
         clone = copy.deepcopy(actor_mlp).to(self.device)
         clone.eval()
         for p in clone.parameters():

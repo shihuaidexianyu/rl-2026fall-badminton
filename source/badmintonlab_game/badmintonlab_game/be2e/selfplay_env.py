@@ -86,7 +86,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         base = env.unwrapped
         self.device = torch.device(base.device)
         self.court_count = int(base.num_envs)
-        self.num_actions = OL.HL_ACT_DIM  # 5
+        self.num_actions = OL.HL_ACT_DIM  # 6
 
         sp = selfplay_cfg if selfplay_cfg is not None else getattr(base.cfg, "selfplay", None)
         self.macro_steps = int(getattr(sp, "macro_steps", 10))
@@ -132,6 +132,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 max_snapshots=int(getattr(sp, "max_snapshots", 20)),
                 pfsp_power=float(getattr(sp, "pfsp_power", 2.0)),
                 pfsp_floor=float(getattr(sp, "pfsp_floor", 0.05)),
+                actor_out_dim=self.num_actions,
             )
 
         if self.both_sides_selfplay and not self.pool.in_selfplay:

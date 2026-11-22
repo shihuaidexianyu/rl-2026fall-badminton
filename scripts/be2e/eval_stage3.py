@@ -174,7 +174,7 @@ def main():
     )
 
     raw_env = gym.make("T1-Be2e-SelfPlay-v0", cfg=env_cfg)
-    pool = PFSPOpponentPool(args.num_envs, env_cfg.sim.device, initial_phase="warmup")
+    pool = PFSPOpponentPool(args.num_envs, env_cfg.sim.device, initial_phase="warmup", actor_out_dim=OL.HL_ACT_DIM)
     vec_env = SelfPlayHierarchicalVecEnv(raw_env, low_level, selfplay_cfg=env_cfg.selfplay, pool=pool)
 
     styles_res: dict[str, dict[str, float]] = {}
