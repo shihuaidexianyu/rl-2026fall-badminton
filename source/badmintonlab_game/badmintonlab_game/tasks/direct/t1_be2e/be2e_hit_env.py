@@ -200,9 +200,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Per-step cached stateless ball flags & RK4 preview (shared by obs & rewards)
         self._ball_cache: dict[str, torch.Tensor | dict[str, torch.Tensor]] | None = None
 
-        # Eval hook: optional shot record capture (used by eval_stage2.py)
+        # Eval hook: optional shot record capture (used by eval_stage2.py). episode_id identifies the
+        # whole episode (including every chained rally shot), while shot_id identifies one shot within it.
         self.record_shots: bool = False
         self.shot_records: list[dict[str, float]] = []
+        self.episode_id = torch.zeros(n, dtype=torch.long, device=dev)
 
         # Phase-aware motor power & head gimbal masks + telemetry
         self.right_arm_mask = torch.tensor(
@@ -781,7 +783,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         chain_due = (self.hit_task == HIT_RALLY) & (~self.fallen) & (self.clock >= self.rally_next_feed_t - eps)
         if chain_due.any():
             ids = chain_due.nonzero(as_tuple=False).squeeze(-1)
-            self._record_completed_shots(ids)
+            self._record_completed_shots(ids, finished=False)
             legal_c = self.has_landed_in[ids] & (~self.fault[ids])
             self._update_per_env_dist(ids, legal_c & (~self.fallen[ids]))
             self.rally_shots_done[ids] += 1
@@ -1472,8 +1474,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             env_ids = self.robot._ALL_INDICES
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
 
-        # Log finished episodes & shots BEFORE resetting
+        # Log finished episodes & shots BEFORE resetting, under the episode_id they actually ran with.
         self._log_hit_episodes(env_ids)
+        self.episode_id[env_ids] += 1
         super(T1Be2eEnv, self)._reset_idx(env_ids)
 
         n = len(env_ids)
@@ -1610,7 +1613,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.rally_target_shots[ral_ids] = torch.randint(lo_s, hi_s + 1, (len(ral_ids),), device=dev)
 
     # ================================================================== Logging & Auto Curriculum
-    def _record_completed_shots(self, ids: torch.Tensor) -> None:
+    def _record_completed_shots(self, ids: torch.Tensor, *, finished: bool = True) -> None:
+        """Append evaluation records; ``finished`` describes the whole episode, not one chained shot."""
         if not self.record_shots or len(ids) == 0:
             return
         legal = (self.has_landed_in[ids] | self.landed_in_final[ids]) & (~self.fault[ids])
@@ -1619,10 +1623,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
             (self.landing_xy[ids] - self.target_landing_court[ids]).norm(dim=-1),
             self.pred40_land_err[ids],
         )
+        external_timeout = (
+            (self.episode_length_buf[ids] >= self.max_episode_length - 1) & (~self.fallen[ids])
+            if finished
+            else torch.zeros(len(ids), dtype=torch.bool, device=self.device)
+        )
         for j, i in enumerate(ids.tolist()):
             self.shot_records.append(
                 {
                     "env_id": float(i),
+                    "episode_id": float(self.episode_id[i].item()),
+                    "finished": float(finished),
+                    "fed": float(self.fed[i].item()),
+                    "task_done": float(self.task_done[i].item()),
+                    "external_timeout": float(external_timeout[j].item()),
                     "task": float(self.hit_task[i].item()),
                     "contact": float(self.has_contact[i].item()),
                     "sweet": float(self.sweet_hit[i].item()),
@@ -1713,10 +1727,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
             if m.any():
                 log[f"Hit/{name}_fall"] = fell[m].mean()
 
+        # Evaluation records are terminal facts for EVERY non-loco episode, including a fall before
+        # the ball was fed. Aggregate training diagnostics below still use only fed shots.
+        shot_ids = ran[ht != HIT_LOCO]
+        self._record_completed_shots(shot_ids)
+
         hit_mask = (ht != HIT_LOCO) & self.fed[ran]
         if hit_mask.any():
             h_ids = ran[hit_mask]
-            self._record_completed_shots(h_ids)
             legal_in = (self.has_landed_in[h_ids] | self.landed_in_final[h_ids]) & (~self.fault[h_ids])
             log["Hit/contact_rate"] = self.has_contact[h_ids].float().mean()
             log["Hit/sweet_rate"] = self.sweet_hit[h_ids].float().mean()

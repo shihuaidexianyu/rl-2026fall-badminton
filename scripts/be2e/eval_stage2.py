@@ -53,8 +53,8 @@ def _run_suite(
     receive_dist: float = 2.50,
     fixed_arc_pair: bool = False,
     rally_shots: int = 3,
-) -> tuple[list[dict[str, float]], list[tuple[int, bool]]]:
-    """Run one frozen suite inside the existing env; returns (shot_records, rally_outcomes)."""
+) -> tuple[list[dict[str, float]], list[tuple[int, bool, bool]], float]:
+    """Run one frozen suite; return (first-shot records, (legal, fell, finished) trials, mean watts)."""
     base = vec_env.unwrapped
     base.hit_task_weights = torch.tensor(weights, device=base.device, dtype=torch.float)
     base.cur_receive_dist = float(receive_dist)
@@ -68,7 +68,21 @@ def _run_suite(
     power_acc = 0.0
     power_steps = 0
 
-    for _ in range(num_waves):
+    for wave_idx in range(num_waves):
+        wave_m = min(n, target_trials - wave_idx * n)
+        if fixed_arc_pair:
+            # Preserve both arc denominators on a partial final wave instead of slicing only low-arc envs.
+            half = n // 2
+            n_lo = min(half, (wave_m + 1) // 2)
+            n_hi = wave_m - n_lo
+            selected_ids = torch.cat(
+                (torch.arange(n_lo, device=base.device), torch.arange(half, half + n_hi, device=base.device))
+            )
+        else:
+            selected_ids = torch.arange(wave_m, device=base.device)
+        selected_mask = torch.zeros(n, dtype=torch.bool, device=base.device)
+        selected_mask[selected_ids] = True
+
         base.record_shots = False
         obs, _ = vec_env.reset()
         base.shot_records.clear()
@@ -79,10 +93,12 @@ def _run_suite(
             base.shot_arc[:half] = -0.8
             base.shot_arc[half:] = 0.8
 
-        # Wait for EVERY env in the cohort to finish its 1st episode -> zero fast-failure survivorship bias!
-        wave_done = torch.zeros(n, dtype=torch.bool, device=base.device)
+        # Wait for every selected env to finish its first episode. Unselected envs still simulate but are
+        # marked done for cohort bookkeeping and never contribute records or acceptance denominators.
+        wave_done = ~selected_mask
+        wave_episode_ids = base.episode_id.clone()
         wave_shots: list[dict[str, float] | None] = [None] * n
-        wave_rallies: list[tuple[int, bool] | None] = [None] * n
+        wave_rallies: list[tuple[int, bool, bool] | None] = [None] * n
         rec_cursor = 0
 
         for _ in range(max_steps):
@@ -106,12 +122,17 @@ def _run_suite(
                     power_acc += float(base.last_mech_power_w[active_mask].mean().item())
                     power_steps += 1
 
-            # Capture each env's first-episode shot records indexed by env_id (never completion order!)
+            # Accept only records from the episode_id assigned at this wave's reset. A later episode on
+            # the same env can never replace an early failure or fill a missing first-episode result.
             while rec_cursor < len(base.shot_records):
                 rec = base.shot_records[rec_cursor]
                 rec_cursor += 1
                 eid = int(rec.get("env_id", -1))
-                if 0 <= eid < n and wave_shots[eid] is None:
+                if (
+                    0 <= eid < n
+                    and wave_shots[eid] is None
+                    and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item())
+                ):
                     wave_shots[eid] = rec
 
             new_done = dones.bool() & (~wave_done)
@@ -119,13 +140,36 @@ def _run_suite(
             if len(done_ids) > 0:
                 for i in done_ids.tolist():
                     total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
-                    wave_rallies[i] = (total_legal, bool(post_fell[i].item()))
+                    wave_rallies[i] = (total_legal, bool(post_fell[i].item()), True)
                 wave_done[done_ids] = True
             if wave_done.all():
                 break
 
-        shot_records_out.extend(r for r in wave_shots if r is not None)
-        rally_outcomes.extend(r for r in wave_rallies if r is not None)
+        # Emit explicit unfinished records at the evaluation budget boundary. These retain contact/arc
+        # facts but finished=0, so they remain in every denominator and cannot pass a completion gate.
+        unfinished_ids = (~wave_done).nonzero(as_tuple=False).squeeze(-1)
+        base._record_completed_shots(unfinished_ids, finished=False)
+        while rec_cursor < len(base.shot_records):
+            rec = base.shot_records[rec_cursor]
+            rec_cursor += 1
+            eid = int(rec.get("env_id", -1))
+            if (
+                0 <= eid < n
+                and wave_shots[eid] is None
+                and int(rec.get("episode_id", -1)) == int(wave_episode_ids[eid].item())
+            ):
+                wave_shots[eid] = rec
+        for i in unfinished_ids.tolist():
+            current_legal = int(base.rally_legal_shots[i].item()) + int(
+                ((base.has_landed_in[i] | base.landed_in_final[i]) & (~base.fault[i])).item()
+            )
+            wave_rallies[i] = (current_legal, bool(base.fallen[i].item()), False)
+
+        for i in selected_ids.tolist():
+            if wave_shots[i] is None or wave_rallies[i] is None:
+                raise RuntimeError(f"Stage 2: env {i} has no result for first episode {wave_episode_ids[i].item()}")
+            shot_records_out.append(wave_shots[i])
+            rally_outcomes.append(wave_rallies[i])
 
     base.record_shots = False
     mean_power_w = power_acc / max(power_steps, 1)
@@ -201,7 +245,7 @@ def main():
         vec_env, actor, (0.0, 0.0, 0.0, 1.0), args.rally_trials, max_steps=1200, receive_dist=2.20, rally_shots=3
     )
     ral_n = max(len(ral_out), 1)
-    ral_3shot = sum(1 for (cnt, fell) in ral_out if cnt >= 3 and not fell) / ral_n
+    ral_3shot = sum(1 for (cnt, fell, finished) in ral_out if finished and cnt >= 3 and not fell) / ral_n
 
     gates = {
         "serve_legal_96": srv_legal >= 0.96,
