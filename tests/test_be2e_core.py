@@ -728,7 +728,7 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     assert passed.tolist() == [True, False, False, False, False, True, False, True]
     assert ladder.level.tolist() == [1, 0, 0, 0, 0, 1, 0, 1]
 
-    # L1 -> L2 requires err <= 0.75; 2 consecutive non-passes demote back to L0, fall demotes immediately!
+    # L1 -> L2 requires err <= 0.75; failures and falls repeat L1 without lowering highest mastery.
     ladder.sample_episode_levels(ids)
     ladder.update(
         torch.tensor([0, 5, 7]),
@@ -736,14 +736,15 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         missed=torch.tensor([False, False, False]),
         fault=torch.tensor([False, False, False]),
         fallen=torch.tensor([False, True, False]),
-        land_err=torch.tensor([0.50, 0.40, 0.90]),  # 0 passes -> L2; 5 falls -> L0; 7 misses err gate (streak=1, stays L1)
+        land_err=torch.tensor([0.50, 0.40, 0.90]),  # 0 -> L2; 5 falls/stays L1; 7 streak=1/stays L1
         peak_speed=torch.tensor([1.6, 1.6, 1.6]),
         contact_y_h=torch.tensor([-0.4, -0.4, -0.4]),
         contact_yaw_abs=torch.tensor([0.3, 0.3, 0.3]),
     )
-    assert ladder.level[[0, 5, 7]].tolist() == [2, 0, 1]
+    assert ladder.level[[0, 5, 7]].tolist() == [2, 1, 1]
     assert ladder.fail_streak[7].item() == 1
-    # Second consecutive non-pass on env 7 demotes L1 -> L0
+    assert ladder.catastrophic_failures[5].item() == 1
+    # A second consecutive non-pass is counted but still cannot demote L1 -> L0.
     ladder.update(
         torch.tensor([7]),
         net_clear=torch.tensor([True]),
@@ -755,7 +756,8 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         contact_y_h=torch.tensor([-0.4]),
         contact_yaw_abs=torch.tensor([0.3]),
     )
-    assert ladder.level[7].item() == 0
+    assert ladder.level[7].item() == 1
+    assert ladder.fail_streak[7].item() == 2
 
     # L2 -> L3 speed gate (>= 1.95 m/s)
     ladder.sample_episode_levels(torch.tensor([0]))
@@ -784,11 +786,11 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     )
     assert p_fast[0].item() and ladder.level[0].item() == 3
 
-    # Anti-forgetting replay: 100% replay samples strictly < frontier; passing holds level, missing demotes!
+    # Anti-forgetting replay: samples strictly < frontier; pass gates are measured without demotion.
     r_lad = PerEnvSkillLadder(64, "cpu", cfg=SkillLadderCfg(replay_prob=1.0), init_level=3)
     ep_l, is_rep = r_lad.sample_episode_levels(torch.arange(64), generator=torch.Generator().manual_seed(5))
     assert is_rep.all() and (ep_l >= 0).all() and (ep_l < 3).all()
-    r_lad.update(
+    replay_passed = r_lad.update(
         torch.tensor([0, 1]),
         net_clear=torch.tensor([True, False]),
         missed=torch.tensor([False, True]),
@@ -799,8 +801,8 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         contact_y_h=torch.tensor([-0.4, float("nan")]),
         contact_yaw_abs=torch.tensor([0.2, float("nan")]),
     )
-    assert r_lad.level[0].item() == 3  # replay pass confirms retention without skipping frontier
-    assert r_lad.level[1].item() == 2  # replay miss catches forgetting -> demotes!
+    assert replay_passed.tolist() == [True, False]
+    assert r_lad.level[:2].tolist() == [3, 3]  # replay pass/miss never rewrite highest mastery
 
     # Ball feeder respects per-env [dist_min_per_env, dist_max_per_env] strictly
     rxy = torch.tensor([[-3.5, 0.0]]).repeat(64, 1)

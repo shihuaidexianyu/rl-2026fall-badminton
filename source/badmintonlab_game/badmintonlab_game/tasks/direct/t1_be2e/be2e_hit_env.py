@@ -1839,6 +1839,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             log[f"Skill/L{lv}_pass"] = passed[lm].float().mean()
                     log["Skill/mean_level"] = self.skill_ladder.level.float().mean()
                     log["Skill/frac_L4"] = (self.skill_ladder.level >= NUM_SKILL_LEVELS - 1).float().mean()
+                    log["Skill/frontier_fail_streak"] = self.skill_ladder.fail_streak.float().mean()
+                    log["Skill/catastrophic_failures_total"] = self.skill_ladder.catastrophic_failures.sum()
                 else:
                     self._update_per_env_dist(
                         rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]), peak_speed=peak_speed_snap[rec_ids]

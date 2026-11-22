@@ -186,6 +186,7 @@ def test_skill_ladder_checkpoint_restores_levels_and_requires_explicit_resize(tm
     ladder = PerEnvSkillLadder(3, "cpu", init_level=0)
     ladder.level.copy_(torch.tensor([1, 3, 4]))
     ladder.fail_streak.copy_(torch.tensor([0, 2, 1]))
+    ladder.catastrophic_failures.copy_(torch.tensor([1, 0, 3]))
     ladder.ep_level.copy_(torch.tensor([0, 1, 2]))
     ladder.is_replay.fill_(True)
     state = ladder.state_dict()
@@ -201,6 +202,7 @@ def test_skill_ladder_checkpoint_restores_levels_and_requires_explicit_resize(tm
     assert restored.load_state_dict(payload[SKILL_LADDER_STATE_KEY])
     assert restored.level.tolist() == [1, 3, 4]
     assert restored.fail_streak.tolist() == [0, 2, 1]
+    assert restored.catastrophic_failures.tolist() == [1, 0, 3]
     assert restored.ep_level.tolist() == [1, 3, 4]  # new physical episodes start at restored mastery
     assert not restored.is_replay.any()
 
@@ -210,4 +212,5 @@ def test_skill_ladder_checkpoint_restores_levels_and_requires_explicit_resize(tm
     assert not resized.load_state_dict(state, allow_resize=True, resize_init_level=2)
     assert resized.level.tolist() == [2, 2]
     assert resized.fail_streak.tolist() == [0, 0]
+    assert resized.catastrophic_failures.tolist() == [0, 0]
     assert resized.ep_level.tolist() == [2, 2]

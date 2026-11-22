@@ -10,8 +10,9 @@ with noisy failures and erodes earlier skills), each env independently advances 
   * L4: Competition multi-rally (2-4 shots) + real-match pool + obs noise + in-flight pushes
 
 On every reset, graduated envs spend ``replay_prob`` (default 25%) of episodes re-testing a random
-earlier level ``0 .. level-1`` to prevent catastrophic forgetting; failing a retention check or
-falling demotes the env so the swarm self-balances across skills inside every PPO batch.
+earlier level ``0 .. level-1`` to measure retention. Replay results use the sampled episode level only:
+they never rewrite the highest mastered level. Frontier passes advance one level; failures repeat the
+current level, while falls are counted separately as catastrophic failures.
 """
 
 from __future__ import annotations
@@ -57,6 +58,7 @@ class PerEnvSkillLadder:
         self.ep_level = torch.full((self.num_envs,), init_l, dtype=torch.long, device=self.device)
         self.is_replay = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.fail_streak = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.catastrophic_failures = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
 
         self._d_lo = torch.tensor(LEVEL_DIST_LO, dtype=torch.float32, device=self.device)
         self._d_hi = torch.tensor(LEVEL_DIST_HI, dtype=torch.float32, device=self.device)
@@ -154,24 +156,14 @@ class PerEnvSkillLadder:
             contact_yaw_abs=contact_yaw_abs,
         )
 
-        max_lvl = NUM_SKILL_LEVELS - 1
-        demote_n = max(1, int(self.cfg.fail_demote_streak))
-
-        # Frontier episodes: promote on pass, immediate demote on fall, demote after fail_demote_streak non-passes
+        # Highest mastered level is monotone: a frontier pass advances exactly one level, while every
+        # failure repeats the current level. Replay evaluates ep_lvl for telemetry only and never demotes.
         frontier = ~was_replay
-        new_streak = torch.where(passed | fallen, torch.zeros_like(streak), streak + 1)
-        streak_demote = frontier & (~passed) & (~fallen) & (new_streak >= demote_n)
-        new_streak = torch.where(streak_demote, torch.zeros_like(new_streak), new_streak)
-
-        # Replay retention checks: passing confirms mastery (no bonus skip); falling or missing catches forgetting!
-        replay_regressed = was_replay & (fallen | missed | fault)
-
         promote = frontier & passed
-        demote = (frontier & fallen) | streak_demote | replay_regressed
-
-        delta = promote.long() - demote.long()
-        self.level[env_ids] = (cur_lvl + delta).clamp(0, max_lvl)
-        self.fail_streak[env_ids] = torch.where(was_replay, streak, new_streak)
+        self.level[env_ids] = torch.where(promote, cur_lvl + 1, cur_lvl).clamp(max=NUM_SKILL_LEVELS - 1)
+        frontier_streak = torch.where(passed, torch.zeros_like(streak), streak + 1)
+        self.fail_streak[env_ids] = torch.where(frontier, frontier_streak, streak)
+        self.catastrophic_failures[env_ids] += fallen.long()
         return passed
 
     def state_dict(self) -> dict[str, int | torch.Tensor]:
@@ -181,6 +173,7 @@ class PerEnvSkillLadder:
             "num_envs": self.num_envs,
             "level": self.level.detach().cpu(),
             "fail_streak": self.fail_streak.detach().cpu(),
+            "catastrophic_failures": self.catastrophic_failures.detach().cpu(),
         }
 
     def load_state_dict(self, state: dict, *, allow_resize: bool = False, resize_init_level: int = 0) -> bool:
@@ -200,18 +193,27 @@ class PerEnvSkillLadder:
             initial = max(0, min(NUM_SKILL_LEVELS - 1, int(resize_init_level)))
             self.level.fill_(initial)
             self.fail_streak.zero_()
+            self.catastrophic_failures.zero_()
             self.ep_level.fill_(initial)
             self.is_replay.zero_()
             return False
 
         level = torch.as_tensor(state["level"], device=self.device, dtype=torch.long)
         streak = torch.as_tensor(state.get("fail_streak", torch.zeros_like(level)), device=self.device, dtype=torch.long)
-        if level.shape != (self.num_envs,) or streak.shape != (self.num_envs,):
+        catastrophic = torch.as_tensor(
+            state.get("catastrophic_failures", torch.zeros_like(level)), device=self.device, dtype=torch.long
+        )
+        if level.shape != (self.num_envs,) or streak.shape != (self.num_envs,) or catastrophic.shape != level.shape:
             raise ValueError("Invalid per-env skill ladder checkpoint shapes")
-        if bool(((level < 0) | (level >= NUM_SKILL_LEVELS)).any()) or bool((streak < 0).any()):
+        if (
+            bool(((level < 0) | (level >= NUM_SKILL_LEVELS)).any())
+            or bool((streak < 0).any())
+            or bool((catastrophic < 0).any())
+        ):
             raise ValueError("Invalid per-env skill ladder checkpoint values")
         self.level.copy_(level)
         self.fail_streak.copy_(streak)
+        self.catastrophic_failures.copy_(catastrophic)
         self.ep_level.copy_(level)
         self.is_replay.zero_()
         return True
