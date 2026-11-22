@@ -438,16 +438,6 @@ def test_phase_joint_power_cost_biomechanics():
     assert math.isclose(c_chase[0].item() / c_chase[1].item(), 0.35 / 1.35, rel_tol=1e-5)
 
 
-def test_tank_chassis_stability_cost():
-    # Row 0: non-swing with vz=0.5 & roll_vel=1.0 -> 1.0*0.25 + 0.5*1.0 = 0.75
-    # Row 1: same motion inside swing window -> relaxed to 0.25x = 0.1875
-    v_w = torch.tensor([[1.2, -0.8, 0.5], [1.2, -0.8, 0.5]])
-    w_b = torch.tensor([[1.0, 0.0, 2.5], [1.0, 0.0, 2.5]])  # yaw rate wz=2.5 must NOT be penalized
-    c = RW.tank_chassis_stability_cost(v_w, w_b, swing_mask=torch.tensor([False, True]))
-    assert math.isclose(c[0].item(), 0.75, rel_tol=1e-5)
-    assert math.isclose(c[1].item(), 0.75 * 0.25, rel_tol=1e-5)
-
-
 def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     # 1. Chase velocity reward fires ONLY outside radius_floor and rewards fast approach toward anchor
     root_xy = torch.tensor([[-4.0, 0.0], [-4.0, 0.0], [-2.1, 0.0]])
@@ -478,11 +468,7 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     assert math.isclose(pos_r[0].item(), 0.45, rel_tol=1e-5)
     assert 0.0 < pos_r[1].item() < 0.45 and pos_r[2].item() >= 0.0
 
-    # 4. Elastic joint acceleration damping & head gimbal lock
-    qd_now = torch.tensor([[4.0, 0.0], [0.0, 0.0]])
-    qd_prev = torch.tensor([[0.0, 0.0], [0.0, 0.0]])
-    damp = RW.elastic_joint_damp_cost(qd_now, qd_prev, dt=0.02, acc_scale=100.0, vel_weight=0.2, vel_scale=4.0)
-    assert damp[0].item() > 0.0 and damp[1].item() == 0.0
+    # 4. Head gimbal lock cost
     hq = RW.head_gimbal_cost(
         torch.tensor([[0.0, 0.0], [0.5, -0.5]]),
         torch.tensor([[0.0, 0.0], [2.0, 2.0]]),
@@ -565,26 +551,6 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
         legal_pred=torch.tensor([True, True]),
     )
     assert r_smash_vs_lob[0].item() > r_smash_vs_lob[1].item() + 4.0
-
-    # JumpProbe-verified zero-deadzone jump takeoff & pelvis apex progress (0.68 -> 0.88 m)
-    r_jmp = RW.jump_takeoff_reward(
-        root_z=torch.tensor([0.82, 0.68, 0.82]),
-        root_vz=torch.tensor([1.2, 0.0, 1.2]),
-        ball_z=torch.tensor([1.80, 1.80, 1.00]),
-        shot_arc=torch.tensor([-0.8, -0.8, 0.5]),
-        in_jump_win=torch.tensor([True, True, True]),
-        weight=25.0,
-        vz_weight=4.0,
-    )
-    assert r_jmp[0].item() > 8.0 and r_jmp[1].item() == 0.0 and r_jmp[2].item() == 0.0
-
-    best_rz = torch.full((2,), 0.68)
-    # Step 1: flat pelvis (0.67 m) pays 0.0 even if knees tuck; 0.78 m (+10 cm) pays 50% of weight (4.0)
-    r_ap1, best_rz = RW.jump_apex_progress(torch.tensor([0.67, 0.78]), best_rz, torch.tensor([True, True]), weight=8.0)
-    assert r_ap1[0].item() == 0.0 and math.isclose(r_ap1[1].item(), 4.0, abs_tol=1e-5)
-    # Step 2: dropping down pays 0.0; reaching 0.88 m (+20 cm) pays remaining 4.0 (telescopes strictly to 8.0)
-    r_ap2, best_rz = RW.jump_apex_progress(torch.tensor([0.66, 0.88]), best_rz, torch.tensor([True, True]), weight=8.0)
-    assert r_ap2[0].item() == 0.0 and math.isclose(r_ap1[1].item() + r_ap2[1].item(), 8.0, abs_tol=1e-5)
 
     # Near-range jump-smash drills strictly sample 0.15-1.05 m horizontal distance & 1.65-1.95 m height
     js_m = torch.ones(64, dtype=torch.bool)
@@ -678,6 +644,14 @@ def test_stage2c_clean_precision_contract():
     assert math.isclose(st_b[1].item(), 2.0, abs_tol=1e-5)
     assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0
 
+    # Unified per_joint_std_bounds profiles cover default, finetune, precision, and athletic cleanly
+    sample_joints = ["Left_Hip_Pitch", "Left_Ankle_Pitch", "Right_Shoulder_Pitch", "AAHead_yaw"]
+    for prof in ("default", "finetune", "precision", "athletic"):
+        i_s, lo_s, hi_s = AC.per_joint_std_bounds(sample_joints, profile=prof)
+        assert all(lo < i <= hi for i, lo, hi in zip(i_s, lo_s, hi_s))
+        assert i_s[0] >= i_s[1] >= i_s[2] > i_s[3]  # leg >= ankle >= arm > head
+    assert AC.per_joint_std_bounds(sample_joints, "precision")[2][0] < AC.per_joint_std_bounds(sample_joints, "default")[2][0]
+
     try:
         from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHit2CPPOAlgorithmCfg
         from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2CFastEnvCfg
@@ -690,11 +664,9 @@ def test_stage2c_clean_precision_contract():
 
     env_cfg = T1Be2eHit2CFastEnvCfg()
     hr = env_cfg.hit_rewards
-    assert hr.jump_takeoff_weight == 0.0 and hr.jump_apex_weight == 0.0
     assert hr.airborne_contact_bonus >= 16.0
     assert hr.land_in == 0.0 and hr.miss == 0.0
     assert hr.net_cross >= 5.0 and hr.land_acc_exp >= 16.0 and hr.clawback_cap >= 20.0
-    assert hr.chassis_smooth == 0.0 and hr.knee_ankle_smooth == 0.0 and hr.arm_elastic_damp == 0.0
 
 
 

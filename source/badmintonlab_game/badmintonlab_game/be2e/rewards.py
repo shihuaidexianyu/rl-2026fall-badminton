@@ -258,42 +258,6 @@ def tempo_arc_match_reward(
     return tempo + smash_bonus
 
 
-def jump_takeoff_reward(
-    root_z: torch.Tensor,
-    root_vz: torch.Tensor,
-    ball_z: torch.Tensor,
-    shot_arc: torch.Tensor,
-    in_jump_win: torch.Tensor,
-    *,
-    weight: float = 25.0,
-    vz_weight: float = 4.0,
-    base_z: float = 0.68,
-) -> torch.Tensor:
-    """Zero-deadzone JumpProbe-verified vertical takeoff & pelvis lift reward on overhead/smash shots."""
-    need_jump = in_jump_win & ((ball_z > 1.45) | (shot_arc < -0.30))
-    elev = (root_z - base_z).clamp(0.0, 0.30)
-    up_v = root_vz.clamp(0.0, 2.5)
-    return (weight * elev + vz_weight * up_v) * need_jump.to(dtype=root_z.dtype)
-
-
-def jump_apex_progress(
-    root_z: torch.Tensor,
-    best_root_z: torch.Tensor,
-    active: torch.Tensor,
-    *,
-    weight: float = 8.0,
-    root_floor: float = 0.68,
-    root_span: float = 0.20,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Monotonic zero-deadzone pelvis jump-height progress (0.68 -> 0.88 m = +40/m; zero knee-tucking loophole)."""
-    cur = root_z.clamp(root_floor, root_floor + root_span)
-    prev = best_root_z.clamp(root_floor, root_floor + root_span)
-    delta = (cur - prev).clamp_min(0.0) / max(float(root_span), 1e-3)
-    rew = weight * delta * active.to(dtype=root_z.dtype)
-    updated = torch.where(active, torch.maximum(best_root_z, cur), best_root_z)
-    return rew, updated
-
-
 def airborne_contact_score(
     contact_z: torch.Tensor,
     root_z: torch.Tensor,
@@ -462,29 +426,6 @@ def phase_joint_power_cost(
     return (norm_p * weights).mean(dim=-1), raw_watts
 
 
-def tank_chassis_stability_cost(
-    root_lin_vel_w: torch.Tensor,
-    root_ang_vel_b: torch.Tensor,
-    swing_mask: torch.Tensor,
-    *,
-    vz_weight: float = 1.0,
-    ang_xy_weight: float = 0.5,
-    swing_scale: float = 0.25,
-) -> torch.Tensor:
-    """Tank-turret chassis stability cost encouraging compliant leg suspension & smooth CoM glide.
-
-    Penalizes vertical CoM bounce (``v_z^2``) and trunk roll/pitch rocking (``wx^2 + wy^2``)
-    outside the swing burst window, counterbalancing pure mechanical-power locking and driving
-    knee/ankle shock absorption while keeping the upper torso level.
-    """
-    vz_sq = root_lin_vel_w[:, 2].square()
-    ang_xy_sq = root_ang_vel_b[:, :2].square().sum(dim=-1)
-    raw = vz_weight * vz_sq + ang_xy_weight * ang_xy_sq
-    in_sw = swing_mask.to(device=raw.device, dtype=raw.dtype)
-    mult = in_sw * swing_scale + (1.0 - in_sw) * 1.0
-    return raw * mult
-
-
 def chase_velocity_reward(
     root_xy: torch.Tensor,
     vel_xy: torch.Tensor,
@@ -552,26 +493,6 @@ def foot_impact_soft_cost(
     bw = foot_normal_force / max(float(robot_weight), 1.0)
     excess = (bw - float(bw_thresh)).clamp(0.0, float(max_excess))
     return excess.square().sum(dim=-1)
-
-
-def elastic_joint_damp_cost(
-    qd_now: torch.Tensor,
-    qd_prev: torch.Tensor,
-    dt: float,
-    *,
-    acc_scale: float = 60.0,
-    vel_scale: float = 10.0,
-    vel_weight: float = 0.0,
-    phase_mult: torch.Tensor | None = None,
-) -> torch.Tensor:
-    """Smooth joint-acceleration (shock/jerk) + optional velocity damping over a joint subset."""
-    qdd = (qd_now - qd_prev) / max(float(dt), 1e-4)
-    cost = (qdd / max(float(acc_scale), 1e-3)).square().mean(dim=-1)
-    if vel_weight > 0.0:
-        cost = cost + float(vel_weight) * (qd_now / max(float(vel_scale), 1e-3)).square().mean(dim=-1)
-    if phase_mult is not None:
-        cost = cost * phase_mult.to(device=cost.device, dtype=cost.dtype)
-    return cost
 
 
 def head_gimbal_cost(

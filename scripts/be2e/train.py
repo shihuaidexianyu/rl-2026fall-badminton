@@ -5,7 +5,6 @@ python scripts/be2e/train.py --task T1-Be2e-Loco-v0 --headless --run_name be2e_s
 
 import argparse
 import glob
-import math
 import os
 import re
 import sys
@@ -32,32 +31,10 @@ parser.add_argument(
     help="Zero Actor first-layer columns for Stage 2-only ball/target obs (prevents untrained-weight shock).",
 )
 parser.add_argument(
-    "--boost_arm_std",
-    type=float,
-    default=0.0,
-    help="If > 0 on --init_checkpoint, raise Right_Shoulder/Right_Elbow/Waist exploration std to at least this value.",
-)
-parser.add_argument(
-    "--boost_leg_std",
-    type=float,
-    default=0.0,
-    help="If > 0 on --init_checkpoint, raise Hip/Knee/Waist exploration std to at least this value (keeps ankles crisp).",
-)
-parser.add_argument(
-    "--clamp_head_std",
-    type=float,
-    default=0.0,
-    help="If > 0 on --init_checkpoint, cap AAHead_yaw/Head_pitch exploration std at this value for smooth gimbal lock.",
-)
-parser.add_argument(
-    "--reset_finetune_std",
-    action="store_true",
-    help="On --init_checkpoint, reset per-joint std to crisp athletic fine-tune profile (hip/knee/waist 0.22, ankle 0.14, arm 0.15, head 0.04).",
-)
-parser.add_argument(
-    "--precision_std_bounds",
-    action="store_true",
-    help="Enforce tight precision max_std bounds (legs<=0.38, arms/ankles<=0.28, head<=0.10) and crisp init std (~0.15) on --init_checkpoint.",
+    "--std_profile",
+    choices=("default", "finetune", "precision", "athletic"),
+    default="default",
+    help="Per-joint exploration std profile from action_contract.STD_PROFILES (bounds + init reset on --init_checkpoint).",
 )
 parser.add_argument(
     "--pool_path",
@@ -138,25 +115,18 @@ def main(env_cfg, agent_cfg):
         runner.add_git_repo_to_log(__file__)
 
         # Apply per-joint-group physical std bounds from actual robot joint order
-        init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names)
-        if args_cli.precision_std_bounds:
-            max_s = []
-            for jname in vec_env.unwrapped.joint_names:
-                if "Head" in jname:
-                    max_s.append(0.10)
-                elif "Shoulder" in jname or "Elbow" in jname:
-                    max_s.append(0.28)
-                elif "_Ankle_" in jname:
-                    max_s.append(0.32)
-                else:
-                    max_s.append(0.45)
-            print(f"[INFO] Applied precision max_std bounds (mean cap={sum(max_s) / len(max_s):.3f})")
+        init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names, profile=args_cli.std_profile)
         runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=not agent_cfg.resume)
+        print(
+            f"[INFO] std_profile={args_cli.std_profile} "
+            f"(mean init={sum(init_s) / len(init_s):.3f}, mean cap={sum(max_s) / len(max_s):.3f})"
+        )
 
         if agent_cfg.resume:
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
             print(f"[INFO] Resuming (weights + SplitOptimizer) from: {path}")
             runner.load(path)
+            runner.alg.policy.clamp_log_std_()
         elif args_cli.init_checkpoint:
             print(f"[INFO] Stage continuation (Actor weights only, fresh Critic) from: {args_cli.init_checkpoint}")
             sd = torch.load(args_cli.init_checkpoint, map_location=agent_cfg.device, weights_only=False)[
@@ -173,69 +143,12 @@ def main(env_cfg, agent_cfg):
                         w0[:, sl].zero_()
                         zeroed += sl.stop - sl.start
                 print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
-            if args_cli.precision_std_bounds:
-                with torch.no_grad():
-                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if "Head" in jname:
-                            tgt_s = 0.06
-                        elif "Shoulder" in jname or "Elbow" in jname:
-                            tgt_s = 0.15
-                        elif "_Ankle_" in jname:
-                            tgt_s = 0.20
-                        else:
-                            tgt_s = 0.28
-                        runner.alg.policy.log_std[idx] = math.log(tgt_s)
+            if args_cli.std_profile != "default":
+                runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
                 print(
-                    f"[INFO] Reset crisp precision fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})"
+                    f"[INFO] Reset Actor log_std to '{args_cli.std_profile}' profile "
+                    f"(mean={runner.alg.policy.log_std.exp().mean().item():.3f})"
                 )
-            elif args_cli.reset_finetune_std:
-                with torch.no_grad():
-                    summary = []
-                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if "Head" in jname:
-                            tgt_s = 0.10  # 2.5x calmer than 0.25 without 1/(2*sigma^2) KL explosion on Adam warmup!
-                        elif "_Ankle_" in jname:
-                            tgt_s = 0.20  # room to explore unlocked PD torque overshoot past +0.29 rad!
-                        elif "Shoulder" in jname or "Elbow" in jname:
-                            tgt_s = 0.15
-                        else:
-                            tgt_s = 0.28  # athletic hip/knee/waist stride & knee-extension push-off exploration
-                        runner.alg.policy.log_std[idx] = math.log(tgt_s)
-                        summary.append(f"{jname}={tgt_s:.2f}")
-                print(f"[INFO] Reset crisp athletic fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})")
-            if args_cli.boost_arm_std > 0.0:
-                target_log_s = math.log(args_cli.boost_arm_std)
-                boosted = []
-                with torch.no_grad():
-                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if jname.startswith("Right_Shoulder_") or jname.startswith("Right_Elbow_") or jname == "Waist":
-                            old_s = float(runner.alg.policy.log_std[idx].exp().item())
-                            if runner.alg.policy.log_std[idx].item() < target_log_s:
-                                runner.alg.policy.log_std[idx] = target_log_s
-                                boosted.append(f"{jname}:{old_s:.2f}->{args_cli.boost_arm_std:.2f}")
-                print(f"[INFO] Boosted right-arm/waist exploration std: {', '.join(boosted) or 'none'}")
-            if args_cli.boost_leg_std > 0.0:
-                target_log_s = math.log(args_cli.boost_leg_std)
-                boosted = []
-                with torch.no_grad():
-                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if any(k in jname for k in ("_Hip_", "_Knee_")) or jname == "Waist":
-                            old_s = float(runner.alg.policy.log_std[idx].exp().item())
-                            if runner.alg.policy.log_std[idx].item() < target_log_s:
-                                runner.alg.policy.log_std[idx] = target_log_s
-                                boosted.append(f"{jname}:{old_s:.2f}->{args_cli.boost_leg_std:.2f}")
-                print(f"[INFO] Boosted hip/knee/waist exploration std: {', '.join(boosted) or 'none'}")
-            if args_cli.clamp_head_std > 0.0:
-                cap_log_s = math.log(args_cli.clamp_head_std)
-                capped = []
-                with torch.no_grad():
-                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
-                        if "Head" in jname:
-                            old_s = float(runner.alg.policy.log_std[idx].exp().item())
-                            if runner.alg.policy.log_std[idx].item() > cap_log_s:
-                                runner.alg.policy.log_std[idx] = cap_log_s
-                                capped.append(f"{jname}:{old_s:.2f}->{args_cli.clamp_head_std:.2f}")
-                print(f"[INFO] Capped head exploration std: {', '.join(capped) or 'none'}")
             runner.alg.policy.clamp_log_std_()
             runner.current_learning_iteration = 0
 

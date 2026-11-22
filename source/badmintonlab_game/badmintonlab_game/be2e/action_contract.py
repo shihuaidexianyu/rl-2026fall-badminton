@@ -23,25 +23,57 @@ TRAIN_ACTION_SCALE: float = 0.5
 # Head:                  0.12 (= 0.06 rad ~ 3.4 deg), cap 0.25 (= 0.125 rad ~ 7 deg).
 STD_MIN: float = 0.03
 
+# Named per-joint exploration profiles: (hip_knee_waist, ankle, arm, head) -> (init_std, max_std).
+# Single source of truth used by train.py (--std_profile) and all eval/record scripts.
+STD_PROFILES: dict[str, dict[str, tuple[float, float]]] = {
+    "default": {
+        "leg": (0.55, 0.90),
+        "ankle": (0.35, 0.65),
+        "arm": (0.35, 0.80),
+        "head": (0.12, 0.25),
+    },
+    "finetune": {
+        "leg": (0.28, 0.55),
+        "ankle": (0.20, 0.40),
+        "arm": (0.15, 0.35),
+        "head": (0.10, 0.16),
+    },
+    "precision": {
+        "leg": (0.18, 0.38),
+        "ankle": (0.15, 0.28),
+        "arm": (0.14, 0.28),
+        "head": (0.06, 0.10),
+    },
+    "athletic": {
+        "leg": (0.28, 0.45),
+        "ankle": (0.20, 0.32),
+        "arm": (0.15, 0.28),
+        "head": (0.06, 0.10),
+    },
+}
 
-def per_joint_std_bounds(joint_names: Sequence[str]) -> tuple[list[float], list[float], list[float]]:
-    """Return ``(init_std, min_std, max_std)`` lists in training action units."""
+
+def per_joint_std_bounds(
+    joint_names: Sequence[str], profile: str = "default"
+) -> tuple[list[float], list[float], list[float]]:
+    """Return ``(init_std, min_std, max_std)`` lists in training action units for ``profile``."""
+    if profile not in STD_PROFILES:
+        raise ValueError(f"Unknown std profile {profile!r}; expected one of {sorted(STD_PROFILES)}")
+    cfg = STD_PROFILES[profile]
     init_std: list[float] = []
     min_std: list[float] = []
     max_std: list[float] = []
     for name in joint_names:
         if "Shoulder" in name or "Elbow" in name:
-            init_std.append(0.35)
-            max_std.append(0.80)
+            i_s, m_s = cfg["arm"]
         elif "Head" in name:
-            init_std.append(0.12)
-            max_std.append(0.25)
+            i_s, m_s = cfg["head"]
         elif "Ankle" in name:
-            init_std.append(0.35)
-            max_std.append(0.65)
+            i_s, m_s = cfg["ankle"]
         else:
-            init_std.append(0.55)
-            max_std.append(0.90)
+            i_s, m_s = cfg["leg"]
+        init_std.append(i_s)
+        max_std.append(m_s)
         min_std.append(STD_MIN)
     return init_std, min_std, max_std
 
