@@ -85,6 +85,28 @@ class Be2eVecEnv(VecEnv):
         return self.env.close()
 
 
+def _resolve_actor_lr(
+    meta: dict[str, Any], *, min_lr: float, max_lr: float, warmup_iterations: int
+) -> tuple[float, float]:
+    """Return bounded ``(target_lr, current_lr)`` and update their persistent metadata.
+
+    Legacy checkpoints stored only ``actor_lr``; it is the best available target for those files.
+    New checkpoints keep the KL-backoff target separate from the warmup-scaled/current LR.
+    """
+    target = float(meta.get("actor_target_lr", meta.get("actor_lr", max_lr)))
+    target = min(max(target, min_lr), max_lr)
+    if not bool(meta.get("unfrozen", True)):
+        current = 0.0
+    elif warmup_iterations > 0 and int(meta.get("unfrozen_iters", 0)) < warmup_iterations:
+        fraction = min(1.0, float(int(meta.get("unfrozen_iters", 0)) + 1) / float(warmup_iterations))
+        current = min(max(target * fraction, min_lr), max_lr)
+    else:
+        current = target
+    meta["actor_target_lr"] = target
+    meta["actor_lr"] = current
+    return target, current
+
+
 class SplitOptimizer:
     """Wraps separate Actor and Critic Adam optimizers behind standard ``state_dict``/``load_state_dict``.
 
@@ -92,9 +114,20 @@ class SplitOptimizer:
     both optimizers and warmup state transparently.
     """
 
-    def __init__(self, actor_opt: optim.Optimizer, critic_opt: optim.Optimizer):
+    def __init__(
+        self,
+        actor_opt: optim.Optimizer,
+        critic_opt: optim.Optimizer,
+        *,
+        actor_min_lr: float = 1.0e-5,
+        actor_max_lr: float = 5.0e-4,
+        actor_warmup_iterations: int = 0,
+    ):
         self.actor = actor_opt
         self.critic = critic_opt
+        self.actor_min_lr = float(actor_min_lr)
+        self.actor_max_lr = float(actor_max_lr)
+        self.actor_warmup_iterations = int(actor_warmup_iterations)
         self.meta: dict[str, Any] = {
             "unfrozen": True,
             "ev_streak": 0,
@@ -118,6 +151,14 @@ class SplitOptimizer:
         self.critic.load_state_dict(state_dict["critic"])
         if "meta" in state_dict:
             self.meta.update(state_dict["meta"])
+        _, current_lr = _resolve_actor_lr(
+            self.meta,
+            min_lr=self.actor_min_lr,
+            max_lr=self.actor_max_lr,
+            warmup_iterations=self.actor_warmup_iterations,
+        )
+        for group in self.actor.param_groups:
+            group["lr"] = current_lr
 
 
 class Be2ePPO(TerminalBootstrapPPO):
@@ -161,20 +202,27 @@ class Be2ePPO(TerminalBootstrapPPO):
 
         self.actor_optimizer = optim.Adam(actor_params, lr=self.actor_target_lr)
         self.critic_optimizer = optim.Adam(critic_params, lr=self.critic_lr)
-        self.optimizer = SplitOptimizer(self.actor_optimizer, self.critic_optimizer)
+        self.optimizer = SplitOptimizer(
+            self.actor_optimizer,
+            self.critic_optimizer,
+            actor_min_lr=self.min_actor_lr,
+            actor_max_lr=self.max_actor_lr,
+            actor_warmup_iterations=self.actor_warmup_iterations,
+        )
         self.optimizer.meta["unfrozen"] = self.critic_warmup_max_iterations <= 0
+        self.optimizer.meta["actor_target_lr"] = self.actor_target_lr
         self.optimizer.meta["actor_lr"] = self.actor_target_lr
         self.last_critic_ev: float = 0.0
 
     def _current_actor_lr(self) -> float:
-        meta = self.optimizer.meta
-        if not meta["unfrozen"]:
-            return 0.0
-        base_lr = float(meta.get("actor_lr", self.actor_target_lr))
-        if self.actor_warmup_iterations > 0 and meta["unfrozen_iters"] < self.actor_warmup_iterations:
-            frac = min(1.0, float(meta["unfrozen_iters"] + 1) / float(self.actor_warmup_iterations))
-            return self.actor_target_lr * frac
-        return base_lr
+        target, current = _resolve_actor_lr(
+            self.optimizer.meta,
+            min_lr=self.min_actor_lr,
+            max_lr=self.max_actor_lr,
+            warmup_iterations=self.actor_warmup_iterations,
+        )
+        self.actor_target_lr = target
+        return current
 
     def compute_returns(self, obs: TensorDict) -> None:
         last_values = self.policy.evaluate(obs).detach()
@@ -280,14 +328,17 @@ class Be2ePPO(TerminalBootstrapPPO):
                     cur_actor_lr = max(self.min_actor_lr, cur_actor_lr / 1.5)
                     if in_warmup:
                         self.actor_target_lr = max(self.min_actor_lr, self.actor_target_lr / 1.5)
-                        meta["actor_lr"] = self.actor_target_lr
                     else:
-                        meta["actor_lr"] = cur_actor_lr
+                        self.actor_target_lr = cur_actor_lr
+                    meta["actor_target_lr"] = self.actor_target_lr
+                    meta["actor_lr"] = cur_actor_lr
                     for pg in self.actor_optimizer.param_groups:
                         pg["lr"] = cur_actor_lr
                     self.learning_rate = cur_actor_lr
                 elif (not in_warmup) and 0.0 < kl_val < self.desired_kl / 2.0:
                     cur_actor_lr = min(self.max_actor_lr, cur_actor_lr * 1.5)
+                    self.actor_target_lr = cur_actor_lr
+                    meta["actor_target_lr"] = cur_actor_lr
                     meta["actor_lr"] = cur_actor_lr
                     for pg in self.actor_optimizer.param_groups:
                         pg["lr"] = cur_actor_lr

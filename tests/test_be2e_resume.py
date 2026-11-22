@@ -7,6 +7,7 @@ import math
 import torch
 from badmintonlab_game.be2e.checkpoint_transfer import apply_resume_std_override, load_actor_transfer
 from badmintonlab_game.be2e.network import Be2eActorCritic
+from badmintonlab_game.be2e.ppo import Be2ePPO, SplitOptimizer
 from tensordict import TensorDict
 
 
@@ -87,3 +88,88 @@ def test_resume_inherits_persisted_bounds_and_explicit_override_retains_learned_
     assert math.isclose(resumed.log_std.exp()[1].item(), 0.20, abs_tol=1e-6)
     assert torch.allclose(resumed.min_log_std.exp(), torch.tensor([0.12, 0.12]))
     assert torch.allclose(resumed.max_log_std.exp(), torch.tensor([0.20, 0.20]))
+
+
+def _ppo() -> Be2ePPO:
+    return Be2ePPO(
+        policy=_policy(),
+        num_learning_epochs=1,
+        num_mini_batches=1,
+        learning_rate=4.0e-4,
+        critic_learning_rate=2.0e-4,
+        min_actor_lr=1.0e-5,
+        max_actor_lr=6.0e-4,
+        actor_warmup_iterations=3,
+        device="cpu",
+    )
+
+
+def test_split_optimizer_restores_bounded_warmup_target_and_legacy_meta():
+    actor_param = torch.nn.Parameter(torch.tensor(1.0))
+    critic_param = torch.nn.Parameter(torch.tensor(2.0))
+    saved = SplitOptimizer(
+        torch.optim.Adam([actor_param], lr=8.0e-4),
+        torch.optim.Adam([critic_param], lr=2.0e-4),
+        actor_max_lr=3.0e-4,
+        actor_warmup_iterations=4,
+    )
+    saved.meta.update(unfrozen=True, unfrozen_iters=1, actor_target_lr=8.0e-4, actor_lr=2.0e-4)
+    state = saved.state_dict()
+
+    restored = SplitOptimizer(
+        torch.optim.Adam([torch.nn.Parameter(torch.tensor(1.0))], lr=1.0e-4),
+        torch.optim.Adam([torch.nn.Parameter(torch.tensor(2.0))], lr=1.0e-4),
+        actor_max_lr=3.0e-4,
+        actor_warmup_iterations=4,
+    )
+    restored.load_state_dict(state)
+    assert math.isclose(restored.meta["actor_target_lr"], 3.0e-4)
+    assert math.isclose(restored.meta["actor_lr"], 1.5e-4)  # target * (1 + 1) / 4
+    assert all(math.isclose(group["lr"], 1.5e-4) for group in restored.actor.param_groups)
+    assert all(math.isclose(group["lr"], 2.0e-4) for group in restored.critic.param_groups)
+
+    legacy = {key: value for key, value in state.items() if key != "meta"}
+    legacy["meta"] = {"unfrozen": True, "unfrozen_iters": 4, "actor_lr": 9.0e-4}
+    restored.load_state_dict(legacy)
+    assert math.isclose(restored.meta["actor_target_lr"], 3.0e-4)
+    assert math.isclose(restored.meta["actor_lr"], 3.0e-4)
+    assert all(math.isclose(group["lr"], 3.0e-4) for group in restored.actor.param_groups)
+
+
+def test_save_load_preserves_the_next_ppo_update():
+    continuous = _ppo()
+    continuous.optimizer.meta.update(unfrozen=True, unfrozen_iters=1, actor_target_lr=2.4e-4, actor_lr=6.0e-5)
+    resumed = _ppo()
+    resumed.policy.load_state_dict(continuous.policy.state_dict())
+    resumed.optimizer.load_state_dict(continuous.optimizer.state_dict())
+    assert math.isclose(resumed.optimizer.meta["actor_target_lr"], 2.4e-4)
+    assert math.isclose(resumed.optimizer.meta["actor_lr"], 1.6e-4)  # warmup step 2/3
+
+    obs = TensorDict(
+        {
+            "policy": torch.tensor([[0.1, -0.2, 0.3, 0.4], [0.5, 0.2, -0.1, -0.3]]),
+            "critic": torch.tensor([[0.2, 0.0, -0.1, 0.4, 0.3, -0.2], [-0.3, 0.5, 0.1, 0.2, -0.4, 0.0]]),
+        },
+        batch_size=[2],
+    )
+
+    def one_update(ppo: Be2ePPO) -> dict[str, float]:
+        ppo.init_storage("rl", 2, 2, obs, (2,))
+        torch.manual_seed(31)
+        for step in range(2):
+            ppo.act(obs)
+            rewards = torch.tensor([0.5 + step, -0.25 + step])
+            ppo.process_env_step(obs, rewards, torch.zeros(2), {})
+        ppo.compute_returns(obs)
+        torch.manual_seed(44)
+        return ppo.update()
+
+    continuous_metrics = one_update(continuous)
+    resumed_metrics = one_update(resumed)
+    assert math.isclose(continuous_metrics["actor_lr"], resumed_metrics["actor_lr"], abs_tol=1e-12)
+    assert math.isclose(continuous_metrics["value_function"], resumed_metrics["value_function"], abs_tol=1e-8)
+    assert math.isclose(continuous_metrics["surrogate"], resumed_metrics["surrogate"], abs_tol=1e-8)
+    for (name, expected), (_, actual) in zip(
+        continuous.policy.state_dict().items(), resumed.policy.state_dict().items()
+    ):
+        assert torch.allclose(expected, actual, atol=1e-7), name
