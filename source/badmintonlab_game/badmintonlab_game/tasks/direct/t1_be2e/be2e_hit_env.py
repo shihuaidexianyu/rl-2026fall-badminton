@@ -254,6 +254,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_prefer_forehand = torch.ones(n, dtype=torch.bool, device=dev)
         self.shot_contact_y_h = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_yaw_abs = torch.full((n,), float("nan"), device=dev)
+        self.shot_contact_racket_vel_h = torch.full((n, 3), float("nan"), device=dev)
+        self.shot_eval_face_nx = torch.full((n,), float("nan"), device=dev)
         self.chase_yaw_abs_sum = torch.zeros(n, device=dev)
         self.chase_yaw_abs_cnt = torch.zeros(n, device=dev)
 
@@ -369,6 +371,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.collider_hit[ids] = (loc_y.abs() <= hr.collider_half_y) & (loc_z.abs() <= hr.collider_half_z)
             self.contact_z_w[ids] = ball_p[:, 2] - self.scene.env_origins[ids, 2]
             self.hit_x[ids] = ball_p[:, 0] - self.scene.env_origins[ids, 0]
+            # Velocity is sampled at the end of this 20 ms control step (not at contact substep k).
+            contact_yaw = yaw_from_quat(self.robot.data.root_quat_w[ids])
+            self.shot_contact_racket_vel_h[ids] = world_to_heading(
+                self.robot.data.body_com_lin_vel_w[ids, self.sweet_id], contact_yaw
+            )
+            self.shot_eval_face_nx[ids] = normal[:, 0]
             # Note: episode_length_buf will be incremented by +1 right after _after_substeps()
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
             self.hit_time[ids] = self.clock[ids] + self.step_dt
@@ -476,6 +484,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_prefer_forehand[env_ids] = True
         self.shot_contact_y_h[env_ids] = float("nan")
         self.shot_contact_yaw_abs[env_ids] = float("nan")
+        self.shot_contact_racket_vel_h[env_ids] = float("nan")
+        self.shot_eval_face_nx[env_ids] = float("nan")
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -1680,6 +1690,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "chase_distance": float(self.shot_chase_distance[i].item()),
                     "chase_available_time": float(self.shot_chase_available_time[i].item()),
                     "pred_net_z": float(self.pred40_net_z[i].item()),
+                    "contact_y_h": float(self.shot_contact_y_h[i].item()),
+                    "contact_yaw_abs": float(self.shot_contact_yaw_abs[i].item()),
+                    "prefer_forehand": float(self.shot_prefer_forehand[i].item()),
+                    "contact_face_nx": float(self.shot_eval_face_nx[i].item()),
+                    "contact_racket_vx_h": float(self.shot_contact_racket_vel_h[i, 0].item()),
+                    "contact_racket_vy_h": float(self.shot_contact_racket_vel_h[i, 1].item()),
+                    "contact_racket_vz_h": float(self.shot_contact_racket_vel_h[i, 2].item()),
+                    "contact_z": float(self.contact_z_w[i].item()),
+                    "ball_high": float(self.shot_ball_high[i].item()),
+                    "airborne_hit": float(self.shot_airborne_hit[i].item()),
+                    "jump_root_z": float(self.shot_jump_root_z[i].item()),
+                    "jump_height": float(self.shot_jump_height_m[i].item()),
                 }
             )
 

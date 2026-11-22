@@ -47,7 +47,9 @@ import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
+from badmintonlab_game.be2e.motion_metrics import summarize_shot_motion  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
+from badmintonlab_game.be2e.skill_ladder import SkillLadderCfg  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import (  # noqa: E402
     Be2eHit2CPPORunnerCfg,
     Be2eHitPolishPPORunnerCfg,
@@ -273,6 +275,14 @@ def main():
         ]
     )
     arc_sep = float((z_hi.median() - z_low.median()).item()) if (z_low.numel() > 0 and z_hi.numel() > 0) else 0.0
+    motion_cfg = SkillLadderCfg()
+    rec_motion = summarize_shot_motion(
+        rec_rec,
+        forehand_y=-motion_cfg.l0_min_side_y,
+        backhand_y=motion_cfg.l0_bh_min_y,
+        max_yaw_rad=motion_cfg.l0_max_yaw_rad,
+        min_face_align=env_cfg.hit_rewards.face_min_align,
+    )
 
     # 3. 3-shot continuous rally suite (512 trials)
     _, ral_out, ral_w = _run_suite(
@@ -314,6 +324,7 @@ def main():
             "arc_net_z_sep_m": arc_sep,
             "fall_rate": rec_fall,
             "mean_power_w": rec_w,
+            "motion_diagnostics": rec_motion,
         },
         "rally3": {"trials": len(ral_out), "three_shot_clean_rate": ral_3shot, "mean_power_w": ral_w},
         "stage2_gate": gates,
