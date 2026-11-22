@@ -27,7 +27,7 @@ from badmintonlab_game.skill.contract import NUM_JOINTS, world_to_heading, wrap_
 
 from . import ball_state as BS
 from . import obs_layout as OL
-from .action_contract import TRAIN_ACTION_SCALE, Be2eActionContract
+from .action_contract import TRAIN_ACTION_SCALE, Be2eActionContract, action_overshoot_mask
 from .pfsp_pool import MATCH_BASE, MATCH_HIST, MATCH_SELF, PFSPOpponentPool
 from .tactical import (
     TacticalHistory,
@@ -103,6 +103,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self.action_sat_coef = float(getattr(sp, "action_sat_coef", -0.002))
         self.action_sat_margin = float(getattr(sp, "action_sat_margin", 2.2))
         self.both_sides_selfplay = bool(getattr(sp, "both_sides_selfplay", False))
+        self.ll_action_target_overshoot_scale = float(getattr(sp, "ll_action_target_overshoot_scale", 1.5))
 
         # Force deferred reset on the underlying DualAgentBadmintonEnv so macro-steps stay synchronized
         base.defer_reset = True
@@ -152,7 +153,8 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self._racket_ids = tuple(int(r.find_bodies("racket_link")[0][0]) for r in self._robots)
         self._contracts: list[Be2eActionContract] = []
         for robot in self._robots:
-            scale = _resolve_official_scale(list(robot.joint_names), self.device)
+            joint_names = list(robot.joint_names)
+            scale = _resolve_official_scale(joint_names, self.device)
             limits = robot.data.soft_joint_pos_limits[0]
             self._contracts.append(
                 Be2eActionContract(
@@ -161,6 +163,8 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                     limits[:, 0].clone().to(self.device),
                     limits[:, 1].clone().to(self.device),
                     train_scale=train_action_scale,
+                    target_overshoot_scale=self.ll_action_target_overshoot_scale,
+                    overshoot_mask=action_overshoot_mask(joint_names),
                 )
             )
 
@@ -484,10 +488,10 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         base = self.unwrapped
         raw_p0, raw_p1 = self._route_hl_actions(actions)
 
-        # Decode bounded 5D tactical commands for both sides (held constant across the macro-step)
-        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0)
-        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1)
-        u_now = torch.stack((u0, u1), dim=1)  # (N, 2, 5)
+        # Decode bounded 6D tactical commands for both sides (held constant across the macro-step)
+        tgt0, arc0, home0, inc_gate0, u0 = decode_tactical_action(raw_p0)
+        tgt1, arc1, home1, inc_gate1, u1 = decode_tactical_action(raw_p1)
+        u_now = torch.stack((u0, u1), dim=1)  # (N, 2, 6)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
         # High-level action smoothness & saturation guard (applied once per macro-step)
@@ -514,7 +518,9 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         macro_winner = torch.full((self.court_count,), -1, dtype=torch.long, device=self.device)
         cross_bonus = self._current_cross_bonus()
 
-        targets = ((tgt0, arc0, home0), (tgt1, arc1, home1))
+        targets = ((tgt0, arc0, home0, inc_gate0), (tgt1, arc1, home1, inc_gate1))
+        opp_inc_steps = torch.zeros(1, device=self.device)
+        leave_steps = torch.zeros(1, device=self.device)
 
         for _ in range(n_sub):
             still_active = ~macro_done
@@ -526,8 +532,15 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 ll_obs_pair: list[torch.Tensor] = []
                 for side in (0, 1):
                     bp, bv, prev, flags = self._compute_side_ball_only(side)
+                    # High-level strategy network gates whether to chase incoming opponent balls
+                    # (own opening serve always executes; leaving an out-of-bounds ball sets inc=0 -> recover to home_pos)
+                    inc_gate = targets[side][3]
+                    eff_inc = (flags[0] & inc_gate) | flags[1]
+                    opp_inc = still_active & flags[0] & (~flags[1])
+                    opp_inc_steps += opp_inc.float().sum()
+                    leave_steps += (opp_inc & (~inc_gate)).float().sum()
                     ll_obs = self._build_low_level_obs(
-                        side, targets[side][0], targets[side][1], targets[side][2], bp, bv, prev, flags[0], flags[1]
+                        side, targets[side][0], targets[side][1], targets[side][2], bp, bv, prev, eff_inc, flags[1]
                     )
                     # Push pre-step (q_t, a_sent_{t-1}) before updating a_sent_t -> exact Stage 2 parity!
                     q_rel_pre = self._robots[side].data.joint_pos - self._contracts[side].default_q
@@ -679,6 +692,8 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
         log["SP/pool_size"] = torch.tensor(float(len(self.pool.snapshots)), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(self._last_macro_steps), device=self.device)
+        if float(opp_inc_steps.item()) > 0.0:
+            log["SP/leave_rate"] = (leave_steps / opp_inc_steps).squeeze(0)
         extras["log"] = log
 
         return obs_td, learner_rew, learner_done, extras

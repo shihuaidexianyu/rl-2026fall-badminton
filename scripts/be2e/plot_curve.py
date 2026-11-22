@@ -259,6 +259,7 @@ _CN_TITLES: dict[str, str] = {
     "Hit/fall_rate": "击球跌倒率",
     "Hit/miss_rate": "漏球率",
     "Hit/land_err_m": "落点误差 (米)",
+    "Hit/target_hit_1m_rate": "指哪打哪≤1m命中率",
     "Hit/rally_legal_shots": "连续多拍合法拍数",
     "HitCur/receive_dist": "接球移动距离上限 (米)",
     "HitCur/receive_dist_p90": "接球距离 P90 (米)",
@@ -271,6 +272,7 @@ _CN_TITLES: dict[str, str] = {
     "SP/self_fall_rate": "自摔率",
     "SP/pool_size": "PFSP 快照数",
     "SP/phase_selfplay": "自对弈阶段标志",
+    "SP/leave_rate": "策略放球出界率",
     "Steps/s": "仿真吞吐 (步/秒)",
 }
 
@@ -300,6 +302,10 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.5, "≤0.5", True)
         if key == "Diag/foot_impact_peak_bw":
             return (2.8, "≤2.8", True)
+        if key == "Hit/contact_rate":
+            return (0.80, "≥0.80", False)
+        if key == "Hit/land_err_m":
+            return (0.80, "≤0.80", True)
         if key == "Hit/legal_return_rate":
             return (0.80, "≥0.80", False)
         if key == "Hit/fall_rate":
@@ -373,11 +379,11 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
         keys = [
             "Diag/peak_speed_mps",
             "Diag/chase_speed_mps",
-            "Hit/legal_return_rate",
+            "Hit/contact_rate",
+            "Hit/land_err_m",
             "Hit/fall_rate",
-            "Diag/foot_impact_peak_bw",
             "Diag/head_vel_rms",
-            "Hit/rally_legal_shots",
+            "Hit/legal_return_rate",
             "Mean reward",
         ]
     elif log.is_polish():

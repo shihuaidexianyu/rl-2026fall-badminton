@@ -600,6 +600,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         tgt_xy: torch.Tensor,
         arc: torch.Tensor,
         rew_sides: torch.Tensor,
+        intercept_gate: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Check contact eligibility for ``side``, resolve hits via calibrated error + exact RK4 launch."""
         ch = self.ch_cfg
@@ -626,6 +627,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
                 | ((bz <= 0.88) & (bz >= ch.hit_z_low) & (d_xy <= ch.max_reach_m))
             )
         )
+        if intercept_gate is not None:
+            rec_trig = rec_trig & intercept_gate
         cand = still_active & (~self.rally_resolved) & (self.next_hitter == side) & (~self.shot_attempted[:, side]) & (srv_trig | rec_trig)
         if not cand.any():
             return torch.empty(0, dtype=torch.long, device=self.device)
@@ -733,8 +736,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
     def step(self, actions: torch.Tensor):
         raw_p0, raw_p1 = self._route_hl_actions(actions)
-        tgt0, arc0, home0, u0 = decode_tactical_action(raw_p0)
-        tgt1, arc1, home1, u1 = decode_tactical_action(raw_p1)
+        tgt0, arc0, home0, inc_gate0, u0 = decode_tactical_action(raw_p0)
+        tgt1, arc1, home1, inc_gate1, u1 = decode_tactical_action(raw_p1)
         u_now = torch.stack((u0, u1), dim=1)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
@@ -763,6 +766,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         home_w0 = home0
         home_w1 = -home1
         ch = self.ch_cfg
+        opp_inc_steps = torch.zeros(1, device=self.device)
+        leave_steps = torch.zeros(1, device=self.device)
 
         for _ in range(n_sub):
             still_active = ~macro_done
@@ -776,8 +781,14 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
             # 2. Advance both calibrated 2D humanoid chassis toward intercept anchor or home base
             is_srv = self.last_hitter < 0
-            chase0 = (~is_srv) & (self.next_hitter == 0)
-            chase1 = (~is_srv) & (self.next_hitter == 1)
+            inc0 = (~is_srv) & (self.next_hitter == 0)
+            inc1 = (~is_srv) & (self.next_hitter == 1)
+            chase0 = inc0 & inc_gate0
+            chase1 = inc1 & inc_gate1
+            opp_inc_steps += (still_active & inc0).float().sum() + (still_active & inc1).float().sum()
+            leave_steps += (still_active & inc0 & (~inc_gate0)).float().sum() + (
+                still_active & inc1 & (~inc_gate1)
+            ).float().sum()
             # During own opening serve, hold smooth hitting stance offset near (-2.80, -0.50)
             srv_g0 = torch.tensor((-2.80, -0.50), device=self.device).expand_as(home_w0)
             srv_g1 = -srv_g0
@@ -805,8 +816,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             self.player_tilt[:, 1] = torch.where(still_active, nt1, self.player_tilt[:, 1])
 
             # 3. Check & execute racket hits for both sides, updating intercept anchors ONLY on hit courts
-            h0 = self._execute_hits_for_side(0, still_active, tgt0, arc0, rew_sides)
-            h1 = self._execute_hits_for_side(1, still_active, tgt1, arc1, rew_sides)
+            h0 = self._execute_hits_for_side(0, still_active, tgt0, arc0, rew_sides, intercept_gate=inc_gate0)
+            h1 = self._execute_hits_for_side(1, still_active, tgt1, arc1, rew_sides, intercept_gate=inc_gate1)
             if len(h0) > 0 and len(h1) > 0:
                 self._update_intercept_anchor(torch.cat((h0, h1), dim=0))
             elif len(h0) > 0:
@@ -919,6 +930,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
         log["SP/pool_size"] = torch.tensor(float(len(self.pool.snapshots)), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(self._last_macro_steps), device=self.device)
+        if float(opp_inc_steps.item()) > 0.0:
+            log["SP/leave_rate"] = (leave_steps / opp_inc_steps).squeeze(0)
         extras["log"] = log
         return obs_td, learner_rew, learner_done, extras
 

@@ -203,10 +203,11 @@ def landing_accuracy_reward(
     net_clear_pred: torch.Tensor,
     w_exp: float = 6.0,
     w_lin: float = 0.5,
+    sigma: float = 1.5,
 ) -> torch.Tensor:
     """40 ms placement reward for any predicted net-clearing shot (smooth pullback even if long/wide)."""
     d = (pred_land_xy - target_land_xy).norm(dim=-1)
-    raw = w_exp * torch.exp(-d / 1.5) - w_lin * d.clamp(0.0, 5.0)
+    raw = w_exp * torch.exp(-d / max(float(sigma), 1e-3)) - w_lin * d.clamp(0.0, 5.0)
     return raw * net_clear_pred.float()
 
 

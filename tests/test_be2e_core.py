@@ -577,5 +577,34 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     )
     assert r_jmp[0].item() > 2.0 and r_jmp[1].item() == 0.0
 
+    # Pure target-tracking placement reward (sigma=1.2, w_exp=11.0, w_lin=0.6):
+    # exact hit gets +11.0, 3 m lazy center lob loses > 11 pts, wild 5 m miss stays > -3.0 (never discourages contact)
+    r_tgt = RW.landing_accuracy_reward(
+        pred_land_xy=torch.tensor([[5.8, 2.2], [2.8, 2.2], [0.8, 2.2]]),
+        target_land_xy=torch.tensor([[5.8, 2.2], [5.8, 2.2], [5.8, 2.2]]),
+        net_clear_pred=torch.tensor([True, True, True]),
+        w_exp=11.0,
+        w_lin=0.6,
+        sigma=1.2,
+    )
+    assert math.isclose(r_tgt[0].item(), 11.0, abs_tol=1e-5)
+    assert r_tgt[0].item() - r_tgt[1].item() > 11.5
+    assert r_tgt[2].item() > -3.0
+
+    # Unconditional chase anchor extends past singles lines (-6.70 / ±2.59) while preserving 0.40 m net clearance
+    fake_prev = {
+        "t105": torch.tensor([0.5, 0.5]),
+        "p105": torch.tensor([[-7.0, 2.9, 1.05], [-0.1, -3.5, 1.05]]),
+        "t075": torch.tensor([0.7, 0.7]),
+        "p075": torch.tensor([[-7.0, 2.9, 0.75], [-0.1, -3.5, 0.75]]),
+        "t_land": torch.tensor([1.0, 1.0]),
+        "land_p": torch.tensor([[-7.0, 2.9, 0.03], [-0.1, -3.5, 0.03]]),
+    }
+    _, anc = BS.causal_intercept_anchor(fake_prev)
+    assert math.isclose(anc[0, 0].item(), -7.0, abs_tol=1e-5)
+    assert math.isclose(anc[0, 1].item(), 2.9, abs_tol=1e-5)
+    assert math.isclose(anc[1, 0].item(), -0.40, abs_tol=1e-5)
+    assert math.isclose(anc[1, 1].item(), -3.20, abs_tol=1e-5)
+
 
 

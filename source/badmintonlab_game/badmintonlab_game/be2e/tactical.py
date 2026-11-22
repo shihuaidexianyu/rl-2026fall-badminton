@@ -15,12 +15,16 @@ import torch.nn as nn
 from . import obs_layout as OL
 from .network import build_ln_mlp
 
-# Bounded 5D tactical command ranges in canonical court frame (own half x < 0, opponent half x > 0)
+# Bounded 6D tactical command ranges in canonical court frame (own half x < 0, opponent half x > 0):
+#   0..1: target_landing_xy | 2: shot_arc | 3..4: home_pos_xy | 5: intercept_score in (-1, 1)
 TARGET_X_RANGE: tuple[float, float] = (0.8, 6.2)
 TARGET_Y_RANGE: tuple[float, float] = (-2.3, 2.3)
 SHOT_ARC_RANGE: tuple[float, float] = (-1.0, 1.0)
 HOME_X_RANGE: tuple[float, float] = (-5.2, -1.5)
 HOME_Y_RANGE: tuple[float, float] = (-1.6, 1.6)
+# Decision threshold on tanh(a_raw[:, 5]): >= -0.25 -> intercept (True); < -0.25 -> leave out-of-bounds ball (False).
+# Zero-init (a_raw == 0 -> u == 0) defaults cleanly to intercepting while initial std explores leaving out balls.
+INTERCEPT_THRESHOLD: float = -0.25
 
 # Affine centers & half-spans for smooth tanh mapping: val = center + half_span * tanh(a_raw)
 _CENTER = (
@@ -29,6 +33,7 @@ _CENTER = (
     0.5 * (SHOT_ARC_RANGE[0] + SHOT_ARC_RANGE[1]),  # 0.00
     0.5 * (HOME_X_RANGE[0] + HOME_X_RANGE[1]),  # -3.35
     0.5 * (HOME_Y_RANGE[0] + HOME_Y_RANGE[1]),  # 0.00
+    0.0,  # intercept_score center
 )
 _HALF_SPAN = (
     0.5 * (TARGET_X_RANGE[1] - TARGET_X_RANGE[0]),  # 2.70
@@ -36,19 +41,24 @@ _HALF_SPAN = (
     0.5 * (SHOT_ARC_RANGE[1] - SHOT_ARC_RANGE[0]),  # 1.00
     0.5 * (HOME_X_RANGE[1] - HOME_X_RANGE[0]),  # 1.85
     0.5 * (HOME_Y_RANGE[1] - HOME_Y_RANGE[0]),  # 1.60
+    1.0,  # intercept_score half-span
 )
 
 # Per-dimension tactical exploration std bounds (in pre-tanh Gaussian action units)
-HL_INIT_STD: tuple[float, ...] = (0.45, 0.45, 0.45, 0.35, 0.35)
-HL_MIN_STD: tuple[float, ...] = (0.05, 0.05, 0.05, 0.05, 0.05)
-HL_MAX_STD: tuple[float, ...] = (1.00, 1.00, 1.00, 0.85, 0.85)
+HL_INIT_STD: tuple[float, ...] = (0.45, 0.45, 0.45, 0.35, 0.35, 0.55)
+HL_MIN_STD: tuple[float, ...] = (0.05, 0.05, 0.05, 0.05, 0.05, 0.05)
+HL_MAX_STD: tuple[float, ...] = (1.00, 1.00, 1.00, 0.85, 0.85, 1.20)
 
 
-def decode_tactical_action(a_raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Map raw unbounded 5D tactical actions ``a_raw (N, 5)`` through ``tanh`` into legal court commands.
+def decode_tactical_action(
+    a_raw: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Map raw unbounded 6D tactical actions ``a_raw (N, 6)`` through ``tanh`` into legal court commands.
 
-    Returns ``(target_landing_xy (N, 2), shot_arc (N,), home_pos_xy (N, 2), u_tanh (N, 5))``.
-    At ``a_raw == 0``, defaults cleanly to center-court ``target=(3.5, 0)``, ``arc=0``, ``home=(-3.35, 0)``.
+    Returns ``(target_landing_xy (N, 2), shot_arc (N,), home_pos_xy (N, 2), intercept_gate (N,) bool, u_tanh (N, 6))``.
+    At ``a_raw == 0``, defaults cleanly to center-court ``target=(3.5, 0)``, ``arc=0``, ``home=(-3.35, 0)``,
+    and ``intercept_gate=True`` (chase incoming shots by default; negative logit below ``INTERCEPT_THRESHOLD``
+    commands the low-level executor to leave an out-of-bounds ball and recover to ``home_pos_xy``).
     """
     u = torch.tanh(a_raw)
     tx = _CENTER[0] + _HALF_SPAN[0] * u[:, 0]
@@ -56,24 +66,30 @@ def decode_tactical_action(a_raw: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
     arc = _CENTER[2] + _HALF_SPAN[2] * u[:, 2]
     hx = _CENTER[3] + _HALF_SPAN[3] * u[:, 3]
     hy = _CENTER[4] + _HALF_SPAN[4] * u[:, 4]
-    return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1), u
+    intercept_gate = u[:, 5] >= INTERCEPT_THRESHOLD
+    return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1), intercept_gate, u
 
 
 def encode_tactical_action(
     target_landing_xy: torch.Tensor,
     shot_arc: torch.Tensor,
     home_pos_xy: torch.Tensor,
+    intercept_score: torch.Tensor | None = None,
     *,
     eps: float = 1e-4,
 ) -> torch.Tensor:
-    """Inverse of :func:`decode_tactical_action` returning pre-tanh ``a_raw (N, 5)``."""
+    """Inverse of :func:`decode_tactical_action` returning pre-tanh ``a_raw (N, 6)``."""
     lim = 1.0 - eps
     u0 = ((target_landing_xy[:, 0] - _CENTER[0]) / _HALF_SPAN[0]).clamp(-lim, lim)
     u1 = ((target_landing_xy[:, 1] - _CENTER[1]) / _HALF_SPAN[1]).clamp(-lim, lim)
     u2 = ((shot_arc - _CENTER[2]) / _HALF_SPAN[2]).clamp(-lim, lim)
     u3 = ((home_pos_xy[:, 0] - _CENTER[3]) / _HALF_SPAN[3]).clamp(-lim, lim)
     u4 = ((home_pos_xy[:, 1] - _CENTER[4]) / _HALF_SPAN[4]).clamp(-lim, lim)
-    return torch.atanh(torch.stack((u0, u1, u2, u3, u4), dim=-1))
+    if intercept_score is None:
+        u5 = torch.full_like(u0, 0.85)
+    else:
+        u5 = ((intercept_score - _CENTER[5]) / _HALF_SPAN[5]).clamp(-lim, lim)
+    return torch.atanh(torch.stack((u0, u1, u2, u3, u4, u5), dim=-1))
 
 
 def wrap_to_pi(angle: torch.Tensor) -> torch.Tensor:

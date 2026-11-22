@@ -85,7 +85,8 @@ HL_FIELDS: OrderedDict[str, int] = OrderedDict(
 ACTOR_DIM: int = sum(ACTOR_FIELDS.values())
 CRITIC_DIM: int = ACTOR_DIM + sum(CRITIC_EXTRA_FIELDS.values())
 HL_DIM: int = sum(HL_FIELDS.values())
-HL_ACT_DIM: int = 5
+# 6D high-level tactical action: (target_x, target_y, shot_arc, home_x, home_y, intercept_logit)
+HL_ACT_DIM: int = 6
 
 assert ACTOR_DIM == 216, ACTOR_DIM
 assert CRITIC_DIM == 240, CRITIC_DIM

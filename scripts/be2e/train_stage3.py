@@ -175,7 +175,7 @@ def main(env_cfg, agent_cfg):
             )
             # Moderate fresh exploration std so warm-started brain adapts smoothly to real 1 ms PhysX
             runner.alg.policy.set_std_bounds(
-                [0.32, 0.32, 0.32, 0.25, 0.25], list(HL_MIN_STD), list(HL_MAX_STD), reset_log_std=True
+                [0.32, 0.32, 0.32, 0.25, 0.25, 0.45], list(HL_MIN_STD), list(HL_MAX_STD), reset_log_std=True
             )
         elif agent_cfg.resume:
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)

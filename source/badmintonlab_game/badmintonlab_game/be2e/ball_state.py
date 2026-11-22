@@ -306,6 +306,8 @@ def causal_intercept_anchor(preview: dict[str, torch.Tensor]) -> tuple[torch.Ten
         preview["p105"][:, :2],
         torch.where(use075.unsqueeze(-1), preview["p075"][:, :2], preview["land_p"][:, :2]),
     )
-    anchor_x = xy[:, 0].clamp(-6.55, -0.45)
-    anchor_y = xy[:, 1].clamp(-2.44, 2.44)
+    # Keep a 0.40 m net clearance (x <= -0.40), while allowing unconditional chasing past singles
+    # lines (-6.70 / ±2.59) so Stage 2 never stops early on sideline/deep balls (Stage 3 decides in/out).
+    anchor_x = xy[:, 0].clamp(-7.40, -0.40)
+    anchor_y = xy[:, 1].clamp(-3.20, 3.20)
     return t_pred, torch.stack((anchor_x, anchor_y), dim=-1)

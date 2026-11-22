@@ -537,7 +537,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if self.cfg.hit_rewards.use_tempo_arc:
             use_hi = (preview["t14"] > 1e-4) & (self.shot_arc < -0.25) & (~is_serve)
             hi_xy = torch.stack(
-                (preview["p14"][:, 0].clamp(-6.55, -0.45), preview["p14"][:, 1].clamp(-2.44, 2.44)), dim=-1
+                (preview["p14"][:, 0].clamp(-7.40, -0.40), preview["p14"][:, 1].clamp(-3.20, 3.20)), dim=-1
             )
             t_pred_hit = torch.where(use_hi, preview["t14"], t_pred_hit)
             p_anchor_xy = torch.where(use_hi.unsqueeze(-1), hi_xy, p_anchor_xy)
@@ -593,6 +593,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 dist_range=(0.0, self.cur_receive_dist),
                 flight_time_range=flight_r,
                 hit_height_range=height_r,
+                target_bounds=hcfg.receive_target_bounds,
                 max_req_move_speed=hcfg.receive_max_req_speed,
                 min_time_margin=hcfg.receive_min_time_margin,
                 dist_max_per_env=dist_max_env,
@@ -683,10 +684,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # After landing following contact: enforce max(t_land + 0.3 s, t_hit + 1.8 s)
         landed_hit = (~is_loco) & self.has_contact & self.has_landed & torch.isinf(self.shot_end_time)
         if landed_hit.any():
+            # In pure target-tracking mode (land_in == 0), continue multi-rally on any clean net-clearing return
+            rally_ok = (
+                (self.has_crossed_net & (~self.has_net_fault))
+                if self.cfg.hit_rewards.land_in <= 0.0
+                else self.has_landed_in
+            )
             is_more_rally = (
                 (self.hit_task == HIT_RALLY)
                 & (self.rally_shots_done + 1 < self.rally_target_shots)
-                & self.has_landed_in
+                & rally_ok
                 & (~self.fault)
             )
             # Final shot (or failed rally shot): hold until anti-suicide window completes
@@ -1224,7 +1231,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 pred["net_clear"],
                 w_exp=hrcfg.land_acc_exp,
                 w_lin=hrcfg.land_acc_lin,
+                sigma=hrcfg.land_acc_sigma,
             )
+            # Pure target-tracking mode (land_in == 0) gates arc/tempo strictly on net_clear,
+            # removing any hard court-boundary discontinuity from the low-level executor.
+            arc_gate = pred["net_clear"] if hrcfg.land_in <= 0.0 else pred["land_in_opp"]
             w_arc = self._cur_arc_weight()
             if w_arc > 0.0:
                 if hrcfg.use_tempo_arc:
@@ -1235,7 +1246,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         self.contact_z_w[ids],
                         self.shot_arc[ids],
                         pred["net_clear"],
-                        pred["land_in_opp"],
+                        arc_gate,
                         weight=w_arc,
                         smash_weight=hrcfg.smash_bonus_weight,
                         sigma_z=hrcfg.arc_match_sigma,
@@ -1244,7 +1255,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     ar = RW.arc_match_reward(
                         pred["net_z_out"],
                         self.shot_arc[ids],
-                        pred["land_in_opp"],
+                        arc_gate,
                         weight=w_arc,
                         sigma=hrcfg.arc_match_sigma,
                     )
@@ -1582,6 +1593,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 e_ids = h_ids[has_err]
                 err = (self.landing_xy[e_ids] - self.target_landing_court[e_ids]).norm(dim=-1)
                 log["Hit/land_err_m"] = err.mean()
+            # Target-precision metric across all fed shots: cleared net cleanly & landed <= 1.0 m from target
+            land_err_all = (self.landing_xy[h_ids] - self.target_landing_court[h_ids]).norm(dim=-1)
+            target_1m = has_err & (~self.fault[h_ids]) & (land_err_all <= 1.0)
+            log["Hit/target_hit_1m_rate"] = target_1m.float().mean()
 
             srv_m = self.hit_task[h_ids] == HIT_SERVE
             rec_m = (self.hit_task[h_ids] == HIT_RECEIVE) | (self.hit_task[h_ids] == HIT_RALLY)

@@ -28,6 +28,7 @@ parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 
 parser.add_argument("--high_level_checkpoint", required=True, help="Stage 3 high-level tactical model_*.pt.")
 parser.add_argument("--target_points", type=int, default=11, help="Points required to win the match.")
 parser.add_argument("--macro_steps", type=int, default=10, help="Low-level 50 Hz steps per tactical decision (10=5Hz, 1=50Hz).")
+parser.add_argument("--ll_overshoot_scale", type=float, default=1.5, help="Low-level PD target overshoot scale (1.5 for 2CD, 0.0 for legacy 2B).")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--tag", default="Stage3 Iter50 · 1ms PhysX 镜像自对弈")
 parser.add_argument("--cam_eye", type=float, nargs=3, default=(0.0, -12.0, 5.2), help="Courtside elevated camera eye (x y z).")
@@ -48,7 +49,11 @@ import torch  # noqa: E402
 from badmintonlab_game.be2e import ball_feeder as BF  # noqa: E402
 from badmintonlab_game.be2e import ball_state as BS  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
-from badmintonlab_game.be2e.action_contract import TRAIN_ACTION_SCALE, Be2eActionContract  # noqa: E402
+from badmintonlab_game.be2e.action_contract import (  # noqa: E402
+    TRAIN_ACTION_SCALE,
+    Be2eActionContract,
+    action_overshoot_mask,
+)
 from badmintonlab_game.be2e.selfplay_env import _quat_rotate_x, _resolve_official_scale  # noqa: E402
 from badmintonlab_game.be2e.tactical import (  # noqa: E402
     TacticalHistory,
@@ -229,7 +234,8 @@ def main() -> None:
         racket_ids = tuple(int(r.find_bodies("racket_link")[0][0]) for r in robots)
         contracts = []
         for robot in robots:
-            scale = _resolve_official_scale(list(robot.joint_names), dev)
+            joint_names = list(robot.joint_names)
+            scale = _resolve_official_scale(joint_names, dev)
             limits = robot.data.soft_joint_pos_limits[0]
             contracts.append(
                 Be2eActionContract(
@@ -238,6 +244,8 @@ def main() -> None:
                     limits[:, 0].clone().to(dev),
                     limits[:, 1].clone().to(dev),
                     train_scale=TRAIN_ACTION_SCALE,
+                    target_overshoot_scale=args.ll_overshoot_scale,
+                    overshoot_mask=action_overshoot_mask(joint_names),
                 )
             )
 
@@ -383,14 +391,15 @@ def main() -> None:
                     for side in (0, 1):
                         _, _, _, _, hl_obs = _ball_and_hl(side)
                         a_raw_hl = hl_actor(hl_obs)
-                        tgt, arc, home, _ = decode_tactical_action(a_raw_hl)
-                        cmds[side] = (tgt, arc, home)
+                        tgt, arc, home, inc_gate, _ = decode_tactical_action(a_raw_hl)
+                        cmds[side] = (tgt, arc, home, inc_gate)
 
                 # Step 50 Hz frozen Stage 2 low-level chassis for both players
                 ll_pair = []
                 for side in (0, 1):
                     bp, bv, prev, flags, _ = _ball_and_hl(side)
-                    ll_obs = _ll_obs(side, cmds[side][0], cmds[side][1], cmds[side][2], bp, bv, prev, flags[0], flags[1])
+                    eff_inc = (flags[0] & cmds[side][3]) | flags[1]
+                    ll_obs = _ll_obs(side, cmds[side][0], cmds[side][1], cmds[side][2], bp, bv, prev, eff_inc, flags[1])
                     q_rel_pre = robots[side].data.joint_pos - contracts[side].default_q
                     proprio_hist[side].push(q_rel_pre, a_sent[side])
                     ll_pair.append(ll_obs)

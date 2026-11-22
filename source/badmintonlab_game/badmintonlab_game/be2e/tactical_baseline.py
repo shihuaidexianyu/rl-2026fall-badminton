@@ -63,6 +63,7 @@ class RuleTacticalBaseline(nn.Module):
         self._s_self = OL.HL_SLICES["self_hist"]
         self._s_opp = OL.HL_SLICES["opp_hist"]
         self._s_ball = OL.HL_SLICES["ball_hist"]
+        self._s_prev = OL.HL_SLICES["preview_court"]
         self._s_sem = OL.HL_SLICES["semantics"]
 
     @torch.no_grad()
@@ -71,8 +72,8 @@ class RuleTacticalBaseline(nn.Module):
         hl_obs: torch.Tensor,
         style_ids: torch.Tensor | int = STYLE_CORNERS,
         tie_sign: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Return decoded ``(target_landing_xy (N, 2), shot_arc (N,), home_pos_xy (N, 2))``."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return decoded ``(target_landing_xy (N, 2), shot_arc (N,), home_pos_xy (N, 2), intercept_score (N,))``."""
         n = hl_obs.shape[0]
         dev, dtype = hl_obs.device, hl_obs.dtype
 
@@ -220,7 +221,20 @@ class RuleTacticalBaseline(nn.Module):
         # While opponent prepares opening serve, hold centered mid-court receive stance (don't retreat deep!)
         hx = torch.where(opp_is_serve, torch.full((n,), -2.75, device=dev, dtype=dtype), hx).clamp(-5.2, -1.5)
         hy = torch.where(opp_is_serve, torch.zeros((n,), device=dev, dtype=dtype), hy).clamp(-1.6, 1.6)
-        return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1)
+
+        # In/out judgment: leave clearly out-of-bounds incoming balls (>= 20 cm past singles lines)
+        prev_c = hl_obs[:, self._s_prev]
+        land_x = prev_c[:, 8] * 6.7
+        land_y = prev_c[:, 9] * 2.6
+        land_in_my = prev_c[:, 11] > 0.5
+        ball_inc = sem[:, 0] > 0.5
+        clearly_out = ball_inc & (~is_serve) & (~land_in_my) & ((land_x < -6.90) | (land_y.abs() > 2.79))
+        intercept_score = torch.where(
+            clearly_out,
+            torch.full((n,), -0.85, device=dev, dtype=dtype),
+            torch.full((n,), 0.85, device=dev, dtype=dtype),
+        )
+        return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1), intercept_score
 
     @torch.no_grad()
     def act_raw(
@@ -229,6 +243,6 @@ class RuleTacticalBaseline(nn.Module):
         style_ids: torch.Tensor | int = STYLE_CORNERS,
         tie_sign: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Return pre-tanh 5D action tensor matching ``decode_tactical_action``."""
-        tgt, arc, home = self.act_commands(hl_obs, style_ids=style_ids, tie_sign=tie_sign)
-        return encode_tactical_action(tgt, arc, home)
+        """Return pre-tanh 6D action tensor matching ``decode_tactical_action``."""
+        tgt, arc, home, inc_score = self.act_commands(hl_obs, style_ids=style_ids, tie_sign=tie_sign)
+        return encode_tactical_action(tgt, arc, home, inc_score)

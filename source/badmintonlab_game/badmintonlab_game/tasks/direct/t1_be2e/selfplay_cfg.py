@@ -33,6 +33,9 @@ class Be2eSelfPlayCfg:
     action_sat_coef: float = -0.002
     action_sat_margin: float = 2.2
 
+    # Frozen Stage 2 low-level PD target overshoot scale (1.5 matches Stage 2CD turbo chassis; 0.0 for legacy 2B)
+    ll_action_target_overshoot_scale: float = 1.5
+
     # Two-stage warmup (100% hardcoded baseline) -> PFSP self-play progression
     initial_phase: str = "auto"  # "auto" | "warmup" | "selfplay"
     promote_win_rate: float = 0.65

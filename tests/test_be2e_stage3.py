@@ -31,27 +31,31 @@ def _quat_from_yaw(yaw: torch.Tensor) -> torch.Tensor:
 
 
 def test_tactical_action_decode_encode_and_zero_center():
-    # Zero raw action maps cleanly to center-court target (3.5, 0), arc 0, and home (-3.35, 0)
-    z = torch.zeros((4, 5))
-    tgt, arc, home, u = TAC.decode_tactical_action(z)
+    # Zero raw action maps cleanly to center-court target (3.5, 0), arc 0, home (-3.35, 0), intercept=True
+    z = torch.zeros((4, OL.HL_ACT_DIM))
+    tgt, arc, home, inc_gate, u = TAC.decode_tactical_action(z)
     assert torch.allclose(tgt, torch.tensor([[3.5, 0.0]]).expand(4, 2), atol=1e-6)
     assert torch.allclose(arc, torch.zeros(4), atol=1e-6)
     assert torch.allclose(home, torch.tensor([[-3.35, 0.0]]).expand(4, 2), atol=1e-6)
-    assert torch.allclose(u, torch.zeros(4, 5), atol=1e-6)
+    assert inc_gate.all()
+    assert torch.allclose(u, torch.zeros(4, OL.HL_ACT_DIM), atol=1e-6)
 
-    # Extreme raw actions stay strictly inside legal singles court bounds
-    extreme = torch.tensor([[-100.0, -100.0, -100.0, -100.0, -100.0], [100.0, 100.0, 100.0, 100.0, 100.0]])
-    tgt_e, arc_e, home_e, _ = TAC.decode_tactical_action(extreme)
+    # Extreme raw actions stay strictly inside legal singles court bounds & toggle intercept_gate
+    extreme = torch.tensor(
+        [[-100.0, -100.0, -100.0, -100.0, -100.0, -100.0], [100.0, 100.0, 100.0, 100.0, 100.0, 100.0]]
+    )
+    tgt_e, arc_e, home_e, inc_e, _ = TAC.decode_tactical_action(extreme)
     assert (tgt_e[:, 0] >= 0.8 - 1e-5).all() and (tgt_e[:, 0] <= 6.2 + 1e-5).all()
     assert (tgt_e[:, 1].abs() <= 2.3 + 1e-5).all()
     assert (arc_e.abs() <= 1.0 + 1e-5).all()
     assert (home_e[:, 0] >= -5.2 - 1e-5).all() and (home_e[:, 0] <= -1.5 + 1e-5).all()
     assert (home_e[:, 1].abs() <= 1.6 + 1e-5).all()
+    assert (not bool(inc_e[0].item())) and bool(inc_e[1].item())
 
-    # Exact roundtrip for interior commands
-    raw = torch.randn((16, 5)) * 0.8
-    t, a, h, _ = TAC.decode_tactical_action(raw)
-    raw_rt = TAC.encode_tactical_action(t, a, h)
+    # Exact 6D roundtrip for interior commands
+    raw = torch.randn((16, OL.HL_ACT_DIM)) * 0.8
+    t, a, h, _, u_rt = TAC.decode_tactical_action(raw)
+    raw_rt = TAC.encode_tactical_action(t, a, h, u_rt[:, 5])
     assert torch.allclose(raw, raw_rt, atol=1e-4)
 
 
@@ -205,26 +209,40 @@ def test_rule_tactical_baseline_all_styles():
     # Case 3: opening serve
     obs[3, OL.HL_SLICES["semantics"].start + 1] = 1.0
 
-    tgt, arc, home = base.act_commands(obs, style_ids=STYLE_CORNERS)
+    tgt, arc, home, inc_sc = base.act_commands(obs, style_ids=STYLE_CORNERS)
     assert tgt[0, 0] > 4.5 and tgt[0, 1] < -1.0 and arc[0] > 0.3
     assert tgt[1, 0] < 2.2 and tgt[1, 1] > 1.0 and arc[1] < -0.2
     assert tgt[3, 0] > 4.0 and arc[3] > 0.3
+    assert (inc_sc > 0.0).all()
 
-    tgt_wf, _, _ = base.act_commands(obs, style_ids=STYLE_WRONG_FOOT)
+    # Clearly out-of-bounds incoming ball -> baseline leaves it (intercept_score < INTERCEPT_THRESHOLD)
+    obs_out = obs.clone()
+    s_prev = OL.HL_SLICES["preview_court"]
+    s_sem = OL.HL_SLICES["semantics"]
+    obs_out[0, s_sem.start + 0] = 1.0  # ball_incoming
+    obs_out[0, s_prev.start + 8] = -7.2 / 6.7  # land_x deep out
+    obs_out[0, s_prev.start + 11] = 0.0  # land_in_my = False
+    obs_out[1, s_sem.start + 0] = 1.0
+    obs_out[1, s_prev.start + 8] = -4.0 / 6.7  # in bounds
+    obs_out[1, s_prev.start + 11] = 1.0  # land_in_my = True
+    _, _, _, inc_out = base.act_commands(obs_out, style_ids=STYLE_CORNERS)
+    assert inc_out[0].item() < TAC.INTERCEPT_THRESHOLD and inc_out[1].item() > TAC.INTERCEPT_THRESHOLD
+
+    tgt_wf, _, _, _ = base.act_commands(obs, style_ids=STYLE_WRONG_FOOT)
     assert tgt_wf[2, 1] < -1.0  # hits behind opponent's +y sprint
 
-    tgt_bh, _, _ = base.act_commands(obs, style_ids=STYLE_BACKHAND_LOCK)
+    tgt_bh, _, _, _ = base.act_commands(obs, style_ids=STYLE_BACKHAND_LOCK)
     assert tgt_bh[0, 1] < -1.0  # opp over-shifted to +y=1.5 -> switches down the line to -y
     assert tgt_bh[1, 1] > 1.0  # opp at -y=-1.5 -> pins backhand +y flank
 
-    tgt_nr, arc_nr, home_nr = base.act_commands(obs, style_ids=STYLE_NET_RUSH)
+    tgt_nr, arc_nr, home_nr, _ = base.act_commands(obs, style_ids=STYLE_NET_RUSH)
     assert tgt_nr[1, 0] < 1.6 and arc_nr[1] < -0.4 and home_nr[1, 0] > -2.6  # deep opp -> tight net drop & rush forward
 
-    # All 8 styles produce valid finite bounded actions
+    # All 8 styles produce valid finite bounded 6D actions
     styles = torch.arange(NUM_BASELINE_STYLES, dtype=torch.long)
     obs8 = obs.repeat(2, 1)
     raw = base.act_raw(obs8, style_ids=styles)
-    assert raw.shape == (8, 5) and torch.isfinite(raw).all()
+    assert raw.shape == (8, OL.HL_ACT_DIM) and torch.isfinite(raw).all()
     assert NUM_BASELINE_STYLES == 8
 
 
@@ -417,7 +435,7 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     )
     vec = SelfPlayHierarchicalVecEnv(mock, ll_actor, selfplay_cfg=sp_cfg)
     assert mock.defer_reset is True
-    assert vec.num_envs == n and vec.num_actions == 5
+    assert vec.num_envs == n and vec.num_actions == OL.HL_ACT_DIM
     mock.reset_calls.clear()
 
     # Force learner onto side 0 for court 0 so we know court 0 should get +1.0 win reward
@@ -426,7 +444,7 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert obs["policy"].shape == (n, OL.HL_DIM)
 
     # One synchronous 5 Hz macro-step (10 x 50 Hz low-level steps)
-    next_obs, rew, dones, extras = vec.step(torch.zeros((n, 5)))
+    next_obs, rew, dones, extras = vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
     assert mock.substep_calls == 10
     # Deferred reset ran ONCE at the macro-step boundary for courts [0, 1] (NOT mid-step!)
     assert mock.reset_calls == [[0, 1]]
@@ -434,6 +452,29 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert dones[0].item() == 1 and dones[1].item() == 1 and dones[2].item() == 0
     assert bool(extras["time_outs"][1].item()) is True and bool(extras["time_outs"][0].item()) is False
     assert "terminal_obs" in extras
+
+    # Verify high-level intercept_gate actually masks ball_incoming sent to low-level actor on opponent shots
+    seen_ll_obs: list[torch.Tensor] = []
+
+    class _SpyLL(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            seen_ll_obs.append(x.detach().clone())
+            return torch.zeros((x.shape[0], NUM_JOINTS))
+
+    mock_gate = _MockDualEnv(4)
+    # Place an incoming opponent ball flying toward side 0 (not a serve!)
+    mock_gate._shuttle.data.root_pos_w[:] = torch.tensor([-2.0, 0.0, 1.5])
+    mock_gate._shuttle.data.root_lin_vel_w[:] = torch.tensor([-6.0, 0.0, -1.0])
+    vec_gate = SelfPlayHierarchicalVecEnv(mock_gate, _SpyLL(), selfplay_cfg=sp_cfg)
+    vec_gate.pool.learner_side[:] = 0
+    act_leave = torch.zeros((4, OL.HL_ACT_DIM))
+    act_leave[:2, 5] = -2.0  # courts 0,1: leave out-of-bounds ball -> inc = 0
+    act_leave[2:, 5] = +2.0  # courts 2,3: intercept ball -> inc = 1
+    _, _, _, ex_gate = vec_gate.step(act_leave)
+    ll_inc_idx = OL.ACTOR_SLICES["ball_incoming"].start
+    side0_inc = seen_ll_obs[0][:4, ll_inc_idx]
+    assert (side0_inc[:2] == 0.0).all() and (side0_inc[2:] == 1.0).all()
+    assert float(ex_gate["log"]["SP/leave_rate"].item()) > 0.0
 
     # Regression test: terminal win/loss rewards MUST use pre-reset learner_side on ALL resolving courts
     # (never clobbered by assign_on_reset re-randomizing learner_side!)
@@ -454,16 +495,16 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     # Assign half learner=0 (win -> +1.0) and half learner=1 (lose -> -1.0)
     expected_side = torch.tensor([0, 0, 0, 0, 1, 1, 1, 1], dtype=torch.long)
     vec_all.pool.learner_side.copy_(expected_side)
-    _, rew_all, done_all, _ = vec_all.step(torch.zeros((n, 5)))
+    _, rew_all, done_all, _ = vec_all.step(torch.zeros((n, OL.HL_ACT_DIM)))
     expected_rew = torch.tensor([1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, -1.0])
     assert done_all.bool().all()
     assert torch.allclose(rew_all, expected_rew, atol=1e-5)
 
-    # Plug straight into Be2eActorCritic (76->256->256->5) + Be2ePPO for a full rollout & update
+    # Plug straight into Be2eActorCritic (76->256->256->6) + Be2ePPO for a full rollout & update
     ac = Be2eActorCritic(
         obs=next_obs,
         obs_groups={"policy": ["policy"], "critic": ["critic"]},
-        num_actions=5,
+        num_actions=OL.HL_ACT_DIM,
         actor_hidden_dims=(64, 64),
         critic_hidden_dims=(64, 64),
     )
@@ -477,7 +518,7 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
         max_kl=0.05,
         device="cpu",
     )
-    ppo.init_storage("rl", n, 4, next_obs, [5])
+    ppo.init_storage("rl", n, 4, next_obs, [OL.HL_ACT_DIM])
     cur = next_obs
     for _ in range(4):
         act = ppo.act(cur)
@@ -515,7 +556,7 @@ def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):
     )
     vec = SelfPlayHierarchicalVecEnv(mock, ll_actor, selfplay_cfg=sp_cfg)
     assert vec.num_envs == 15  # 2 * 5 self-vs-self + 3 hist + 2 base
-    obs, rew, dones, _ = vec.step(torch.zeros((15, 5)))
+    obs, rew, dones, _ = vec.step(torch.zeros((15, OL.HL_ACT_DIM)))
     assert obs["policy"].shape == (15, OL.HL_DIM)
     assert rew.shape == (15,) and dones.shape == (15,)
 
@@ -554,7 +595,7 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     rallies = 0
     hits_seen = 0.0
     for _ in range(25):
-        obs, rew, dones, extras = env.step(torch.zeros((64, 5)))
+        obs, rew, dones, extras = env.step(torch.zeros((64, OL.HL_ACT_DIM)))
         assert torch.isfinite(obs["policy"]).all() and torch.isfinite(rew).all()
         if dones.any():
             rallies += int(dones.sum().item())
@@ -565,12 +606,12 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     ac = Be2eActorCritic(
         obs=obs,
         obs_groups={"policy": ["policy"], "critic": ["critic"]},
-        num_actions=5,
+        num_actions=OL.HL_ACT_DIM,
         actor_hidden_dims=(64, 64),
         critic_hidden_dims=(64, 64),
     )
     ppo = Be2ePPO(ac, num_learning_epochs=2, num_mini_batches=2, device="cpu")
-    ppo.init_storage("rl", 64, 4, obs, [5])
+    ppo.init_storage("rl", 64, 4, obs, [OL.HL_ACT_DIM])
     cur = obs
     for _ in range(4):
         act = ppo.act(cur)

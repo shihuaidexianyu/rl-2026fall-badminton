@@ -360,6 +360,7 @@ class Be2eHitTaskCfg:
     receive_max_req_speed: float = 2.6
     receive_min_time_margin: float = 0.35
     receive_dist_buckets: tuple[tuple[float, float, float], ...] | None = None
+    receive_target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35)
     receive_height_2a: tuple[float, float] = (0.85, 1.25)
     receive_height_2b: tuple[float, float] = (0.55, 1.65)
     high_intercept_prob: float = 0.0
@@ -422,6 +423,7 @@ class Be2eHitRewardCfg:
     # 40 ms RK4 placement & arc match (or Scheme A tempo / jump-smash arc match when use_tempo_arc=True)
     land_acc_exp: float = 6.0
     land_acc_lin: float = 0.5
+    land_acc_sigma: float = 1.5
     arc_match: float = 2.0
     arc_match_sigma: float = 0.65
     use_tempo_arc: bool = False
@@ -627,9 +629,15 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.receive_dist_start = 2.30
         self.hit.receive_dist_max = 4.50
         self.hit.receive_flight_s_2b = (0.85, 1.45)
-        self.hit.receive_max_req_speed = 3.5
+        self.hit.receive_max_req_speed = 4.2
         self.hit.receive_min_time_margin = 0.22
         self.hit.receive_spawn_bounds = (-5.2, -1.6, -1.9, 1.9)
+        # Widen incoming landing envelope slightly past singles lines (-6.70 / ±2.59) so the
+        # low-level executor practices unconditional all-out chasing regardless of court lines
+        # (Stage 3 high-level policy network decides in/out & intercept-vs-leave!).
+        self.hit.receive_target_bounds = (-6.85, -0.60, -2.85, 2.85)
+        self.hit.target_x_2b = (0.8, 6.4)
+        self.hit.target_y_2b = 2.45
         # Explicit 4-bucket stratified distance proportions across all court ranges:
         #   15% near-body reflex (0.25-1.20 m) | 25% mid-court footwork (1.20-2.20 m)
         #   35% cross-court sprint (2.20-3.30 m) | 25% extreme corner save (3.30-4.50 m)
@@ -705,10 +713,18 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.joint_power = 0.0
         self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
 
-        # Dominant shot & anti-miss incentives (sprinting to save far balls is massively rewarded!)
-        self.hit_rewards.miss = -5.0
-        self.hit_rewards.net_cross = 3.5
-        self.hit_rewards.land_in = 5.0
+        # Pure target-tracking & unconditional all-out chase contract:
+        #   * land_in = 0.0: NO generic "anywhere in bounds" bonus — all placement reward concentrates
+        #     strictly on landing at the commanded (target_x, target_y) with commanded shot_arc!
+        #   * miss = 0.0: NO flat miss penalty — going all-out to the physical reach envelope and
+        #     narrowly missing (+15..20 chase/approach) strictly beats giving up (0), while hitting
+        #     onto the commanded target (+30..38) dominates both!
+        self.hit_rewards.miss = 0.0
+        self.hit_rewards.net_cross = 2.0
+        self.hit_rewards.land_in = 0.0
+        self.hit_rewards.land_acc_exp = 11.0
+        self.hit_rewards.land_acc_lin = 0.6
+        self.hit_rewards.land_acc_sigma = 1.2
         self.hit_rewards.fall_2b = -6.0
         self.termination.max_tilt_rad = 1.15
 
