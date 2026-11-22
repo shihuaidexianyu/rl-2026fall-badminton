@@ -429,7 +429,9 @@ class Be2eHitRewardCfg:
     use_tempo_arc: bool = False
     smash_bonus_weight: float = 3.5
     jump_takeoff_weight: float = 0.0
-    jump_window_s: float = 0.40
+    jump_apex_weight: float = 0.0
+    airborne_contact_bonus: float = 0.0
+    jump_window_s: float = 0.45
     jump_height_hi: float = 1.15
     # Rule faults & warning
     fault_penalty: float = -5.0
@@ -628,9 +630,12 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.loco.agile_retarget_prob = 0.15
         self.hit.receive_dist_start = 2.30
         self.hit.receive_dist_max = 4.50
-        self.hit.receive_flight_s_2b = (0.85, 1.45)
-        self.hit.receive_max_req_speed = 4.2
-        self.hit.receive_min_time_margin = 0.22
+        # Physically realistic flight-time spectrum: 0.90 s fast mid-court drives up to 1.95-2.35 s
+        # deep cross-court clears so 3.3-4.5 m extreme corner saves demand 2.6-3.3 m/s full sprint
+        # yet remain physically reachable from standstill (fixing the 40% impossible-laser ceiling).
+        self.hit.receive_flight_s_2b = (0.90, 1.95)
+        self.hit.receive_max_req_speed = 2.35
+        self.hit.receive_min_time_margin = 0.40
         self.hit.receive_spawn_bounds = (-5.2, -1.6, -1.9, 1.9)
         # Widen incoming landing envelope slightly past singles lines (-6.70 / ±2.59) so the
         # low-level executor practices unconditional all-out chasing regardless of court lines
@@ -680,22 +685,24 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.rewards.vel_track_lin = 4.5
         self.rewards.progress_best = 2.2
         self.rewards.arrive_speed_bonus = 3.0
-        self.hit_rewards.chase_progress_per_m = 4.5
-        self.hit_rewards.chase_vel_weight = 18.0
+        self.hit_rewards.chase_progress_per_m = 2.0
+        self.hit_rewards.chase_vel_weight = 6.0
         self.hit_rewards.chase_vel_target = 3.4
-        self.hit_rewards.chase_vel_radius = 0.55
+        self.hit_rewards.chase_vel_radius = 0.70  # turn off raw sprint drive inside 70 cm reach zone for clean strike/jump!
         self.hit_rewards.chase_turn_boost = 0.45  # reward turning to sprint forward (+X_heading) on far balls (>1.05 m)
         self.hit_rewards.chase_turn_radius = 1.05
         self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # Active 0-step spatial racket-to-ball approach guidance + Stage 2D Scheme A Tempo Jump-Smash
-        self.hit_rewards.interval_approach_active = 4.5
+        self.hit_rewards.interval_approach_active = 6.0
         self.hit_rewards.use_tempo_arc = True
-        self.hit_rewards.arc_match = 2.5
-        self.hit_rewards.smash_bonus_weight = 3.5
-        self.hit_rewards.jump_takeoff_weight = 3.0
-        self.hit_rewards.jump_window_s = 0.40
+        self.hit_rewards.arc_match = 3.0
+        self.hit_rewards.smash_bonus_weight = 4.0
+        self.hit_rewards.jump_takeoff_weight = 20.0
+        self.hit_rewards.jump_apex_weight = 4.0
+        self.hit_rewards.airborne_contact_bonus = 6.0
+        self.hit_rewards.jump_window_s = 0.45
         self.hit_rewards.jump_height_hi = 1.15
 
         # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
@@ -713,16 +720,19 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.joint_power = 0.0
         self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
 
-        # Pure target-tracking & unconditional all-out chase contract:
+        # Pure target-tracking & unconditional all-out chase contract (rebalanced so contact + aiming
+        # dominate empty chasing 3:1, fixing the mid-court arrived-and-whiffed miss mode):
         #   * land_in = 0.0: NO generic "anywhere in bounds" bonus — all placement reward concentrates
         #     strictly on landing at the commanded (target_x, target_y) with commanded shot_arc!
         #   * miss = 0.0: NO flat miss penalty — going all-out to the physical reach envelope and
-        #     narrowly missing (+15..20 chase/approach) strictly beats giving up (0), while hitting
-        #     onto the commanded target (+30..38) dominates both!
+        #     narrowly missing (+9..12 chase/approach) strictly beats giving up (0), while hitting
+        #     onto the commanded target (+30..44 with jump-smash) overwhelmingly dominates both!
         self.hit_rewards.miss = 0.0
-        self.hit_rewards.net_cross = 2.0
+        self.hit_rewards.contact_sweet = 4.0
+        self.hit_rewards.contact_frame_2b = 2.0
+        self.hit_rewards.net_cross = 3.0
         self.hit_rewards.land_in = 0.0
-        self.hit_rewards.land_acc_exp = 11.0
+        self.hit_rewards.land_acc_exp = 12.0
         self.hit_rewards.land_acc_lin = 0.6
         self.hit_rewards.land_acc_sigma = 1.2
         self.hit_rewards.fall_2b = -6.0

@@ -198,7 +198,7 @@ def sample_incoming_feed(
     t_flight = uni(flight_time_range[0], flight_time_range[1])
     if max_req_move_speed > 0.0:
         min_t = actual_dist / max_req_move_speed + float(min_time_margin)
-        t_flight = torch.maximum(t_flight, min_t).clamp(flight_time_range[0], max(flight_time_range[1], 2.2))
+        t_flight = torch.maximum(t_flight, min_t).clamp(flight_time_range[0], max(flight_time_range[1], 2.35))
 
     x_lo, x_hi, y_max, z_lo, z_hi = launch_region
     start = torch.stack((uni(x_lo, x_hi), uni(-y_max, y_max), uni(z_lo, z_hi)), dim=-1)
@@ -211,7 +211,7 @@ def sample_incoming_feed(
         b_ids = bad.nonzero(as_tuple=False).squeeze(-1)
         s_fix = start[b_ids].clone()
         s_fix[:, 2] = 2.0
-        t_fix = (t_flight[b_ids] + 0.30).clamp(max=2.2)
+        t_fix = (t_flight[b_ids] + 0.30).clamp(max=2.45)
         v_fix, r_fix = solve_launch(s_fix, target[b_ids], t_fix)
         start[b_ids] = s_fix
         t_flight[b_ids] = t_fix

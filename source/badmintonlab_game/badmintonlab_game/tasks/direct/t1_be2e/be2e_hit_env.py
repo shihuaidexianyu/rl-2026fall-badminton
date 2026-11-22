@@ -225,6 +225,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
         self.foot_impact_peak_ep = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
+        # True vertical jump telemetry (strictly separates real leaps from 3-5 cm running flight phases)
+        self.shot_need_jump = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.shot_jumped = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.shot_jump_lead_s = torch.full((n,), float("nan"), device=dev)
+        self.shot_jump_height_m = torch.zeros(n, device=dev)
+        self.shot_jump_root_z = torch.zeros(n, device=dev)
+        self.best_jump_sole_z = torch.full((n,), 0.03, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
@@ -423,6 +430,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.pred40_net_z[env_ids] = float("nan")
         self.shot_paid[env_ids] = 0.0
         self.shot_end_time[env_ids] = math.inf
+        self.shot_need_jump[env_ids] = False
+        self.shot_jumped[env_ids] = False
+        self.shot_jump_lead_s[env_ids] = float("nan")
+        self.shot_jump_height_m[env_ids] = 0.0
+        self.shot_jump_root_z[env_ids] = 0.0
+        self.best_jump_sole_z[env_ids] = 0.03
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -532,10 +545,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         preview = pc
         t_pred_hit, p_anchor_xy = BS.causal_intercept_anchor(preview)
-        # Stage 2D Scheme A: when smash is commanded (shot_arc < -0.25) and 1.40 m high-point crossing is ahead,
-        # anchor on the early high point p14 so the robot arrives early to jump-intercept instead of retreating!
+        # Stage 2D Scheme A: when smash is commanded (shot_arc < -0.25) or a deep overhead clear heads
+        # past -6.30 m, anchor on the early 1.40 m high point p14 so the robot arrives early to jump-intercept!
         if self.cfg.hit_rewards.use_tempo_arc:
-            use_hi = (preview["t14"] > 1e-4) & (self.shot_arc < -0.25) & (~is_serve)
+            use_hi = (
+                (preview["t14"] > 1e-4)
+                & ((self.shot_arc < -0.25) | (preview["land_p"][:, 0] < -6.30))
+                & (~is_serve)
+            )
             hi_xy = torch.stack(
                 (preview["p14"][:, 0].clamp(-7.40, -0.40), preview["p14"][:, 1].clamp(-3.20, 3.20)), dim=-1
             )
@@ -963,14 +980,33 @@ class T1Be2eHitEnv(T1Be2eEnv):
             & (~self.has_contact)
             & (~self.fallen)
             & (t_pred_hit < hrcfg.jump_window_s)
-            & (anchor_dist < 1.10)
+            & (anchor_dist < 1.25)
         )
+        # True vertical jump telemetry (both feet airborne + >= 8 cm sole clearance or root_z >= 0.76 m)
+        min_sole_z = sole_h.amin(dim=-1)
+        both_air = ~support.any(dim=-1)
+        is_true_jump = both_air & ((root[:, 2] >= 0.76) | (min_sole_z >= 0.08))
+        need_jump_now = jump_win & ((bstate["obs_pos"][:, 2] > 1.50) | (self.shot_arc < -0.25))
+        self.shot_need_jump |= need_jump_now
+        jump_active = ball_inc & (~self.is_serve_shot) & (~self.has_contact) & (~self.fallen) & is_true_jump
+        first_jump = jump_active & (~self.shot_jumped)
+        self.shot_jump_lead_s = torch.where(first_jump, t_pred_hit, self.shot_jump_lead_s)
+        self.shot_jumped |= jump_active
+        self.shot_jump_height_m = torch.where(
+            jump_active, torch.maximum(self.shot_jump_height_m, min_sole_z.clamp_min(0.0)), self.shot_jump_height_m
+        )
+        self.shot_jump_root_z = torch.where(
+            jump_win, torch.maximum(self.shot_jump_root_z, root[:, 2]), self.shot_jump_root_z
+        )
+        # Keep upper height band relaxed through airborne takeoff AND 0.45 s post-contact landing descent!
+        jump_band_win = jump_win | (self.has_contact & (dt_hit >= 0.0) & (dt_hit < 0.45))
         base_h_cost = RW.elastic_height_cost(root[:, 2], cfg.root_height_nominal, band=hrcfg.root_height_band)
+        jump_apex_ev = torch.zeros_like(self.clock)
         if hrcfg.jump_takeoff_weight > 0.0 and hrcfg.root_height_band is not None:
             jump_h_cost = RW.elastic_height_cost(
                 root[:, 2], cfg.root_height_nominal, band=(hrcfg.root_height_band[0], hrcfg.jump_height_hi)
             )
-            base_h_cost = torch.where(jump_win, jump_h_cost, base_h_cost)
+            base_h_cost = torch.where(jump_band_win, jump_h_cost, base_h_cost)
             terms["jump_takeoff"] = RW.jump_takeoff_reward(
                 root[:, 2],
                 data.root_lin_vel_w[:, 2],
@@ -978,6 +1014,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.shot_arc,
                 jump_win,
                 weight=hrcfg.jump_takeoff_weight,
+                min_sole_z=min_sole_z,
+                both_air=both_air,
+            )
+        if hrcfg.jump_apex_weight > 0.0:
+            jump_apex_ev, self.best_jump_sole_z = RW.jump_apex_progress(
+                min_sole_z,
+                self.best_jump_sole_z,
+                need_jump_now & both_air,
+                weight=hrcfg.jump_apex_weight,
             )
         terms["root_height"] = cfg.root_height * base_h_cost
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
@@ -1189,6 +1234,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
         contact_ev = legal_contact.float() * c_val
         self.shot_paid += contact_ev
 
+        # (b2) One-shot airborne high-point jump-smash contact bonus
+        airborne_contact_ev = torch.zeros_like(self.clock)
+        if hrcfg.airborne_contact_bonus > 0.0:
+            air_frac = ((self.contact_z_w - 1.40) / 0.55).clamp(0.0, 1.2)
+            in_air_hit = both_air | (root[:, 2] >= 0.74) | (min_sole_z >= 0.06)
+            air_score = torch.where(in_air_hit, 0.40 + 0.60 * air_frac, 0.35 * air_frac)
+            elig_air = (
+                legal_contact
+                & (~self.is_serve_shot)
+                & (self.shot_need_jump | (self.shot_arc < -0.25) | (self.contact_z_w > 1.55))
+            )
+            airborne_contact_ev = hrcfg.airborne_contact_bonus * air_score * elig_air.float()
+            self.shot_paid += airborne_contact_ev
+
         # (c) Serve height soft warning penalty in (1.08, 1.15]
         serve_warn_ev = RW.serve_height_warning_penalty(
             self.contact_z_w,
@@ -1321,12 +1380,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         events = {
             "progress_best": prog_home,
             "chase_progress": prog_chase,
+            "jump_apex": jump_apex_ev,
             "early_arrive": arrive_ev,
             "feet_air_time": cfg.feet_air_time * air_event,
             "racket_fail": cfg.racket_fail * racket_fail_ev.float(),
             "interval_approach": app_ev,
             "out_progress": out_prog_ev,
             "contact": contact_ev,
+            "airborne_contact": airborne_contact_ev,
             "net_cross": net_ev,
             "land_in": land_ev,
             "land_acc": land_acc_ev,
@@ -1615,6 +1676,32 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 rec_ids = h_ids[rec_m]
                 rec_legal_t = legal_f[rec_m]
                 log["Hit/receive_legal_rate"] = rec_legal_t.mean()
+                # True vertical jump diagnostics: probability, clearance height, takeoff lead time, high contact z
+                jumped_rec = self.shot_jumped[rec_ids]
+                need_j = self.shot_need_jump[rec_ids]
+                log["Jump/rate_all"] = jumped_rec.float().mean()
+                log["Jump/rate_smash"] = (
+                    jumped_rec[need_j].float().mean() if need_j.any() else torch.tensor(0.0, device=self.device)
+                )
+                log["Jump/height_cm"] = (
+                    (self.shot_jump_height_m[rec_ids][jumped_rec].mean() * 100.0)
+                    if jumped_rec.any()
+                    else torch.tensor(0.0, device=self.device)
+                )
+                log["Jump/peak_root_z"] = (
+                    self.shot_jump_root_z[rec_ids][need_j].mean()
+                    if need_j.any()
+                    else torch.tensor(0.65, device=self.device)
+                )
+                has_lead = jumped_rec & torch.isfinite(self.shot_jump_lead_s[rec_ids])
+                log["Jump/timing_lead_s"] = (
+                    self.shot_jump_lead_s[rec_ids][has_lead].mean()
+                    if has_lead.any()
+                    else torch.tensor(0.0, device=self.device)
+                )
+                hi_hit = self.has_contact[rec_ids] & (need_j | (self.shot_arc[rec_ids] < -0.25))
+                if hi_hit.any():
+                    log["Jump/contact_z_high"] = self.contact_z_w[rec_ids][hi_hit].mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
                 self._update_per_env_dist(rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]))

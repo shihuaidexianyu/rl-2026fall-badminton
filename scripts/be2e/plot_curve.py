@@ -261,6 +261,12 @@ _CN_TITLES: dict[str, str] = {
     "Hit/land_err_m": "落点误差 (米)",
     "Hit/target_hit_1m_rate": "指哪打哪≤1m命中率",
     "Hit/rally_legal_shots": "连续多拍合法拍数",
+    "Jump/rate_all": "总起跳概率",
+    "Jump/rate_smash": "扣杀/高球起跳概率",
+    "Jump/height_cm": "跳跃净高度 (cm)",
+    "Jump/peak_root_z": "起跳质心峰高 (m)",
+    "Jump/timing_lead_s": "起跳提前时机 (s)",
+    "Jump/contact_z_high": "扣杀/高球击球高 (m)",
     "HitCur/receive_dist": "接球移动距离上限 (米)",
     "HitCur/receive_dist_p90": "接球距离 P90 (米)",
     "HitCur/bridge_scale": "探索桥梁退火系数",
@@ -310,6 +316,14 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.80, "≥0.80", False)
         if key == "Hit/fall_rate":
             return (0.04, "≤0.04", True)
+        if key == "Jump/rate_smash":
+            return (0.50, "≥0.50", False)
+        if key == "Jump/height_cm":
+            return (15.0, "≥15cm", False)
+        if key == "Jump/peak_root_z":
+            return (0.82, "≥0.82", False)
+        if key == "Jump/contact_z_high":
+            return (1.60, "≥1.60", False)
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":
@@ -376,16 +390,28 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "SP/pool_size",
         ]
     elif log.is_stage2c_turbo():
-        keys = [
-            "Diag/peak_speed_mps",
-            "Diag/chase_speed_mps",
-            "Hit/contact_rate",
-            "Hit/land_err_m",
-            "Hit/fall_rate",
-            "Diag/head_vel_rms",
-            "Hit/legal_return_rate",
-            "Mean reward",
-        ]
+        if "Jump/rate_smash" in log.series:
+            keys = [
+                "Diag/peak_speed_mps",
+                "Diag/chase_speed_mps",
+                "Hit/contact_rate",
+                "Hit/land_err_m",
+                "Jump/rate_smash",
+                "Jump/height_cm",
+                "Jump/contact_z_high",
+                "Hit/fall_rate",
+            ]
+        else:
+            keys = [
+                "Diag/peak_speed_mps",
+                "Diag/chase_speed_mps",
+                "Hit/contact_rate",
+                "Hit/land_err_m",
+                "Hit/fall_rate",
+                "Diag/head_vel_rms",
+                "Hit/legal_return_rate",
+                "Mean reward",
+            ]
     elif log.is_polish():
         keys = [
             "Diag/mech_power_w",
@@ -447,8 +473,9 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
                 "Episode_Reward/progress_best",
                 "Mean episode length",
             ]
+    max_panels = 8 if (log.is_stage2c_turbo() and "Jump/rate_smash" in log.series) else 6
     panels = [(k, cn_title(k)) for k in keys if k in log.series]
-    return panels[:6] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
+    return panels[:max_panels] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
 
 
 def diagnose_health(log: ParsedLog) -> list[str]:
@@ -484,20 +511,22 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         srv = log.latest("Hit/serve_legal_rate") or 0.0
         hf = log.latest("Hit/serve_high_fault") or 0.0
         fl = log.latest("Hit/fall_rate") or 0.0
-        err = log.latest("Hit/land_err_m") or 0.0
         dist = log.latest("HitCur/receive_dist") or 0.80
         in_2b = (log.latest("HitCur/bridge_scale") or 1.0) < 0.999 or dist > 0.50
         if log.is_stage2c_turbo():
-            # Strictly metrics NOT already plotted in the 6 main charts (zero duplication!)
+            # Strictly metrics NOT already plotted in the main charts (zero duplication!)
             ral = log.latest("Hit/rally_legal_shots") or 0.0
             miss = log.latest("Hit/miss_rate") or 0.0
             parts = [
                 f"🛡️ 发球 {srv:.1%} {'✅' if srv >= 0.95 else '⏳'}",
-                f"落点 {err:.2f}m {'✅' if err <= 0.80 else '⏳'}",
                 f"漏球 {miss:.1%}",
                 f"扩距 {dist:.2f}m",
                 f"多拍 {ral:.2f}",
             ]
+            j_lead = log.latest("Jump/timing_lead_s")
+            j_all = log.latest("Jump/rate_all")
+            if j_lead is not None:
+                parts.append(f"起跳提前 {j_lead:.2f}s (总跳 {j_all or 0.0:.1%})")
             notes.append("  ·  ".join(parts + alerts))
         elif log.is_polish():
             parts = [
