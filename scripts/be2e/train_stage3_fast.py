@@ -1,8 +1,8 @@
 """Train Stage 3 tactical policy at 100x speed in the pure-GPU calibrated surrogate arena.
 
-Zero Isaac Sim / zero PhysX dependency. Produces checkpoints (``model_*.pt`` + ``pfsp_pool.pt``)
-that are **100% drop-in compatible** with real 1 ms PhysX ``scripts/be2e/train_stage3.py --resume``
-and ``scripts/be2e/eval_stage3.py``.
+Zero Isaac Sim / zero PhysX dependency. Each ``model_*.pt`` embeds its same-iteration PFSP pool and has
+an optional ``pfsp_pool_N.pt`` sidecar, so resume is compatible with real 1 ms PhysX
+``scripts/be2e/train_stage3.py --resume`` and never pairs an old model with a newer shared pool.
 
 Example:
     python scripts/be2e/train_stage3_fast.py --num_envs 32768 --max_iterations 800 --run_name s3_fast_alphago
@@ -22,6 +22,7 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rsl_rl"))
 from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
+from badmintonlab_game.be2e.stage3_checkpoint import load_stage3_pool, save_stage3_checkpoint  # noqa: E402
 from badmintonlab_game.be2e.tactical import HL_INIT_STD, HL_MAX_STD, HL_MIN_STD  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 
@@ -38,13 +39,14 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
     for path in files:
         m = re.search(r"model_(\d+)\.pt$", os.path.basename(path))
         if m:
-            numbered.append((int(m.group(1)), path))
+            numbered.append((int(m.group(1)), path, os.path.join(log_dir, f"pfsp_pool_{m.group(1)}.pt")))
     numbered.sort()
-    for _, path in numbered[:-keep]:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    for _, path, pool_path in numbered[:-keep]:
+        for artifact in (path, pool_path):
+            try:
+                os.remove(artifact)
+            except OSError:
+                pass
 
 
 def build_agent_cfg(args: argparse.Namespace) -> dict:
@@ -114,6 +116,11 @@ def main() -> None:
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--keep_checkpoints", type=int, default=8)
+    parser.add_argument(
+        "--legacy_pool_warmstart",
+        action="store_true",
+        help="Explicitly warm-start from an unversioned shared pfsp_pool.pt when resuming an old model.",
+    )
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -142,13 +149,15 @@ def main() -> None:
     )
     vec_env.set_live_policy(runner.alg.policy)
 
-    pool_ckpt_path = os.path.join(log_dir, "pfsp_pool.pt")
     if args.resume and args.checkpoint:
         print(f"[Stage3-Fast] Resuming from: {args.checkpoint}", flush=True)
         runner.load(args.checkpoint)
-        src_pool = os.path.join(os.path.dirname(args.checkpoint), "pfsp_pool.pt")
-        if os.path.isfile(src_pool):
-            vec_env.pool.load_state_dict(torch.load(src_pool, map_location="cpu", weights_only=False))
+        model_payload = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
+        pool_state, pool_source, pool_warmstart = load_stage3_pool(
+            args.checkpoint, model_payload, legacy_pool_warmstart=args.legacy_pool_warmstart
+        )
+        vec_env.pool.load_state_dict(pool_state)
+        print(f"[Stage3-Fast] Restored pool from {pool_source} (warmstart={pool_warmstart})", flush=True)
 
     orig_update = runner.alg.update
 
@@ -167,8 +176,7 @@ def main() -> None:
     orig_save = runner.save
 
     def save_with_pool(path, infos=None):
-        orig_save(path, infos=infos)
-        torch.save(vec_env.pool.state_dict(), pool_ckpt_path)
+        save_stage3_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), vec_env.pool.state_dict())
         _prune_old_checkpoints(log_dir, args.keep_checkpoints)
 
     runner.save = save_with_pool

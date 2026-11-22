@@ -54,6 +54,11 @@ parser.add_argument(
     help="Warm-start Actor/Critic weights from a fast surrogate checkpoint (fresh optimizer, log_std, and real PFSP pool).",
 )
 parser.add_argument("--keep_checkpoints", type=int, default=6)
+parser.add_argument(
+    "--legacy_pool_warmstart",
+    action="store_true",
+    help="Explicitly warm-start the PFSP pool from an unversioned shared pfsp_pool.pt when resuming an old model.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -67,6 +72,7 @@ import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
+from badmintonlab_game.be2e.stage3_checkpoint import load_stage3_pool, save_stage3_checkpoint  # noqa: E402
 from badmintonlab_game.be2e.tactical import (  # noqa: E402
     HL_INIT_STD,
     HL_MAX_STD,
@@ -92,13 +98,14 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
     for path in files:
         m = re.search(r"model_(\d+)\.pt$", os.path.basename(path))
         if m:
-            numbered.append((int(m.group(1)), path))
+            numbered.append((int(m.group(1)), path, os.path.join(log_dir, f"pfsp_pool_{m.group(1)}.pt")))
     numbered.sort()
-    for _, path in numbered[:-keep]:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    for _, path, pool_path in numbered[:-keep]:
+        for artifact in (path, pool_path):
+            try:
+                os.remove(artifact)
+            except OSError:
+                pass
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -160,7 +167,6 @@ def main(env_cfg, agent_cfg):
         )
         vec_env.set_live_policy(runner.alg.policy)
 
-        pool_ckpt_path = os.path.join(log_dir, "pfsp_pool.pt")
         if args_cli.init_weights and not agent_cfg.resume:
             print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
             payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
@@ -181,14 +187,17 @@ def main(env_cfg, agent_cfg):
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
             print(f"[Stage3] Resuming high-level policy from: {path}", flush=True)
             runner.load(path)
-            src_pool = os.path.join(os.path.dirname(path), "pfsp_pool.pt")
-            if os.path.isfile(src_pool):
-                vec_env.pool.load_state_dict(torch.load(src_pool, map_location="cpu", weights_only=False))
-                print(
-                    f"[Stage3] Restored PFSP pool from {src_pool} "
-                    f"(in_selfplay={vec_env.pool.in_selfplay}, snapshots={len(vec_env.pool.snapshots)})",
-                    flush=True,
-                )
+            model_payload = torch.load(path, map_location="cpu", weights_only=False)
+            pool_state, pool_source, pool_warmstart = load_stage3_pool(
+                path, model_payload, legacy_pool_warmstart=args_cli.legacy_pool_warmstart
+            )
+            vec_env.pool.load_state_dict(pool_state)
+            print(
+                f"[Stage3] Restored PFSP pool from {pool_source} "
+                f"(warmstart={pool_warmstart}, in_selfplay={vec_env.pool.in_selfplay}, "
+                f"snapshots={len(vec_env.pool.snapshots)})",
+                flush=True,
+            )
 
         # Hook PFSP snapshot archiving, 5->50 Hz jitter schedule, and PFSP pool checkpointing
         orig_update = runner.alg.update
@@ -214,8 +223,7 @@ def main(env_cfg, agent_cfg):
         orig_save = runner.save
 
         def save_with_pool(path, infos=None):
-            orig_save(path, infos=infos)
-            torch.save(vec_env.pool.state_dict(), pool_ckpt_path)
+            save_stage3_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), vec_env.pool.state_dict())
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 
         runner.save = save_with_pool
