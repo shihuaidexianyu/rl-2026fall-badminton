@@ -33,8 +33,16 @@ parser.add_argument(
 parser.add_argument(
     "--std_profile",
     choices=("default", "finetune", "precision", "athletic"),
-    default="default",
-    help="Per-joint exploration std profile from action_contract.STD_PROFILES (bounds + init reset on --init_checkpoint).",
+    default=None,
+    help=(
+        "Per-joint exploration std profile from action_contract.STD_PROFILES. Fresh runs and --init_checkpoint "
+        "default to 'default'; --resume inherits the checkpoint unless this option is explicitly supplied."
+    ),
+)
+parser.add_argument(
+    "--inherit_init_log_std",
+    action="store_true",
+    help="With --init_checkpoint, also inherit the source Actor log_std instead of the selected profile's init std.",
 )
 parser.add_argument(
     "--pool_path",
@@ -53,6 +61,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.checkpoint_transfer import apply_resume_std_override, load_actor_transfer  # noqa: E402
 from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
@@ -114,11 +123,14 @@ def main(env_cfg, agent_cfg):
         runner = ConsoleOnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         runner.add_git_repo_to_log(__file__)
 
-        # Apply per-joint-group physical std bounds from actual robot joint order
-        init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names, profile=args_cli.std_profile)
-        runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=not agent_cfg.resume)
+        # A fresh task starts at the selected profile. Resume restores the complete checkpoint first;
+        # only an explicitly requested profile changes its persisted bounds, retaining learned log_std.
+        std_profile = args_cli.std_profile or "default"
+        init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names, profile=std_profile)
+        if not agent_cfg.resume:
+            runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
         print(
-            f"[INFO] std_profile={args_cli.std_profile} "
+            f"[INFO] std_profile={std_profile} "
             f"(mean init={sum(init_s) / len(init_s):.3f}, mean cap={sum(max_s) / len(max_s):.3f})"
         )
 
@@ -126,14 +138,32 @@ def main(env_cfg, agent_cfg):
             path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
             print(f"[INFO] Resuming (weights + SplitOptimizer) from: {path}")
             runner.load(path)
-            runner.alg.policy.clamp_log_std_()
+            apply_resume_std_override(
+                runner.alg.policy,
+                init_std=init_s,
+                min_std=min_s,
+                max_std=max_s,
+                override=args_cli.std_profile is not None,
+            )
+            if args_cli.std_profile is not None:
+                print(f"[INFO] Applied explicit std_profile override after checkpoint load: {std_profile}")
         elif args_cli.init_checkpoint:
+            inherit_std = args_cli.inherit_init_log_std
             print(f"[INFO] Stage continuation (Actor weights only, fresh Critic) from: {args_cli.init_checkpoint}")
+            print(
+                f"[INFO] Actor exploration std: {'inherited source log_std' if inherit_std else std_profile + ' init'}"
+            )
             sd = torch.load(args_cli.init_checkpoint, map_location=agent_cfg.device, weights_only=False)[
                 "model_state_dict"
             ]
-            actor_sd = {k: v for k, v in sd.items() if k.startswith("actor.") or k == "log_std"}
-            runner.alg.policy.load_state_dict(actor_sd, strict=False)
+            load_actor_transfer(
+                runner.alg.policy,
+                sd,
+                init_std=init_s,
+                min_std=min_s,
+                max_std=max_s,
+                inherit_log_std=inherit_std,
+            )
             if args_cli.zero_stage2_obs_weights:
                 with torch.no_grad():
                     w0 = runner.alg.policy.actor[0].weight
@@ -143,13 +173,6 @@ def main(env_cfg, agent_cfg):
                         w0[:, sl].zero_()
                         zeroed += sl.stop - sl.start
                 print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
-            if args_cli.std_profile != "default":
-                runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
-                print(
-                    f"[INFO] Reset Actor log_std to '{args_cli.std_profile}' profile "
-                    f"(mean={runner.alg.policy.log_std.exp().mean().item():.3f})"
-                )
-            runner.alg.policy.clamp_log_std_()
             runner.current_learning_iteration = 0
 
         # Hook checkpoint pruning into runner.save to protect persistent disk quota
