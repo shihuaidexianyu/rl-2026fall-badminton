@@ -144,6 +144,10 @@ def main() -> None:
     )
     raw_argv = sys.argv.copy()
     args = parser.parse_args()
+    if args.resume and not args.checkpoint:
+        parser.error("--resume requires --checkpoint; refusing to silently start a fresh policy")
+    if args.checkpoint and not args.resume:
+        parser.error("--checkpoint requires --resume; use a fresh run without --checkpoint to train from scratch")
 
     torch.manual_seed(args.seed)
     sp_cfg = FastSelfPlayCfg(
