@@ -647,6 +647,37 @@ def test_stage2c_clean_precision_contract():
     assert math.isclose(score[2].item(), 1.0, abs_tol=1e-5) and in_air[2].item()
     assert score[3].item() > 1.30 and in_air[3].item()
 
+    # Nearest-side forehand/backhand striking stance anchor:
+    #   right ball (-3.0, -2.0) -> forehand offset (+0.50 y, -0.30 x) = (-3.30, -1.50) [saves 0.50 m!]
+    #   left ball  (-3.0, +2.0) -> backhand offset (-0.35 y, -0.30 x) = (-3.30, +1.65) [saves 0.35 m!]
+    stance = RW.nearest_side_stance_anchor(
+        ball_xy=torch.tensor([[-3.0, -2.0], [-3.0, 2.0]]),
+        prefer_forehand=torch.tensor([True, False]),
+    )
+    assert math.isclose(stance[0, 0].item(), -3.30, abs_tol=1e-5)
+    assert math.isclose(stance[0, 1].item(), -1.50, abs_tol=1e-5)
+    assert math.isclose(stance[1, 0].item(), -3.30, abs_tol=1e-5)
+    assert math.isclose(stance[1, 1].item(), 1.65, abs_tol=1e-5)
+
+    # Badminton face-net penalty: free inside +/-60 deg (1.05 rad), smooth penalty past 60 deg
+    fn_pen = RW.badminton_face_net_penalty(
+        yaw=torch.tensor([0.0, -0.80, 0.90, 2.50]),
+        active=torch.tensor([True, True, True, True]),
+    )
+    assert fn_pen[0].item() == 0.0 and fn_pen[1].item() == 0.0 and fn_pen[2].item() == 0.0
+    assert fn_pen[3].item() < -2.0
+
+    # Clean stroke posture bonus: un-jammed forehand/backhand beat jammed torso or backward hits
+    st_b = RW.clean_stroke_posture_bonus(
+        contact_y_h=torch.tensor([-0.50, 0.45, 0.02, -0.50]),
+        yaw=torch.tensor([-0.50, 0.50, 0.0, 2.20]),
+        prefer_forehand=torch.tensor([True, False, True, True]),
+        eligible=torch.tensor([True, True, True, True]),
+    )
+    assert math.isclose(st_b[0].item(), 2.0, abs_tol=1e-5)
+    assert math.isclose(st_b[1].item(), 2.0, abs_tol=1e-5)
+    assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0
+
     try:
         from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHit2CPPOAlgorithmCfg
         from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2CFastEnvCfg

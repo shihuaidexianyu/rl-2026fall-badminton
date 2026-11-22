@@ -177,11 +177,11 @@ def main(env_cfg, agent_cfg):
                         if "Head" in jname:
                             tgt_s = 0.06
                         elif "Shoulder" in jname or "Elbow" in jname:
-                            tgt_s = 0.14
-                        elif "_Ankle_" in jname:
                             tgt_s = 0.15
+                        elif "_Ankle_" in jname:
+                            tgt_s = 0.16
                         else:
-                            tgt_s = 0.18
+                            tgt_s = 0.22
                         runner.alg.policy.log_std[idx] = math.log(tgt_s)
                 print(
                     f"[INFO] Reset crisp precision fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})"

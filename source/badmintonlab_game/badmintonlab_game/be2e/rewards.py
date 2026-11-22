@@ -318,6 +318,66 @@ def airborne_contact_score(
     return score, in_air_hit
 
 
+def nearest_side_stance_anchor(
+    ball_xy: torch.Tensor,
+    prefer_forehand: torch.Tensor,
+    *,
+    forehand_y_offset: float = 0.50,
+    backhand_y_offset: float = 0.35,
+    x_back_offset: float = 0.30,
+) -> torch.Tensor:
+    """Biomechanically optimal striking-stance pelvis anchor choosing whichever side (forehand/backhand) is closer.
+
+    Booster T1's right-hand racket workspace is 8-18x larger on the forehand side (y_h in [-1.05, -0.30],
+    x_h in [+0.15, +0.52]) than backhand (y_h in [+0.20, +0.53]). Offsetting the chase anchor behind and
+    beside the shuttle prevents running pelvis-first into the ball (jamming the chest / twisting backhand)
+    while shortening the sprint distance by 0.35-0.50 m on sideline shots.
+    """
+    sx = (ball_xy[:, 0] - x_back_offset).clamp(-7.50, -0.40)
+    sy = torch.where(
+        prefer_forehand,
+        ball_xy[:, 1] + forehand_y_offset,
+        ball_xy[:, 1] - backhand_y_offset,
+    ).clamp(-3.30, 3.30)
+    return torch.stack((sx, sy), dim=-1)
+
+
+def badminton_face_net_penalty(
+    yaw: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    free_yaw_rad: float = 1.05,
+    weight: float = -1.5,
+) -> torch.Tensor:
+    """Allow natural +/-60 deg badminton shoulder-open stance (forehand -45 deg / backhand +45 deg) with zero
+    penalty, while smoothly discouraging turning sideways/backwards past ``free_yaw_rad`` during chases."""
+    excess = (yaw.abs() - free_yaw_rad).clamp_min(0.0)
+    return weight * excess.square() * active.to(dtype=yaw.dtype)
+
+
+def clean_stroke_posture_bonus(
+    contact_y_h: torch.Tensor,
+    yaw: torch.Tensor,
+    prefer_forehand: torch.Tensor,
+    eligible: torch.Tensor,
+    *,
+    side_min_y: float = 0.18,
+    max_yaw_rad: float = 1.35,
+    weight: float = 2.0,
+) -> torch.Tensor:
+    """Reward un-jammed forehand/backhand contact in natural face-net posture (right side for forehand,
+    left side for backhand, zero bonus for jammed torso/backward hits)."""
+    facing_ok = (yaw.abs() <= max_yaw_rad).to(dtype=contact_y_h.dtype)
+    fh = (( -contact_y_h - side_min_y) / 0.25).clamp(0.0, 1.0)
+    bh = (( contact_y_h - side_min_y) / 0.25).clamp(0.0, 1.0)
+    score = torch.where(
+        prefer_forehand,
+        torch.maximum(fh, 0.35 * bh),
+        torch.maximum(bh, 0.85 * fh),
+    )
+    return weight * score * facing_ok * eligible.to(dtype=contact_y_h.dtype)
+
+
 def serve_height_warning_penalty(
     contact_z: torch.Tensor,
     is_serve_contact: torch.Tensor,

@@ -260,6 +260,9 @@ _CN_TITLES: dict[str, str] = {
     "Hit/miss_rate": "漏球率",
     "Hit/land_err_m": "落点误差 (米)",
     "Hit/target_hit_1m_rate": "指哪打哪≤1m命中率",
+    "Hit/forehand_rate": "正手击球占比",
+    "Hit/backhand_rate": "反手击球占比",
+    "Hit/face_net_yaw_deg": "追球面网偏角 (°)",
     "Hit/rally_legal_shots": "连续多拍合法拍数",
     "Jump/rate_all": "总起跳概率",
     "Jump/rate_smash": "扣杀/高球起跳概率",
@@ -532,6 +535,12 @@ def diagnose_health(log: ParsedLog) -> list[str]:
             if j_lead is not None:
                 air_txt = f" · 同步空接 {j_air:.1%}" if j_air is not None else ""
                 parts.append(f"起跳提前 {j_lead:.2f}s (总跳 {j_all or 0.0:.1%}{air_txt})")
+            fh = log.latest("Hit/forehand_rate")
+            bh = log.latest("Hit/backhand_rate")
+            yaw_d = log.latest("Hit/face_net_yaw_deg")
+            if fh is not None:
+                yaw_txt = f" · 偏角 {yaw_d:.0f}°" if yaw_d is not None else ""
+                parts.append(f"正手 {fh:.1%}/反手 {bh or 0.0:.1%}{yaw_txt}")
             notes.append("  ·  ".join(parts + alerts))
         elif log.is_polish():
             parts = [

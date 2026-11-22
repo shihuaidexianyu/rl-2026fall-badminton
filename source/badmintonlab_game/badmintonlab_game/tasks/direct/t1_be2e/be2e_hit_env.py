@@ -235,6 +235,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.best_jump_root_z = torch.full((n,), 0.68, device=dev)
         self.contact_air_score = torch.zeros(n, device=dev)
         self.shot_airborne_hit = torch.zeros(n, dtype=torch.bool, device=dev)
+        # Nearest-side forehand/backhand stance latch & stroke-side / face-net telemetry
+        self.shot_side_latched = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.shot_prefer_forehand = torch.ones(n, dtype=torch.bool, device=dev)
+        self.shot_contact_y_h = torch.full((n,), float("nan"), device=dev)
+        self.shot_contact_yaw_abs = torch.full((n,), float("nan"), device=dev)
+        self.chase_yaw_abs_sum = torch.zeros(n, device=dev)
+        self.chase_yaw_abs_cnt = torch.zeros(n, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
@@ -442,6 +449,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.best_jump_root_z[env_ids] = 0.68
         self.contact_air_score[env_ids] = 0.0
         self.shot_airborne_hit[env_ids] = False
+        self.shot_side_latched[env_ids] = False
+        self.shot_prefer_forehand[env_ids] = True
+        self.shot_contact_y_h[env_ids] = float("nan")
+        self.shot_contact_yaw_abs[env_ids] = float("nan")
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -998,6 +1009,26 @@ class T1Be2eHitEnv(T1Be2eEnv):
         sprint_mask = ball_inc | ((~ball_inc) & (dist > hrcfg.sprint_dist_thresh))
         anchor_dist = (root[:, :2] - p_anchor_xy).norm(dim=-1)
         chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
+        # Latch nearest-side forehand/backhand decision once per shot on first active chase step (zero mid-stride chatter!)
+        latch_now = chase_active & (~self.shot_side_latched)
+        if latch_now.any():
+            dy_ball = p_anchor_xy[:, 1] - root[:, 1]
+            self.shot_prefer_forehand = torch.where(
+                latch_now, dy_ball <= hrcfg.forehand_y_bias, self.shot_prefer_forehand
+            )
+            self.shot_side_latched |= latch_now
+        if hrcfg.use_stance_anchor:
+            stance_xy = RW.nearest_side_stance_anchor(
+                p_anchor_xy,
+                self.shot_prefer_forehand,
+                forehand_y_offset=hrcfg.forehand_y_offset,
+                backhand_y_offset=hrcfg.backhand_y_offset,
+                x_back_offset=hrcfg.stance_x_back_offset,
+            )
+            chase_target_xy = torch.where(self.is_serve_shot.unsqueeze(-1), p_anchor_xy, stance_xy)
+        else:
+            chase_target_xy = p_anchor_xy
+        chase_dist = (root[:, :2] - chase_target_xy).norm(dim=-1)
 
         grav_mult = torch.ones_like(dt_hit)
         if hrcfg.sprint_grav_scale < 1.0:
@@ -1099,7 +1130,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             terms["chase_vel"] = RW.chase_velocity_reward(
                 root[:, :2],
                 data.root_lin_vel_w[:, :2],
-                p_anchor_xy,
+                chase_target_xy,
                 chase_active,
                 v_target=hrcfg.chase_vel_target,
                 radius_floor=hrcfg.chase_vel_radius,
@@ -1108,6 +1139,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 v_fwd_h=v_h[:, 0],
                 turn_radius=hrcfg.chase_turn_radius,
                 turn_boost=hrcfg.chase_turn_boost,
+            )
+        if hrcfg.face_net_chase_weight != 0.0:
+            terms["face_net_chase"] = RW.badminton_face_net_penalty(
+                yaw,
+                chase_active & (~self.is_serve_shot),
+                free_yaw_rad=hrcfg.face_net_free_yaw_rad,
+                weight=hrcfg.face_net_chase_weight,
             )
         if hrcfg.chassis_smooth != 0.0:
             # Zero-cost inside exp during active sprint/swing so sprinting gets full +w (zero slow-down bias!)
@@ -1213,9 +1251,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Live biomechanics telemetry accumulators
         spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
         self.peak_speed_ep = torch.maximum(self.peak_speed_ep, spd_xy)
-        far_chase = chase_active & (anchor_dist > hrcfg.chase_vel_radius)
+        far_chase = chase_active & (chase_dist > hrcfg.chase_vel_radius)
         self.chase_speed_sum += spd_xy * far_chase.float()
         self.chase_speed_cnt += far_chase.float()
+        chase_ns = chase_active & (~self.is_serve_shot)
+        self.chase_yaw_abs_sum += yaw.abs() * chase_ns.float()
+        self.chase_yaw_abs_cnt += chase_ns.float()
         if len(self.head_ids) > 0:
             self.head_vel_sq_sum += data.joint_vel[:, self.head_ids].square().mean(dim=-1)
         self.foot_impact_peak_ep = torch.maximum(
@@ -1236,10 +1277,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
             init_chase, torch.maximum(self.shot_max_dist_ep, anchor_dist), self.shot_max_dist_ep
         )
         self.chase_min_dist = torch.where(
-            init_chase, anchor_dist.clamp_min(hrcfg.chase_radius_floor), self.chase_min_dist
+            init_chase, chase_dist.clamp_min(hrcfg.chase_radius_floor), self.chase_min_dist
         )
         prog_chase, self.chase_min_dist = RW.best_distance_progress(
-            anchor_dist,
+            chase_dist,
             self.chase_min_dist,
             chase_active,
             weight_per_meter=hrcfg.chase_progress_per_m,
@@ -1285,6 +1326,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
             s_mult = hrcfg.smash_wait_low_scale + (1.0 - hrcfg.smash_wait_low_scale) * z_ramp
             smash_hi_mult = torch.where(is_smash_hi, s_mult, smash_hi_mult)
         contact_ev = legal_contact.float() * c_val * smash_hi_mult
+        # Latch lateral contact position in heading frame (y_h < 0 = forehand right, y_h > 0 = backhand left)
+        new_rec_hit = legal_contact & (~self.is_serve_shot)
+        ball_rel_h = world_to_heading(bstate["ball_pos"] - root, yaw)
+        self.shot_contact_y_h = torch.where(new_rec_hit, ball_rel_h[:, 1], self.shot_contact_y_h)
+        self.shot_contact_yaw_abs = torch.where(new_rec_hit, yaw.abs(), self.shot_contact_yaw_abs)
+        if hrcfg.clean_stroke_bonus > 0.0:
+            stroke_ev = RW.clean_stroke_posture_bonus(
+                ball_rel_h[:, 1],
+                yaw,
+                self.shot_prefer_forehand,
+                new_rec_hit,
+                weight=hrcfg.clean_stroke_bonus,
+            )
+            contact_ev = contact_ev + stroke_ev
         self.shot_paid += contact_ev
 
         # (b2) Strictly contact-coupled airborne high-point jump-smash bonus:
@@ -1682,6 +1737,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
             log["Diag/chase_speed_mps"] = (
                 self.chase_speed_sum[ran][has_chase] / self.chase_speed_cnt[ran][has_chase]
             ).mean()
+        has_chase_yaw = self.chase_yaw_abs_cnt[ran] > 0.5
+        if has_chase_yaw.any():
+            log["Hit/face_net_yaw_deg"] = (
+                self.chase_yaw_abs_sum[ran][has_chase_yaw] / self.chase_yaw_abs_cnt[ran][has_chase_yaw]
+            ).mean() * (180.0 / math.pi)
         for buf in (
             self.power_sum,
             self.power_count,
@@ -1690,6 +1750,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.peak_speed_ep,
             self.chase_speed_sum,
             self.chase_speed_cnt,
+            self.chase_yaw_abs_sum,
+            self.chase_yaw_abs_cnt,
             self.head_vel_sq_sum,
             self.foot_impact_peak_ep,
         ):
@@ -1769,6 +1831,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 if hi_hit.any():
                     log["Jump/contact_z_high"] = self.contact_z_w[rec_ids][hi_hit].mean()
                     log["Jump/airborne_hit_rate"] = self.shot_airborne_hit[rec_ids][hi_hit].float().mean()
+                has_cy = self.has_contact[rec_ids] & torch.isfinite(self.shot_contact_y_h[rec_ids])
+                if has_cy.any():
+                    cy = self.shot_contact_y_h[rec_ids][has_cy]
+                    log["Hit/forehand_rate"] = (cy < -0.10).float().mean()
+                    log["Hit/backhand_rate"] = (cy > 0.10).float().mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
                 self._update_per_env_dist(rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]))

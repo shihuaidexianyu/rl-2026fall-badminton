@@ -457,6 +457,15 @@ class Be2eHitRewardCfg:
     chase_vel_radius: float = 0.65
     chase_turn_boost: float = 0.0
     chase_turn_radius: float = 1.05
+    # Nearest-side badminton forehand/backhand stance anchor & face-net footwork (Stage 2C Forehand)
+    use_stance_anchor: bool = False
+    forehand_y_bias: float = 0.25
+    forehand_y_offset: float = 0.50
+    backhand_y_offset: float = 0.35
+    stance_x_back_offset: float = 0.30
+    face_net_chase_weight: float = 0.0
+    face_net_free_yaw_rad: float = 1.05
+    clean_stroke_bonus: float = 0.0
     # Causal gravity_xy scaling around swing & sprint acceleration lean
     swing_pre_window_s: float = 0.30
     swing_post_low_s: float = 0.15
@@ -630,7 +639,9 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit.task_weights = (0.15, 0.10, 0.40, 0.35)
         self.loco.subtask_weights = (0.85, 0.15, 0.0)
         self.loco.agile_distance = (2.5, 5.2)
-        self.loco.agile_face_travel = True
+        # Authentic face-net badminton footwork (NEVER spin back to the net during recovery or chasing!)
+        self.loco.agile_face_travel = False
+        self.loco.agile_face_net_prob = 0.75
         self.loco.agile_retarget_prob = 0.15
         self.hit.receive_dist_start = 2.30
         self.hit.receive_dist_max = 4.50
@@ -660,7 +671,7 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         #   * Standing sweet_spot max = 1.79 m | Jumping (+15-20 cm, root_z=0.82-0.87 m) = 1.94-1.99 m
         #   * 22% dedicated near-range overhead smash drills (0.15-1.05 m, 1.65-1.95 m, shot_arc in [-1.0, -0.5])
         #     + 15% overhead feeds inside the 78% full-court 0.25-4.50 m sprint distribution!
-        self.hit.jump_smash_drill_prob = 0.22
+        self.hit.jump_smash_drill_prob = 0.18
         self.hit.jump_smash_dist_range = (0.15, 1.05)
         self.hit.jump_smash_flight_range = (1.05, 1.55)
         self.hit.high_intercept_prob = 0.15
@@ -698,10 +709,20 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_progress_per_m = 1.0
         self.hit_rewards.chase_vel_weight = 2.5
         self.hit_rewards.chase_vel_target = 3.4
-        self.hit_rewards.chase_vel_radius = 0.70  # turn off raw sprint drive inside 70 cm reach zone for clean strike/jump!
-        self.hit_rewards.chase_turn_boost = 0.45  # reward turning to sprint forward (+X_heading) on far balls (>1.05 m)
+        # Nearest-side forehand/backhand striking stance anchor: stay 30 cm behind & 50 cm left (forehand)
+        # or 35 cm right (backhand) of the shuttle — saves running distance AND opens T1's 10x larger forehand!
+        self.hit_rewards.use_stance_anchor = True
+        self.hit_rewards.forehand_y_bias = 0.25
+        self.hit_rewards.forehand_y_offset = 0.50
+        self.hit_rewards.backhand_y_offset = 0.35
+        self.hit_rewards.stance_x_back_offset = 0.30
+        self.hit_rewards.chase_vel_radius = 0.55
+        self.hit_rewards.chase_turn_boost = 0.0  # OFF: never spin back to net like a track sprinter!
         self.hit_rewards.chase_turn_radius = 1.05
-        self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
+        self.hit_rewards.face_net_chase_weight = -1.5  # free +/-60 deg shoulder-open band, smooth penalty past 60 deg
+        self.hit_rewards.face_net_free_yaw_rad = 1.05
+        self.hit_rewards.clean_stroke_bonus = 2.0  # mild posture tiebreaker for un-jammed forehand/backhand strikes
+        self.hit_rewards.sprint_grav_scale = 0.12  # athletic forward/lateral lean without wild tipping
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # Strictly contact-coupled airborne jump-smash (ZERO unconditional pre-hit bunny-hop bribes!)
