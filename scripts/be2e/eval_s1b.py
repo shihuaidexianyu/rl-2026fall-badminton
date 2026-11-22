@@ -27,6 +27,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.motion_metrics import summarize_sprint_brake  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.skill import s1b  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eLocoPPORunnerCfg  # noqa: E402
@@ -65,6 +66,7 @@ def main():
     prev_air = torch.zeros((n, 2), device=dev)
     ready, bearing, fell, stable_end = zeros(), zeros(), zeros(), nans()
     travel_speed_sum, travel_steps, ready_elapsed = zeros(), zeros(), nans()
+    peak_speed, deadline_speed = zeros(), nans()
     racket_cmd = zeros()
     rows = []
 
@@ -87,6 +89,8 @@ def main():
                         (travel_speed_sum[i] / travel_steps[i].clamp_min(1)).item(),
                         ready_elapsed[i].item(),
                         racket_cmd[i].item(),
+                        peak_speed[i].item(),
+                        deadline_speed[i].item(),
                     )
                 )
 
@@ -127,9 +131,11 @@ def main():
             fell,
             travel_speed_sum,
             travel_steps,
+            peak_speed,
             racket_cmd,
         ):
             buf[new] = 0
+        deadline_speed[new] = float("nan")
         rel = base.stand_target - root
         fwd = quat_apply(base.robot.data.root_quat_w, torch.tensor([1.0, 0.0, 0.0], device=dev).expand(n, 3))[:, :2]
         ang = torch.atan2(fwd[:, 0] * rel[:, 1] - fwd[:, 1] * rel[:, 0], (fwd * rel).sum(-1)).abs()
@@ -143,10 +149,12 @@ def main():
         prev_air = torch.where(support, torch.zeros_like(prev_air), prev_air + 1)
         dmin = torch.where(moving, torch.minimum(dmin, dist), dmin)
         at_deadline = active & torch.isnan(dend) & (base.clock >= base.deadline)
+        speed = base.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
         dend = torch.where(at_deadline, dist, dend)
+        deadline_speed = torch.where(at_deadline, speed, deadline_speed)
         stable_end = torch.where(at_deadline, (base.stable_time >= s1b.STABLE_HOLD - 1e-6).float(), stable_end)
         ready = torch.where(active & (base.command_uid == uid), torch.maximum(ready, base.ready_seen.float()), ready)
-        speed = base.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
+        peak_speed = torch.where(moving, torch.maximum(peak_speed, speed), peak_speed)
         air_steps += moving * air.sum(-1)
         landings += moving * landed.float().sum(-1)
         speed_sum += moving * speed
@@ -161,6 +169,7 @@ def main():
     flush(torch.arange(n, device=dev))
     table = torch.tensor(rows)
     result = s1b.summarize(table[:, :13])
+    result["sprint_brake"] = summarize_sprint_brake(table[:, 14:16], stop_speed=s1b.STABLE_SPEED)
     result["racket_touch_rate"] = float((table[:, 13] > 0.5).float().mean())
     result["torque_saturation_rate"] = float(sat_torque / sat_count.clamp_min(1))
     result["target_clip_rate"] = float(sat_clip / sat_count.clamp_min(1))
