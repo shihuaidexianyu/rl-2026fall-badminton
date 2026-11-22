@@ -68,7 +68,7 @@ _PANEL_COLORS = (
     "\033[38;5;177m",  # 丁香紫（抬脚腾空）
     "\033[38;5;80m",  # 青绿（存活步数）
 )
-_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall", "power_w", "head_vel", "foot_impact")
+_LOWER_IS_BETTER = ("fall", "fault", "miss", "err", "clip", "stall", "power_w", "head_vel", "foot_impact", "yaw_deg")
 
 
 def _paint(text: str, code: str, color: bool) -> str:
@@ -320,6 +320,10 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.80, "≥0.80", False)
         if key == "Hit/fall_rate":
             return (0.04, "≤0.04", True)
+        if key == "Hit/forehand_rate":
+            return (0.55, "≥0.55", False)
+        if key == "Hit/face_net_yaw_deg":
+            return (55.0, "≤55°", True)
         if key == "Jump/rate_smash":
             return (0.50, "≥0.50", False)
         if key == "Jump/height_cm":
@@ -396,7 +400,18 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "SP/pool_size",
         ]
     elif log.is_stage2c_turbo():
-        if "Jump/rate_smash" in log.series:
+        if "Hit/forehand_rate" in log.series:
+            keys = [
+                "Diag/peak_speed_mps",
+                "Diag/chase_speed_mps",
+                "Hit/contact_rate",
+                "Hit/legal_return_rate",
+                "Hit/land_err_m",
+                "Hit/forehand_rate",
+                "Hit/face_net_yaw_deg",
+                "Hit/fall_rate",
+            ]
+        elif "Jump/rate_smash" in log.series:
             keys = [
                 "Diag/peak_speed_mps",
                 "Diag/chase_speed_mps",
@@ -479,7 +494,11 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
                 "Episode_Reward/progress_best",
                 "Mean episode length",
             ]
-    max_panels = 8 if (log.is_stage2c_turbo() and "Jump/rate_smash" in log.series) else 6
+    max_panels = (
+        8
+        if (log.is_stage2c_turbo() and ("Hit/forehand_rate" in log.series or "Jump/rate_smash" in log.series))
+        else 6
+    )
     panels = [(k, cn_title(k)) for k in keys if k in log.series]
     return panels[:max_panels] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
 
