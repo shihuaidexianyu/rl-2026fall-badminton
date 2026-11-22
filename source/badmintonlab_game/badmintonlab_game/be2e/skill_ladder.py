@@ -217,3 +217,31 @@ class PerEnvSkillLadder:
         self.ep_level.copy_(level)
         self.is_replay.zero_()
         return True
+
+
+def l4_sample_metrics(
+    ep_level: torch.Tensor,
+    *,
+    single_mask: torch.Tensor,
+    rally_mask: torch.Tensor,
+    passed: torch.Tensor,
+    rally_legal_shots: torch.Tensor,
+    max_rally_shots: int = 4,
+) -> dict[str, torch.Tensor]:
+    """Separate L4 single-shot and multi-rally denominators using sampled, not highest, levels."""
+    l4 = ep_level == NUM_SKILL_LEVELS - 1
+    single = l4 & single_mask.bool()
+    rally = l4 & rally_mask.bool()
+    metrics = {
+        "Skill/L4_single_samples": single.float().sum(),
+        "Skill/L4_rally_samples": rally.float().sum(),
+    }
+    if single.any():
+        metrics["Skill/L4_single_pass"] = passed[single].float().mean()
+    if rally.any():
+        metrics["Skill/L4_rally_pass"] = passed[rally].float().mean()
+        legal = rally_legal_shots[rally]
+        metrics["Skill/L4_rally_legal_shots"] = legal.float().mean()
+        for length in range(max(0, int(max_rally_shots)) + 1):
+            metrics[f"Skill/L4_rally_len_{length}_rate"] = (legal == length).float().mean()
+    return metrics

@@ -19,7 +19,12 @@ from badmintonlab_game.be2e import ball_feeder as BF
 from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
-from badmintonlab_game.be2e.skill_ladder import NUM_SKILL_LEVELS, PerEnvSkillLadder, SkillLadderCfg
+from badmintonlab_game.be2e.skill_ladder import (
+    NUM_SKILL_LEVELS,
+    PerEnvSkillLadder,
+    SkillLadderCfg,
+    l4_sample_metrics,
+)
 from badmintonlab_game.be2e.task_events import update_chase_peak_speed
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import (
@@ -1857,6 +1862,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         peak_speed=chase_peak_speed_snap[rec_ids],
                         contact_y_h=self.shot_contact_y_h[rec_ids],
                         contact_yaw_abs=self.shot_contact_yaw_abs[rec_ids],
+                    )
+                    log.update(
+                        l4_sample_metrics(
+                            ep_lvls_rec,
+                            single_mask=self.hit_task[rec_ids] == HIT_RECEIVE,
+                            rally_mask=self.hit_task[rec_ids] == HIT_RALLY,
+                            passed=passed,
+                            rally_legal_shots=self.rally_legal_shots[rec_ids] + rec_legal_t.long(),
+                            max_rally_shots=self.cfg.hit.rally_max_shots[1],
+                        )
                     )
                     for lv in range(NUM_SKILL_LEVELS):
                         lm = ep_lvls_rec == lv
