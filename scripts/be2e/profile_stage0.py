@@ -21,9 +21,21 @@ parser.add_argument("--warmup", type=int, default=5)
 parser.add_argument("--steps", type=int, default=20)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--checkpoint", help="Optional frozen Actor for realistic rollout actions.")
+parser.add_argument(
+    "--std_profile", default="default", help="Fresh PPO exploration profile (same choices as train.py)."
+)
 parser.add_argument("--pool_path", help="Optional Stage 2C ball pool used by the training run.")
+parser.add_argument(
+    "--with_ppo_update",
+    action="store_true",
+    help="Additionally time real registry-configured PPO rollouts, returns, and optimizer updates.",
+)
+parser.add_argument("--ppo_warmup_iterations", type=int, default=1)
+parser.add_argument("--ppo_iterations", type=int, default=1)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
+if args.ppo_warmup_iterations < 0 or args.ppo_iterations < 1:
+    parser.error("--ppo_warmup_iterations must be >= 0 and --ppo_iterations must be >= 1")
 if len(args.num_envs) > 1:
     # Use a fresh simulator process for each scene size. Recreating the USD stage in one
     # process can stall after detaching the first scene and retain its GPU allocations.
@@ -36,13 +48,82 @@ app = AppLauncher(args).app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.tactical import load_frozen_actor_mlp  # noqa: E402
 from isaaclab_tasks.utils import load_cfg_from_registry, parse_env_cfg  # noqa: E402
+from rsl_rl.runners import OnPolicyRunner  # noqa: E402
 
 torch.backends.cuda.matmul.allow_tf32 = True
 
 
-@torch.inference_mode()
+@torch.inference_mode(False)
+@torch.enable_grad()
+def profile_ppo(env, task: str, device: torch.device) -> None:
+    """Time the actual training runner without conflating rollout and optimizer wall time."""
+    install_be2e_ppo_classes()
+    agent_cfg = load_cfg_from_registry(task, "rsl_rl_cfg_entry_point")
+    agent_cfg.seed = args.seed
+    agent_cfg.device = str(device)
+    torch.manual_seed(args.seed)
+    vec_env = Be2eVecEnv(env)
+    runner = OnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=None, device=str(device))
+    runner.disable_logs = True
+    init_s, min_s, max_s = per_joint_std_bounds(env.joint_names, profile=args.std_profile)
+    runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=not bool(args.checkpoint))
+    if args.checkpoint:
+        runner.load(args.checkpoint, load_optimizer=False)
+
+    measuring = False
+    returns_s = 0.0
+    update_s = 0.0
+    orig_returns = runner.alg.compute_returns
+    orig_update = runner.alg.update
+
+    def timed_returns(obs):
+        nonlocal returns_s
+        if not measuring:
+            return orig_returns(obs)
+        torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        result = orig_returns(obs)
+        torch.cuda.synchronize(device)
+        returns_s += time.perf_counter() - start
+        return result
+
+    def timed_update():
+        nonlocal update_s
+        if not measuring:
+            return orig_update()
+        torch.cuda.synchronize(device)
+        start = time.perf_counter()
+        result = orig_update()
+        torch.cuda.synchronize(device)
+        update_s += time.perf_counter() - start
+        return result
+
+    runner.alg.compute_returns = timed_returns
+    runner.alg.update = timed_update
+    if args.ppo_warmup_iterations:
+        runner.learn(num_learning_iterations=args.ppo_warmup_iterations, init_at_random_ep_len=True)
+    measuring = True
+    torch.cuda.synchronize(device)
+    start = time.perf_counter()
+    runner.learn(num_learning_iterations=args.ppo_iterations, init_at_random_ep_len=False)
+    torch.cuda.synchronize(device)
+    total_s = time.perf_counter() - start
+    rollout_s = total_s - returns_s - update_s
+    samples = env.num_envs * runner.num_steps_per_env * args.ppo_iterations
+    print(
+        f"[profile-ppo] task={task} envs={env.num_envs} rollout_steps={runner.num_steps_per_env} "
+        f"warmup_iters={args.ppo_warmup_iterations} measured_iters={args.ppo_iterations} "
+        f"rollout={rollout_s:.3f}s returns={returns_s:.3f}s ppo_update={update_s:.3f}s total={total_s:.3f}s "
+        f"update={update_s / args.ppo_iterations * 1000:.1f}ms/iter "
+        f"rollout_sps={samples / rollout_s:.0f}",
+        flush=True,
+    )
+
+
 def profile_once(task: str, num_envs: int, warmup: int, steps: int):
     cfg = parse_env_cfg(task, device=args.device or "cuda:0", num_envs=num_envs)
     cfg.seed = args.seed
@@ -68,6 +149,7 @@ def profile_once(task: str, num_envs: int, warmup: int, steps: int):
         else None
     )
 
+    @torch.no_grad()
     def step():
         nonlocal obs
         action = actor(obs["policy"]) if actor is not None else act
@@ -145,6 +227,9 @@ def profile_once(task: str, num_envs: int, warmup: int, steps: int):
     s_ms = t_sim / b_steps * 1000.0
     u_ms = t_update / b_steps * 1000.0
     o_ms = max(0.0, b_total * 1000.0 - w_ms - s_ms - u_ms)
+    env.scene.write_data_to_sim = orig_write
+    env.sim.step = orig_sim
+    env.scene.update = orig_update
 
     mem_gb = torch.cuda.max_memory_allocated(device) / 1e9
     free_b, total_b = torch.cuda.mem_get_info(device)
@@ -157,6 +242,8 @@ def profile_once(task: str, num_envs: int, warmup: int, steps: int):
         f"reset10%={reset_ms:5.1f}ms  torch_vram={mem_gb:.2f}GB  gpu_used={gpu_used_gb:.2f}GB",
         flush=True,
     )
+    if args.with_ppo_update:
+        profile_ppo(env, task, device)
     env.close()
 
 
