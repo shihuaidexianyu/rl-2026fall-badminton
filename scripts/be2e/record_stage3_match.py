@@ -28,7 +28,12 @@ parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 
 parser.add_argument("--high_level_checkpoint", required=True, help="Stage 3 high-level tactical model_*.pt.")
 parser.add_argument("--target_points", type=int, default=11, help="Points required to win the match.")
 parser.add_argument("--macro_steps", type=int, default=10, help="Low-level 50 Hz steps per tactical decision (10=5Hz, 1=50Hz).")
-parser.add_argument("--ll_overshoot_scale", type=float, default=1.5, help="Low-level PD target overshoot scale (1.5 for 2CD, 0.0 for legacy 2B).")
+parser.add_argument(
+    "--ll_overshoot_scale",
+    type=float,
+    default=None,
+    help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
+)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--tag", default="Stage3 Iter50 · 1ms PhysX 镜像自对弈")
 parser.add_argument("--cam_eye", type=float, nargs=3, default=(0.0, -12.0, 5.2), help="Courtside elevated camera eye (x y z).")
@@ -54,6 +59,7 @@ from badmintonlab_game.be2e.action_contract import (  # noqa: E402
     Be2eActionContract,
     action_overshoot_mask,
 )
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import _quat_rotate_x, _resolve_official_scale  # noqa: E402
 from badmintonlab_game.be2e.tactical import (  # noqa: E402
     TacticalHistory,
@@ -215,6 +221,15 @@ def main() -> None:
     )
 
     dev = torch.device(cfg.sim.device)
+    ll_contract = resolve_low_level_contract(
+        args.low_level_checkpoint,
+        target_overshoot_override=args.ll_overshoot_scale,
+    )
+    print(
+        f"[Stage3-Record] Low-level contract: overshoot={ll_contract['target_overshoot_scale']:.3f} "
+        f"source={ll_contract['contract_source']} overridden={ll_contract['overshoot_overridden']}",
+        flush=True,
+    )
     ll_actor = load_frozen_actor_mlp(
         args.low_level_checkpoint, device=dev, expected_in_dim=OL.ACTOR_DIM, expected_out_dim=NUM_JOINTS
     )
@@ -244,7 +259,7 @@ def main() -> None:
                     limits[:, 0].clone().to(dev),
                     limits[:, 1].clone().to(dev),
                     train_scale=TRAIN_ACTION_SCALE,
-                    target_overshoot_scale=args.ll_overshoot_scale,
+                    target_overshoot_scale=ll_contract["target_overshoot_scale"],
                     overshoot_mask=action_overshoot_mask(joint_names),
                 )
             )

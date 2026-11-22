@@ -20,6 +20,12 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--low_level_checkpoint", required=True)
+parser.add_argument(
+    "--ll_overshoot_scale",
+    type=float,
+    default=None,
+    help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
+)
 parser.add_argument("--high_level_checkpoint", required=True)
 parser.add_argument("--num_envs", type=int, default=256)
 parser.add_argument("--rallies_per_suite", type=int, default=200)
@@ -35,6 +41,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.pfsp_pool import MATCH_BASE, MATCH_SELF, PFSPOpponentPool  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
 from badmintonlab_game.be2e.tactical import load_frozen_actor_mlp  # noqa: E402
@@ -235,6 +242,16 @@ def main():
     env_cfg.selfplay.self_fall_penalty = 0.0
     env_cfg.selfplay.action_smooth_coef = 0.0
     env_cfg.selfplay.action_sat_coef = 0.0
+    ll_contract = resolve_low_level_contract(
+        args.low_level_checkpoint,
+        target_overshoot_override=args.ll_overshoot_scale,
+    )
+    env_cfg.selfplay.ll_action_target_overshoot_scale = ll_contract["target_overshoot_scale"]
+    print(
+        f"[Stage3] Low-level contract: overshoot={ll_contract['target_overshoot_scale']:.3f} "
+        f"source={ll_contract['contract_source']} overridden={ll_contract['overshoot_overridden']}",
+        flush=True,
+    )
 
     low_level = load_frozen_actor_mlp(
         args.low_level_checkpoint,
@@ -298,6 +315,7 @@ def main():
     result = {
         "low_level_checkpoint": os.path.abspath(args.low_level_checkpoint),
         "high_level_checkpoint": os.path.abspath(args.high_level_checkpoint),
+        "low_level_contract": ll_contract,
         "vs_baseline": styles_res,
         "mirror_50hz": mirror_50hz,
         "stage3_gate": gates,

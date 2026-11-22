@@ -8,6 +8,8 @@ from collections.abc import Callable
 
 import torch
 
+from .low_level_contract import LOW_LEVEL_CONTRACT_KEY
+
 SKILL_LADDER_STATE_KEY = "skill_ladder_state"
 
 
@@ -54,8 +56,13 @@ def apply_resume_std_override(
     policy.clamp_log_std_()
 
 
-def save_low_level_checkpoint(path: str, save_model: Callable[[str], None], skill_ladder_state: dict | None) -> None:
-    """Atomically publish a low-level model with its same-checkpoint curriculum state."""
+def save_low_level_checkpoint(
+    path: str,
+    save_model: Callable[[str], None],
+    skill_ladder_state: dict | None,
+    low_level_contract: dict | None = None,
+) -> None:
+    """Atomically publish a low-level model with its curriculum and physical action contract."""
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory, exist_ok=True)
     fd, temporary = tempfile.mkstemp(prefix=".be2e_model_", suffix=".pt", dir=directory)
@@ -64,6 +71,7 @@ def save_low_level_checkpoint(path: str, save_model: Callable[[str], None], skil
         save_model(temporary)
         payload = torch.load(temporary, map_location="cpu", weights_only=False)
         payload[SKILL_LADDER_STATE_KEY] = skill_ladder_state
+        payload[LOW_LEVEL_CONTRACT_KEY] = low_level_contract
         torch.save(payload, temporary)
         os.replace(temporary, path)
     finally:

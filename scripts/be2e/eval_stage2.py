@@ -25,6 +25,12 @@ STAGE2_TASKS = ("T1-Be2e-Hit2B-v0", "T1-Be2e-Hit2BPolish-v0", "T1-Be2e-Hit2C-v0"
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", required=True, choices=STAGE2_TASKS, help="1 ms task contract used for training.")
 parser.add_argument("--checkpoint", required=True)
+parser.add_argument(
+    "--ll_overshoot_scale",
+    type=float,
+    default=None,
+    help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
+)
 parser.add_argument("--output", default=None)
 parser.add_argument("--num_envs", type=int, default=1024)
 parser.add_argument("--serve_trials", type=int, default=1024)
@@ -40,6 +46,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import (  # noqa: E402
     Be2eHit2CPPORunnerCfg,
@@ -200,6 +207,18 @@ def main():
     env_cfg.hit.ball_obs_noise_m = 0.0
     env_cfg.hit.inflight_push_prob = 0.0
     env_cfg.episode_length_s = 16.0
+    ll_contract = resolve_low_level_contract(
+        args.checkpoint,
+        target_overshoot_override=args.ll_overshoot_scale,
+    )
+    if ll_contract.get("task") not in (None, "legacy_unknown", args.task):
+        raise ValueError(f"Checkpoint task {ll_contract['task']} does not match evaluator task {args.task}")
+    env_cfg.action_target_overshoot_scale = ll_contract["target_overshoot_scale"]
+    print(
+        f"[Stage2] Low-level contract: overshoot={ll_contract['target_overshoot_scale']:.3f} "
+        f"source={ll_contract['contract_source']} overridden={ll_contract['overshoot_overridden']}",
+        flush=True,
+    )
 
     agent_cfg = TASK_AGENT_CFGS[args.task]()
     agent_cfg.seed = args.seed
@@ -276,6 +295,7 @@ def main():
     result = {
         "task": args.task,
         "checkpoint": os.path.abspath(args.checkpoint),
+        "low_level_contract": ll_contract,
         "serve": {
             "trials": len(srv_rec),
             "legal_rate": srv_legal,

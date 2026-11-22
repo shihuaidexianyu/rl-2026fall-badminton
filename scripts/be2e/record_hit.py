@@ -20,6 +20,12 @@ from isaaclab.app import AppLauncher
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--checkpoint", required=True, help="Path to Stage 2 model_*.pt checkpoint.")
+parser.add_argument(
+    "--ll_overshoot_scale",
+    type=float,
+    default=None,
+    help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
+)
 parser.add_argument("--task", default="T1-Be2e-Hit2BFast-v0", help="Env task (e.g. T1-Be2e-Hit2BFast-v0 or T1-Be2e-Hit2B-v0).")
 parser.add_argument("--output", default="outputs/videos/be2e_s2_hit_demo.mp4", help="Output MP4 path.")
 parser.add_argument("--tag", default="be2e_s2b", help="Short label shown in the HUD.")
@@ -45,6 +51,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e import ball_feeder as BF  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.skill.kinematics import grounded_root_height  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHitPPORunnerCfg  # noqa: E402
@@ -307,6 +314,16 @@ def main() -> None:
     cfg.hit.moving_start_prob_2b = 0.0
     cfg.hit.post_land_tail_s = 0.55
     cfg.hit.post_hit_recover_s = 1.60
+    ll_contract = resolve_low_level_contract(
+        args.checkpoint,
+        target_overshoot_override=args.ll_overshoot_scale,
+    )
+    cfg.action_target_overshoot_scale = ll_contract["target_overshoot_scale"]
+    print(
+        f"[Stage2-Record] Low-level contract: overshoot={ll_contract['target_overshoot_scale']:.3f} "
+        f"source={ll_contract['contract_source']} overridden={ll_contract['overshoot_overridden']}",
+        flush=True,
+    )
     if args.device is not None:
         cfg.sim.device = args.device
 
@@ -661,7 +678,12 @@ def main() -> None:
         json_path = os.path.splitext(args.output)[0] + ".json"
         with open(json_path, "w", encoding="utf-8") as f:
             json.dump(
-                {"checkpoint": os.path.abspath(args.checkpoint), "task": args.task, "scenarios": summary},
+                {
+                    "checkpoint": os.path.abspath(args.checkpoint),
+                    "task": args.task,
+                    "low_level_contract": ll_contract,
+                    "scenarios": summary,
+                },
                 f,
                 indent=2,
                 ensure_ascii=False,

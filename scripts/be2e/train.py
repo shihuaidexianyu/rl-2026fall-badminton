@@ -72,6 +72,7 @@ from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
     load_actor_transfer,
     save_low_level_checkpoint,
 )
+from badmintonlab_game.be2e.low_level_contract import make_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
@@ -205,10 +206,17 @@ def main(env_cfg, agent_cfg):
         # Hook checkpoint pruning into runner.save to protect persistent disk quota
         orig_save = runner.save
 
+        low_level_contract = make_low_level_contract(args_cli.task, env_cfg.action_target_overshoot_scale)
+
         def save_and_prune(path, infos=None):
             ladder = getattr(vec_env.unwrapped, "skill_ladder", None)
             ladder_state = ladder.state_dict() if ladder is not None else None
-            save_low_level_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), ladder_state)
+            save_low_level_checkpoint(
+                path,
+                lambda temporary: orig_save(temporary, infos=infos),
+                ladder_state,
+                low_level_contract,
+            )
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 
         runner.save = save_and_prune

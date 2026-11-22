@@ -26,6 +26,12 @@ import cli_args  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2e-SelfPlay-v0")
 parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 2BPolish/2C low-level checkpoint.")
+parser.add_argument(
+    "--ll_overshoot_scale",
+    type=float,
+    default=None,
+    help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
+)
 parser.add_argument("--num_envs", type=int, default=16384, help="Number of parallel two-player badminton courts.")
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--max_iterations", type=int, default=600)
@@ -70,6 +76,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.ppo import install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
 from badmintonlab_game.be2e.stage3_checkpoint import (  # noqa: E402
@@ -147,6 +154,11 @@ def main(env_cfg, agent_cfg):
     env_cfg.selfplay.min_warmup_rallies = args_cli.min_warmup_rallies
     env_cfg.selfplay.archive_interval = args_cli.archive_interval
     env_cfg.selfplay.both_sides_selfplay = args_cli.both_sides_selfplay
+    ll_contract = resolve_low_level_contract(
+        args_cli.low_level_checkpoint,
+        target_overshoot_override=args_cli.ll_overshoot_scale,
+    )
+    env_cfg.selfplay.ll_action_target_overshoot_scale = ll_contract["target_overshoot_scale"]
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{agent_cfg.run_name}" if agent_cfg.run_name else "")
@@ -155,7 +167,9 @@ def main(env_cfg, agent_cfg):
 
     print(
         f"[Stage3] task={args_cli.task} courts={env_cfg.scene.num_envs} phase={args_cli.phase} "
-        f"promote_wr={args_cli.promote_win_rate:.2f} low_level={args_cli.low_level_checkpoint}",
+        f"promote_wr={args_cli.promote_win_rate:.2f} low_level={args_cli.low_level_checkpoint} "
+        f"ll_overshoot={ll_contract['target_overshoot_scale']:.3f} "
+        f"source={ll_contract['contract_source']} overridden={ll_contract['overshoot_overridden']}",
         flush=True,
     )
     print(f"[Stage3] Logging experiment in: {log_dir}", flush=True)
