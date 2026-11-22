@@ -37,6 +37,11 @@ parser.add_argument("--serve_trials", type=int, default=1024)
 parser.add_argument("--receive_trials", type=int, default=2048)
 parser.add_argument("--rally_trials", type=int, default=512)
 parser.add_argument("--seed", type=int, default=1234)
+parser.add_argument(
+    "--force_preview_refresh",
+    action="store_true",
+    help="A/B check: recompute every active ball preview each control step instead of using countdown caching.",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -86,6 +91,7 @@ def _run_suite(
     receive_dist: float = 2.50,
     fixed_arc_pair: bool = False,
     rally_shots: int = 3,
+    force_preview_refresh: bool = False,
 ) -> tuple[list[dict[str, float]], list[tuple[int, bool, bool, bool]], float]:
     """Return first-shot records, (legal, fell, finished, task_done) rally trials, and mean watts."""
     base = vec_env.unwrapped
@@ -140,6 +146,8 @@ def _run_suite(
                 half = n // 2
                 base.shot_arc[:half] = -0.8
                 base.shot_arc[half:] = 0.8
+            if force_preview_refresh:
+                base._prev_dirty.fill_(True)
             with torch.no_grad():
                 action = actor.act_inference(obs)
                 obs, _, dones, _ = vec_env.step(action)
@@ -233,7 +241,14 @@ def main():
     actor = runner.alg.policy.eval()
 
     # 1. Serve suite (1,024 trials)
-    srv_rec, _, srv_w = _run_suite(vec_env, actor, (0.0, 1.0, 0.0, 0.0), args.serve_trials, max_steps=900)
+    srv_rec, _, srv_w = _run_suite(
+        vec_env,
+        actor,
+        (0.0, 1.0, 0.0, 0.0),
+        args.serve_trials,
+        max_steps=900,
+        force_preview_refresh=args.force_preview_refresh,
+    )
     srv_n = max(len(srv_rec), 1)
     srv_legal = sum(r["legal_in"] for r in srv_rec) / srv_n
     srv_high = sum(r["high_serve_fault"] for r in srv_rec) / srv_n
@@ -248,6 +263,7 @@ def main():
         max_steps=1500,
         receive_dist=2.50,
         fixed_arc_pair=True,
+        force_preview_refresh=args.force_preview_refresh,
     )
     rec_n = max(len(rec_rec), 1)
     rec_contact = sum(r["contact"] for r in rec_rec) / rec_n
@@ -286,7 +302,14 @@ def main():
 
     # 3. 3-shot continuous rally suite (512 trials)
     _, ral_out, ral_w = _run_suite(
-        vec_env, actor, (0.0, 0.0, 0.0, 1.0), args.rally_trials, max_steps=1200, receive_dist=2.20, rally_shots=3
+        vec_env,
+        actor,
+        (0.0, 0.0, 0.0, 1.0),
+        args.rally_trials,
+        max_steps=1200,
+        receive_dist=2.20,
+        rally_shots=3,
+        force_preview_refresh=args.force_preview_refresh,
     )
     ral_n = max(len(ral_out), 1)
     ral_3shot = sum(1 for (cnt, fell, _, task_done) in ral_out if task_done and cnt >= 3 and not fell) / ral_n
@@ -306,6 +329,7 @@ def main():
         "task": args.task,
         "checkpoint": os.path.abspath(args.checkpoint),
         "low_level_contract": ll_contract,
+        "preview_cache": {"forced_refresh_each_step": bool(args.force_preview_refresh)},
         "serve": {
             "trials": len(srv_rec),
             "legal_rate": srv_legal,
