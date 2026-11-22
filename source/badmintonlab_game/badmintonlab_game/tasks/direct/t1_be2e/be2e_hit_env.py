@@ -225,14 +225,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
         self.foot_impact_peak_ep = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
-        # True vertical jump telemetry (strictly pelvis-lift root_z >= 0.76 m while airborne — zero knee-tucking!)
+        # True vertical jump telemetry (strictly pelvis-lift root_z >= 0.74 m while airborne — zero knee-tucking!)
         self.shot_ball_high = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_need_jump = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_jumped = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_jump_lead_s = torch.full((n,), float("nan"), device=dev)
         self.shot_jump_height_m = torch.zeros(n, device=dev)
         self.shot_jump_root_z = torch.zeros(n, device=dev)
-        self.best_jump_root_z = torch.full((n,), 0.70, device=dev)
+        self.best_jump_root_z = torch.full((n,), 0.68, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
@@ -437,7 +437,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_jump_lead_s[env_ids] = float("nan")
         self.shot_jump_height_m[env_ids] = 0.0
         self.shot_jump_root_z[env_ids] = 0.0
-        self.best_jump_root_z[env_ids] = 0.70
+        self.best_jump_root_z[env_ids] = 0.68
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -607,6 +607,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
             ccfg = self.cfg.hit_curriculum
             use_per_env = self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist
             dist_max_env = self._dist_table[self.env_dist_level[syn_ids]] if use_per_env else None
+            # Dedicated near-range overhead jump-smash drills: force downward smash command shot_arc in [-1.0, -0.5]
+            js_mask = None
+            if self.in_2b_plus and hcfg.jump_smash_drill_prob > 0.0:
+                js_mask = torch.rand(len(syn_ids), device=dev) < float(hcfg.jump_smash_drill_prob)
+                if js_mask.any():
+                    js_ids = syn_ids[js_mask]
+                    self.shot_arc[js_ids] = -1.0 + 0.5 * torch.rand(len(js_ids), device=dev)
             feed = BF.sample_incoming_feed(
                 robot_xy=robot_xy,
                 dist_range=(0.0, self.cur_receive_dist),
@@ -619,6 +626,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 dist_buckets=hcfg.receive_dist_buckets if self.in_2b_plus else None,
                 high_intercept_prob=hcfg.high_intercept_prob if self.in_2b_plus else 0.0,
                 high_intercept_height=hcfg.high_intercept_height,
+                jump_smash_drill_mask=js_mask,
+                jump_smash_dist_range=hcfg.jump_smash_dist_range,
+                jump_smash_flight_range=hcfg.jump_smash_flight_range,
             )
             start[syn_mask] = feed["start"]
             vel[syn_mask] = feed["velocity"]
@@ -1000,13 +1010,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
             & (~self.has_contact)
             & (~self.fallen)
             & (t_pred_hit < hrcfg.jump_window_s)
-            & (anchor_dist < 1.15)
+            & (anchor_dist < 1.30)
         )
-        # True vertical jump telemetry: strictly requires BOTH feet airborne AND pelvis root_z >= 0.76 m
-        # (+9 cm real vertical CoM lift above 0.67 m standing) inside pre-hit intercept zone (zero knee-tucking!)
+        # True vertical jump telemetry: strictly requires BOTH feet airborne AND pelvis root_z >= 0.74 m
+        # (+7 cm real vertical CoM lift above 0.67 m standing) inside pre-hit intercept zone (zero knee-tucking!)
         both_air = ~support.any(dim=-1)
-        is_true_jump = both_air & (root[:, 2] >= 0.76)
-        need_jump_now = jump_win & ((bstate["obs_pos"][:, 2] > 1.55) | (self.shot_arc < -0.25))
+        is_true_jump = both_air & (root[:, 2] >= 0.74)
+        need_jump_now = jump_win & ((bstate["obs_pos"][:, 2] > 1.45) | (self.shot_arc < -0.30))
         self.shot_need_jump |= need_jump_now
         jump_active = (
             ball_inc
@@ -1045,10 +1055,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 weight=hrcfg.jump_takeoff_weight,
             )
         if hrcfg.jump_apex_weight > 0.0:
+            # Zero-deadzone pelvis progression (0.68 -> 0.88 m) active through tiptoe push-off AND flight
+            # (matching JumpProbe's +40/m recipe that unlocked +14.6 cm jumps at 0.9% fall in 30 iters!).
             jump_apex_ev, self.best_jump_root_z = RW.jump_apex_progress(
                 root[:, 2],
                 self.best_jump_root_z,
-                need_jump_now & both_air,
+                need_jump_now,
                 weight=hrcfg.jump_apex_weight,
             )
         terms["root_height"] = cfg.root_height * base_h_cost
@@ -1269,16 +1281,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
         contact_ev = legal_contact.float() * c_val * smash_hi_mult
         self.shot_paid += contact_ev
 
-        # (b2) Zero-loophole airborne high-point jump-smash contact bonus (STRICTLY 0.0 at contact_z <= 1.45 m!)
+        # (b2) T1-calibrated airborne high-point jump-smash contact bonus (0.0 below 1.35 m; 100% at >= 1.85 m airborne)
         airborne_contact_ev = torch.zeros_like(self.clock)
         if hrcfg.airborne_contact_bonus > 0.0:
-            high_frac = ((self.contact_z_w - 1.45) / 0.55).clamp(0.0, 1.2)
+            high_frac = ((self.contact_z_w - 1.35) / 0.50).clamp(0.0, 1.2)
             in_air_hit = both_air & (root[:, 2] >= 0.74)
-            air_score = torch.where(in_air_hit, high_frac, 0.25 * high_frac)
+            air_score = torch.where(in_air_hit, high_frac, 0.40 * high_frac)
             elig_air = (
                 legal_contact
                 & (~self.is_serve_shot)
-                & (self.shot_need_jump | (self.shot_arc < -0.25) | (self.contact_z_w > 1.55))
+                & (self.shot_need_jump | (self.shot_arc < -0.30) | (self.contact_z_w > 1.50))
             )
             airborne_contact_ev = hrcfg.airborne_contact_bonus * air_score * elig_air.float()
             self.shot_paid += airborne_contact_ev

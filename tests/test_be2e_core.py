@@ -566,24 +566,40 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     )
     assert r_smash_vs_lob[0].item() > r_smash_vs_lob[1].item() + 4.0
 
-    # Jump takeoff reward & monotonic pelvis jump_apex_progress (zero reward for flat running / knee-tucking!)
+    # JumpProbe-verified zero-deadzone jump takeoff & pelvis apex progress (0.68 -> 0.88 m)
     r_jmp = RW.jump_takeoff_reward(
-        root_z=torch.tensor([0.85, 0.68, 0.85]),
-        root_vz=torch.tensor([1.6, 0.25, 1.6]),
-        ball_z=torch.tensor([1.95, 1.95, 1.00]),
+        root_z=torch.tensor([0.82, 0.68, 0.82]),
+        root_vz=torch.tensor([1.2, 0.0, 1.2]),
+        ball_z=torch.tensor([1.80, 1.80, 1.00]),
         shot_arc=torch.tensor([-0.8, -0.8, 0.5]),
         in_jump_win=torch.tensor([True, True, True]),
         weight=25.0,
+        vz_weight=4.0,
     )
-    assert r_jmp[0].item() > 15.0 and r_jmp[1].item() == 0.0 and r_jmp[2].item() == 0.0
+    assert r_jmp[0].item() > 8.0 and r_jmp[1].item() == 0.0 and r_jmp[2].item() == 0.0
 
-    best_rz = torch.full((2,), 0.70)
-    # Step 1: flat pelvis (0.69 m) pays 0.0 even if knees tuck; 0.825 m real pelvis jump pays 50% of weight (3.0)
-    r_ap1, best_rz = RW.jump_apex_progress(torch.tensor([0.69, 0.825]), best_rz, torch.tensor([True, True]), weight=6.0)
-    assert r_ap1[0].item() == 0.0 and math.isclose(r_ap1[1].item(), 3.0, abs_tol=1e-5)
-    # Step 2: dropping down pays 0.0; reaching 0.95 m pays remaining 3.0 (telescopes strictly to 6.0)
-    r_ap2, best_rz = RW.jump_apex_progress(torch.tensor([0.67, 0.95]), best_rz, torch.tensor([True, True]), weight=6.0)
-    assert r_ap2[0].item() == 0.0 and math.isclose(r_ap1[1].item() + r_ap2[1].item(), 6.0, abs_tol=1e-5)
+    best_rz = torch.full((2,), 0.68)
+    # Step 1: flat pelvis (0.67 m) pays 0.0 even if knees tuck; 0.78 m (+10 cm) pays 50% of weight (4.0)
+    r_ap1, best_rz = RW.jump_apex_progress(torch.tensor([0.67, 0.78]), best_rz, torch.tensor([True, True]), weight=8.0)
+    assert r_ap1[0].item() == 0.0 and math.isclose(r_ap1[1].item(), 4.0, abs_tol=1e-5)
+    # Step 2: dropping down pays 0.0; reaching 0.88 m (+20 cm) pays remaining 4.0 (telescopes strictly to 8.0)
+    r_ap2, best_rz = RW.jump_apex_progress(torch.tensor([0.66, 0.88]), best_rz, torch.tensor([True, True]), weight=8.0)
+    assert r_ap2[0].item() == 0.0 and math.isclose(r_ap1[1].item() + r_ap2[1].item(), 8.0, abs_tol=1e-5)
+
+    # Near-range jump-smash drills strictly sample 0.15-1.05 m horizontal distance & 1.65-1.95 m height
+    js_m = torch.ones(64, dtype=torch.bool)
+    feed_js = BF.sample_incoming_feed(
+        torch.tensor([[-3.5, 0.0]]).repeat(64, 1),
+        dist_range=(0.0, 4.5),
+        flight_time_range=(0.90, 1.95),
+        hit_height_range=(0.55, 1.65),
+        high_intercept_height=(1.65, 1.95),
+        jump_smash_drill_mask=js_m,
+        generator=torch.Generator().manual_seed(11),
+    )
+    js_d = (feed_js["target"][:, :2] - torch.tensor([[-3.5, 0.0]])).norm(dim=-1)
+    assert (js_d >= 0.14).all() and (js_d <= 1.06).all()
+    assert (feed_js["target"][:, 2] >= 1.64).all() and (feed_js["target"][:, 2] <= 1.96).all()
 
     # Pure target-tracking placement reward (sigma=1.2, w_exp=11.0, w_lin=0.6):
     # exact hit gets +11.0, 3 m lazy center lob loses > 11 pts, wild 5 m miss stays > -3.0 (never discourages contact)

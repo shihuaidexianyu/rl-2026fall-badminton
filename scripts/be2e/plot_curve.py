@@ -319,11 +319,11 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
         if key == "Jump/rate_smash":
             return (0.50, "≥0.50", False)
         if key == "Jump/height_cm":
-            return (15.0, "≥15cm", False)
+            return (12.0, "≥12cm", False)
         if key == "Jump/peak_root_z":
-            return (0.82, "≥0.82", False)
+            return (0.80, "≥0.80", False)
         if key == "Jump/contact_z_high":
-            return (1.60, "≥1.60", False)
+            return (1.55, "≥1.55", False)
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":

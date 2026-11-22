@@ -364,7 +364,10 @@ class Be2eHitTaskCfg:
     receive_height_2a: tuple[float, float] = (0.85, 1.25)
     receive_height_2b: tuple[float, float] = (0.55, 1.65)
     high_intercept_prob: float = 0.0
-    high_intercept_height: tuple[float, float] = (1.70, 2.20)
+    high_intercept_height: tuple[float, float] = (1.65, 1.95)
+    jump_smash_drill_prob: float = 0.0
+    jump_smash_dist_range: tuple[float, float] = (0.15, 1.05)
+    jump_smash_flight_range: tuple[float, float] = (1.05, 1.55)
     approach_z_hi: float = 1.80
     receive_spawn_bounds: tuple[float, float, float, float] = (-5.2, -1.6, -1.8, 1.8)
     receive_yaw_jitter_2a: float = 0.20
@@ -653,10 +656,16 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
             (2.20, 3.30, 0.35),
             (3.30, 4.50, 0.25),
         )
-        # Stage 2D Airborne Intercept & Jump-Smash feeds (30% overhead 1.85-2.25 m + 2.50 m approach window)
-        self.hit.high_intercept_prob = 0.30
-        self.hit.high_intercept_height = (1.85, 2.25)
-        self.hit.approach_z_hi = 2.50
+        # Stage 2D Airborne Intercept & Jump-Smash feeds calibrated to exact T1 URDF physics:
+        #   * Standing sweet_spot max = 1.79 m | Jumping (+15-20 cm, root_z=0.82-0.87 m) = 1.94-1.99 m
+        #   * 25% dedicated near-range overhead smash drills (0.15-1.05 m, 1.65-1.95 m, shot_arc in [-1.0, -0.5])
+        #     + 15% overhead feeds inside the 75% full-court 0.25-4.50 m sprint distribution!
+        self.hit.jump_smash_drill_prob = 0.25
+        self.hit.jump_smash_dist_range = (0.15, 1.05)
+        self.hit.jump_smash_flight_range = (1.05, 1.55)
+        self.hit.high_intercept_prob = 0.15
+        self.hit.high_intercept_height = (1.65, 1.95)
+        self.hit.approach_z_hi = 2.30
         self.hit.rally_recover_s = (0.70, 1.30)
         self.hit.pool_fraction = 0.15
         self.hit.ball_obs_noise_m = 0.015
@@ -695,17 +704,17 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
         self.hit_rewards.sprint_dist_thresh = 0.45
 
-        # Active 0-step spatial racket-to-ball approach guidance + Stage 2D Scheme A Tempo Jump-Smash
-        # (pelvis-lift only, zero waist-height freebies, 35% lazy-wait discount on high overhead smash balls!)
+        # Active 0-step spatial racket-to-ball approach guidance + JumpProbe-verified zero-deadzone jump-smash
+        # (protects 79%+ contact rate via smash_wait_low_scale=1.0 while piling +20 pts upside onto true airborne smashes!)
         self.hit_rewards.interval_approach_active = 6.0
         self.hit_rewards.use_tempo_arc = True
         self.hit_rewards.arc_match = 3.0
-        self.hit_rewards.smash_bonus_weight = 4.0
+        self.hit_rewards.smash_bonus_weight = 4.5
         self.hit_rewards.jump_takeoff_weight = 25.0
-        self.hit_rewards.jump_apex_weight = 6.0
+        self.hit_rewards.jump_apex_weight = 8.0
         self.hit_rewards.airborne_contact_bonus = 10.0
-        self.hit_rewards.smash_wait_low_scale = 0.35
-        self.hit_rewards.jump_window_s = 0.42
+        self.hit_rewards.smash_wait_low_scale = 1.0
+        self.hit_rewards.jump_window_s = 0.55
         self.hit_rewards.jump_height_hi = 1.15
 
         # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)

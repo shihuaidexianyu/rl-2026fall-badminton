@@ -266,14 +266,14 @@ def jump_takeoff_reward(
     in_jump_win: torch.Tensor,
     *,
     weight: float = 25.0,
-    base_z: float = 0.70,
-    vz_floor: float = 0.35,
+    vz_weight: float = 4.0,
+    base_z: float = 0.68,
 ) -> torch.Tensor:
-    """Pre-contact upward takeoff impulse & pelvis lift reward on high/smash shots (zero sprint-bounce leakage)."""
-    need_jump = in_jump_win & ((ball_z > 1.55) | (shot_arc < -0.25))
-    elev = ((root_z - base_z) / 0.25).clamp(0.0, 1.2)
-    up_v = ((root_vz - vz_floor) / 1.45).clamp(0.0, 1.2)
-    return weight * (0.60 * elev + 0.40 * up_v) * need_jump.to(dtype=root_z.dtype)
+    """Zero-deadzone JumpProbe-verified vertical takeoff & pelvis lift reward on overhead/smash shots."""
+    need_jump = in_jump_win & ((ball_z > 1.45) | (shot_arc < -0.30))
+    elev = (root_z - base_z).clamp(0.0, 0.30)
+    up_v = root_vz.clamp(0.0, 2.5)
+    return (weight * elev + vz_weight * up_v) * need_jump.to(dtype=root_z.dtype)
 
 
 def jump_apex_progress(
@@ -281,11 +281,11 @@ def jump_apex_progress(
     best_root_z: torch.Tensor,
     active: torch.Tensor,
     *,
-    weight: float = 6.0,
-    root_floor: float = 0.70,
-    root_span: float = 0.25,
+    weight: float = 8.0,
+    root_floor: float = 0.68,
+    root_span: float = 0.20,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Monotonic telescoping pelvis jump-height progress (0-step credit; zero reward for flat knee-tucking)."""
+    """Monotonic zero-deadzone pelvis jump-height progress (0.68 -> 0.88 m = +40/m; zero knee-tucking loophole)."""
     cur = root_z.clamp(root_floor, root_floor + root_span)
     prev = best_root_z.clamp(root_floor, root_floor + root_span)
     delta = (cur - prev).clamp_min(0.0) / max(float(root_span), 1e-3)

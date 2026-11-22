@@ -129,7 +129,10 @@ def sample_incoming_feed(
     dist_max_per_env: torch.Tensor | None = None,
     dist_buckets: Sequence[tuple[float, float, float]] | None = None,
     high_intercept_prob: float = 0.0,
-    high_intercept_height: tuple[float, float] = (1.70, 2.20),
+    high_intercept_height: tuple[float, float] = (1.65, 1.95),
+    jump_smash_drill_mask: torch.Tensor | None = None,
+    jump_smash_dist_range: tuple[float, float] = (0.15, 1.05),
+    jump_smash_flight_range: tuple[float, float] = (1.05, 1.55),
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
@@ -192,6 +195,19 @@ def sample_incoming_feed(
         is_hi = torch.rand(n, device=dev, generator=generator) < float(high_intercept_prob)
         tz_hi = uni(high_intercept_height[0], high_intercept_height[1])
         tz = torch.where(is_hi, tz_hi, tz)
+
+    # Dedicated near-range overhead jump-smash drills: 0.15-1.05 m horizontal step + 1.65-1.95 m
+    # golden jump-smash zone (exact T1 URDF reach: 1.79 m standing -> 1.94-1.99 m with +15-20 cm jump).
+    if jump_smash_drill_mask is not None and jump_smash_drill_mask.any():
+        jm = jump_smash_drill_mask.to(device=dev, dtype=torch.bool)
+        jd = uni(jump_smash_dist_range[0], jump_smash_dist_range[1])
+        j_ang = uni(-math.pi, math.pi)
+        j_tx = (robot_xy[:, 0] + jd * j_ang.cos()).clamp(-6.2, -0.8)
+        j_ty = (robot_xy[:, 1] + jd * j_ang.sin()).clamp(-2.35, 2.35)
+        j_tz = uni(high_intercept_height[0], high_intercept_height[1])
+        tx = torch.where(jm, j_tx, tx)
+        ty = torch.where(jm, j_ty, ty)
+        tz = torch.where(jm, j_tz, tz)
     target = torch.stack((tx, ty, tz), dim=-1)
 
     actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)
@@ -199,6 +215,10 @@ def sample_incoming_feed(
     if max_req_move_speed > 0.0:
         min_t = actual_dist / max_req_move_speed + float(min_time_margin)
         t_flight = torch.maximum(t_flight, min_t).clamp(flight_time_range[0], max(flight_time_range[1], 2.35))
+    if jump_smash_drill_mask is not None and jump_smash_drill_mask.any():
+        jm = jump_smash_drill_mask.to(device=dev, dtype=torch.bool)
+        j_tf = uni(jump_smash_flight_range[0], jump_smash_flight_range[1])
+        t_flight = torch.where(jm, j_tf, t_flight)
 
     x_lo, x_hi, y_max, z_lo, z_hi = launch_region
     start = torch.stack((uni(x_lo, x_hi), uni(-y_max, y_max), uni(z_lo, z_hi)), dim=-1)
