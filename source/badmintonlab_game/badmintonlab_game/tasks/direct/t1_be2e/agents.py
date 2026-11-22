@@ -100,16 +100,16 @@ class Be2eHitPolishPPORunnerCfg(Be2eHitPPORunnerCfg):
 
 @configclass
 class Be2eHit2CPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
-    """Stage 2C/2D Precision Athletic PPO (low entropy to prevent std=0.46 blowup, enough KL/LR for stride expansion)."""
+    """Stage 2C Precision Skill-Ladder PPO (low entropy for crisp aiming + steady stride progression)."""
 
-    entropy_coef: float = 0.00015
+    entropy_coef: float = 0.0001
     num_learning_epochs: int = 5
     num_mini_batches: int = 16
-    learning_rate: float = 2.5e-4
-    critic_learning_rate: float = 6.0e-4
-    desired_kl: float = 0.016
-    max_kl: float = 0.040
-    max_actor_lr: float = 6.0e-4
+    learning_rate: float = 1.8e-4
+    critic_learning_rate: float = 5.0e-4
+    desired_kl: float = 0.014
+    max_kl: float = 0.035
+    max_actor_lr: float = 5.0e-4
     critic_warmup_max_iterations: int = 12
     actor_warmup_iterations: int = 6
 

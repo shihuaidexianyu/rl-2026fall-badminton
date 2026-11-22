@@ -126,6 +126,7 @@ def sample_incoming_feed(
     target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35),
     max_req_move_speed: float = 2.6,
     min_time_margin: float = 0.35,
+    dist_min_per_env: torch.Tensor | None = None,
     dist_max_per_env: torch.Tensor | None = None,
     dist_buckets: Sequence[tuple[float, float, float]] | None = None,
     high_intercept_prob: float = 0.0,
@@ -155,7 +156,28 @@ def sample_incoming_feed(
         return lo + (hi - lo) * torch.rand(n, device=dev, generator=generator)
 
     angle = uni(-math.pi, math.pi)
-    if dist_buckets is not None and len(dist_buckets) > 0:
+    if dist_min_per_env is not None and dist_max_per_env is not None:
+        lo_d = dist_min_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(0.0)
+        hi_d = dist_max_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(0.0)
+        hi_d = torch.maximum(hi_d, lo_d)
+        dist = lo_d + (hi_d - lo_d) * torch.rand(n, device=dev, generator=generator)
+
+        k_cand = 24
+        cx = target_bounds[0] + (target_bounds[1] - target_bounds[0]) * torch.rand(
+            (n, k_cand), device=dev, generator=generator, dtype=robot_xy.dtype
+        )
+        cy = target_bounds[2] + (target_bounds[3] - target_bounds[2]) * torch.rand(
+            (n, k_cand), device=dev, generator=generator, dtype=robot_xy.dtype
+        )
+        px = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1]).unsqueeze(1)
+        py = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3]).unsqueeze(1)
+        cand_x = torch.cat((px, cx), dim=1)
+        cand_y = torch.cat((py, cy), dim=1)
+        cand_d = ((cand_x - robot_xy[:, 0:1]).square() + (cand_y - robot_xy[:, 1:2]).square()).sqrt()
+        best = (cand_d - dist.unsqueeze(1)).abs().argmin(dim=1, keepdim=True)
+        tx = cand_x.gather(1, best).squeeze(1)
+        ty = cand_y.gather(1, best).squeeze(1)
+    elif dist_buckets is not None and len(dist_buckets) > 0:
         b_tensor = torch.tensor(dist_buckets, device=dev, dtype=robot_xy.dtype)
         probs = b_tensor[:, 2].clamp_min(0.0)
         probs = probs / probs.sum().clamp_min(1e-8)

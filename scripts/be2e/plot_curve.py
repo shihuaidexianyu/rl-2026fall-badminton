@@ -263,6 +263,13 @@ _CN_TITLES: dict[str, str] = {
     "Hit/forehand_rate": "正手击球占比",
     "Hit/backhand_rate": "反手击球占比",
     "Hit/face_net_yaw_deg": "追球面网偏角 (°)",
+    "Skill/mean_level": "逐环境闯关均级 (0→4)",
+    "Skill/frac_L4": "L4 毕业环境占比",
+    "Skill/L0_pass": "L0 近身正反手通过率",
+    "Skill/L1_pass": "L1 精准落点通过率",
+    "Skill/L2_pass": "L2 满场提速通过率",
+    "Skill/L3_pass": "L3 四角极限通过率",
+    "Skill/L4_pass": "L4 多拍抗扰通过率",
     "Hit/rally_legal_shots": "连续多拍合法拍数",
     "Jump/rate_all": "总起跳概率",
     "Jump/rate_smash": "扣杀/高球起跳概率",
@@ -324,6 +331,8 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.55, "≥0.55", False)
         if key == "Hit/face_net_yaw_deg":
             return (75.0, "≤75°", True)
+        if key == "Skill/mean_level":
+            return (3.0, "≥3.0", False)
         if key == "Jump/rate_smash":
             return (0.50, "≥0.50", False)
         if key == "Jump/height_cm":
@@ -400,7 +409,18 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "SP/pool_size",
         ]
     elif log.is_stage2c_turbo():
-        if "Hit/forehand_rate" in log.series:
+        if "Skill/mean_level" in log.series:
+            keys = [
+                "Skill/mean_level",
+                "Diag/peak_speed_mps",
+                "Hit/contact_rate",
+                "Hit/legal_return_rate",
+                "Hit/land_err_m",
+                "Hit/forehand_rate",
+                "Hit/face_net_yaw_deg",
+                "Hit/fall_rate",
+            ]
+        elif "Hit/forehand_rate" in log.series:
             keys = [
                 "Diag/peak_speed_mps",
                 "Diag/chase_speed_mps",
@@ -560,6 +580,16 @@ def diagnose_health(log: ParsedLog) -> list[str]:
             if fh is not None:
                 yaw_txt = f" · 偏角 {yaw_d:.0f}°" if yaw_d is not None else ""
                 parts.append(f"正手 {fh:.1%}/反手 {bh or 0.0:.1%}{yaw_txt}")
+            if "Skill/mean_level" in log.series:
+                lv_bits = [
+                    f"L{lv}:{log.latest(f'Skill/L{lv}_pass'):.0%}"
+                    for lv in range(5)
+                    if log.latest(f"Skill/L{lv}_pass") is not None
+                ]
+                f4 = log.latest("Skill/frac_L4")
+                if lv_bits:
+                    f4_txt = f" (毕业L4:{f4:.0%})" if f4 is not None else ""
+                    parts.append("闯关 " + " ".join(lv_bits) + f4_txt)
             notes.append("  ·  ".join(parts + alerts))
         elif log.is_polish():
             parts = [

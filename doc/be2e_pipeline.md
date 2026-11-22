@@ -12,6 +12,7 @@ Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codeba
 | `network.py` & `ppo.py` | LayerNorm MLP `Be2eActorCritic` (no `EmpiricalNormalization`) and `Be2ePPO` (Split Actor/Critic Adam, Critic-EV dynamic unfreeze, Actor LR warmup, per-mini-batch KL early stop). |
 | `ball_state.py`, `ball_triton.py`, `ball_feeder.py` | Triton-accelerated RK4 shuttle free-flight preview, causal intercept anchor, ballistic incoming feed solver, and Stage 2C `StratifiedBallPool`. |
 | `rewards.py` | Pure-PyTorch unit-tested reward primitives (locomotion, chase, nearest-side stance anchor, face-net footwork, RK4 placement/tempo-arc, contact-coupled airborne smash, fall clawback). |
+| `skill_ladder.py` | Per-environment 5-stage progressive skill ladder (`L0..L4`: forehand/backhand → pinpoint accuracy → full-court sprint → extreme corners → multi-rally + noise/push) with 25% anti-forgetting retention replay. |
 | `tactical.py`, `tactical_baseline.py`, `pfsp_pool.py`, `selfplay_env.py`, `fast_selfplay_env.py` | Stage 3 high-level 6D tactical policy (including `intercept_logit` out-of-bounds gate), 8-style baseline opponents, PFSP historical pool, fast surrogate warmup env, and 1 ms PhysX dual-agent self-play env. |
 
 ### Environments & Configs (`source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/`)

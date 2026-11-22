@@ -166,6 +166,12 @@ class Be2eHitCurriculumCfg:
     expand_return: float = 0.72
     expand_fall: float = 0.05
     expand_min_shots: int = 12000
+    # Per-environment 5-stage progressive skill ladder (L0..L4) + anti-forgetting retention replay
+    use_skill_ladder: bool = False
+    ladder_init_level: int = 0
+    ladder_replay_prob: float = 0.25
+    ladder_fail_demote_streak: int = 2
+    ladder_l4_rally_prob: float = 0.70
 
 
 @configclass
@@ -277,47 +283,46 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.action_target_overshoot_scale = 1.5
         self.rewards.action_oob = -0.1
 
-        # 15% sprint/recovery HIT_LOCO + 85% serve/receive/multi-rally hitting
-        self.hit.task_weights = (0.15, 0.10, 0.40, 0.35)
+        # 12% recovery HIT_LOCO + 8% serve + 80% per-env progressive skill ladder (L0-L3 single shot, L4 multi-rally)
+        self.hit.task_weights = (0.12, 0.08, 0.80, 0.00)
         self.loco.subtask_weights = (0.85, 0.15, 0.0)
         self.loco.agile_distance = (2.5, 5.2)
         self.loco.agile_face_travel = False
         self.loco.agile_face_net_prob = 0.75
         self.loco.agile_retarget_prob = 0.15
 
-        # Stratified full-court 0.25-4.50 m incoming feeds + widened out-of-bounds unconditional chase envelope
-        self.hit.receive_dist_start = 2.30
+        # Natural standing + overhead strike envelope (0.55-1.72 m; 100% reachable without dead jump-drill waste!)
+        self.hit.receive_dist_start = 1.30
         self.hit.receive_dist_max = 4.50
         self.hit.receive_flight_s_2b = (0.90, 1.95)
+        self.hit.receive_height_2b = (0.55, 1.72)
         self.hit.receive_max_req_speed = 2.35
         self.hit.receive_min_time_margin = 0.40
         self.hit.receive_spawn_bounds = (-5.2, -1.6, -1.9, 1.9)
         self.hit.receive_target_bounds = (-6.85, -0.60, -2.85, 2.85)
         self.hit.target_x_2b = (0.8, 6.4)
         self.hit.target_y_2b = 2.45
-        self.hit.receive_dist_buckets = (
-            (0.25, 1.20, 0.15),
-            (1.20, 2.20, 0.25),
-            (2.20, 3.30, 0.35),
-            (3.30, 4.50, 0.25),
-        )
-        # T1-calibrated overhead smash feeds (standing sweet_spot max = 1.79 m, jumping +15 cm = 1.94 m)
-        self.hit.jump_smash_drill_prob = 0.18
-        self.hit.jump_smash_dist_range = (0.15, 1.05)
-        self.hit.jump_smash_flight_range = (1.05, 1.55)
-        self.hit.high_intercept_prob = 0.15
-        self.hit.high_intercept_height = (1.65, 1.95)
-        self.hit.approach_z_hi = 2.30
+        self.hit.receive_dist_buckets = None
+        self.hit.jump_smash_drill_prob = 0.0
+        self.hit.high_intercept_prob = 0.0
+        self.hit.approach_z_hi = 2.10
         self.hit.rally_recover_s = (0.70, 1.30)
-        self.hit.pool_fraction = 0.15
+        # Applied ONLY on graduated L4 envs when use_skill_ladder=True (L0-L3 stay 100% clean & noise-free!)
+        self.hit.pool_fraction = 0.20
         self.hit.ball_obs_noise_m = 0.015
         self.hit.inflight_push_prob = 0.20
 
-        self.hit_curriculum.enabled = False
+        # Per-env 5-level progressive skill ladder (L0 forehand/backhand -> L1 precision -> L2 sprint -> L3 corners -> L4 battle)
+        # with 25% anti-forgetting retention replay on earlier mastered levels!
+        self.hit_curriculum.enabled = True
         self.hit_curriculum.per_env_dist = False
-        self.hit_curriculum.dist_levels = (2.0, 2.3, 2.6, 3.0, 3.4, 3.9, 4.5)
+        self.hit_curriculum.use_skill_ladder = True
+        self.hit_curriculum.ladder_init_level = 0
+        self.hit_curriculum.ladder_replay_prob = 0.25
+        self.hit_curriculum.ladder_fail_demote_streak = 2
+        self.hit_curriculum.ladder_l4_rally_prob = 0.70
 
-        # 1. Sprint & face-net badminton footwork
+        # 1. Sprint & nearest-side forehand/backhand badminton footwork
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
@@ -326,31 +331,31 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.rewards.a_brake = 7.0
         self.rewards.subtract_zero_baseline = True
         self.rewards.both_feet_air = 0.0
-        self.rewards.feet_air_time = 0.15
+        self.rewards.feet_air_time = 0.12
         self.rewards.air_time_floor = 0.0
         self.rewards.action_rate_legs_scale = 20.0
         self.rewards.clearance_band = (0.04, 0.30)
         self.rewards.foot_slip = -0.02
-        self.rewards.vel_track_narrow = 1.5
-        self.rewards.vel_track_wide = 0.7
-        self.rewards.vel_track_lin = 3.5
-        self.rewards.progress_best = 1.8
-        self.rewards.arrive_speed_bonus = 2.0
-        self.hit_rewards.chase_progress_per_m = 2.0
-        self.hit_rewards.chase_vel_weight = 4.8
+        self.rewards.vel_track_narrow = 1.2
+        self.rewards.vel_track_wide = 0.6
+        self.rewards.vel_track_lin = 2.5
+        self.rewards.progress_best = 1.2
+        self.rewards.arrive_speed_bonus = 1.5
+        self.hit_rewards.chase_progress_per_m = 1.2
+        self.hit_rewards.chase_vel_weight = 2.8
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.use_stance_anchor = True
-        self.hit_rewards.forehand_y_bias = 0.25
+        self.hit_rewards.forehand_y_bias = 0.15  # right & center -> forehand (+0.50 y); left -> closer backhand (-0.35 y)
         self.hit_rewards.forehand_y_offset = 0.50
         self.hit_rewards.backhand_y_offset = 0.35
         self.hit_rewards.stance_x_back_offset = 0.30
-        self.hit_rewards.chase_vel_radius = 0.55
+        self.hit_rewards.chase_vel_radius = 0.60
         self.hit_rewards.chase_turn_boost = 0.0
         self.hit_rewards.chase_turn_radius = 1.05
-        self.hit_rewards.face_net_chase_weight = -1.0
+        self.hit_rewards.face_net_chase_weight = -0.8  # free +/-90 deg cross-step; gentle penalty >90 deg back-to-net
         self.hit_rewards.face_net_free_yaw_rad = 1.57
         self.hit_rewards.clean_stroke_bonus = 2.0
-        self.hit_rewards.sprint_grav_scale = 0.08
+        self.hit_rewards.sprint_grav_scale = 0.10
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # 2. Lean stabilization (zero artificial wattage/torque penalty; hardware limits only)
@@ -362,13 +367,13 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.joint_power = 0.0
         self.hit_rewards.head_quiet = 0.15
 
-        # 3. Outcome-dominant target-tracking, tempo-arc & contact-coupled airborne jump-smash
+        # 3. Outcome-dominant pure target-tracking & tempo-arc (zero jump-smash distraction)
         self.hit_rewards.interval_approach_active = 1.0
         self.hit_rewards.use_tempo_arc = True
         self.hit_rewards.arc_match = 4.0
-        self.hit_rewards.smash_bonus_weight = 5.0
-        self.hit_rewards.airborne_contact_bonus = 16.0
-        self.hit_rewards.jump_window_s = 0.55
+        self.hit_rewards.smash_bonus_weight = 4.0
+        self.hit_rewards.airborne_contact_bonus = 0.0
+        self.hit_rewards.jump_window_s = 0.45
         self.hit_rewards.jump_height_hi = 1.15
         self.hit_rewards.miss = 0.0
         self.hit_rewards.contact_sweet = 5.0

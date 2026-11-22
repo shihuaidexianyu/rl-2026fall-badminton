@@ -1,0 +1,175 @@
+"""Per-environment 5-stage progressive badminton skill ladder with anti-forgetting retention replay.
+
+Instead of throwing all parallel environments into every difficulty simultaneously (which floods PPO
+with noisy failures and erodes earlier skills), each env independently advances through 5 stages:
+
+  * L0: Near-body forehand/backhand & clean net cross (0.25-1.30 m, noise-free, single shot)
+  * L1: Mid-court pinpoint placement & full arc control (0.40-2.10 m, land_err <= 0.75 m)
+  * L2: Full-court high-speed lateral cross-step sprint (2.00-3.30 m, peak_speed >= 1.95 m/s)
+  * L3: Extreme corner saves past singles lines (3.10-4.50 m, peak_speed >= 2.25 m/s)
+  * L4: Competition multi-rally (2-4 shots) + real-match pool + obs noise + in-flight pushes
+
+On every reset, graduated envs spend ``replay_prob`` (default 25%) of episodes re-testing a random
+earlier level ``0 .. level-1`` to prevent catastrophic forgetting; failing a retention check or
+falling demotes the env so the swarm self-balances across skills inside every PPO batch.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+
+NUM_SKILL_LEVELS: int = 5
+LEVEL_DIST_LO: tuple[float, ...] = (0.25, 0.40, 2.00, 3.10, 0.25)
+LEVEL_DIST_HI: tuple[float, ...] = (1.30, 2.10, 3.30, 4.50, 4.50)
+LEVEL_ERR_CAP: tuple[float, ...] = (1.25, 0.75, 0.95, 1.20, 1.20)
+LEVEL_MIN_SPEED: tuple[float, ...] = (0.0, 0.0, 1.95, 2.25, 0.0)
+
+
+@dataclass(frozen=True)
+class SkillLadderCfg:
+    """Hyperparameters for :class:`PerEnvSkillLadder`."""
+
+    replay_prob: float = 0.25
+    fail_demote_streak: int = 2
+    l0_min_side_y: float = 0.12
+    l0_max_yaw_rad: float = 1.65  # ~95 deg
+    l4_rally_prob: float = 0.70
+
+
+class PerEnvSkillLadder:
+    """100% GPU-vectorized per-environment skill progression & anti-forgetting replay manager."""
+
+    def __init__(
+        self,
+        num_envs: int,
+        device: torch.device | str,
+        cfg: SkillLadderCfg | None = None,
+        init_level: int = 0,
+    ) -> None:
+        self.num_envs = int(num_envs)
+        self.device = torch.device(device)
+        self.cfg = cfg or SkillLadderCfg()
+        init_l = max(0, min(NUM_SKILL_LEVELS - 1, int(init_level)))
+
+        self.level = torch.full((self.num_envs,), init_l, dtype=torch.long, device=self.device)
+        self.ep_level = torch.full((self.num_envs,), init_l, dtype=torch.long, device=self.device)
+        self.is_replay = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.fail_streak = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+
+        self._d_lo = torch.tensor(LEVEL_DIST_LO, dtype=torch.float32, device=self.device)
+        self._d_hi = torch.tensor(LEVEL_DIST_HI, dtype=torch.float32, device=self.device)
+        self._err_cap = torch.tensor(LEVEL_ERR_CAP, dtype=torch.float32, device=self.device)
+        self._min_spd = torch.tensor(LEVEL_MIN_SPEED, dtype=torch.float32, device=self.device)
+
+    def sample_episode_levels(
+        self, env_ids: torch.Tensor, generator: torch.Generator | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Assign active episode level ``ep_level`` (frontier or anti-forgetting replay < frontier)."""
+        if len(env_ids) == 0:
+            empty_l = torch.zeros(0, dtype=torch.long, device=self.device)
+            empty_b = torch.zeros(0, dtype=torch.bool, device=self.device)
+            return empty_l, empty_b
+
+        cur = self.level[env_ids]
+        u = torch.rand(len(env_ids), device=self.device, generator=generator)
+        do_replay = (cur > 0) & (u < float(self.cfg.replay_prob))
+        u_lvl = torch.rand(len(env_ids), device=self.device, generator=generator)
+        replay_lvl = (u_lvl * cur.clamp_min(1).float()).long().clamp_min(0)
+        ep_lvl = torch.where(do_replay, replay_lvl, cur)
+
+        self.ep_level[env_ids] = ep_lvl
+        self.is_replay[env_ids] = do_replay
+        return ep_lvl, do_replay
+
+    def dist_bounds(self, env_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return per-env ``(dist_min, dist_max)`` matching each env's active ``ep_level``."""
+        ep_lvl = self.ep_level[env_ids]
+        return self._d_lo[ep_lvl], self._d_hi[ep_lvl]
+
+    def evaluate_pass(
+        self,
+        ep_lvl: torch.Tensor,
+        *,
+        net_clear: torch.Tensor,
+        fault: torch.Tensor,
+        fallen: torch.Tensor,
+        land_err: torch.Tensor,
+        peak_speed: torch.Tensor,
+        contact_y_h: torch.Tensor,
+        contact_yaw_abs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Evaluate whether each shot satisfied the promotion/retention gate of its active ``ep_lvl``."""
+        clean_hit = net_clear & (~fault) & (~fallen)
+        err_ok = torch.isfinite(land_err) & (land_err <= self._err_cap[ep_lvl])
+        spd_ok = peak_speed >= self._min_spd[ep_lvl]
+
+        # L0 additionally checks un-jammed forehand/backhand lateral clearance & face-net posture
+        is_l0 = ep_lvl == 0
+        side_ok = (
+            (~is_l0)
+            | (
+                torch.isfinite(contact_y_h)
+                & (contact_y_h.abs() >= float(self.cfg.l0_min_side_y))
+                & torch.isfinite(contact_yaw_abs)
+                & (contact_yaw_abs <= float(self.cfg.l0_max_yaw_rad))
+            )
+        )
+        return clean_hit & err_ok & spd_ok & side_ok
+
+    def update(
+        self,
+        env_ids: torch.Tensor,
+        *,
+        net_clear: torch.Tensor,
+        missed: torch.Tensor,
+        fault: torch.Tensor,
+        fallen: torch.Tensor,
+        land_err: torch.Tensor,
+        peak_speed: torch.Tensor,
+        contact_y_h: torch.Tensor,
+        contact_yaw_abs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Update per-env mastery ``level`` and ``fail_streak`` after completed receive/rally shots.
+
+        Returns boolean ``passed`` mask for per-level telemetry logging.
+        """
+        if len(env_ids) == 0:
+            return torch.zeros(0, dtype=torch.bool, device=self.device)
+
+        cur_lvl = self.level[env_ids]
+        ep_lvl = self.ep_level[env_ids]
+        was_replay = self.is_replay[env_ids]
+        streak = self.fail_streak[env_ids]
+
+        passed = self.evaluate_pass(
+            ep_lvl,
+            net_clear=net_clear,
+            fault=fault,
+            fallen=fallen,
+            land_err=land_err,
+            peak_speed=peak_speed,
+            contact_y_h=contact_y_h,
+            contact_yaw_abs=contact_yaw_abs,
+        )
+
+        max_lvl = NUM_SKILL_LEVELS - 1
+        demote_n = max(1, int(self.cfg.fail_demote_streak))
+
+        # Frontier episodes: promote on pass, immediate demote on fall, demote after fail_demote_streak non-passes
+        frontier = ~was_replay
+        new_streak = torch.where(passed | fallen, torch.zeros_like(streak), streak + 1)
+        streak_demote = frontier & (~passed) & (~fallen) & (new_streak >= demote_n)
+        new_streak = torch.where(streak_demote, torch.zeros_like(new_streak), new_streak)
+
+        # Replay retention checks: passing confirms mastery (no bonus skip); falling or missing catches forgetting!
+        replay_regressed = was_replay & (fallen | missed | fault)
+
+        promote = frontier & passed
+        demote = (frontier & fallen) | streak_demote | replay_regressed
+
+        delta = promote.long() - demote.long()
+        self.level[env_ids] = (cur_lvl + delta).clamp(0, max_lvl)
+        self.fail_streak[env_ids] = torch.where(was_replay, streak, new_streak)
+        return passed
