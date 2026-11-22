@@ -11,7 +11,8 @@ import math
 from collections.abc import Sequence
 
 import torch
-from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_from_euler_xyz
+from isaaclab.utils.math import convert_quat, matrix_from_quat, quat_apply, quat_from_euler_xyz
+from isaacsim.core.simulation_manager import SimulationManager
 
 from badmintonlab_game.assets.court import net_height_at_y
 from badmintonlab_game.be2e import ball_feeder as BF
@@ -117,7 +118,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
             "center": torch.zeros((d1, n, 3), device=dev),
             "racket_quat": torch.zeros((d1, n, 4), device=dev),
             "ball_pos": torch.zeros((d1, n, 3), device=dev),
-            "ball_vel": torch.zeros((d1, n, 3), device=dev),
         }
         self._rec["racket_quat"][..., 0] = 1.0
         self.fall_substep = torch.full((n,), self.cfg.decimation, dtype=torch.long, device=dev)
@@ -299,10 +299,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
     def _record_substep(self, k: int) -> None:
         rec = self._rec
         rec["ball_pos"][k] = self.shuttle.data.root_pos_w
-        rec["ball_vel"][k] = self.shuttle.data.root_lin_vel_w
-        data = self.robot.data
-        rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
-        rec["racket_quat"][k] = data.body_link_quat_w[:, self.racket_id]
+        if 0 < k < self.cfg.decimation:
+            # Only the racket pose and sweet spot are used between control ticks.
+            # ArticulationData otherwise clones and reorders the poses of every link.
+            SimulationManager.get_physics_sim_view().update_articulations_kinematic()
+            poses = self.robot.root_physx_view.get_link_transforms()
+            rec["center"][k] = poses[:, self.sweet_id, :3]
+            rec["racket_quat"][k] = convert_quat(poses[:, self.racket_id, 3:7], to="wxyz")
+        else:
+            data = self.robot.data
+            rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
+            rec["racket_quat"][k] = data.body_link_quat_w[:, self.racket_id]
 
     def _locate_fall_substep(self) -> None:
         d = self.cfg.decimation
@@ -513,9 +520,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         # Optional tiny 2C observation noise (obs only; gated to graduated L4 envs when skill ladder is active)
         noise_m = self.cfg.hit.ball_obs_noise_m
+        noisy: torch.Tensor | bool = noise_m > 0.0
         if noise_m > 0.0:
             if self.skill_ladder is not None:
-                nm = (self.skill_ladder.ep_level >= NUM_SKILL_LEVELS - 1).to(dtype=ball_pos.dtype).unsqueeze(-1)
+                noisy = self.skill_ladder.ep_level >= NUM_SKILL_LEVELS - 1
+                nm = noisy.unsqueeze(-1)
             else:
                 nm = 1.0
             obs_pos = ball_pos + nm * (torch.rand_like(ball_pos) * 2.0 - 1.0) * noise_m
@@ -539,7 +548,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 | ((pc["t075"] > 0.0) & (pc["t075"] <= dt))
             )
             need = active_fly & (
-                self._prev_dirty | post_hit_fresh | cross_soon | (self._prev_age >= 10) | (noise_m > 0.0)
+                self._prev_dirty | post_hit_fresh | cross_soon | (self._prev_age >= 10) | noisy
             )
             cached = active_fly & (~need)
             if cached.any():
@@ -561,8 +570,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         else:
             need = active_fly & self._prev_dirty
 
-        if need.any():
-            r_ids = need.nonzero(as_tuple=False).squeeze(-1)
+        r_ids = need.nonzero(as_tuple=False).squeeze(-1)
+        if r_ids.numel() > 0:
             sub_prev = BS.preview_ball_trajectory_fast(obs_pos[r_ids], obs_vel[r_ids])
             for k, val in sub_prev.items():
                 pc[k][r_ids] = val
