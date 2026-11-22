@@ -20,6 +20,7 @@ from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.skill_ladder import NUM_SKILL_LEVELS, PerEnvSkillLadder, SkillLadderCfg
+from badmintonlab_game.be2e.task_events import update_chase_peak_speed
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import (
     SOLE_OFFSET,
@@ -224,6 +225,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.idle_power_sum = torch.zeros(n, device=dev)
         self.idle_power_cnt = torch.zeros(n, device=dev)
         self.peak_speed_ep = torch.zeros(n, device=dev)
+        self.chase_peak_speed_ep = torch.zeros(n, device=dev)
+        self.chase_peak_speed_shot = torch.zeros(n, device=dev)
+        self.shot_chase_distance = torch.full((n,), float("nan"), device=dev)
+        self.shot_chase_available_time = torch.full((n,), float("nan"), device=dev)
         self.shot_max_dist_ep = torch.zeros(n, device=dev)
         self.chase_speed_sum = torch.zeros(n, device=dev)
         self.chase_speed_cnt = torch.zeros(n, device=dev)
@@ -446,6 +451,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.step_in_approach_win[env_ids] = False
         self.best_approach_kern[env_ids] = 0.0
         self.chase_min_dist[env_ids] = 10.0
+        self.chase_peak_speed_shot[env_ids] = 0.0
+        self.shot_chase_distance[env_ids] = float("nan")
+        self.shot_chase_available_time[env_ids] = float("nan")
         self.pred40_paid[env_ids] = 0.0
         self.pred40_land_err[env_ids] = float("nan")
         self.pred40_net_z[env_ids] = float("nan")
@@ -1218,6 +1226,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Live biomechanics telemetry accumulators & monotonic chase distance progress
         spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
         self.peak_speed_ep = torch.maximum(self.peak_speed_ep, spd_xy)
+        self.chase_peak_speed_shot = update_chase_peak_speed(self.chase_peak_speed_shot, spd_xy, chase_active)
+        self.chase_peak_speed_ep = torch.maximum(self.chase_peak_speed_ep, self.chase_peak_speed_shot)
+        first_chase = chase_active & (self.chase_min_dist > 9.0)
+        self.shot_chase_distance = torch.where(first_chase, anchor_dist, self.shot_chase_distance)
+        self.shot_chase_available_time = torch.where(
+            first_chase, t_pred_hit, self.shot_chase_available_time
+        )
         far_chase = chase_active & (chase_dist > hrcfg.chase_vel_radius)
         self.chase_speed_sum += spd_xy * far_chase.float()
         self.chase_speed_cnt += far_chase.float()
@@ -1656,6 +1671,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "fell": float(self.fallen[i].item()),
                     "land_err": float(err[j].item()),
                     "shot_arc": float(self.shot_arc[i].item()),
+                    "chase_peak_speed": float(self.chase_peak_speed_shot[i].item()),
+                    "chase_distance": float(self.shot_chase_distance[i].item()),
+                    "chase_available_time": float(self.shot_chase_available_time[i].item()),
                     "pred_net_z": float(self.pred40_net_z[i].item()),
                 }
             )
@@ -1671,6 +1689,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.idle_power_sum,
                 self.idle_power_cnt,
                 self.peak_speed_ep,
+                self.chase_peak_speed_ep,
                 self.shot_max_dist_ep,
                 self.chase_speed_sum,
                 self.chase_speed_cnt,
@@ -1697,6 +1716,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         log["Diag/peak_speed_mps"] = (
             self.peak_speed_ep[ran][sprint_ep].mean() if sprint_ep.any() else self.peak_speed_ep[ran].mean()
         )
+        log["Diag/chase_peak_speed_mps"] = (
+            self.chase_peak_speed_ep[ran][sprint_ep].mean()
+            if sprint_ep.any()
+            else self.chase_peak_speed_ep[ran].mean()
+        )
         log["Diag/head_vel_rms"] = (self.head_vel_sq_sum[ran] / p_counts).sqrt().mean()
         log["Diag/foot_impact_peak_bw"] = self.foot_impact_peak_ep[ran].mean()
         has_idle = self.idle_power_cnt[ran] > 0.5
@@ -1712,14 +1736,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
             log["Hit/face_net_yaw_deg"] = (
                 self.chase_yaw_abs_sum[ran][has_chase_yaw] / self.chase_yaw_abs_cnt[ran][has_chase_yaw]
             ).mean() * (180.0 / math.pi)
-        # Snapshot episode peak speed BEFORE clearing telemetry accumulators (needed for L2/L3 speed gates!)
-        peak_speed_snap = self.peak_speed_ep.clone()
+        # Snapshot the pre-contact chase peak BEFORE clearing telemetry; whole-episode peak is diagnostic only.
+        chase_peak_speed_snap = self.chase_peak_speed_ep.clone()
         for buf in (
             self.power_sum,
             self.power_count,
             self.idle_power_sum,
             self.idle_power_cnt,
             self.peak_speed_ep,
+            self.chase_peak_speed_ep,
             self.chase_speed_sum,
             self.chase_speed_cnt,
             self.chase_yaw_abs_sum,
@@ -1829,7 +1854,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         fault=self.fault[rec_ids],
                         fallen=self.fallen[rec_ids],
                         land_err=rec_err,
-                        peak_speed=peak_speed_snap[rec_ids],
+                        peak_speed=chase_peak_speed_snap[rec_ids],
                         contact_y_h=self.shot_contact_y_h[rec_ids],
                         contact_yaw_abs=self.shot_contact_yaw_abs[rec_ids],
                     )
@@ -1843,7 +1868,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     log["Skill/catastrophic_failures_total"] = self.skill_ladder.catastrophic_failures.sum()
                 else:
                     self._update_per_env_dist(
-                        rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]), peak_speed=peak_speed_snap[rec_ids]
+                        rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]), peak_speed=chase_peak_speed_snap[rec_ids]
                     )
             self._hit_cur_buf[5] += hit_fell_f.sum()
             self._hit_cur_buf[6] += float(len(h_ids))
@@ -1884,7 +1909,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # In Stage 2C, gate expansion past level 2 (>2.6 m) on actual sprint speed >= 1.75 m/s
         # so envs never get buried in 4.0 m misses before their legs accelerate out of the 1.5 m/s basin.
         if self.hit_stage == "2c":
-            spd = peak_speed if peak_speed is not None else self.peak_speed_ep[env_ids]
+            spd = peak_speed if peak_speed is not None else self.chase_peak_speed_ep[env_ids]
             fast_enough = (cur_lvl < 2) | (spd >= 1.75)
             up = success & fast_enough
             delta = torch.where(up, torch.ones_like(env_ids), torch.where(success, torch.zeros_like(env_ids), -torch.ones_like(env_ids)))

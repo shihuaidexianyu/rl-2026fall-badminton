@@ -5,6 +5,13 @@ from __future__ import annotations
 import torch
 
 
+def update_chase_peak_speed(
+    current_peak: torch.Tensor, speed_xy: torch.Tensor, chase_active: torch.Tensor
+) -> torch.Tensor:
+    """Update a per-shot speed peak only during active, pre-contact incoming-ball chase steps."""
+    return torch.where(chase_active.bool(), torch.maximum(current_peak, speed_xy), current_peak)
+
+
 def early_arrival_event(
     *,
     moving: torch.Tensor,

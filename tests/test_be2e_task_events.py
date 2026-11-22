@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import torch
-from badmintonlab_game.be2e.task_events import early_arrival_event
+from badmintonlab_game.be2e.task_events import early_arrival_event, update_chase_peak_speed
 
 
 def test_early_arrival_requires_stable_hold_before_deadline():
@@ -64,3 +64,20 @@ def test_early_arrival_hold_must_be_contiguous_and_predeadline():
         events.append(bool(arrived[0]))
         arrive_paid |= arrived
     assert events == [False, True, False, False, False]
+
+
+def test_chase_peak_ignores_pre_feed_and_post_contact_recovery_sprints():
+    peak = torch.zeros(2)
+    # Before the feed, both robots sprint but no incoming-ball chase is active.
+    peak = update_chase_peak_speed(peak, torch.tensor([2.8, 2.8]), torch.tensor([False, False]))
+    assert peak.tolist() == [0.0, 0.0]
+    # Robot 0 chases slowly; robot 1 sprints to the ball before contact.
+    peak = update_chase_peak_speed(peak, torch.tensor([0.6, 1.4]), torch.tensor([True, True]))
+    peak = update_chase_peak_speed(peak, torch.tensor([0.8, 2.3]), torch.tensor([True, True]))
+    assert torch.allclose(peak, torch.tensor([0.8, 2.3]))
+    # Fast recovery after contact cannot satisfy an L2/L3 pre-contact speed gate.
+    peak = update_chase_peak_speed(peak, torch.tensor([3.2, 0.5]), torch.tensor([False, False]))
+    assert torch.allclose(peak, torch.tensor([0.8, 2.3]))
+    # A fall also closes the active chase window instead of adding a terminal-step peak.
+    peak = update_chase_peak_speed(peak, torch.tensor([4.0, 4.0]), torch.tensor([False, False]))
+    assert torch.allclose(peak, torch.tensor([0.8, 2.3]))
