@@ -127,18 +127,30 @@ class PFSPOpponentPool:
         self.ema_rally_hits: float = 0.0
         self._refresh_match_types()
 
-    def _refresh_match_types(self) -> None:
-        """Assign per-court ``match_type`` according to active phase and archive availability."""
-        if not self.in_selfplay:
-            self.match_type.fill_(MATCH_BASE)
+    def _refresh_match_types(self, court_ids: torch.Tensor | None = None) -> None:
+        """Assign ``match_type`` for ``court_ids`` (default: all courts) from the active phase/archive state.
+
+        Only ever mutates the courts explicitly passed in. This must be called for a court only when that
+        court is being reset (or at pool construction, before any court has started a rally) -- otherwise a
+        court's opponent identity (``match_type``/``hist_slot``) would change out from under it mid-rally,
+        e.g. when a new snapshot is archived or warmup promotes to selfplay while other courts are still
+        mid-rally against their previously assigned opponent.
+        """
+        ids = torch.arange(self.num_courts, device=self.device) if court_ids is None else court_ids
+        if len(ids) == 0:
             return
-        self.match_type[: self.n_self] = MATCH_SELF
+        if not self.in_selfplay:
+            self.match_type[ids] = MATCH_BASE
+            return
+        is_self = ids < self.n_self
+        is_hist = (ids >= self.n_self) & (ids < self.n_self + self.n_hist)
+        self.match_type[ids[is_self]] = MATCH_SELF
         if self.snapshots:
-            self.match_type[self.n_self : self.n_self + self.n_hist] = MATCH_HIST
+            self.match_type[ids[is_hist]] = MATCH_HIST
         else:
             # Before first historical snapshot exists, use baseline anchor (never idle courts)
-            self.match_type[self.n_self : self.n_self + self.n_hist] = MATCH_BASE
-        self.match_type[self.n_self + self.n_hist :] = MATCH_BASE
+            self.match_type[ids[is_hist]] = MATCH_BASE
+        self.match_type[ids[~is_self & ~is_hist]] = MATCH_BASE
 
     def sampling_probs(self) -> torch.Tensor:
         """Compute PFSP sampling probabilities across archived snapshots (harder opponents sampled more)."""
@@ -155,7 +167,7 @@ class PFSPOpponentPool:
         if len(court_ids) == 0:
             return
         m = len(court_ids)
-        self._refresh_match_types()
+        self._refresh_match_types(court_ids)
         self.learner_side[court_ids] = torch.randint(0, 2, (m,), dtype=torch.long, device=self.device)
         self.baseline_style[court_ids] = torch.randint(
             0, NUM_BASELINE_STYLES, (m,), dtype=torch.long, device=self.device
@@ -194,15 +206,19 @@ class PFSPOpponentPool:
             games=0,
         )
         if len(self.snapshots) >= self.max_snapshots:
-            # Evict the easiest (highest learner win rate) non-oldest snapshot to preserve anchor diversity
-            evict_idx = max(range(1, len(self.snapshots)), key=lambda i: self.snapshots[i].ema_learner_win)
-            self.snapshots.pop(evict_idx)
-            # Remap any active hist_slot indices cleanly
-            self.hist_slot = torch.where(self.hist_slot == evict_idx, torch.zeros_like(self.hist_slot), self.hist_slot)
-            self.hist_slot = torch.where(self.hist_slot > evict_idx, self.hist_slot - 1, self.hist_slot)
+            # Evict the easiest (highest learner win rate) non-oldest snapshot still NOT referenced by any
+            # live court's hist_slot, so a mid-rally court's opponent identity never changes under it. If
+            # every candidate is currently in use, skip eviction this call -- the pool temporarily grows by
+            # one and will shrink back down once courts reset and release their old slots.
+            in_use = set(self.hist_slot.unique().tolist()) - {-1}
+            evictable = [i for i in range(1, len(self.snapshots)) if i not in in_use]
+            if evictable:
+                evict_idx = max(evictable, key=lambda i: self.snapshots[i].ema_learner_win)
+                self.snapshots.pop(evict_idx)
+                # Remap hist_slot indices above the evicted slot (none point AT evict_idx, by construction)
+                self.hist_slot = torch.where(self.hist_slot > evict_idx, self.hist_slot - 1, self.hist_slot)
         self.snapshots.append(entry)
         self.last_archive_iter = int(iteration)
-        self._refresh_match_types()
         return entry
 
     def maybe_archive_snapshot(
@@ -328,13 +344,10 @@ class PFSPOpponentPool:
             self.in_selfplay = True
             if actor_for_promotion is not None:
                 self.add_snapshot(actor_for_promotion, iteration=iteration, tag=f"warmup_grad_{iteration}")
-            self._refresh_match_types()
-            # Reassign all courts cleanly on next reset (and immediately assign hist slots for hist slice)
-            hist_slice = torch.arange(self.n_self, self.n_self + self.n_hist, device=self.device, dtype=torch.long)
-            if len(hist_slice) > 0 and self.snapshots:
-                self.hist_slot[hist_slice] = torch.multinomial(
-                    self.sampling_probs(), len(hist_slice), replacement=True
-                )
+            # NOTE: intentionally do NOT touch match_type/hist_slot here. Every court is still mid-rally
+            # against its warmup-phase opponent; switching match_type now would swap opponent identity out
+            # from under a live rally. assign_on_reset() picks up the new in_selfplay=True phase (and a
+            # valid hist_slot) for each court independently, the next time that specific court resets.
             print(
                 f"[PFSP] Auto-promoted warmup -> selfplay! "
                 f"(win_vs_base={self.ema_win_base:.3f} >= {self.promote_win_rate:.2f}, "

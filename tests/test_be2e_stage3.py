@@ -293,9 +293,15 @@ def test_pfsp_pool_warmup_promotion_and_priority():
         )
     assert promoted and pool.in_selfplay
     assert len(pool.snapshots) == 1
+    # match_type must NOT change retroactively for courts that haven't reset yet: every court is still
+    # mid-rally against its warmup-phase opponent at the instant promotion happens.
+    assert (pool.match_type == MATCH_BASE).all()
+    # Once a court actually resets, it picks up the new in_selfplay=True phase (and a valid hist_slot).
+    pool.assign_on_reset(ids)
     assert (pool.match_type[: pool.n_self] == MATCH_SELF).all()
     assert (pool.match_type[pool.n_self : pool.n_self + pool.n_hist] == MATCH_HIST).all()
     assert (pool.match_type[pool.n_self + pool.n_hist :] == MATCH_BASE).all()
+    assert (pool.hist_slot[pool.n_self : pool.n_self + pool.n_hist] >= 0).all()
 
     # 3. Harder snapshot gets strictly higher PFSP sampling probability than easy snapshot
     pool.add_snapshot(dummy_actor, iteration=100, tag="hard")
@@ -341,6 +347,75 @@ def test_pfsp_pool_actor_out_dim_matches_tactical_contract():
         raise AssertionError("expected ValueError for mismatched actor_out_dim")
     except ValueError:
         pass
+
+
+def test_pfsp_pool_mid_rally_opponent_identity_is_stable():
+    """match_type/hist_slot for a court must never change except at that court's own assign_on_reset."""
+    pool = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2)
+    pool.assign_on_reset(torch.arange(10))
+    mt_before = pool.match_type.clone()
+    style_before = pool.baseline_style.clone()
+
+    # Archiving the first-ever snapshot while every court is mid-rally must not retroactively flip any
+    # court's match_type/baseline_style/hist_slot.
+    actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    pool.add_snapshot(actor, iteration=50)
+    assert torch.equal(pool.match_type, mt_before)
+    assert torch.equal(pool.baseline_style, style_before)
+
+    # Only courts actually passed to assign_on_reset pick up the new snapshot's availability.
+    pool.assign_on_reset(torch.arange(10))
+    hist_slice = slice(pool.n_self, pool.n_self + pool.n_hist)
+    assert (pool.match_type[hist_slice] == MATCH_HIST).all()
+    assert (pool.hist_slot[hist_slice] >= 0).all()
+
+
+def test_pfsp_pool_promotion_does_not_disturb_live_courts():
+    """Auto-promotion must not change match_type for courts that have not reset since promotion."""
+    pool = PFSPOpponentPool(
+        num_courts=20,
+        device="cpu",
+        initial_phase="auto",
+        promote_win_rate=0.65,
+        min_warmup_rallies=40,
+        pfsp_power=2.0,
+        pfsp_floor=0.05,
+        ema_alpha=0.25,
+    )
+    pool.assign_on_reset(torch.arange(20))
+    mt_before = pool.match_type.clone()
+    dummy_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    ids = torch.arange(20)
+    for it in (1, 2, 3, 4, 5, 6, 7):
+        pool.record_outcomes(
+            ids,
+            pool.learner_side.clone(),
+            actor_for_promotion=dummy_actor,
+            iteration=it,
+            serve_fault_rate=0.005,
+            self_fall_rate=0.01,
+            mean_rally_hits=4.2,
+        )
+    assert pool.in_selfplay
+    assert torch.equal(pool.match_type, mt_before)
+
+
+def test_pfsp_pool_eviction_skips_slots_in_live_use():
+    """Eviction must never repoint a hist_slot a mid-rally court is currently using to a different snapshot."""
+    pool = PFSPOpponentPool(
+        10, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2, max_snapshots=2
+    )
+    actors = [TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64)) for _ in range(2)]
+    for a in actors:
+        pool.add_snapshot(a, iteration=1)
+    pool.assign_on_reset(torch.arange(10))
+    slot_before = pool.hist_slot.clone()
+    assert (slot_before[pool.n_self : pool.n_self + pool.n_hist] >= 0).all()
+
+    new_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+    pool.add_snapshot(new_actor, iteration=10)  # both existing snapshots are referenced by live courts
+    assert len(pool.snapshots) == 3  # eviction skipped rather than disturbing a live court
+    assert torch.equal(pool.hist_slot, slot_before)
 
 
 class _MockRobot:
