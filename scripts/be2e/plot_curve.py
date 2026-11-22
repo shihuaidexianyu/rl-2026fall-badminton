@@ -267,6 +267,7 @@ _CN_TITLES: dict[str, str] = {
     "Jump/peak_root_z": "起跳质心峰高 (m)",
     "Jump/timing_lead_s": "起跳提前时机 (s)",
     "Jump/contact_z_high": "扣杀/高球击球高 (m)",
+    "Jump/airborne_hit_rate": "腾空同步扣杀率",
     "HitCur/receive_dist": "接球移动距离上限 (米)",
     "HitCur/receive_dist_p90": "接球距离 P90 (米)",
     "HitCur/bridge_scale": "探索桥梁退火系数",
@@ -324,6 +325,8 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
             return (0.80, "≥0.80", False)
         if key == "Jump/contact_z_high":
             return (1.55, "≥1.55", False)
+        if key == "Jump/airborne_hit_rate":
+            return (0.35, "≥0.35", False)
         return None
     if log.is_polish():
         if key == "Diag/mech_power_w":
@@ -525,8 +528,10 @@ def diagnose_health(log: ParsedLog) -> list[str]:
             ]
             j_lead = log.latest("Jump/timing_lead_s")
             j_all = log.latest("Jump/rate_all")
+            j_air = log.latest("Jump/airborne_hit_rate")
             if j_lead is not None:
-                parts.append(f"起跳提前 {j_lead:.2f}s (总跳 {j_all or 0.0:.1%})")
+                air_txt = f" · 同步空接 {j_air:.1%}" if j_air is not None else ""
+                parts.append(f"起跳提前 {j_lead:.2f}s (总跳 {j_all or 0.0:.1%}{air_txt})")
             notes.append("  ·  ".join(parts + alerts))
         elif log.is_polish():
             parts = [

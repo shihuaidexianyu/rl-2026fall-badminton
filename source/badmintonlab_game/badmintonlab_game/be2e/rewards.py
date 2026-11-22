@@ -294,6 +294,30 @@ def jump_apex_progress(
     return rew, updated
 
 
+def airborne_contact_score(
+    contact_z: torch.Tensor,
+    root_z: torch.Tensor,
+    both_air: torch.Tensor,
+    *,
+    z_floor: float = 1.35,
+    z_span: float = 0.50,
+    root_floor: float = 0.68,
+    root_span: float = 0.14,
+    true_air_z: float = 0.74,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Strictly contact-coupled airborne high-point jump-smash score & true-airborne mask.
+
+    * Pays 0.0 whenever ``contact_z <= z_floor`` (1.35 m) — eliminates early bunny-hop & land-then-hit hacks!
+    * Smooth gradient pulling BOTH ``contact_z`` (1.35 -> 1.95 m) and pelvis lift at contact (0.68 -> 0.82 m)
+      plus true airborne clearance (``both_air & root_z >= 0.74``) into exact temporal synchronization.
+    """
+    high_frac = ((contact_z - z_floor) / max(float(z_span), 1e-3)).clamp(0.0, 1.2)
+    lift_at_hit = ((root_z - root_floor) / max(float(root_span), 1e-3)).clamp(0.0, 1.2)
+    in_air_hit = both_air & (root_z >= true_air_z)
+    score = high_frac * (0.20 + 0.40 * lift_at_hit + 0.60 * in_air_hit.to(dtype=contact_z.dtype))
+    return score, in_air_hit
+
+
 def serve_height_warning_penalty(
     contact_z: torch.Tensor,
     is_serve_contact: torch.Tensor,

@@ -631,4 +631,40 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     assert math.isclose(anc[1, 1].item(), -3.20, abs_tol=1e-5)
 
 
+def test_stage2c_clean_precision_contract():
+    # Strictly contact-coupled airborne score:
+    #   0) Low grounded hit after early bunny-hop (1.21 m, 0.67 m) -> 0.0
+    #   1) Standing overhead reach (1.75 m, 0.68 m, grounded) -> gentle bridge (0.16)
+    #   2) Synchronized rising airborne smash (1.85 m, 0.75 m, both_air) -> strong reward (1.0)
+    #   3) Peak airborne jump-smash (1.90 m, 0.82 m, both_air) -> max upside (1.32)
+    score, in_air = RW.airborne_contact_score(
+        contact_z=torch.tensor([1.21, 1.75, 1.85, 1.90]),
+        root_z=torch.tensor([0.67, 0.68, 0.75, 0.82]),
+        both_air=torch.tensor([False, False, True, True]),
+    )
+    assert score[0].item() == 0.0 and not in_air[0].item()
+    assert math.isclose(score[1].item(), 0.16, abs_tol=1e-5) and not in_air[1].item()
+    assert math.isclose(score[2].item(), 1.0, abs_tol=1e-5) and in_air[2].item()
+    assert score[3].item() > 1.30 and in_air[3].item()
+
+    try:
+        from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHit2CPPOAlgorithmCfg
+        from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2CFastEnvCfg
+    except ModuleNotFoundError:
+        return
+
+    ppo_cfg = Be2eHit2CPPOAlgorithmCfg()
+    assert ppo_cfg.entropy_coef <= 0.0002
+    assert ppo_cfg.desired_kl <= 0.015 and ppo_cfg.max_kl <= 0.035
+
+    env_cfg = T1Be2eHit2CFastEnvCfg()
+    hr = env_cfg.hit_rewards
+    assert hr.jump_takeoff_weight == 0.0 and hr.jump_apex_weight == 0.0
+    assert hr.airborne_contact_bonus >= 16.0
+    assert hr.land_in == 0.0 and hr.miss == 0.0
+    assert hr.net_cross >= 5.0 and hr.land_acc_exp >= 16.0 and hr.clawback_cap >= 20.0
+    assert hr.chassis_smooth == 0.0 and hr.knee_ankle_smooth == 0.0 and hr.arm_elastic_damp == 0.0
+
+
+
 

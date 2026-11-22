@@ -233,6 +233,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_jump_height_m = torch.zeros(n, device=dev)
         self.shot_jump_root_z = torch.zeros(n, device=dev)
         self.best_jump_root_z = torch.full((n,), 0.68, device=dev)
+        self.contact_air_score = torch.zeros(n, device=dev)
+        self.shot_airborne_hit = torch.zeros(n, dtype=torch.bool, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
@@ -438,6 +440,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_jump_height_m[env_ids] = 0.0
         self.shot_jump_root_z[env_ids] = 0.0
         self.best_jump_root_z[env_ids] = 0.68
+        self.contact_air_score[env_ids] = 0.0
+        self.shot_airborne_hit[env_ids] = False
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -1037,15 +1041,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_jump_root_z = torch.where(
             jump_win, torch.maximum(self.shot_jump_root_z, root[:, 2]), self.shot_jump_root_z
         )
-        # Keep upper height band relaxed through airborne takeoff AND 0.45 s post-contact landing descent!
+        # Keep upper height band relaxed through airborne takeoff AND 0.45 s post-contact landing descent
+        # whenever ANY jump/airborne-smash reward is active (even when unconditional jump_takeoff_weight == 0)!
         jump_band_win = jump_win | (self.has_contact & (dt_hit >= 0.0) & (dt_hit < 0.45))
         base_h_cost = RW.elastic_height_cost(root[:, 2], cfg.root_height_nominal, band=hrcfg.root_height_band)
         jump_apex_ev = torch.zeros_like(self.clock)
-        if hrcfg.jump_takeoff_weight > 0.0 and hrcfg.root_height_band is not None:
+        if (hrcfg.jump_takeoff_weight > 0.0 or hrcfg.airborne_contact_bonus > 0.0) and hrcfg.root_height_band is not None:
             jump_h_cost = RW.elastic_height_cost(
                 root[:, 2], cfg.root_height_nominal, band=(hrcfg.root_height_band[0], hrcfg.jump_height_hi)
             )
             base_h_cost = torch.where(jump_band_win, jump_h_cost, base_h_cost)
+        if hrcfg.jump_takeoff_weight > 0.0:
             terms["jump_takeoff"] = RW.jump_takeoff_reward(
                 root[:, 2],
                 data.root_lin_vel_w[:, 2],
@@ -1281,18 +1287,23 @@ class T1Be2eHitEnv(T1Be2eEnv):
         contact_ev = legal_contact.float() * c_val * smash_hi_mult
         self.shot_paid += contact_ev
 
-        # (b2) T1-calibrated airborne high-point jump-smash contact bonus (0.0 below 1.35 m; 100% at >= 1.85 m airborne)
+        # (b2) Strictly contact-coupled airborne high-point jump-smash bonus:
+        #   * Zero reward if robot bunny-hopped early, landed, and hit below 1.35 m!
+        #   * Smooth gradient at exact contact instant pulling BOTH contact_z (1.35 -> 1.95 m) AND pelvis lift
+        #     (0.68 -> 0.82 m) + true airborne (both_air & root_z >= 0.74 m) into synchronization.
+        #   * 25% paid at contact (0-step credit) + 75% paid 40 ms later gated on net_clear (clawed back on net clip!).
         airborne_contact_ev = torch.zeros_like(self.clock)
+        air_score, in_air_hit = RW.airborne_contact_score(self.contact_z_w, root[:, 2], both_air)
+        self.shot_airborne_hit |= legal_contact & (~self.is_serve_shot) & in_air_hit
         if hrcfg.airborne_contact_bonus > 0.0:
-            high_frac = ((self.contact_z_w - 1.35) / 0.50).clamp(0.0, 1.2)
-            in_air_hit = both_air & (root[:, 2] >= 0.74)
-            air_score = torch.where(in_air_hit, high_frac, 0.40 * high_frac)
             elig_air = (
                 legal_contact
                 & (~self.is_serve_shot)
                 & (self.shot_need_jump | (self.shot_arc < -0.30) | (self.contact_z_w > 1.50))
             )
-            airborne_contact_ev = hrcfg.airborne_contact_bonus * air_score * elig_air.float()
+            eff_air = air_score * elig_air.float()
+            self.contact_air_score = torch.where(elig_air, eff_air, self.contact_air_score)
+            airborne_contact_ev = 0.25 * hrcfg.airborne_contact_bonus * eff_air
             self.shot_paid += airborne_contact_ev
 
         # (c) Serve height soft warning penalty in (1.08, 1.15]
@@ -1369,13 +1380,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     )
             else:
                 ar = torch.zeros_like(la)
+            air_clear = (
+                0.75 * hrcfg.airborne_contact_bonus * self.contact_air_score[ids] * pred["net_clear"].float()
+                if hrcfg.airborne_contact_bonus > 0.0
+                else torch.zeros_like(la)
+            )
+            airborne_contact_ev[ids] += air_clear
             land_acc_ev[ids] = la
             arc_ev[ids] = ar
-            self.pred40_paid[ids] = la + ar
+            self.pred40_paid[ids] = la + ar + air_clear
             self.pred40_land_err[ids] = (pred["land_p"][:, :2] - self.target_landing_court[ids]).norm(dim=-1)
             self.pred40_net_z[ids] = pred["net_z_out"]
             self.pred40_done[ids] = True
-            self.shot_paid[ids] += la + ar + out_prog_ev[ids]
+            self.shot_paid[ids] += la + ar + air_clear + out_prog_ev[ids]
 
         # (e) Actual net cross (+2.5) and actual in-bounds landing (+4.0)
         net_now = self.has_crossed_net & (~self.net_paid) & (~self.fault) & (~self.fallen)
@@ -1751,6 +1768,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 hi_hit = self.has_contact[rec_ids] & (need_j | (self.shot_arc[rec_ids] < -0.25))
                 if hi_hit.any():
                     log["Jump/contact_z_high"] = self.contact_z_w[rec_ids][hi_hit].mean()
+                    log["Jump/airborne_hit_rate"] = self.shot_airborne_hit[rec_ids][hi_hit].float().mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
                 self._update_per_env_dist(rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]))

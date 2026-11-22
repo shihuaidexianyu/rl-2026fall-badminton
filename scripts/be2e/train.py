@@ -55,6 +55,11 @@ parser.add_argument(
     help="On --init_checkpoint, reset per-joint std to crisp athletic fine-tune profile (hip/knee/waist 0.22, ankle 0.14, arm 0.15, head 0.04).",
 )
 parser.add_argument(
+    "--precision_std_bounds",
+    action="store_true",
+    help="Enforce tight precision max_std bounds (legs<=0.38, arms/ankles<=0.28, head<=0.10) and crisp init std (~0.15) on --init_checkpoint.",
+)
+parser.add_argument(
     "--pool_path",
     default=None,
     help="Optional Stage 2C StratifiedBallPool .pt path override (sets env_cfg.hit.pool_path).",
@@ -134,6 +139,16 @@ def main(env_cfg, agent_cfg):
 
         # Apply per-joint-group physical std bounds from actual robot joint order
         init_s, min_s, max_s = per_joint_std_bounds(vec_env.unwrapped.joint_names)
+        if args_cli.precision_std_bounds:
+            max_s = []
+            for jname in vec_env.unwrapped.joint_names:
+                if "Head" in jname:
+                    max_s.append(0.10)
+                elif "Shoulder" in jname or "Elbow" in jname or "_Ankle_" in jname:
+                    max_s.append(0.28)
+                else:
+                    max_s.append(0.38)
+            print(f"[INFO] Applied precision max_std bounds (mean cap={sum(max_s) / len(max_s):.3f})")
         runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=not agent_cfg.resume)
 
         if agent_cfg.resume:
@@ -156,7 +171,22 @@ def main(env_cfg, agent_cfg):
                         w0[:, sl].zero_()
                         zeroed += sl.stop - sl.start
                 print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
-            if args_cli.reset_finetune_std:
+            if args_cli.precision_std_bounds:
+                with torch.no_grad():
+                    for idx, jname in enumerate(vec_env.unwrapped.joint_names):
+                        if "Head" in jname:
+                            tgt_s = 0.06
+                        elif "Shoulder" in jname or "Elbow" in jname:
+                            tgt_s = 0.14
+                        elif "_Ankle_" in jname:
+                            tgt_s = 0.15
+                        else:
+                            tgt_s = 0.18
+                        runner.alg.policy.log_std[idx] = math.log(tgt_s)
+                print(
+                    f"[INFO] Reset crisp precision fine-tune std (mean={runner.alg.policy.log_std.exp().mean().item():.3f})"
+                )
+            elif args_cli.reset_finetune_std:
                 with torch.no_grad():
                     summary = []
                     for idx, jname in enumerate(vec_env.unwrapped.joint_names):

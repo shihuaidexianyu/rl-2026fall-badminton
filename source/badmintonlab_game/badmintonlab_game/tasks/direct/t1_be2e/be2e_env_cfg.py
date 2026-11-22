@@ -626,8 +626,8 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.action_target_overshoot_scale = 1.5
         self.rewards.action_oob = -0.1
 
-        # 30% long-runway sprint HIT_LOCO + 70% serve/receive/rally + speed-gated 2.3 -> 4.5 m receive expansion
-        self.hit.task_weights = (0.30, 0.08, 0.36, 0.26)
+        # 15% sprint/recovery HIT_LOCO + 85% serve/receive/multi-rally hitting (concentrate gradient on actual badminton!)
+        self.hit.task_weights = (0.15, 0.10, 0.40, 0.35)
         self.loco.subtask_weights = (0.85, 0.15, 0.0)
         self.loco.agile_distance = (2.5, 5.2)
         self.loco.agile_face_travel = True
@@ -658,9 +658,9 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         )
         # Stage 2D Airborne Intercept & Jump-Smash feeds calibrated to exact T1 URDF physics:
         #   * Standing sweet_spot max = 1.79 m | Jumping (+15-20 cm, root_z=0.82-0.87 m) = 1.94-1.99 m
-        #   * 25% dedicated near-range overhead smash drills (0.15-1.05 m, 1.65-1.95 m, shot_arc in [-1.0, -0.5])
-        #     + 15% overhead feeds inside the 75% full-court 0.25-4.50 m sprint distribution!
-        self.hit.jump_smash_drill_prob = 0.25
+        #   * 22% dedicated near-range overhead smash drills (0.15-1.05 m, 1.65-1.95 m, shot_arc in [-1.0, -0.5])
+        #     + 15% overhead feeds inside the 78% full-court 0.25-4.50 m sprint distribution!
+        self.hit.jump_smash_drill_prob = 0.22
         self.hit.jump_smash_dist_range = (0.15, 1.05)
         self.hit.jump_smash_flight_range = (1.05, 1.55)
         self.hit.high_intercept_prob = 0.15
@@ -676,7 +676,7 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_curriculum.per_env_dist = False
         self.hit_curriculum.dist_levels = (2.0, 2.3, 2.6, 3.0, 3.4, 3.9, 4.5)
 
-        # 1. Extreme sprint unlock (exact sprint_probe_v2 breakthrough recipe: subtract_zero_baseline + steep linear drive!)
+        # 1. Clean sprint unlock (lean shaping so pure hitting + target accuracy dominate >75% of total return!)
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
@@ -685,18 +685,18 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.rewards.a_brake = 7.0
         self.rewards.subtract_zero_baseline = True  # zero velocity reward at v=0 -> no standing/marching annuity!
         self.rewards.both_feet_air = 0.0  # allow true airborne sprint flight phase
-        self.rewards.feet_air_time = 0.25
+        self.rewards.feet_air_time = 0.10
         self.rewards.air_time_floor = 0.0
         self.rewards.action_rate_legs_scale = 20.0  # allow high-cadence hip/knee stride turnover
         self.rewards.clearance_band = (0.04, 0.30)  # allow athletic knee lift
         self.rewards.foot_slip = -0.02
-        self.rewards.vel_track_narrow = 2.0
-        self.rewards.vel_track_wide = 1.2
-        self.rewards.vel_track_lin = 4.5
-        self.rewards.progress_best = 2.2
-        self.rewards.arrive_speed_bonus = 3.0
-        self.hit_rewards.chase_progress_per_m = 2.0
-        self.hit_rewards.chase_vel_weight = 6.0
+        self.rewards.vel_track_narrow = 1.0
+        self.rewards.vel_track_wide = 0.5
+        self.rewards.vel_track_lin = 2.0
+        self.rewards.progress_best = 1.0
+        self.rewards.arrive_speed_bonus = 1.5
+        self.hit_rewards.chase_progress_per_m = 1.0
+        self.hit_rewards.chase_vel_weight = 2.5
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.chase_vel_radius = 0.70  # turn off raw sprint drive inside 70 cm reach zone for clean strike/jump!
         self.hit_rewards.chase_turn_boost = 0.45  # reward turning to sprint forward (+X_heading) on far balls (>1.05 m)
@@ -704,50 +704,50 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
         self.hit_rewards.sprint_dist_thresh = 0.45
 
-        # Active 0-step spatial racket-to-ball approach guidance + JumpProbe-verified zero-deadzone jump-smash
-        # (protects 79%+ contact rate via smash_wait_low_scale=1.0 while piling +20 pts upside onto true airborne smashes!)
-        self.hit_rewards.interval_approach_active = 6.0
+        # Strictly contact-coupled airborne jump-smash (ZERO unconditional pre-hit bunny-hop bribes!)
+        # Turning off jump_takeoff/jump_apex stops 79% early bunny-hop spam; high airborne_contact_bonus (+16,
+        # 25% at contact + 75% on 40 ms net_clear) rewards jumping ONLY when synchronized with a high-point strike.
+        self.hit_rewards.interval_approach_active = 1.0
         self.hit_rewards.use_tempo_arc = True
-        self.hit_rewards.arc_match = 3.0
-        self.hit_rewards.smash_bonus_weight = 4.5
-        self.hit_rewards.jump_takeoff_weight = 25.0
-        self.hit_rewards.jump_apex_weight = 8.0
-        self.hit_rewards.airborne_contact_bonus = 10.0
+        self.hit_rewards.arc_match = 4.0
+        self.hit_rewards.smash_bonus_weight = 5.0
+        self.hit_rewards.jump_takeoff_weight = 0.0
+        self.hit_rewards.jump_apex_weight = 0.0
+        self.hit_rewards.airborne_contact_bonus = 16.0
         self.hit_rewards.smash_wait_low_scale = 1.0
         self.hit_rewards.jump_window_s = 0.55
         self.hit_rewards.jump_height_hi = 1.15
 
-        # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
+        # 2. Lean survival/stability footprint (cut +13.8 pts/ep positive smooth annuities down to ~2.0 pts/ep!)
         self.rewards.root_height = -0.15
-        self.hit_rewards.root_height_band = (0.50, 0.68)  # 18 cm zero-penalty elastic crouch & push-off band
-        self.hit_rewards.chassis_smooth = 0.18
-        self.hit_rewards.foot_impact_soft = 0.18
+        self.hit_rewards.root_height_band = (0.50, 0.68)  # relaxed to 1.15 m during jump & landing window!
+        self.hit_rewards.chassis_smooth = 0.0
+        self.hit_rewards.foot_impact_soft = 0.05
         self.hit_rewards.foot_impact_bw_thresh = 2.8
-        self.hit_rewards.knee_ankle_smooth = 0.15
-        self.hit_rewards.arm_elastic_damp = 0.22
-        self.hit_rewards.arm_damp_swing_scale = 0.0  # 0.0 inside exp -> full +w during swing burst!
+        self.hit_rewards.knee_ankle_smooth = 0.0
+        self.hit_rewards.arm_elastic_damp = 0.0
+        self.hit_rewards.arm_damp_swing_scale = 0.0
 
-        # 3. Full-power unleashed (zero artificial wattage/torque penalty; real hardware motor limits only!) + head gimbal
+        # 3. Full-power unleashed (real hardware motor limits only) + lightweight head gimbal lock
         self.rewards.torque = 0.0
         self.hit_rewards.joint_power = 0.0
-        self.hit_rewards.head_quiet = 0.65  # POSITIVE exp(-h_cost / 8.0) -> strong non-vanishing gradient!
+        self.hit_rewards.head_quiet = 0.15
 
-        # Pure target-tracking & unconditional all-out chase contract (rebalanced so contact + aiming
-        # dominate empty chasing 3:1, fixing the mid-court arrived-and-whiffed miss mode):
+        # Pure outcome-dominant target-tracking & unconditional all-out chase contract (>75% of total return):
         #   * land_in = 0.0: NO generic "anywhere in bounds" bonus — all placement reward concentrates
-        #     strictly on landing at the commanded (target_x, target_y) with commanded shot_arc!
-        #   * miss = 0.0: NO flat miss penalty — going all-out to the physical reach envelope and
-        #     narrowly missing (+9..12 chase/approach) strictly beats giving up (0), while hitting
-        #     onto the commanded target (+30..44 with jump-smash) overwhelmingly dominates both!
+        #     strictly on hitting the commanded (target_x, target_y) with commanded shot_arc!
+        #   * miss = 0.0: unconditional all-out chase to the true physical reach envelope.
+        #   * clawback_cap = 22.0 + fall_2b = -8.0: ensures suicide-dives after a high-value hit never profit.
         self.hit_rewards.miss = 0.0
-        self.hit_rewards.contact_sweet = 4.0
+        self.hit_rewards.contact_sweet = 5.0
         self.hit_rewards.contact_frame_2b = 2.0
-        self.hit_rewards.net_cross = 3.0
+        self.hit_rewards.net_cross = 5.0
         self.hit_rewards.land_in = 0.0
-        self.hit_rewards.land_acc_exp = 12.0
-        self.hit_rewards.land_acc_lin = 0.6
-        self.hit_rewards.land_acc_sigma = 1.2
-        self.hit_rewards.fall_2b = -6.0
+        self.hit_rewards.land_acc_exp = 16.0
+        self.hit_rewards.land_acc_lin = 0.8
+        self.hit_rewards.land_acc_sigma = 1.0
+        self.hit_rewards.fall_2b = -8.0
+        self.hit_rewards.clawback_cap = 22.0
         self.termination.max_tilt_rad = 1.15
 
 
