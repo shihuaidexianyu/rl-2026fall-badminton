@@ -94,8 +94,13 @@ def _run_suite(
                 action = actor.act_inference(obs)
                 pre_legal = base.rally_legal_shots.clone()
                 pre_has_in = (base.has_landed_in | base.landed_in_final) & (~base.fault)
-                pre_fell = base.fallen.clone()
                 obs, _, dones, _ = vec_env.step(action)
+                # NOTE: base.fallen is read AFTER step(), not before. _reset_idx() (called inside step()
+                # for envs whose rally just ended) does not clear self.fallen, so this still reflects the
+                # physics state of the terminal step itself -- a fall that happens on the very step that
+                # also triggers `dones` is correctly counted. Reading it before step() (the old code) missed
+                # exactly that case, since self.fallen is recomputed fresh every physics step.
+                post_fell = base.fallen.clone()
                 active_mask = ~wave_done
                 if active_mask.any():
                     power_acc += float(base.last_mech_power_w[active_mask].mean().item())
@@ -114,7 +119,7 @@ def _run_suite(
             if len(done_ids) > 0:
                 for i in done_ids.tolist():
                     total_legal = int(pre_legal[i].item()) + int(pre_has_in[i].item())
-                    wave_rallies[i] = (total_legal, bool(pre_fell[i].item()))
+                    wave_rallies[i] = (total_legal, bool(post_fell[i].item()))
                 wave_done[done_ids] = True
             if wave_done.all():
                 break
