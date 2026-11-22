@@ -348,6 +348,49 @@ def test_pfsp_pool_actor_out_dim_matches_tactical_contract():
     except ValueError:
         pass
 
+    pool_bad_input = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", actor_in_dim=OL.HL_DIM - 1)
+    try:
+        pool_bad_input.add_snapshot(actor, iteration=1)
+        raise AssertionError("expected ValueError for mismatched actor_in_dim")
+    except ValueError:
+        pass
+
+    legacy_5d = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", actor_out_dim=5)
+    legacy_5d.add_snapshot(TAC.build_ln_mlp(OL.HL_DIM, 5, (64, 64)), iteration=1)
+    before = pool.snapshots[0]
+    try:
+        pool.load_state_dict(legacy_5d.state_dict())
+        raise AssertionError("expected 5D checkpoint pool to be rejected by the 6D contract")
+    except ValueError as exc:
+        assert "76->5" in str(exc) and "76->6" in str(exc)
+    assert pool.snapshots == [before]  # a failed load must not clear the existing archive
+
+
+def _assert_historical_calls_match_snapshot(pool: PFSPOpponentPool, calls: list[tuple[torch.Tensor, ...]]):
+    assert calls, "the historical-opponent branch was never exercised"
+    for obs, slots, actual in calls:
+        assert obs.shape == (len(slots), OL.HL_DIM)
+        assert actual.shape == (len(slots), OL.HL_ACT_DIM)
+        assert (slots >= 0).all()
+        for slot in slots.unique().tolist():
+            mask = slots == slot
+            with torch.no_grad():
+                expected = pool.snapshots[int(slot)].actor(obs[mask])
+            assert torch.allclose(actual[mask], expected, atol=1e-6)
+
+
+def _spy_historical_actions(pool: PFSPOpponentPool) -> list[tuple[torch.Tensor, ...]]:
+    calls: list[tuple[torch.Tensor, ...]] = []
+    original = pool.act_historical
+
+    def spy(obs, slots):
+        actual = original(obs, slots)
+        calls.append((obs.detach().clone(), slots.detach().clone(), actual.detach().clone()))
+        return actual
+
+    pool.act_historical = spy
+    return calls
+
 
 def test_pfsp_pool_mid_rally_opponent_identity_is_stable():
     """match_type/hist_slot for a court must never change except at that court's own assign_on_reset."""
@@ -687,6 +730,114 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     ppo.compute_returns(cur)
     stats = ppo.update()
     assert all(math.isfinite(v) for v in stats.values())
+
+
+def test_physx_wrapper_promotion_resume_and_async_historical_routing():
+    n = 10
+    sp_cfg = SimpleNamespace(
+        macro_steps=2,
+        macro_steps_min=2,
+        macro_steps_max=2,
+        initial_phase="auto",
+        min_warmup_rallies=1,
+        max_snapshots=1,
+        early_cross_bonus=0.0,
+        action_smooth_coef=0.0,
+        action_sat_coef=0.0,
+        self_fall_penalty=0.0,
+        both_sides_selfplay=False,
+    )
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (32, 32))
+    vec = SelfPlayHierarchicalVecEnv(_MockDualEnv(n), ll_actor, selfplay_cfg=sp_cfg)
+    actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32))
+    ids = torch.arange(n)
+    assert vec.pool.record_outcomes(
+        ids,
+        vec.pool.learner_side.clone(),
+        actor_for_promotion=actor,
+        iteration=1,
+        serve_fault_rate=0.0,
+        self_fall_rate=0.0,
+        mean_rally_hits=4.0,
+    )
+    vec._reset_wrapper_buffers(ids)
+    hist_ids = (vec.pool.match_type == MATCH_HIST).nonzero(as_tuple=False).squeeze(-1)
+    assert len(hist_ids) == vec.pool.n_hist and (vec.pool.hist_slot[hist_ids] >= 0).all()
+
+    calls = _spy_historical_actions(vec.pool)
+    vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(vec.pool, calls)
+
+    # A full pool and an asynchronous one-court reset must not retarget any other live court.
+    slots_before = vec.pool.hist_slot.clone()
+    vec.pool.add_snapshot(TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32)), iteration=2)
+    assert len(vec.pool.snapshots) == 2  # the in-use oldest slot cannot be evicted
+    assert torch.equal(vec.pool.hist_slot, slots_before)
+    vec._reset_wrapper_buffers(hist_ids[:1])
+    assert torch.equal(vec.pool.hist_slot[hist_ids[1:]], slots_before[hist_ids[1:]])
+    vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(vec.pool, calls[-1:])
+
+    # Reproduce the train-entry resume order: load the pool, assign every fresh episode, then act.
+    saved = vec.pool.state_dict()
+    resumed = SelfPlayHierarchicalVecEnv(_MockDualEnv(n), ll_actor, selfplay_cfg=sp_cfg)
+    resumed.pool.load_state_dict(saved)
+    resumed._reset_wrapper_buffers(ids)
+    resumed_calls = _spy_historical_actions(resumed.pool)
+    resumed.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(resumed.pool, resumed_calls)
+
+
+def test_fast_wrapper_promotion_resume_and_async_historical_routing():
+    from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv
+
+    n = 10
+    cfg = FastSelfPlayCfg(
+        num_courts=n,
+        initial_phase="auto",
+        min_warmup_rallies=1,
+        max_snapshots=1,
+        macro_steps=1,
+        macro_steps_min=1,
+        macro_steps_max=1,
+        early_cross_bonus=0.0,
+    )
+    vec = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu")
+    actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32))
+    ids = torch.arange(n)
+    assert vec.pool.record_outcomes(
+        ids,
+        vec.pool.learner_side.clone(),
+        actor_for_promotion=actor,
+        iteration=1,
+        serve_fault_rate=0.0,
+        self_fall_rate=0.0,
+        mean_rally_hits=4.0,
+    )
+    vec._reset_courts(ids)
+    hist_ids = (vec.pool.match_type == MATCH_HIST).nonzero(as_tuple=False).squeeze(-1)
+    assert len(hist_ids) == vec.pool.n_hist and (vec.pool.hist_slot[hist_ids] >= 0).all()
+
+    calls = _spy_historical_actions(vec.pool)
+    vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(vec.pool, calls)
+
+    slots_before = vec.pool.hist_slot.clone()
+    vec.pool.add_snapshot(TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32)), iteration=2)
+    assert len(vec.pool.snapshots) == 2
+    assert torch.equal(vec.pool.hist_slot, slots_before)
+    vec._reset_courts(hist_ids[:1])
+    assert torch.equal(vec.pool.hist_slot[hist_ids[1:]], slots_before[hist_ids[1:]])
+    vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(vec.pool, calls[-1:])
+
+    saved = vec.pool.state_dict()
+    resumed = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu")
+    resumed.pool.load_state_dict(saved)
+    resumed._reset_courts(ids)
+    resumed_calls = _spy_historical_actions(resumed.pool)
+    resumed.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    _assert_historical_calls_match_snapshot(resumed.pool, resumed_calls)
 
 
 def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):

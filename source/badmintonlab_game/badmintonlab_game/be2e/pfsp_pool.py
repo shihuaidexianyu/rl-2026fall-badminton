@@ -185,7 +185,13 @@ class PFSPOpponentPool:
 
     def add_snapshot(self, actor_mlp: nn.Sequential, iteration: int, tag: str | None = None) -> ArchivedOpponent:
         """Freeze a deep copy of the current Actor MLP and insert it into the PFSP pool."""
+        first_linear = next((m for m in actor_mlp.modules() if isinstance(m, nn.Linear)), None)
         last_linear = next((m for m in reversed(list(actor_mlp.modules())) if isinstance(m, nn.Linear)), None)
+        if first_linear is not None and int(first_linear.in_features) != self.actor_in_dim:
+            raise ValueError(
+                f"PFSPOpponentPool.add_snapshot: actor input dim {first_linear.in_features} does not match "
+                f"pool actor_in_dim={self.actor_in_dim}."
+            )
         if last_linear is not None and int(last_linear.out_features) != self.actor_out_dim:
             raise ValueError(
                 f"PFSPOpponentPool.add_snapshot: actor output dim {last_linear.out_features} does not match "
@@ -402,8 +408,21 @@ class PFSPOpponentPool:
         self.ema_serve_fault = float(state.get("ema_serve_fault", 0.0))
         self.ema_self_fall = float(state.get("ema_self_fall", 0.0))
         self.ema_rally_hits = float(state.get("ema_rally_hits", 0.0))
+        serialized_snapshots = state.get("snapshots", [])
+        # Reject an old 5D (or otherwise incompatible) pool before mutating the live archive. Previously
+        # these actors loaded successfully and failed only when act_historical wrote into the 6D buffer.
+        for index, item in enumerate(serialized_snapshots):
+            sd = item["state_dict"]
+            in_d = int(sd["0.weight"].shape[1])
+            last_idx = max(int(k.split(".")[0]) for k in sd if k.endswith(".weight") and sd[k].ndim == 2)
+            out_d = int(sd[f"{last_idx}.weight"].shape[0])
+            if in_d != self.actor_in_dim or out_d != self.actor_out_dim:
+                raise ValueError(
+                    f"PFSP snapshot {index} has actor dims {in_d}->{out_d}, but this pool requires "
+                    f"{self.actor_in_dim}->{self.actor_out_dim}; load it with its matching tactical contract."
+                )
         self.snapshots.clear()
-        for item in state.get("snapshots", []):
+        for item in serialized_snapshots:
             sd = item["state_dict"]
             h_dims = infer_ln_mlp_hidden_dims(sd, prefix="")
             in_d = int(sd["0.weight"].shape[1])
