@@ -5,6 +5,26 @@ from __future__ import annotations
 from typing import Any
 
 
+class Stage3UpdateClock:
+    """Track the update index independently of RSL-RL's externally updated iteration field.
+
+    ``OnPolicyRunner.learn`` sets ``current_learning_iteration = it`` only *after* ``alg.update()``
+    returns. A hooked update must therefore use this clock rather than reading that stale field.
+    Initialize with the first rollout/update index (0 for fresh training, N+1 after ``model_N``).
+    """
+
+    def __init__(self, first_update_iteration: int) -> None:
+        self.next_update_iteration = int(first_update_iteration)
+        if self.next_update_iteration < 0:
+            raise ValueError(f"Invalid first Stage 3 update iteration: {first_update_iteration}")
+
+    def complete_update(self) -> int:
+        """Return the just-completed update index and advance the following rollout by one."""
+        completed = self.next_update_iteration
+        self.next_update_iteration += 1
+        return completed
+
+
 def scheduled_macro_steps(
     iteration: int, *, jitter_start_iter: int, fine50hz_start_iter: int, base_macro_steps: int
 ) -> tuple[int, int]:

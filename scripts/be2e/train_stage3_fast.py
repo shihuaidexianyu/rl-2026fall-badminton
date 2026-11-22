@@ -29,6 +29,7 @@ from badmintonlab_game.be2e.stage3_checkpoint import (  # noqa: E402
     save_stage3_checkpoint,
 )
 from badmintonlab_game.be2e.stage3_schedule import (  # noqa: E402
+    Stage3UpdateClock,
     capture_training_state,
     prepare_first_rollout,
     scheduled_macro_steps,
@@ -198,11 +199,14 @@ def main() -> None:
         flush=True,
     )
 
+    # RSL-RL updates current_learning_iteration only after alg.update() returns, so use an
+    # independent clock for archiving and preparing the next rollout.
     orig_update = runner.alg.update
+    update_clock = Stage3UpdateClock(int(runner.current_learning_iteration))
 
     def hooked_update():
         res = orig_update()
-        it = int(runner.current_learning_iteration)
+        it = update_clock.complete_update()
         vec_env.on_iteration_end(it, runner.alg.policy, archive_interval=args.archive_interval)
         next_iteration = it + 1
         vec_env.current_iteration = next_iteration

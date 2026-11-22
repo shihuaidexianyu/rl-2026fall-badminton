@@ -13,6 +13,7 @@ from badmintonlab_game.be2e.stage3_checkpoint import (
     save_stage3_checkpoint,
 )
 from badmintonlab_game.be2e.stage3_schedule import (
+    Stage3UpdateClock,
     capture_training_state,
     prepare_first_rollout,
     scheduled_macro_steps,
@@ -80,6 +81,23 @@ def test_iteration_mismatch_and_failed_publication_are_rejected(tmp_path):
         save_stage3_checkpoint(str(unpublished), fail_save, {"tag": "incomplete"})
     assert not unpublished.exists()
     assert not list(tmp_path.glob(".stage3_*"))
+
+
+def test_update_clock_tracks_rsl_loop_indices_while_runner_field_lags():
+    clock = Stage3UpdateClock(0)
+    runner_current = 0
+    archived_iterations = []
+    for loop_iteration in range(3):
+        # alg.update() hook runs here, before OnPolicyRunner assigns current_learning_iteration=it.
+        assert clock.complete_update() == loop_iteration
+        archived_iterations.append(loop_iteration)
+        runner_current = loop_iteration
+    assert archived_iterations == [0, 1, 2]
+    assert runner_current == 2
+
+    resumed_clock = Stage3UpdateClock(runner_current + 1)
+    assert resumed_clock.complete_update() == 3
+    assert resumed_clock.next_update_iteration == 4
 
 
 class _RuntimeVecEnv:
