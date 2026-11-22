@@ -362,6 +362,9 @@ class Be2eHitTaskCfg:
     receive_dist_buckets: tuple[tuple[float, float, float], ...] | None = None
     receive_height_2a: tuple[float, float] = (0.85, 1.25)
     receive_height_2b: tuple[float, float] = (0.55, 1.65)
+    high_intercept_prob: float = 0.0
+    high_intercept_height: tuple[float, float] = (1.70, 2.20)
+    approach_z_hi: float = 1.80
     receive_spawn_bounds: tuple[float, float, float, float] = (-5.2, -1.6, -1.8, 1.8)
     receive_yaw_jitter_2a: float = 0.20
     receive_yaw_jitter_2b: float = 0.60
@@ -398,8 +401,9 @@ class Be2eHitTaskCfg:
 class Be2eHitRewardCfg:
     """Stage 2 pure-physical outcome + 40 ms RK4 placement + anti-suicide reward weights (plan_ac.md §5.2)."""
 
-    # Exploration bridges (2A initial -> linearly annealed to 0 in 2B)
+    # Exploration bridges (2A initial -> linearly annealed to 0 in 2B; interval_approach_active keeps 0-step spatial guidance on in 2C/2D)
     interval_approach: float = 8.0
+    interval_approach_active: float = 0.0
     interval_approach_sigma: float = 0.30
     interval_approach_sigma_wide: float = 0.95
     contact_bridge_2a: float = 2.5
@@ -415,11 +419,16 @@ class Be2eHitRewardCfg:
     collider_half_z: float = 0.10
     net_cross: float = 2.5
     land_in: float = 4.0
-    # 40 ms RK4 placement & arc match
+    # 40 ms RK4 placement & arc match (or Scheme A tempo / jump-smash arc match when use_tempo_arc=True)
     land_acc_exp: float = 6.0
     land_acc_lin: float = 0.5
     arc_match: float = 2.0
     arc_match_sigma: float = 0.65
+    use_tempo_arc: bool = False
+    smash_bonus_weight: float = 3.5
+    jump_takeoff_weight: float = 0.0
+    jump_window_s: float = 0.40
+    jump_height_hi: float = 1.15
     # Rule faults & warning
     fault_penalty: float = -5.0
     serve_warn_z: float = 1.08
@@ -438,6 +447,8 @@ class Be2eHitRewardCfg:
     chase_vel_weight: float = 0.0
     chase_vel_target: float = 3.4
     chase_vel_radius: float = 0.65
+    chase_turn_boost: float = 0.0
+    chase_turn_radius: float = 1.05
     # Causal gravity_xy scaling around swing & sprint acceleration lean
     swing_pre_window_s: float = 0.30
     swing_post_low_s: float = 0.15
@@ -628,6 +639,10 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
             (2.20, 3.30, 0.35),
             (3.30, 4.50, 0.25),
         )
+        # Stage 2D Airborne Intercept & Jump-Smash feeds (25% high overhead 1.70-2.20 m + 2.40 m approach window)
+        self.hit.high_intercept_prob = 0.25
+        self.hit.high_intercept_height = (1.70, 2.20)
+        self.hit.approach_z_hi = 2.40
         self.hit.rally_recover_s = (0.70, 1.30)
         self.hit.pool_fraction = 0.15
         self.hit.ball_obs_noise_m = 0.015
@@ -661,8 +676,19 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_vel_weight = 18.0
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.chase_vel_radius = 0.55
+        self.hit_rewards.chase_turn_boost = 0.45  # reward turning to sprint forward (+X_heading) on far balls (>1.05 m)
+        self.hit_rewards.chase_turn_radius = 1.05
         self.hit_rewards.sprint_grav_scale = 0.08  # allow ~24 deg forward sprint lean (matching sprint_probe_v2 -0.15)
         self.hit_rewards.sprint_dist_thresh = 0.45
+
+        # Active 0-step spatial racket-to-ball approach guidance + Stage 2D Scheme A Tempo Jump-Smash
+        self.hit_rewards.interval_approach_active = 4.5
+        self.hit_rewards.use_tempo_arc = True
+        self.hit_rewards.arc_match = 2.5
+        self.hit_rewards.smash_bonus_weight = 3.5
+        self.hit_rewards.jump_takeoff_weight = 3.0
+        self.hit_rewards.jump_window_s = 0.40
+        self.hit_rewards.jump_height_hi = 1.15
 
         # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
         self.rewards.root_height = -0.15

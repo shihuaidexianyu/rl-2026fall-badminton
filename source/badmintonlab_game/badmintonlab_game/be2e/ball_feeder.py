@@ -128,6 +128,8 @@ def sample_incoming_feed(
     min_time_margin: float = 0.35,
     dist_max_per_env: torch.Tensor | None = None,
     dist_buckets: Sequence[tuple[float, float, float]] | None = None,
+    high_intercept_prob: float = 0.0,
+    high_intercept_height: tuple[float, float] = (1.70, 2.20),
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
@@ -186,6 +188,10 @@ def sample_incoming_feed(
         tx = (robot_xy[:, 0] + dist * angle.cos()).clamp(target_bounds[0], target_bounds[1])
         ty = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3])
     tz = uni(hit_height_range[0], hit_height_range[1])
+    if high_intercept_prob > 0.0:
+        is_hi = torch.rand(n, device=dev, generator=generator) < float(high_intercept_prob)
+        tz_hi = uni(high_intercept_height[0], high_intercept_height[1])
+        tz = torch.where(is_hi, tz_hi, tz)
     target = torch.stack((tx, ty, tz), dim=-1)
 
     actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)

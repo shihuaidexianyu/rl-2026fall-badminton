@@ -222,6 +222,58 @@ def arc_match_reward(
     return weight * gauss((pred_net_z - z_target).square(), sigma) * legal_pred.float()
 
 
+def tempo_arc_match_reward(
+    pred_net_z: torch.Tensor,
+    pred_t_land: torch.Tensor,
+    v_out_z: torch.Tensor,
+    contact_z: torch.Tensor,
+    shot_arc: torch.Tensor,
+    net_clear_pred: torch.Tensor,
+    legal_pred: torch.Tensor,
+    *,
+    weight: float = 2.5,
+    smash_weight: float = 3.5,
+    sigma_z: float = 0.65,
+    sigma_t: float = 0.30,
+) -> torch.Tensor:
+    """Scheme A Tempo / Smash-to-Lob reward for ``shot_arc in [-1, 1]`` (zero interface change).
+
+    * ``shot_arc = -1.0`` (Jump-Smash / Fast Drive): tight net clearance (~1.55 m), minimum
+      flight time to floor (``t_target = 0.45 s``), downward outgoing ``v_out_z < 0``, and
+      high-point airborne interception ``contact_z > 1.45 m``.
+    * ``shot_arc = +1.0`` (High Defensive Clear): high net clearance (~3.65 m) and long
+      hang-time (``t_target = 1.35 s``).
+    """
+    z_target = 2.60 + 1.05 * shot_arc
+    t_target = 0.90 + 0.45 * shot_arc
+    z_k = gauss((pred_net_z - z_target).square(), sigma_z)
+    t_k = gauss((pred_t_land - t_target).square(), sigma_t)
+    tempo = weight * (0.55 * z_k + 0.45 * t_k) * legal_pred.float()
+
+    smash_ask = (-shot_arc - 0.20).clamp(0.0, 0.80) / 0.80
+    high_gain = ((contact_z - 1.45) / 0.65).clamp(0.0, 1.2)
+    down_gain = ((2.0 - v_out_z) / 8.0).clamp(0.0, 1.2)
+    smash_bonus = smash_weight * smash_ask * (0.55 * high_gain + 0.45 * down_gain) * net_clear_pred.float()
+    return tempo + smash_bonus
+
+
+def jump_takeoff_reward(
+    root_z: torch.Tensor,
+    root_vz: torch.Tensor,
+    ball_z: torch.Tensor,
+    shot_arc: torch.Tensor,
+    in_jump_win: torch.Tensor,
+    *,
+    weight: float = 3.0,
+    base_z: float = 0.65,
+) -> torch.Tensor:
+    """Pre-contact upward takeoff & airborne elevation reward on high overhead or smash shots."""
+    need_jump = in_jump_win & ((ball_z > 1.55) | (shot_arc < -0.25))
+    elev = ((root_z - base_z) / 0.25).clamp(0.0, 1.2)
+    up_v = (root_vz / 1.8).clamp(0.0, 1.0)
+    return weight * (0.60 * elev + 0.40 * up_v) * need_jump.to(dtype=root_z.dtype)
+
+
 def serve_height_warning_penalty(
     contact_z: torch.Tensor,
     is_serve_contact: torch.Tensor,
@@ -339,11 +391,17 @@ def chase_velocity_reward(
     radius_floor: float = 0.65,
     weight: float = 2.5,
     turbo_boost: float = 0.0,
+    v_fwd_h: torch.Tensor | None = None,
+    turn_radius: float = 1.05,
+    turn_boost: float = 0.0,
 ) -> torch.Tensor:
     """Signed sprint velocity projection toward incoming intercept anchor outside arm-reach radius.
 
     Zero-integral under oscillation, strictly masked off once within ``radius_floor`` so hitting
     alignment is never disturbed, and provides immediate 20 ms sprint acceleration gradients.
+    When ``turn_boost > 0`` and ``v_fwd_h`` (forward speed in heading frame) is provided, also
+    rewards pivoting the body to sprint forward toward far balls (``dist > turn_radius``) instead
+    of slow sideways crab-shuffling.
     """
     delta = anchor_xy - root_xy
     dist = delta.norm(dim=-1)
@@ -354,6 +412,10 @@ def chase_velocity_reward(
     if turbo_boost > 0.0:
         turbo = ((v_toward - 1.4) / max(v_target - 1.4, 0.5)).clamp(0.0, 1.5).square()
         scaled = scaled + float(turbo_boost) * turbo
+    if turn_boost > 0.0 and v_fwd_h is not None:
+        far_turn = active & (dist > turn_radius) & (v_toward > 0.25)
+        fwd_term = (v_fwd_h.clamp_min(0.0) / max(v_target, 1e-3)).clamp(0.0, 1.2)
+        scaled = scaled + float(turn_boost) * fwd_term * far_turn.to(dtype=vel_xy.dtype)
     return weight * scaled * far.to(dtype=vel_xy.dtype)
 
 

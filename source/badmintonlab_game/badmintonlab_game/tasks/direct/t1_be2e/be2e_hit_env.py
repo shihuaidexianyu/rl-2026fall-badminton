@@ -532,6 +532,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         preview = pc
         t_pred_hit, p_anchor_xy = BS.causal_intercept_anchor(preview)
+        # Stage 2D Scheme A: when smash is commanded (shot_arc < -0.25) and 1.40 m high-point crossing is ahead,
+        # anchor on the early high point p14 so the robot arrives early to jump-intercept instead of retreating!
+        if self.cfg.hit_rewards.use_tempo_arc:
+            use_hi = (preview["t14"] > 1e-4) & (self.shot_arc < -0.25) & (~is_serve)
+            hi_xy = torch.stack(
+                (preview["p14"][:, 0].clamp(-6.55, -0.45), preview["p14"][:, 1].clamp(-2.44, 2.44)), dim=-1
+            )
+            t_pred_hit = torch.where(use_hi, preview["t14"], t_pred_hit)
+            p_anchor_xy = torch.where(use_hi.unsqueeze(-1), hi_xy, p_anchor_xy)
 
         self._ball_cache = {
             "ball_pos": ball_pos,
@@ -588,6 +597,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 min_time_margin=hcfg.receive_min_time_margin,
                 dist_max_per_env=dist_max_env,
                 dist_buckets=hcfg.receive_dist_buckets if self.in_2b_plus else None,
+                high_intercept_prob=hcfg.high_intercept_prob if self.in_2b_plus else 0.0,
+                high_intercept_height=hcfg.high_intercept_height,
             )
             start[syn_mask] = feed["start"]
             vel[syn_mask] = feed["velocity"]
@@ -645,8 +656,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # 4. Compute substep-exact min sweet-spot-to-ball distance inside hitting window (1 ms / 2 ms precision)
         rec_b = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)  # (d+1, N, 3)
         sub_dist = (self._rec["center"] - self._rec["ball_pos"]).norm(dim=-1)  # (d+1, N), env_origins cancels
-        # Serve upper window capped at 1.45 m so approach bridge never rewards high-serve faults (> 1.15 m)
-        z_hi = torch.where(self.is_serve_shot, torch.full_like(self.clock, 1.45), torch.full_like(self.clock, 1.80))
+        # Serve upper window capped at 1.45 m so approach bridge never rewards high-serve faults (> 1.15 m);
+        # Receive/rally uses approach_z_hi (2.40 m in Stage 2C/2D to reward airborne jump-smash interceptions).
+        z_hi = torch.where(
+            self.is_serve_shot, torch.full_like(self.clock, 1.45), torch.full_like(self.clock, hcfg.approach_z_hi)
+        )
         sub_win = (
             self.ball_active.unsqueeze(0)
             & (rec_b[..., 0] < 0.0)
@@ -936,9 +950,29 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
 
         terms["gravity_xy"] = cfg.gravity_xy * grav_mult * data.projected_gravity_b[:, :2].square().sum(-1)
-        terms["root_height"] = cfg.root_height * RW.elastic_height_cost(
-            root[:, 2], cfg.root_height_nominal, band=hrcfg.root_height_band
+        jump_win = (
+            ball_inc
+            & (~self.is_serve_shot)
+            & (~self.has_contact)
+            & (~self.fallen)
+            & (t_pred_hit < hrcfg.jump_window_s)
+            & (anchor_dist < 1.10)
         )
+        base_h_cost = RW.elastic_height_cost(root[:, 2], cfg.root_height_nominal, band=hrcfg.root_height_band)
+        if hrcfg.jump_takeoff_weight > 0.0 and hrcfg.root_height_band is not None:
+            jump_h_cost = RW.elastic_height_cost(
+                root[:, 2], cfg.root_height_nominal, band=(hrcfg.root_height_band[0], hrcfg.jump_height_hi)
+            )
+            base_h_cost = torch.where(jump_win, jump_h_cost, base_h_cost)
+            terms["jump_takeoff"] = RW.jump_takeoff_reward(
+                root[:, 2],
+                data.root_lin_vel_w[:, 2],
+                bstate["obs_pos"][:, 2],
+                self.shot_arc,
+                jump_win,
+                weight=hrcfg.jump_takeoff_weight,
+            )
+        terms["root_height"] = cfg.root_height * base_h_cost
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
         terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
         norm_power, raw_watts = RW.phase_joint_power_cost(
@@ -974,6 +1008,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 radius_floor=hrcfg.chase_vel_radius,
                 weight=hrcfg.chase_vel_weight,
                 turbo_boost=0.60 if self.hit_stage == "2c" else 0.0,
+                v_fwd_h=v_h[:, 0],
+                turn_radius=hrcfg.chase_turn_radius,
+                turn_boost=hrcfg.chase_turn_boost,
             )
         if hrcfg.chassis_smooth != 0.0:
             # Zero-cost inside exp during active sprint/swing so sprinting gets full +w (zero slow-down bias!)
@@ -1121,12 +1158,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # ---- 4. Stage 2 Physical Shot Events (plan_ac.md §5.2)
         # (a) Monotonic telescoping dual-kernel approach progress (0-step credit assignment, zero backswing penalty)
         legal_contact = self.contact_new & (~self.high_serve_fault) & (~self.fallen)
+        app_w = max(self.bridge_scale * hrcfg.interval_approach, hrcfg.interval_approach_active)
         app_ev, self.best_approach_kern = RW.interval_approach_progress(
             active=self.step_in_approach_win,
             dist=self.step_min_rb_dist,
             best_kern=self.best_approach_kern,
             contact_now=legal_contact & (~is_loco),
-            weight=self.bridge_scale * hrcfg.interval_approach,
+            weight=app_w,
             sigma=hrcfg.interval_approach_sigma,
             sigma_wide=hrcfg.interval_approach_sigma_wide,
         )
@@ -1188,17 +1226,30 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 w_lin=hrcfg.land_acc_lin,
             )
             w_arc = self._cur_arc_weight()
-            ar = (
-                RW.arc_match_reward(
-                    pred["net_z_out"],
-                    self.shot_arc[ids],
-                    pred["land_in_opp"],
-                    weight=w_arc,
-                    sigma=hrcfg.arc_match_sigma,
-                )
-                if w_arc > 0.0
-                else torch.zeros_like(la)
-            )
+            if w_arc > 0.0:
+                if hrcfg.use_tempo_arc:
+                    ar = RW.tempo_arc_match_reward(
+                        pred["net_z_out"],
+                        pred["t_land"],
+                        bv[:, 2],
+                        self.contact_z_w[ids],
+                        self.shot_arc[ids],
+                        pred["net_clear"],
+                        pred["land_in_opp"],
+                        weight=w_arc,
+                        smash_weight=hrcfg.smash_bonus_weight,
+                        sigma_z=hrcfg.arc_match_sigma,
+                    )
+                else:
+                    ar = RW.arc_match_reward(
+                        pred["net_z_out"],
+                        self.shot_arc[ids],
+                        pred["land_in_opp"],
+                        weight=w_arc,
+                        sigma=hrcfg.arc_match_sigma,
+                    )
+            else:
+                ar = torch.zeros_like(la)
             land_acc_ev[ids] = la
             arc_ev[ids] = ar
             self.pred40_paid[ids] = la + ar

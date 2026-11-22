@@ -531,4 +531,51 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     assert ((real_d >= 2.20) & (real_d < 3.30)).float().mean().item() > 0.25
     assert (real_d >= 3.30).float().mean().item() > 0.18
 
+    # 7. Turn-to-sprint forward bonus, Scheme A tempo jump-smash arc reward, and airborne takeoff reward
+    r_crab = RW.chase_velocity_reward(
+        torch.tensor([[-4.0, 0.0]]),
+        torch.tensor([[2.0, 0.0]]),
+        torch.tensor([[-1.5, 0.0]]),
+        torch.tensor([True]),
+        v_target=3.4,
+        weight=10.0,
+        v_fwd_h=torch.tensor([0.0]),  # sideways crab-shuffle
+        turn_boost=0.45,
+    )
+    r_turn = RW.chase_velocity_reward(
+        torch.tensor([[-4.0, 0.0]]),
+        torch.tensor([[2.0, 0.0]]),
+        torch.tensor([[-1.5, 0.0]]),
+        torch.tensor([True]),
+        v_target=3.4,
+        weight=10.0,
+        v_fwd_h=torch.tensor([2.0]),  # turned body to sprint forward (+X_heading)
+        turn_boost=0.45,
+    )
+    assert r_turn.item() > r_crab.item() + 2.0
+
+    # Scheme A tempo_arc_match_reward: shot_arc = -1.0 strongly prefers high-point downward smash over slow lob
+    r_smash_vs_lob = RW.tempo_arc_match_reward(
+        pred_net_z=torch.tensor([1.60, 3.40]),
+        pred_t_land=torch.tensor([0.45, 1.30]),
+        v_out_z=torch.tensor([-4.0, 5.0]),
+        contact_z=torch.tensor([2.05, 1.05]),
+        shot_arc=torch.tensor([-1.0, -1.0]),
+        net_clear_pred=torch.tensor([True, True]),
+        legal_pred=torch.tensor([True, True]),
+    )
+    assert r_smash_vs_lob[0].item() > r_smash_vs_lob[1].item() + 4.0
+
+    # Jump takeoff reward fires inside jump window on high/smash balls
+    r_jmp = RW.jump_takeoff_reward(
+        root_z=torch.tensor([0.82, 0.82]),
+        root_vz=torch.tensor([1.5, 1.5]),
+        ball_z=torch.tensor([1.95, 1.00]),
+        shot_arc=torch.tensor([-0.8, 0.5]),
+        in_jump_win=torch.tensor([True, True]),
+        weight=3.0,
+    )
+    assert r_jmp[0].item() > 2.0 and r_jmp[1].item() == 0.0
+
+
 
