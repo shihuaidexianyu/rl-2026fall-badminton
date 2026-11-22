@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+from collections.abc import Callable
+
 import torch
+
+SKILL_LADDER_STATE_KEY = "skill_ladder_state"
 
 
 def load_actor_transfer(
@@ -46,3 +52,20 @@ def apply_resume_std_override(
     if override:
         policy.set_std_bounds(init_std, min_std, max_std, reset_log_std=False)
     policy.clamp_log_std_()
+
+
+def save_low_level_checkpoint(path: str, save_model: Callable[[str], None], skill_ladder_state: dict | None) -> None:
+    """Atomically publish a low-level model with its same-checkpoint curriculum state."""
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".be2e_model_", suffix=".pt", dir=directory)
+    os.close(fd)
+    try:
+        save_model(temporary)
+        payload = torch.load(temporary, map_location="cpu", weights_only=False)
+        payload[SKILL_LADDER_STATE_KEY] = skill_ladder_state
+        torch.save(payload, temporary)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)

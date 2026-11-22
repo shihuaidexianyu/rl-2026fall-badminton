@@ -50,6 +50,11 @@ parser.add_argument(
     help="Optional Stage 2C StratifiedBallPool .pt path override (sets env_cfg.hit.pool_path).",
 )
 parser.add_argument("--keep_checkpoints", type=int, default=4, help="Keep only the newest N model_*.pt checkpoints.")
+parser.add_argument(
+    "--reset_curriculum_on_resize",
+    action="store_true",
+    help="On resume with a different --num_envs, explicitly reinitialize per-env curriculum instead of raising.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -61,7 +66,12 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
-from badmintonlab_game.be2e.checkpoint_transfer import apply_resume_std_override, load_actor_transfer  # noqa: E402
+from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
+    SKILL_LADDER_STATE_KEY,
+    apply_resume_std_override,
+    load_actor_transfer,
+    save_low_level_checkpoint,
+)
 from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
@@ -147,6 +157,23 @@ def main(env_cfg, agent_cfg):
             )
             if args_cli.std_profile is not None:
                 print(f"[INFO] Applied explicit std_profile override after checkpoint load: {std_profile}")
+            resume_payload = torch.load(path, map_location="cpu", weights_only=False)
+            ladder = getattr(vec_env.unwrapped, "skill_ladder", None)
+            ladder_state = resume_payload.get(SKILL_LADDER_STATE_KEY)
+            if ladder is None and ladder_state is not None:
+                raise ValueError("Checkpoint contains a skill ladder, but the selected resume task does not")
+            if ladder is not None:
+                if ladder_state is None:
+                    print("[INFO] Legacy checkpoint has no curriculum state; using configured initial levels.")
+                else:
+                    restored = ladder.load_state_dict(
+                        ladder_state,
+                        allow_resize=args_cli.reset_curriculum_on_resize,
+                        resize_init_level=env_cfg.hit_curriculum.ladder_init_level,
+                    )
+                    print(f"[INFO] Curriculum restore: restored={restored} num_envs={ladder.num_envs}")
+                print("[INFO] Training-state resume: restarting all physical episodes with restored curriculum.")
+                vec_env.reset()
         elif args_cli.init_checkpoint:
             inherit_std = args_cli.inherit_init_log_std
             print(f"[INFO] Stage continuation (Actor weights only, fresh Critic) from: {args_cli.init_checkpoint}")
@@ -179,7 +206,9 @@ def main(env_cfg, agent_cfg):
         orig_save = runner.save
 
         def save_and_prune(path, infos=None):
-            orig_save(path, infos=infos)
+            ladder = getattr(vec_env.unwrapped, "skill_ladder", None)
+            ladder_state = ladder.state_dict() if ladder is not None else None
+            save_low_level_checkpoint(path, lambda temporary: orig_save(temporary, infos=infos), ladder_state)
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 
         runner.save = save_and_prune

@@ -173,3 +173,45 @@ class PerEnvSkillLadder:
         self.level[env_ids] = (cur_lvl + delta).clamp(0, max_lvl)
         self.fail_streak[env_ids] = torch.where(was_replay, streak, new_streak)
         return passed
+
+    def state_dict(self) -> dict[str, int | torch.Tensor]:
+        """Persist mastery and counters; active episode assignments are deliberately resampled on resume."""
+        return {
+            "version": 1,
+            "num_envs": self.num_envs,
+            "level": self.level.detach().cpu(),
+            "fail_streak": self.fail_streak.detach().cpu(),
+        }
+
+    def load_state_dict(self, state: dict, *, allow_resize: bool = False, resize_init_level: int = 0) -> bool:
+        """Restore per-env mastery, or explicitly reinitialize when the parallel env count changes.
+
+        Returns True for a real restore and False for an explicit resize/reinitialization. A size mismatch
+        otherwise raises so a resume cannot silently relabel every court's difficulty. Physical episodes
+        must be reset by the caller after this method; no mid-episode physics state is serialized here.
+        """
+        saved_n = int(state.get("num_envs", len(state["level"])))
+        if saved_n != self.num_envs:
+            if not allow_resize:
+                raise ValueError(
+                    f"Skill ladder has {saved_n} envs but resume created {self.num_envs}; "
+                    "use --reset_curriculum_on_resize to explicitly reinitialize curriculum state"
+                )
+            initial = max(0, min(NUM_SKILL_LEVELS - 1, int(resize_init_level)))
+            self.level.fill_(initial)
+            self.fail_streak.zero_()
+            self.ep_level.fill_(initial)
+            self.is_replay.zero_()
+            return False
+
+        level = torch.as_tensor(state["level"], device=self.device, dtype=torch.long)
+        streak = torch.as_tensor(state.get("fail_streak", torch.zeros_like(level)), device=self.device, dtype=torch.long)
+        if level.shape != (self.num_envs,) or streak.shape != (self.num_envs,):
+            raise ValueError("Invalid per-env skill ladder checkpoint shapes")
+        if bool(((level < 0) | (level >= NUM_SKILL_LEVELS)).any()) or bool((streak < 0).any()):
+            raise ValueError("Invalid per-env skill ladder checkpoint values")
+        self.level.copy_(level)
+        self.fail_streak.copy_(streak)
+        self.ep_level.copy_(level)
+        self.is_replay.zero_()
+        return True

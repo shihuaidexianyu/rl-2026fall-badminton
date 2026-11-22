@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import math
 
+import pytest
 import torch
-from badmintonlab_game.be2e.checkpoint_transfer import apply_resume_std_override, load_actor_transfer
+from badmintonlab_game.be2e.checkpoint_transfer import (
+    SKILL_LADDER_STATE_KEY,
+    apply_resume_std_override,
+    load_actor_transfer,
+    save_low_level_checkpoint,
+)
 from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.ppo import Be2ePPO, SplitOptimizer
+from badmintonlab_game.be2e.skill_ladder import PerEnvSkillLadder
 from tensordict import TensorDict
 
 
@@ -173,3 +180,34 @@ def test_save_load_preserves_the_next_ppo_update():
         continuous.policy.state_dict().items(), resumed.policy.state_dict().items()
     ):
         assert torch.allclose(expected, actual, atol=1e-7), name
+
+
+def test_skill_ladder_checkpoint_restores_levels_and_requires_explicit_resize(tmp_path):
+    ladder = PerEnvSkillLadder(3, "cpu", init_level=0)
+    ladder.level.copy_(torch.tensor([1, 3, 4]))
+    ladder.fail_streak.copy_(torch.tensor([0, 2, 1]))
+    ladder.ep_level.copy_(torch.tensor([0, 1, 2]))
+    ladder.is_replay.fill_(True)
+    state = ladder.state_dict()
+
+    model = tmp_path / "model_12.pt"
+
+    def save_model(path: str) -> None:
+        torch.save({"iter": 12, "model_state_dict": {}}, path)
+
+    save_low_level_checkpoint(str(model), save_model, state)
+    payload = torch.load(model, map_location="cpu", weights_only=False)
+    restored = PerEnvSkillLadder(3, "cpu", init_level=0)
+    assert restored.load_state_dict(payload[SKILL_LADDER_STATE_KEY])
+    assert restored.level.tolist() == [1, 3, 4]
+    assert restored.fail_streak.tolist() == [0, 2, 1]
+    assert restored.ep_level.tolist() == [1, 3, 4]  # new physical episodes start at restored mastery
+    assert not restored.is_replay.any()
+
+    resized = PerEnvSkillLadder(2, "cpu", init_level=0)
+    with pytest.raises(ValueError, match="reset_curriculum_on_resize"):
+        resized.load_state_dict(state)
+    assert not resized.load_state_dict(state, allow_resize=True, resize_init_level=2)
+    assert resized.level.tolist() == [2, 2]
+    assert resized.fail_streak.tolist() == [0, 0]
+    assert resized.ep_level.tolist() == [2, 2]
