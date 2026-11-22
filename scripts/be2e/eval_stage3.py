@@ -81,11 +81,13 @@ def _eval_matchup(
     outcomes_fall: list[bool] = []
 
     while len(outcomes_hits) < target_rallies:
-        obs_td, _ = vec_env.reset()
+        vec_env.reset()
         vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
         vec_env.pool.baseline_style.fill_(style_id)
         vec_env.pool.learner_side.copy_(balanced_side)
-
+        # reset() builds observations from the randomized assignment made by assign_on_reset().
+        # The action loop below rebuilds them after these deterministic overrides, including after
+        # every automatic mid-wave reset performed by step().
         wave_done = torch.zeros(n, dtype=torch.bool, device=vec_env.device)
         wave_win = [False] * n
         wave_dec = [False] * n
@@ -98,6 +100,10 @@ def _eval_matchup(
             vec_env.pool.match_type.fill_(MATCH_SELF if mode == "mirror" else MATCH_BASE)
             vec_env.pool.baseline_style.fill_(style_id)
             vec_env.pool.learner_side.copy_(balanced_side)
+            # step() can reset finished courts and randomize their assignment before returning obs_td.
+            # Recompute after restoring the deterministic assignment so observation extraction, action
+            # routing, and outcome bookkeeping all refer to the same learner side on EVERY macro-step.
+            obs_td = vec_env._refresh_hl_obs()
             action = hl_actor(obs_td["policy"])
             obs_td, rew, done, extras = vec_env.step(action)
             newly = done.bool() & (~wave_done)
