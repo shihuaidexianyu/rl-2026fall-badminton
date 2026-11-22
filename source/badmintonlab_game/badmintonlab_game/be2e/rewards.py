@@ -265,38 +265,32 @@ def jump_takeoff_reward(
     shot_arc: torch.Tensor,
     in_jump_win: torch.Tensor,
     *,
-    weight: float = 3.0,
-    base_z: float = 0.67,
-    min_sole_z: torch.Tensor | None = None,
-    both_air: torch.Tensor | None = None,
+    weight: float = 25.0,
+    base_z: float = 0.70,
+    vz_floor: float = 0.35,
 ) -> torch.Tensor:
-    """Pre-contact upward takeoff impulse & true airborne elevation reward on high/smash shots."""
-    need_jump = in_jump_win & ((ball_z > 1.50) | (shot_arc < -0.25))
+    """Pre-contact upward takeoff impulse & pelvis lift reward on high/smash shots (zero sprint-bounce leakage)."""
+    need_jump = in_jump_win & ((ball_z > 1.55) | (shot_arc < -0.25))
     elev = ((root_z - base_z) / 0.25).clamp(0.0, 1.2)
-    up_v = (root_vz / 1.6).clamp(0.0, 1.2)
-    if min_sole_z is not None and both_air is not None:
-        sole_elev = ((min_sole_z - 0.03) / 0.20).clamp(0.0, 1.2) * both_air.to(dtype=root_z.dtype)
-        score = 0.35 * up_v + 0.35 * elev + 0.30 * sole_elev
-    else:
-        score = 0.60 * elev + 0.40 * up_v
-    return weight * score * need_jump.to(dtype=root_z.dtype)
+    up_v = ((root_vz - vz_floor) / 1.45).clamp(0.0, 1.2)
+    return weight * (0.60 * elev + 0.40 * up_v) * need_jump.to(dtype=root_z.dtype)
 
 
 def jump_apex_progress(
-    min_sole_z: torch.Tensor,
-    best_sole_z: torch.Tensor,
+    root_z: torch.Tensor,
+    best_root_z: torch.Tensor,
     active: torch.Tensor,
     *,
-    weight: float = 4.0,
-    sole_floor: float = 0.03,
-    sole_span: float = 0.22,
+    weight: float = 6.0,
+    root_floor: float = 0.70,
+    root_span: float = 0.25,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Monotonic telescoping jump-height progress (0-step credit, strictly ignores <= 3 cm running strides)."""
-    cur = min_sole_z.clamp(sole_floor, sole_floor + sole_span)
-    prev = best_sole_z.clamp(sole_floor, sole_floor + sole_span)
-    delta = (cur - prev).clamp_min(0.0) / max(float(sole_span), 1e-3)
-    rew = weight * delta * active.to(dtype=min_sole_z.dtype)
-    updated = torch.where(active, torch.maximum(best_sole_z, cur), best_sole_z)
+    """Monotonic telescoping pelvis jump-height progress (0-step credit; zero reward for flat knee-tucking)."""
+    cur = root_z.clamp(root_floor, root_floor + root_span)
+    prev = best_root_z.clamp(root_floor, root_floor + root_span)
+    delta = (cur - prev).clamp_min(0.0) / max(float(root_span), 1e-3)
+    rew = weight * delta * active.to(dtype=root_z.dtype)
+    updated = torch.where(active, torch.maximum(best_root_z, cur), best_root_z)
     return rew, updated
 
 

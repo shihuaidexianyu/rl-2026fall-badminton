@@ -566,26 +566,24 @@ def test_stage2c_turbo_elastic_and_head_gimbal_rewards():
     )
     assert r_smash_vs_lob[0].item() > r_smash_vs_lob[1].item() + 4.0
 
-    # Jump takeoff reward & monotonic jump_apex_progress (ignores <= 3 cm running strides, telescopes on real jump!)
+    # Jump takeoff reward & monotonic pelvis jump_apex_progress (zero reward for flat running / knee-tucking!)
     r_jmp = RW.jump_takeoff_reward(
-        root_z=torch.tensor([0.82, 0.82]),
-        root_vz=torch.tensor([1.5, 1.5]),
-        ball_z=torch.tensor([1.95, 1.00]),
-        shot_arc=torch.tensor([-0.8, 0.5]),
-        in_jump_win=torch.tensor([True, True]),
-        weight=20.0,
-        min_sole_z=torch.tensor([0.18, 0.18]),
-        both_air=torch.tensor([True, True]),
+        root_z=torch.tensor([0.85, 0.68, 0.85]),
+        root_vz=torch.tensor([1.6, 0.25, 1.6]),
+        ball_z=torch.tensor([1.95, 1.95, 1.00]),
+        shot_arc=torch.tensor([-0.8, -0.8, 0.5]),
+        in_jump_win=torch.tensor([True, True, True]),
+        weight=25.0,
     )
-    assert r_jmp[0].item() > 14.0 and r_jmp[1].item() == 0.0
+    assert r_jmp[0].item() > 15.0 and r_jmp[1].item() == 0.0 and r_jmp[2].item() == 0.0
 
-    best_s = torch.full((2,), 0.03)
-    # Step 1: 3 cm running stride pays 0.0; 14 cm real jump pays 50% of weight (2.0)
-    r_ap1, best_s = RW.jump_apex_progress(torch.tensor([0.03, 0.14]), best_s, torch.tensor([True, True]), weight=4.0)
-    assert r_ap1[0].item() == 0.0 and math.isclose(r_ap1[1].item(), 2.0, abs_tol=1e-5)
-    # Step 2: dropping back down pays 0.0; reaching 25 cm pays remaining 2.0 (telescopes strictly to 4.0)
-    r_ap2, best_s = RW.jump_apex_progress(torch.tensor([0.02, 0.25]), best_s, torch.tensor([True, True]), weight=4.0)
-    assert r_ap2[0].item() == 0.0 and math.isclose(r_ap1[1].item() + r_ap2[1].item(), 4.0, abs_tol=1e-5)
+    best_rz = torch.full((2,), 0.70)
+    # Step 1: flat pelvis (0.69 m) pays 0.0 even if knees tuck; 0.825 m real pelvis jump pays 50% of weight (3.0)
+    r_ap1, best_rz = RW.jump_apex_progress(torch.tensor([0.69, 0.825]), best_rz, torch.tensor([True, True]), weight=6.0)
+    assert r_ap1[0].item() == 0.0 and math.isclose(r_ap1[1].item(), 3.0, abs_tol=1e-5)
+    # Step 2: dropping down pays 0.0; reaching 0.95 m pays remaining 3.0 (telescopes strictly to 6.0)
+    r_ap2, best_rz = RW.jump_apex_progress(torch.tensor([0.67, 0.95]), best_rz, torch.tensor([True, True]), weight=6.0)
+    assert r_ap2[0].item() == 0.0 and math.isclose(r_ap1[1].item() + r_ap2[1].item(), 6.0, abs_tol=1e-5)
 
     # Pure target-tracking placement reward (sigma=1.2, w_exp=11.0, w_lin=0.6):
     # exact hit gets +11.0, 3 m lazy center lob loses > 11 pts, wild 5 m miss stays > -3.0 (never discourages contact)

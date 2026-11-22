@@ -263,7 +263,7 @@ _CN_TITLES: dict[str, str] = {
     "Hit/rally_legal_shots": "连续多拍合法拍数",
     "Jump/rate_all": "总起跳概率",
     "Jump/rate_smash": "扣杀/高球起跳概率",
-    "Jump/height_cm": "跳跃净高度 (cm)",
+    "Jump/height_cm": "质心跳升净高 (cm)",
     "Jump/peak_root_z": "起跳质心峰高 (m)",
     "Jump/timing_lead_s": "起跳提前时机 (s)",
     "Jump/contact_z_high": "扣杀/高球击球高 (m)",

@@ -225,13 +225,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
         self.foot_impact_peak_ep = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
-        # True vertical jump telemetry (strictly separates real leaps from 3-5 cm running flight phases)
+        # True vertical jump telemetry (strictly pelvis-lift root_z >= 0.76 m while airborne — zero knee-tucking!)
+        self.shot_ball_high = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_need_jump = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_jumped = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_jump_lead_s = torch.full((n,), float("nan"), device=dev)
         self.shot_jump_height_m = torch.zeros(n, device=dev)
         self.shot_jump_root_z = torch.zeros(n, device=dev)
-        self.best_jump_sole_z = torch.full((n,), 0.03, device=dev)
+        self.best_jump_root_z = torch.full((n,), 0.70, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
     def _cur_fall_penalty(self) -> float:
@@ -430,12 +431,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.pred40_net_z[env_ids] = float("nan")
         self.shot_paid[env_ids] = 0.0
         self.shot_end_time[env_ids] = math.inf
+        self.shot_ball_high[env_ids] = False
         self.shot_need_jump[env_ids] = False
         self.shot_jumped[env_ids] = False
         self.shot_jump_lead_s[env_ids] = float("nan")
         self.shot_jump_height_m[env_ids] = 0.0
         self.shot_jump_root_z[env_ids] = 0.0
-        self.best_jump_sole_z[env_ids] = 0.03
+        self.best_jump_root_z[env_ids] = 0.70
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -674,15 +676,33 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # 4. Compute substep-exact min sweet-spot-to-ball distance inside hitting window (1 ms / 2 ms precision)
         rec_b = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)  # (d+1, N, 3)
         sub_dist = (self._rec["center"] - self._rec["ball_pos"]).norm(dim=-1)  # (d+1, N), env_origins cancels
+        # Track whether incoming shot reaches overhead height (> 1.65 m) on own half before contact
+        own_high = (
+            self.ball_active.unsqueeze(0)
+            & (~self.has_contact).unsqueeze(0)
+            & (~self.is_serve_shot).unsqueeze(0)
+            & (rec_b[..., 0] < 0.0)
+            & (rec_b[..., 2] > 1.65)
+        ).any(dim=0)
+        self.shot_ball_high |= own_high
+
         # Serve upper window capped at 1.45 m so approach bridge never rewards high-serve faults (> 1.15 m);
-        # Receive/rally uses approach_z_hi (2.40 m in Stage 2C/2D to reward airborne jump-smash interceptions).
+        # Receive/rally uses approach_z_hi (2.50 m in Stage 2C/2D). On high overhead smash commands, raise z_lo
+        # to 1.45 m so spatial approach guidance pulls the racket UP for an airborne smash instead of waiting low.
         z_hi = torch.where(
             self.is_serve_shot, torch.full_like(self.clock, 1.45), torch.full_like(self.clock, hcfg.approach_z_hi)
         )
+        force_hi_app = (
+            (self.cfg.hit_rewards.smash_wait_low_scale < 1.0)
+            & (~self.is_serve_shot)
+            & (self.shot_arc < -0.25)
+            & self.shot_ball_high
+        )
+        z_lo = torch.where(force_hi_app, torch.full_like(self.clock, 1.45), torch.full_like(self.clock, 0.40))
         sub_win = (
             self.ball_active.unsqueeze(0)
             & (rec_b[..., 0] < 0.0)
-            & (rec_b[..., 2] >= 0.40)
+            & (rec_b[..., 2] >= z_lo.unsqueeze(0))
             & (rec_b[..., 2] <= z_hi.unsqueeze(0))
         )
         step_min_d = torch.where(sub_win, sub_dist, torch.full_like(sub_dist, 10.0)).amin(dim=0)
@@ -980,20 +1000,29 @@ class T1Be2eHitEnv(T1Be2eEnv):
             & (~self.has_contact)
             & (~self.fallen)
             & (t_pred_hit < hrcfg.jump_window_s)
-            & (anchor_dist < 1.25)
+            & (anchor_dist < 1.15)
         )
-        # True vertical jump telemetry (both feet airborne + >= 8 cm sole clearance or root_z >= 0.76 m)
-        min_sole_z = sole_h.amin(dim=-1)
+        # True vertical jump telemetry: strictly requires BOTH feet airborne AND pelvis root_z >= 0.76 m
+        # (+9 cm real vertical CoM lift above 0.67 m standing) inside pre-hit intercept zone (zero knee-tucking!)
         both_air = ~support.any(dim=-1)
-        is_true_jump = both_air & ((root[:, 2] >= 0.76) | (min_sole_z >= 0.08))
-        need_jump_now = jump_win & ((bstate["obs_pos"][:, 2] > 1.50) | (self.shot_arc < -0.25))
+        is_true_jump = both_air & (root[:, 2] >= 0.76)
+        need_jump_now = jump_win & ((bstate["obs_pos"][:, 2] > 1.55) | (self.shot_arc < -0.25))
         self.shot_need_jump |= need_jump_now
-        jump_active = ball_inc & (~self.is_serve_shot) & (~self.has_contact) & (~self.fallen) & is_true_jump
+        jump_active = (
+            ball_inc
+            & (~self.is_serve_shot)
+            & (~self.has_contact)
+            & (~self.fallen)
+            & (t_pred_hit < 0.65)
+            & (anchor_dist < 1.50)
+            & is_true_jump
+        )
         first_jump = jump_active & (~self.shot_jumped)
         self.shot_jump_lead_s = torch.where(first_jump, t_pred_hit, self.shot_jump_lead_s)
         self.shot_jumped |= jump_active
+        pelvis_lift = (root[:, 2] - 0.67).clamp_min(0.0)
         self.shot_jump_height_m = torch.where(
-            jump_active, torch.maximum(self.shot_jump_height_m, min_sole_z.clamp_min(0.0)), self.shot_jump_height_m
+            jump_active, torch.maximum(self.shot_jump_height_m, pelvis_lift), self.shot_jump_height_m
         )
         self.shot_jump_root_z = torch.where(
             jump_win, torch.maximum(self.shot_jump_root_z, root[:, 2]), self.shot_jump_root_z
@@ -1014,13 +1043,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.shot_arc,
                 jump_win,
                 weight=hrcfg.jump_takeoff_weight,
-                min_sole_z=min_sole_z,
-                both_air=both_air,
             )
         if hrcfg.jump_apex_weight > 0.0:
-            jump_apex_ev, self.best_jump_sole_z = RW.jump_apex_progress(
-                min_sole_z,
-                self.best_jump_sole_z,
+            jump_apex_ev, self.best_jump_root_z = RW.jump_apex_progress(
+                root[:, 2],
+                self.best_jump_root_z,
                 need_jump_now & both_air,
                 weight=hrcfg.jump_apex_weight,
             )
@@ -1231,15 +1258,23 @@ class T1Be2eHitEnv(T1Be2eEnv):
         else:
             c_val = torch.full_like(self.clock, hrcfg.contact_sweet)
         c_val = c_val + self.bridge_scale * hrcfg.contact_bridge_2a
-        contact_ev = legal_contact.float() * c_val
+        # On high overhead smash commands (shot_arc < -0.25 & ball passed > 1.65 m), discount lazy
+        # waist-level waiting (contact_z <= 1.25 m -> smash_wait_low_scale, ramp to 1.0 at >= 1.55 m).
+        smash_hi_mult = torch.ones_like(self.clock)
+        if hrcfg.smash_wait_low_scale < 1.0:
+            is_smash_hi = (~self.is_serve_shot) & (self.shot_arc < -0.25) & self.shot_ball_high
+            z_ramp = ((self.contact_z_w - 1.25) / 0.30).clamp(0.0, 1.0)
+            s_mult = hrcfg.smash_wait_low_scale + (1.0 - hrcfg.smash_wait_low_scale) * z_ramp
+            smash_hi_mult = torch.where(is_smash_hi, s_mult, smash_hi_mult)
+        contact_ev = legal_contact.float() * c_val * smash_hi_mult
         self.shot_paid += contact_ev
 
-        # (b2) One-shot airborne high-point jump-smash contact bonus
+        # (b2) Zero-loophole airborne high-point jump-smash contact bonus (STRICTLY 0.0 at contact_z <= 1.45 m!)
         airborne_contact_ev = torch.zeros_like(self.clock)
         if hrcfg.airborne_contact_bonus > 0.0:
-            air_frac = ((self.contact_z_w - 1.40) / 0.55).clamp(0.0, 1.2)
-            in_air_hit = both_air | (root[:, 2] >= 0.74) | (min_sole_z >= 0.06)
-            air_score = torch.where(in_air_hit, 0.40 + 0.60 * air_frac, 0.35 * air_frac)
+            high_frac = ((self.contact_z_w - 1.45) / 0.55).clamp(0.0, 1.2)
+            in_air_hit = both_air & (root[:, 2] >= 0.74)
+            air_score = torch.where(in_air_hit, high_frac, 0.25 * high_frac)
             elig_air = (
                 legal_contact
                 & (~self.is_serve_shot)
@@ -1292,6 +1327,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 w_lin=hrcfg.land_acc_lin,
                 sigma=hrcfg.land_acc_sigma,
             )
+            if hrcfg.smash_wait_low_scale < 1.0:
+                la = torch.where(la > 0.0, la * smash_hi_mult[ids], la)
             # Pure target-tracking mode (land_in == 0) gates arc/tempo strictly on net_clear,
             # removing any hard court-boundary discontinuity from the low-level executor.
             arc_gate = pred["net_clear"] if hrcfg.land_in <= 0.0 else pred["land_in_opp"]

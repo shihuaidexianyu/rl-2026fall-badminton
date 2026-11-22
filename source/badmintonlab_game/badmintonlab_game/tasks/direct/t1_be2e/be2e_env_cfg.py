@@ -431,7 +431,8 @@ class Be2eHitRewardCfg:
     jump_takeoff_weight: float = 0.0
     jump_apex_weight: float = 0.0
     airborne_contact_bonus: float = 0.0
-    jump_window_s: float = 0.45
+    smash_wait_low_scale: float = 1.0  # < 1.0 discounts lazy waist-level contact on high smash balls
+    jump_window_s: float = 0.42
     jump_height_hi: float = 1.15
     # Rule faults & warning
     fault_penalty: float = -5.0
@@ -652,10 +653,10 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
             (2.20, 3.30, 0.35),
             (3.30, 4.50, 0.25),
         )
-        # Stage 2D Airborne Intercept & Jump-Smash feeds (25% high overhead 1.70-2.20 m + 2.40 m approach window)
-        self.hit.high_intercept_prob = 0.25
-        self.hit.high_intercept_height = (1.70, 2.20)
-        self.hit.approach_z_hi = 2.40
+        # Stage 2D Airborne Intercept & Jump-Smash feeds (30% overhead 1.85-2.25 m + 2.50 m approach window)
+        self.hit.high_intercept_prob = 0.30
+        self.hit.high_intercept_height = (1.85, 2.25)
+        self.hit.approach_z_hi = 2.50
         self.hit.rally_recover_s = (0.70, 1.30)
         self.hit.pool_fraction = 0.15
         self.hit.ball_obs_noise_m = 0.015
@@ -695,14 +696,16 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.sprint_dist_thresh = 0.45
 
         # Active 0-step spatial racket-to-ball approach guidance + Stage 2D Scheme A Tempo Jump-Smash
+        # (pelvis-lift only, zero waist-height freebies, 35% lazy-wait discount on high overhead smash balls!)
         self.hit_rewards.interval_approach_active = 6.0
         self.hit_rewards.use_tempo_arc = True
         self.hit_rewards.arc_match = 3.0
         self.hit_rewards.smash_bonus_weight = 4.0
-        self.hit_rewards.jump_takeoff_weight = 20.0
-        self.hit_rewards.jump_apex_weight = 4.0
-        self.hit_rewards.airborne_contact_bonus = 6.0
-        self.hit_rewards.jump_window_s = 0.45
+        self.hit_rewards.jump_takeoff_weight = 25.0
+        self.hit_rewards.jump_apex_weight = 6.0
+        self.hit_rewards.airborne_contact_bonus = 10.0
+        self.hit_rewards.smash_wait_low_scale = 0.35
+        self.hit_rewards.jump_window_s = 0.42
         self.hit_rewards.jump_height_hi = 1.15
 
         # 2. Sprint-neutral elastic shock-absorption (inside exp(-cost * (~sprint)): +w during sprint too -> ZERO slow-down bias!)
