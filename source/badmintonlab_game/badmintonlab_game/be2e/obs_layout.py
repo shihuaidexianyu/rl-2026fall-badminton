@@ -140,7 +140,15 @@ def pack_clamped(fields: OrderedDict[str, int], parts: dict[str, torch.Tensor]) 
         if val.shape[-1] != width:
             raise ValueError(f"{name}: expected width {width}, got {tuple(val.shape)}")
         tensors.append(val)
-    return torch.cat(tensors, dim=-1).clamp(-OBS_CLIP, OBS_CLIP)
+    return torch.cat(tensors, dim=-1).clamp(-5.0, 5.0)
+
+
+def _rotate2_with_cs(v: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]), dim=-1)
+
+
+def _rotate3_with_cs(v: torch.Tensor, c: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1], v[:, 2]), dim=-1)
 
 
 def build_actor_obs(
@@ -177,28 +185,22 @@ def build_actor_obs(
     c = torch.cos(yaw)
     s = torch.sin(yaw)
 
-    def rot3(v: torch.Tensor) -> torch.Tensor:
-        return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1], v[:, 2]), dim=-1)
-
-    def rot2(v: torch.Tensor) -> torch.Tensor:
-        return torch.stack((c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]), dim=-1)
-
     # Net awareness: distance to x = 0 clipped to 3 m, plus +x court normal in H-frame (cos(-y), sin(-y)) = (c, -s)
     net_dist = (-root_pos_court[:, 0]).clamp(0.0, 3.0) / 3.0
     net_dir_h = torch.stack((c, -s), dim=-1)
 
     # Ball & preview transformed from court frame to robot-relative H-frame
-    ball_pos_h = rot3(ball_pos_court - root_pos_court)
-    ball_vel_h = rot3(ball_vel_court)
-    p14_h = rot3(preview["p14"] - root_pos_court)
-    p105_h = rot3(preview["p105"] - root_pos_court)
-    v105_h = rot3(preview["v105"])
-    p075_h = rot3(preview["p075"] - root_pos_court)
-    land_xy_h = rot2(preview["land_p"][:, :2] - root_pos_court[:, :2])
+    ball_pos_h = _rotate3_with_cs(ball_pos_court - root_pos_court, c, s)
+    ball_vel_h = _rotate3_with_cs(ball_vel_court, c, s)
+    p14_h = _rotate3_with_cs(preview["p14"] - root_pos_court, c, s)
+    p105_h = _rotate3_with_cs(preview["p105"] - root_pos_court, c, s)
+    v105_h = _rotate3_with_cs(preview["v105"], c, s)
+    p075_h = _rotate3_with_cs(preview["p075"] - root_pos_court, c, s)
+    land_xy_h = _rotate2_with_cs(preview["land_p"][:, :2] - root_pos_court[:, :2], c, s)
 
-    home_pos_h = rot2(home_pos_court - root_pos_court[:, :2])
+    home_pos_h = _rotate2_with_cs(home_pos_court - root_pos_court[:, :2], c, s)
     home_sc = torch.stack((torch.sin(home_heading_err), torch.cos(home_heading_err)), dim=-1)
-    target_land_h = rot2(target_landing_court - root_pos_court[:, :2])
+    target_land_h = _rotate2_with_cs(target_landing_court - root_pos_court[:, :2], c, s)
 
     return torch.cat(
         (
@@ -237,7 +239,7 @@ def build_actor_obs(
             srv,
         ),
         dim=-1,
-    ).clamp(-OBS_CLIP, OBS_CLIP)
+    ).clamp(-5.0, 5.0)
 
 
 def build_critic_obs(
@@ -261,7 +263,7 @@ def build_critic_obs(
             shot_progress_priv,
         ),
         dim=-1,
-    ).clamp(-OBS_CLIP, OBS_CLIP)
+    ).clamp(-5.0, 5.0)
     return torch.cat((actor_obs, extra), dim=-1)
 
 
@@ -301,16 +303,7 @@ def build_hl_obs(
     semantics = torch.stack(
         (ball_incoming.float(), is_serve.float(), opp_is_serve.float(), ball_outgoing.float()), dim=-1
     )
-    return pack_clamped(
-        HL_FIELDS,
-        {
-            "self_hist": self_hist,
-            "opp_hist": opp_hist,
-            "ball_hist": ball_hist,
-            "preview_court": preview_court,
-            "semantics": semantics,
-        },
-    )
+    return torch.cat((self_hist, opp_hist, ball_hist, preview_court, semantics), dim=-1).clamp(-5.0, 5.0)
 
 
 class ProprioHistory:

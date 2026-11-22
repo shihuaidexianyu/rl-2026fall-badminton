@@ -1,0 +1,180 @@
+"""Official eval-play observations for the 116-D Stage 4 hierarchical policy.
+
+Positions and velocities are unmirrored court-local quantities; ``side`` tells the TorchScript model to
+perform the canonical 180-degree transform itself. The training package must be importable so its
+registered preview operator resolves when the official entry point loads the model.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+from isaaclab.assets import Articulation, RigidObject
+from isaaclab.envs.mdp import (
+    base_ang_vel,
+    joint_pos_rel,
+    joint_vel_rel,
+    last_action,
+    projected_gravity,
+    reset_joints_by_scale,
+    reset_root_state_uniform,
+)
+from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
+from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.utils import configclass
+
+from badmintonlab_game.assets.court import BadmintonCourtCfg
+from badmintonlab_game.be2e import ball_preview_op as _ball_preview_op  # noqa: F401
+
+if TYPE_CHECKING:
+    from isaaclab.envs import ManagerBasedEnv
+
+
+# Official play imports this configuration before torch.jit.load. PyTorch 2.7's profiling TensorExpr
+# compiler stalls on the second CUDA call of this stateful graph; inference uses the non-profiling executor.
+torch._C._jit_set_profiling_executor(False)
+torch._C._jit_set_profiling_mode(False)
+torch._C._jit_set_texpr_fuser_enabled(False)
+
+
+SIDE = __SIDE__
+OPPONENT = 1 - SIDE
+_COURT_CFG = BadmintonCourtCfg()
+_ROBOT_RESET_Y_RANGE = (-0.15 * _COURT_CFG.singles_half_width, 0.15 * _COURT_CFG.singles_half_width)
+
+
+def side_flag(env: ManagerBasedEnv, side: int) -> torch.Tensor:
+    return torch.full((env.num_envs, 1), float(side), device=env.device)
+
+
+def root_position_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    return robot.data.root_pos_w - env.scene.env_origins
+
+
+def root_velocity_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    return robot.data.root_lin_vel_w
+
+
+def root_orientation(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    return robot.data.root_quat_w
+
+
+def racket_sweet_position_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    body_id = robot.find_bodies("racket_sweet_spot")[0][0]
+    return robot.data.body_link_pos_w[:, body_id] - env.scene.env_origins
+
+
+def racket_sweet_velocity_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    body_id = robot.find_bodies("racket_sweet_spot")[0][0]
+    return robot.data.body_com_lin_vel_w[:, body_id]
+
+
+def racket_orientation(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    robot: Articulation = env.scene[asset_cfg.name]
+    body_id = robot.find_bodies("racket_link")[0][0]
+    return robot.data.body_link_quat_w[:, body_id]
+
+
+def ball_position_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    ball: RigidObject = env.scene[asset_cfg.name]
+    return ball.data.root_pos_w - env.scene.env_origins
+
+
+def ball_velocity_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+    ball: RigidObject = env.scene[asset_cfg.name]
+    return ball.data.root_lin_vel_w
+
+
+def mark_policy_reset(env: ManagerBasedEnv, env_ids: torch.Tensor, side: int) -> None:
+    """Mark courts in a reset event; ``reset_flag`` consumes this player's marker next observation."""
+    name = f"_stage4_policy_reset_{side}"
+    flags = getattr(env, name, None)
+    if flags is None:
+        flags = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        setattr(env, name, flags)
+    flags[env_ids] = True
+
+
+def reset_flag(env: ManagerBasedEnv, side: int) -> torch.Tensor:
+    """Emit exactly one post-reset flag per court, then clear it for subsequent 20 ms steps."""
+    name = f"_stage4_policy_reset_{side}"
+    flags = getattr(env, name, None)
+    if flags is None:
+        # ObservationManager probes term dimensions before the first env.reset().
+        return torch.zeros((env.num_envs, 1), dtype=torch.float32, device=env.device)
+    result = flags.to(dtype=torch.float32).unsqueeze(-1)
+    flags.zero_()
+    return result
+
+
+@configclass
+class EventsCfg:
+    mark_player___SIDE___policy_reset = EventTerm(func=mark_policy_reset, mode="reset", params={"side": SIDE})
+    reset_player___SIDE___root = EventTerm(
+        func=reset_root_state_uniform,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg(f"robot_{SIDE}"),
+            "pose_range": {
+                "x": (
+                    (-0.5 * _COURT_CFG.half_length - 0.35, -0.5 * _COURT_CFG.half_length + 0.35)
+                    if SIDE == 0
+                    else (0.5 * _COURT_CFG.half_length - 0.35, 0.5 * _COURT_CFG.half_length + 0.35)
+                ),
+                "y": _ROBOT_RESET_Y_RANGE,
+                "z": (-0.01, 0.01),
+                "roll": (-0.03, 0.03),
+                "pitch": (-0.03, 0.03),
+                "yaw": (-0.12, 0.12) if SIDE == 0 else (3.141592653589793 - 0.12, 3.141592653589793 + 0.12),
+            },
+            "velocity_range": {axis: (0.0, 0.0) for axis in ("x", "y", "z", "roll", "pitch", "yaw")},
+        },
+    )
+    reset_player___SIDE___joints = EventTerm(
+        func=reset_joints_by_scale,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg(f"robot_{SIDE}", joint_names=[".*"]),
+            "position_range": (0.95, 1.05),
+            "velocity_range": (0.0, 0.0),
+        },
+    )
+
+
+@configclass
+class ObsCfg(ObsGroup):
+    side = ObsTerm(func=side_flag, params={"side": SIDE})
+    root_pos = ObsTerm(func=root_position_court, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    root_vel = ObsTerm(func=root_velocity_court, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    root_quat = ObsTerm(func=root_orientation, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    gravity_b = ObsTerm(func=projected_gravity, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    ang_vel_b = ObsTerm(func=base_ang_vel, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    q_rel = ObsTerm(func=joint_pos_rel, scale=1.0, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    qd = ObsTerm(func=joint_vel_rel, scale=1.0, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    last_a_sent = ObsTerm(func=last_action, params={"action_name": f"player_{SIDE}"})
+    racket_pos = ObsTerm(
+        func=racket_sweet_position_court, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")}
+    )
+    racket_vel = ObsTerm(
+        func=racket_sweet_velocity_court, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")}
+    )
+    racket_quat = ObsTerm(func=racket_orientation, params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")})
+    opp_pos = ObsTerm(func=root_position_court, params={"asset_cfg": SceneEntityCfg(f"robot_{OPPONENT}")})
+    opp_vel = ObsTerm(func=root_velocity_court, params={"asset_cfg": SceneEntityCfg(f"robot_{OPPONENT}")})
+    opp_quat = ObsTerm(func=root_orientation, params={"asset_cfg": SceneEntityCfg(f"robot_{OPPONENT}")})
+    opp_gravity_b = ObsTerm(func=projected_gravity, params={"asset_cfg": SceneEntityCfg(f"robot_{OPPONENT}")})
+    ball_pos = ObsTerm(func=ball_position_court, params={"asset_cfg": SceneEntityCfg("shuttle")})
+    ball_vel = ObsTerm(func=ball_velocity_court, params={"asset_cfg": SceneEntityCfg("shuttle")})
+    reset = ObsTerm(func=reset_flag, params={"side": SIDE})
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True

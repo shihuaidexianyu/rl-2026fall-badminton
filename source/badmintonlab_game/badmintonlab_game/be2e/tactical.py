@@ -61,12 +61,13 @@ def decode_tactical_action(
     commands the low-level executor to leave an out-of-bounds ball and recover to ``home_pos_xy``).
     """
     u = torch.tanh(a_raw)
-    tx = _CENTER[0] + _HALF_SPAN[0] * u[:, 0]
-    ty = _CENTER[1] + _HALF_SPAN[1] * u[:, 1]
-    arc = _CENTER[2] + _HALF_SPAN[2] * u[:, 2]
-    hx = _CENTER[3] + _HALF_SPAN[3] * u[:, 3]
-    hy = _CENTER[4] + _HALF_SPAN[4] * u[:, 4]
-    intercept_gate = u[:, 5] >= INTERCEPT_THRESHOLD
+    # Scalar forms of _CENTER/_HALF_SPAN/INTERCEPT_THRESHOLD keep this shared function TorchScriptable.
+    tx = 3.50 + 2.70 * u[:, 0]
+    ty = 2.30 * u[:, 1]
+    arc = u[:, 2]
+    hx = -3.35 + 1.85 * u[:, 3]
+    hy = 1.60 * u[:, 4]
+    intercept_gate = u[:, 5] >= -0.25
     return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1), intercept_gate, u
 
 

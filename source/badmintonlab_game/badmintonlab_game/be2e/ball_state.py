@@ -278,6 +278,202 @@ def preview_ball_trajectory(
     }
 
 
+def _accel_export(vel: torch.Tensor, gravity: torch.Tensor) -> torch.Tensor:
+    """Allocation-light form of ``_accel`` for the sequential export rollout."""
+    speed = torch.linalg.norm(vel, dim=-1, keepdim=True)
+    return torch.addcmul(gravity, vel, speed, value=-(0.00110 / 0.00519))
+
+
+def _rk4_step_export(
+    pos: torch.Tensor, vel: torch.Tensor, dt: float, gravity: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    k1v = _accel_export(vel, gravity)
+    v2 = torch.add(vel, k1v, alpha=0.5 * dt)
+    k2v = _accel_export(v2, gravity)
+    v3 = torch.add(vel, k2v, alpha=0.5 * dt)
+    k3v = _accel_export(v3, gravity)
+    v4 = torch.add(vel, k3v, alpha=dt)
+    k4v = _accel_export(v4, gravity)
+    acc_sum = torch.add(torch.add(k1v, k2v, alpha=2.0), k3v, alpha=2.0)
+    new_vel = torch.add(vel, torch.add(acc_sum, k4v), alpha=dt / 6.0)
+    # v + 2*v2 + 2*v3 + v4 == 6*v + dt*(k1v + k2v + k3v).
+    new_pos = torch.add(pos, vel, alpha=dt)
+    new_pos = torch.add(new_pos, torch.add(k1v, k2v), alpha=dt * dt / 6.0)
+    new_pos = torch.add(new_pos, k3v, alpha=dt * dt / 6.0)
+    return new_pos, new_vel
+
+
+def _gather_preview_time(values: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    gather_at = indices.unsqueeze(0).unsqueeze(-1).expand(1, indices.shape[0], values.shape[-1])
+    return values.gather(0, gather_at).squeeze(0)
+
+
+def _first_height_crossing_export(
+    height: float,
+    old_p: torch.Tensor,
+    new_p: torch.Tensor,
+    old_v: torch.Tensor,
+    new_v: torch.Tensor,
+    live: torch.Tensor,
+    already_below: torch.Tensor,
+    dt: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    crossings = (
+        live
+        & (~already_below.unsqueeze(0))
+        & (old_p[:, :, 2] >= height)
+        & (new_p[:, :, 2] <= height)
+        & (new_v[:, :, 2] <= 0.0)
+    )
+    found = crossings.any(dim=0)
+    indices = torch.argmax(crossings.to(torch.int64), dim=0)
+    p0 = _gather_preview_time(old_p, indices)
+    p1 = _gather_preview_time(new_p, indices)
+    v0 = _gather_preview_time(old_v, indices)
+    v1 = _gather_preview_time(new_v, indices)
+    denom = (p0[:, 2] - p1[:, 2]).clamp_min(1e-9)
+    frac = ((p0[:, 2] - height) / denom).clamp(0.0, 1.0)
+    frac3 = frac.unsqueeze(-1)
+    out_p = p0 + frac3 * (p1 - p0)
+    out_v = v0 + frac3 * (v1 - v0)
+    out_t = indices.to(dtype=old_p.dtype) * dt + frac * dt
+    out_p = torch.where(found.unsqueeze(-1), out_p, old_p[0])
+    out_v = torch.where(found.unsqueeze(-1), out_v, old_v[0])
+    out_t = torch.where(found, out_t, torch.zeros_like(out_t))
+    return found, out_p, out_v, out_t
+
+
+def preview_ball_trajectory_export(
+    pos: torch.Tensor,
+    vel: torch.Tensor,
+    dt: float = 0.03,
+    steps: int = 100,
+) -> dict[str, torch.Tensor]:
+    """Exact export-oriented equivalent of :func:`preview_ball_trajectory` with batched event reduction.
+
+    Only the sequential RK4 updates remain in the rollout loop. Height, net, and landing crossings are
+    reduced across the time dimension afterward, avoiding thousands of tiny GPU operations per policy
+    call. Every-ten-step early exit skips post-landing integration once all rows have landed; those states
+    are masked out of every reference output. The original function remains the training/reference
+    implementation and is used by tests as the numerical oracle for every returned field.
+    """
+    h_high = 1.40
+    h_mid = 1.05
+    h_low = 0.75
+    landing_z = 0.03
+    court_half_len = 6.70
+    singles_half_w = 2.59
+    doubles_half_w = 3.05
+    horizon = dt * float(steps)
+
+    p = pos.clone()
+    v = vel.clone()
+    gravity = torch.zeros_like(pos)
+    gravity[:, 2] = -9.81
+    ps = [pos]
+    vs = [vel]
+    for step_index in range(steps):
+        p, v = _rk4_step_export(p, v, dt, gravity)
+        ps.append(p)
+        vs.append(v)
+        # Once every row has crossed the landing plane, later states are masked out of every output.
+        # Sampling the predicate avoids a per-step host synchronization while skipping useless rollout.
+        if step_index % 10 == 9:
+            if bool(torch.all(p[:, 2] <= landing_z)):
+                break
+    trajectory_p = torch.stack(ps, dim=0)
+    trajectory_v = torch.stack(vs, dim=0)
+    old_p = trajectory_p[:-1]
+    new_p = trajectory_p[1:]
+    old_v = trajectory_v[:-1]
+    new_v = trajectory_v[1:]
+
+    initial_landed = pos[:, 2] <= landing_z
+    raw_landings = new_p[:, :, 2] <= landing_z
+    has_landing_crossing = raw_landings.any(dim=0)
+    landing_indices = torch.argmax(raw_landings.to(torch.int64), dim=0)
+    step_ids = torch.arange(new_p.shape[0], device=pos.device, dtype=torch.int64).unsqueeze(1)
+    live = (~initial_landed).unsqueeze(0) & (
+        (~has_landing_crossing).unsqueeze(0) | (step_ids <= landing_indices.unsqueeze(0))
+    )
+
+    # Peak tracking uses only pre-landing states, with the initial state winning ties.
+    masked_new_z = torch.where(live, new_p[:, :, 2], torch.full_like(new_p[:, :, 2], -float("inf")))
+    peak_candidates_p = torch.cat((pos.unsqueeze(0), new_p), dim=0)
+    peak_candidates_v = torch.cat((vel.unsqueeze(0), new_v), dim=0)
+    peak_indices = torch.argmax(torch.cat((pos[:, 2:3].transpose(0, 1), masked_new_z), dim=0), dim=0)
+    peak_p = _gather_preview_time(peak_candidates_p, peak_indices)
+    peak_v = _gather_preview_time(peak_candidates_v, peak_indices)
+
+    land_p0 = _gather_preview_time(old_p, landing_indices)
+    land_p1 = _gather_preview_time(new_p, landing_indices)
+    dz = (land_p0[:, 2] - land_p1[:, 2]).clamp_min(1e-9)
+    f_g = ((land_p0[:, 2] - landing_z) / dz).clamp(0.0, 1.0)
+    crossing_land_p = land_p0 + f_g.unsqueeze(-1) * (land_p1 - land_p0)
+    crossing_t_land = landing_indices.to(dtype=pos.dtype) * dt + f_g * dt
+    landed = initial_landed | has_landing_crossing
+    land_p = torch.where(has_landing_crossing.unsqueeze(-1), crossing_land_p, p)
+    t_land = torch.where(has_landing_crossing, crossing_t_land, torch.full_like(crossing_t_land, horizon))
+    land_p = torch.where(initial_landed.unsqueeze(-1), pos, land_p)
+    t_land = torch.where(initial_landed, torch.zeros_like(t_land), t_land)
+
+    below14 = (pos[:, 2] <= h_high) & (vel[:, 2] <= 0.0)
+    below105 = (pos[:, 2] <= h_mid) & (vel[:, 2] <= 0.0)
+    below075 = (pos[:, 2] <= h_low) & (vel[:, 2] <= 0.0)
+    found14, p14, v14, t14 = _first_height_crossing_export(h_high, old_p, new_p, old_v, new_v, live, below14, dt)
+    found105, p105, v105, t105 = _first_height_crossing_export(h_mid, old_p, new_p, old_v, new_v, live, below105, dt)
+    found075, p075, v075, t075 = _first_height_crossing_export(h_low, old_p, new_p, old_v, new_v, live, below075, dt)
+    p14, v14, t14 = _finalize_height(h_high, found14 | below14, below14, peak_p, peak_v, p, v, horizon, p14, v14, t14)
+    p105, v105, t105 = _finalize_height(
+        h_mid, found105 | below105, below105, peak_p, peak_v, p, v, horizon, p105, v105, t105
+    )
+    p075, v075, t075 = _finalize_height(
+        h_low, found075 | below075, below075, peak_p, peak_v, p, v, horizon, p075, v075, t075
+    )
+
+    net_crossings = live & (old_p[:, :, 0] < 0.0) & (new_p[:, :, 0] >= 0.0)
+    crossed_out = net_crossings.any(dim=0)
+    net_indices = torch.argmax(net_crossings.to(torch.int64), dim=0)
+    net_p0 = _gather_preview_time(old_p, net_indices)
+    net_p1 = _gather_preview_time(new_p, net_indices)
+    dx = (net_p1[:, 0] - net_p0[:, 0]).clamp_min(1e-9)
+    f_net = ((0.0 - net_p0[:, 0]) / dx).clamp(0.0, 1.0)
+    net_y_out = net_p0[:, 1] + f_net * (net_p1[:, 1] - net_p0[:, 1])
+    net_z_out = net_p0[:, 2] + f_net * (net_p1[:, 2] - net_p0[:, 2])
+    net_y_out = torch.where(crossed_out, net_y_out, torch.zeros_like(net_y_out))
+    net_z_out = torch.where(crossed_out, net_z_out, torch.zeros_like(net_z_out))
+
+    net_clear = crossed_out & (net_z_out >= net_height_at_y(net_y_out)) & (net_y_out.abs() <= doubles_half_w)
+    land_in_my = (
+        landed & (land_p[:, 0] < 0.0) & (land_p[:, 0] >= -court_half_len) & (land_p[:, 1].abs() <= singles_half_w)
+    )
+    land_in_opp = (
+        landed
+        & net_clear
+        & (land_p[:, 0] > 0.0)
+        & (land_p[:, 0] <= court_half_len)
+        & (land_p[:, 1].abs() <= singles_half_w)
+    )
+    return {
+        "p14": p14,
+        "t14": t14,
+        "p105": p105,
+        "v105": v105,
+        "t105": t105,
+        "p075": p075,
+        "t075": t075,
+        "land_p": land_p,
+        "t_land": t_land,
+        "landed": landed,
+        "crossed_out": crossed_out,
+        "net_y_out": net_y_out,
+        "net_z_out": net_z_out,
+        "net_clear": net_clear,
+        "land_in_my": land_in_my,
+        "land_in_opp": land_in_opp,
+    }
+
+
 def preview_ball_trajectory_fast(
     pos: torch.Tensor,
     vel: torch.Tensor,
