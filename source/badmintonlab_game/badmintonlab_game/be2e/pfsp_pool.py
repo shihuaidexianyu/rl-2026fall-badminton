@@ -41,6 +41,9 @@ class ArchivedOpponent:
     actor: nn.Sequential
     ema_learner_win: float = 0.5
     games: int = 0
+    # Evicted from the sampling pool but still referenced by courts that are mid-rally against it. A retired
+    # snapshot keeps serving those courts, is never sampled again, and is dropped once no court uses it.
+    retired: bool = False
 
 
 class PFSPOpponentPool:
@@ -74,6 +77,8 @@ class PFSPOpponentPool:
         total_f = frac_self + frac_hist + frac_base
         if abs(total_f - 1.0) > 1e-4:
             raise ValueError(f"frac_self + frac_hist + frac_base must sum to 1.0, got {total_f}")
+        if int(max_snapshots) < 1:
+            raise ValueError(f"max_snapshots must be >= 1, got {max_snapshots}")
 
         self.num_courts = int(num_courts)
         self.device = torch.device(device)
@@ -145,22 +150,53 @@ class PFSPOpponentPool:
         is_self = ids < self.n_self
         is_hist = (ids >= self.n_self) & (ids < self.n_self + self.n_hist)
         self.match_type[ids[is_self]] = MATCH_SELF
-        if self.snapshots:
+        if self.num_active_snapshots > 0:
             self.match_type[ids[is_hist]] = MATCH_HIST
         else:
             # Before first historical snapshot exists, use baseline anchor (never idle courts)
             self.match_type[ids[is_hist]] = MATCH_BASE
         self.match_type[ids[~is_self & ~is_hist]] = MATCH_BASE
 
+    @property
+    def num_active_snapshots(self) -> int:
+        """Snapshots still eligible for sampling (``<= max_snapshots`` once ``add_snapshot`` has run)."""
+        return sum(1 for s in self.snapshots if not s.retired)
+
     def sampling_probs(self) -> torch.Tensor:
-        """Compute PFSP sampling probabilities across archived snapshots (harder opponents sampled more)."""
+        """PFSP sampling probabilities indexed by slot (harder opponents sampled more; retired slots get 0)."""
         k = len(self.snapshots)
         if k == 0:
             return torch.empty(0, device=self.device)
         wins = torch.tensor([s.ema_learner_win for s in self.snapshots], dtype=torch.float32, device=self.device)
+        active = torch.tensor([not s.retired for s in self.snapshots], dtype=torch.float32, device=self.device)
         hardness = (1.0 - wins).clamp(0.0, 1.0)
-        weights = hardness.pow(self.pfsp_power) + self.pfsp_floor
+        weights = (hardness.pow(self.pfsp_power) + self.pfsp_floor) * active
         return weights / weights.sum().clamp_min(1e-8)
+
+    def _drop_unreferenced_retired(self) -> None:
+        """Delete retired snapshots no court points at, remapping ``hist_slot`` of the survivors."""
+        if not any(s.retired for s in self.snapshots):
+            return
+        in_use = set(self.hist_slot.unique().tolist())
+        keep = [not (s.retired and i not in in_use) for i, s in enumerate(self.snapshots)]
+        if all(keep):
+            return
+        keep_t = torch.tensor(keep, dtype=torch.long, device=self.device)
+        remap = torch.cumsum(keep_t, dim=0) - 1  # new index of every kept slot
+        self.hist_slot = torch.where(self.hist_slot >= 0, remap[self.hist_slot.clamp_min(0)], self.hist_slot)
+        self.snapshots = [s for s, k in zip(self.snapshots, keep) if k]
+
+    def _retire_one_snapshot(self) -> None:
+        """Take the easiest active snapshot (highest learner win rate) out of the sampling pool.
+
+        The oldest active snapshot stays as a long-term anchor unless it is the only one left. A snapshot that
+        a live court is still playing against is only marked retired, so that court's opponent never changes
+        mid-rally; it is deleted as soon as the last such court resets.
+        """
+        active = [i for i, s in enumerate(self.snapshots) if not s.retired]
+        victim = max(active[1:] or active, key=lambda i: self.snapshots[i].ema_learner_win)
+        self.snapshots[victim].retired = True
+        self._drop_unreferenced_retired()
 
     def assign_on_reset(self, court_ids: torch.Tensor) -> None:
         """Re-randomize learner side, baseline style, tie-breaker, and PFSP snapshot on reset courts."""
@@ -182,6 +218,8 @@ class PFSPOpponentPool:
         non_hist = ~hist_mask
         if non_hist.any():
             self.hist_slot[court_ids[non_hist]] = -1
+        # These courts just released their previous opponent; free retired snapshots nobody uses any more.
+        self._drop_unreferenced_retired()
 
     def add_snapshot(self, actor_mlp: nn.Sequential, iteration: int, tag: str | None = None) -> ArchivedOpponent:
         """Freeze a deep copy of the current Actor MLP and insert it into the PFSP pool."""
@@ -211,18 +249,10 @@ class PFSPOpponentPool:
             ema_learner_win=0.5,
             games=0,
         )
-        if len(self.snapshots) >= self.max_snapshots:
-            # Evict the easiest (highest learner win rate) non-oldest snapshot still NOT referenced by any
-            # live court's hist_slot, so a mid-rally court's opponent identity never changes under it. If
-            # every candidate is currently in use, skip eviction this call -- the pool temporarily grows by
-            # one and will shrink back down once courts reset and release their old slots.
-            in_use = set(self.hist_slot.unique().tolist()) - {-1}
-            evictable = [i for i in range(1, len(self.snapshots)) if i not in in_use]
-            if evictable:
-                evict_idx = max(evictable, key=lambda i: self.snapshots[i].ema_learner_win)
-                self.snapshots.pop(evict_idx)
-                # Remap hist_slot indices above the evicted slot (none point AT evict_idx, by construction)
-                self.hist_slot = torch.where(self.hist_slot > evict_idx, self.hist_slot - 1, self.hist_slot)
+        # The sampling pool never exceeds max_snapshots. Evicted snapshots that live courts still play against
+        # stay in ``self.snapshots`` as retired entries until those courts reset (see _retire_one_snapshot).
+        while self.num_active_snapshots >= self.max_snapshots:
+            self._retire_one_snapshot()
         self.snapshots.append(entry)
         self.last_archive_iter = int(iteration)
         return entry
@@ -396,6 +426,7 @@ class PFSPOpponentPool:
                     "state_dict": {k: v.cpu() for k, v in s.actor.state_dict().items()},
                 }
                 for s in self.snapshots
+                if not s.retired
             ],
         }
 
@@ -445,4 +476,17 @@ class PFSPOpponentPool:
         self.last_archive_iter = int(
             state.get("last_archive_iter", max((s.iteration for s in self.snapshots), default=0))
         )
-        self._refresh_match_types()
+        # hist_slot indexed the archive that was just replaced, so it is meaningless now.
+        self.hist_slot.fill_(-1)
+        loaded = len(self.snapshots)
+        while self.num_active_snapshots > self.max_snapshots:
+            self._retire_one_snapshot()  # nothing references a slot yet, so this deletes immediately
+        if len(self.snapshots) < loaded:
+            print(
+                f"[PFSP] Trimmed loaded archive from {loaded} to {len(self.snapshots)} snapshots "
+                f"(max_snapshots={self.max_snapshots}).",
+                flush=True,
+            )
+        # Every court gets a match_type AND a valid hist_slot right away. Without the slot, a hist court's
+        # opponent is act_historical()'s all-zero action until that court happens to reset.
+        self.assign_on_reset(torch.arange(self.num_courts, device=self.device))

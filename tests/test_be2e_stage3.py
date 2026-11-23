@@ -13,6 +13,7 @@ from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.pfsp_pool import MATCH_BASE, MATCH_HIST, MATCH_SELF, PFSPOpponentPool
 from badmintonlab_game.be2e.ppo import Be2ePPO
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv, _quat_rotate_x
+from badmintonlab_game.be2e.stage3_eval import eval_matchup
 from badmintonlab_game.be2e.tactical_baseline import (
     NUM_BASELINE_STYLES,
     STYLE_BACKHAND_LOCK,
@@ -443,22 +444,94 @@ def test_pfsp_pool_promotion_does_not_disturb_live_courts():
     assert torch.equal(pool.match_type, mt_before)
 
 
-def test_pfsp_pool_eviction_skips_slots_in_live_use():
-    """Eviction must never repoint a hist_slot a mid-rally court is currently using to a different snapshot."""
+def _mlp():
+    return TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+
+
+def test_pfsp_pool_eviction_never_retargets_live_courts_but_stops_sampling_them():
+    """A snapshot a mid-rally court plays against is retired, not deleted, and is never sampled again."""
     pool = PFSPOpponentPool(
         10, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2, max_snapshots=2
     )
-    actors = [TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64)) for _ in range(2)]
-    for a in actors:
-        pool.add_snapshot(a, iteration=1)
+    for _ in range(2):
+        pool.add_snapshot(_mlp(), iteration=1)
     pool.assign_on_reset(torch.arange(10))
+    hist = torch.arange(pool.n_self, pool.n_self + pool.n_hist)
+    pool.hist_slot[hist] = torch.arange(len(hist)) % 2  # both snapshots are in use (sampling alone is random)
     slot_before = pool.hist_slot.clone()
-    assert (slot_before[pool.n_self : pool.n_self + pool.n_hist] >= 0).all()
+    actors_before = [pool.snapshots[int(i)].actor for i in slot_before[slot_before >= 0]]
 
-    new_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
-    pool.add_snapshot(new_actor, iteration=10)  # both existing snapshots are referenced by live courts
-    assert len(pool.snapshots) == 3  # eviction skipped rather than disturbing a live court
+    pool.add_snapshot(_mlp(), iteration=10)
+    assert pool.num_active_snapshots == 2  # the sampling pool honours max_snapshots
+    assert len(pool.snapshots) == 3  # the retired one stays until its courts reset
     assert torch.equal(pool.hist_slot, slot_before)
+    assert [pool.snapshots[int(i)].actor for i in slot_before[slot_before >= 0]] == actors_before
+    retired = [i for i, snap in enumerate(pool.snapshots) if snap.retired]
+    assert retired == [1]  # the oldest snapshot is the anchor, so the other one is the victim
+    assert pool.sampling_probs()[1] == 0.0
+
+    # Once every court has reset, the retired snapshot is gone and nobody ever drew it again.
+    pool.assign_on_reset(torch.arange(10))
+    assert len(pool.snapshots) == 2 and not any(snap.retired for snap in pool.snapshots)
+    assert (pool.hist_slot[pool.n_self : pool.n_self + pool.n_hist] >= 0).all()
+
+
+def test_pfsp_pool_sampling_pool_stays_bounded_with_every_court_live():
+    """Production shape: many courts, all busy, many archives. The pool must not grow with the archive count."""
+    pool = PFSPOpponentPool(
+        200, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2, max_snapshots=5
+    )
+    pool.add_snapshot(_mlp(), iteration=0)
+    pool.assign_on_reset(torch.arange(200))
+    for it in range(1, 41):
+        pool.add_snapshot(_mlp(), iteration=it)
+        assert pool.num_active_snapshots <= 5
+        live = set(pool.hist_slot[pool.hist_slot >= 0].tolist())
+        assert max(live) < len(pool.snapshots)
+        # A retired snapshot exists only because some live court still plays it.
+        assert all(i in live for i, snap in enumerate(pool.snapshots) if snap.retired)
+        # Only a handful of courts reset per iteration, like real asynchronous episode ends.
+        pool.assign_on_reset(torch.randperm(200)[:20])
+    pool.assign_on_reset(torch.arange(200))
+    assert len(pool.snapshots) == 5 and not any(snap.retired for snap in pool.snapshots)
+    assert pool.snapshots[0].iteration == 0  # the oldest snapshot is never evicted
+
+
+def test_pfsp_pool_state_dict_skips_retired_and_load_assigns_hist_slots():
+    pool = PFSPOpponentPool(
+        10, "cpu", initial_phase="selfplay", frac_self=0.5, frac_hist=0.3, frac_base=0.2, max_snapshots=2
+    )
+    for it in range(2):
+        pool.add_snapshot(_mlp(), iteration=it)
+    pool.assign_on_reset(torch.arange(10))
+    live = torch.arange(pool.n_self, pool.n_self + pool.n_hist)
+    pool.hist_slot[live] = torch.arange(len(live)) % 2
+    pool.add_snapshot(_mlp(), iteration=5)  # retires snapshot 1, which live courts still reference
+    assert len(pool.snapshots) == 3 and pool.snapshots[1].retired
+    saved = pool.state_dict()
+    assert len(saved["snapshots"]) == 2
+
+    resumed = PFSPOpponentPool(
+        10, "cpu", initial_phase="auto", frac_self=0.5, frac_hist=0.3, frac_base=0.2, max_snapshots=2
+    )
+    resumed.load_state_dict(saved)
+    hist = slice(resumed.n_self, resumed.n_self + resumed.n_hist)
+    assert (resumed.match_type[hist] == MATCH_HIST).all()
+    # Before the fix these stayed at -1 and act_historical() returned all-zero actions for every hist court.
+    assert (resumed.hist_slot[hist] >= 0).all()
+    acts = resumed.act_historical(torch.randn(resumed.n_hist, OL.HL_DIM), resumed.hist_slot[hist])
+    assert acts.abs().sum() > 0.0
+
+
+def test_pfsp_pool_load_state_dict_trims_oversized_archive():
+    big = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", max_snapshots=6)
+    for it in range(6):
+        big.add_snapshot(_mlp(), iteration=it)
+    small = PFSPOpponentPool(10, "cpu", initial_phase="selfplay", max_snapshots=3)
+    small.load_state_dict(big.state_dict())
+    assert len(small.snapshots) == 3 and small.num_active_snapshots == 3
+    assert small.snapshots[0].iteration == 0  # the oldest snapshot stays as the anchor
+    assert int(small.hist_slot.max()) < 3
 
 
 def test_pfsp_pool_zero_rally_hits_does_not_bypass_quality_gate():
@@ -473,7 +546,7 @@ def test_pfsp_pool_zero_rally_hits_does_not_bypass_quality_gate():
     pool = PFSPOpponentPool(
         20,
         "cpu",
-        initial_phase="warmup",
+        initial_phase="auto",  # "warmup" sets auto_promote=False and would pass vacuously
         min_warmup_rallies=40,
         promote_win_rate=0.65,
         promote_min_rally_hits=1.5,
@@ -771,7 +844,7 @@ def test_physx_wrapper_promotion_resume_and_async_historical_routing():
     # A full pool and an asynchronous one-court reset must not retarget any other live court.
     slots_before = vec.pool.hist_slot.clone()
     vec.pool.add_snapshot(TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32)), iteration=2)
-    assert len(vec.pool.snapshots) == 2  # the in-use oldest slot cannot be evicted
+    assert len(vec.pool.snapshots) == 2 and vec.pool.num_active_snapshots == 1  # in-use slot only retired
     assert torch.equal(vec.pool.hist_slot, slots_before)
     vec._reset_wrapper_buffers(hist_ids[:1])
     assert torch.equal(vec.pool.hist_slot[hist_ids[1:]], slots_before[hist_ids[1:]])
@@ -824,7 +897,7 @@ def test_fast_wrapper_promotion_resume_and_async_historical_routing():
 
     slots_before = vec.pool.hist_slot.clone()
     vec.pool.add_snapshot(TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (32, 32)), iteration=2)
-    assert len(vec.pool.snapshots) == 2
+    assert len(vec.pool.snapshots) == 2 and vec.pool.num_active_snapshots == 1
     assert torch.equal(vec.pool.hist_slot, slots_before)
     vec._reset_courts(hist_ids[:1])
     assert torch.equal(vec.pool.hist_slot[hist_ids[1:]], slots_before[hist_ids[1:]])
@@ -838,6 +911,170 @@ def test_fast_wrapper_promotion_resume_and_async_historical_routing():
     resumed_calls = _spy_historical_actions(resumed.pool)
     resumed.step(torch.zeros((n, OL.HL_ACT_DIM)))
     _assert_historical_calls_match_snapshot(resumed.pool, resumed_calls)
+
+
+_EVAL_SP_CFG = SimpleNamespace(
+    macro_steps=1,
+    macro_steps_min=1,
+    macro_steps_max=1,
+    win_reward=1.0,
+    self_fall_penalty=0.0,
+    early_cross_bonus=0.0,
+    action_smooth_coef=0.0,
+    action_sat_coef=0.0,
+    initial_phase="warmup",
+    both_sides_selfplay=False,
+)
+
+
+class _ScriptedCourts(_MockDualEnv):
+    """Mock courts whose rallies end on a fixed substep with a fixed outcome.
+
+    ``script[court] = (substep, "win0" | "win1" | "timeout" | "serve_only")``. A court absent from the script never ends.
+    Substeps are counted per court since its last reset, so the same script replays for every wave.
+    """
+
+    def __init__(self, n: int, script: dict[int, tuple[int, str]]):
+        super().__init__(n)
+        self.script = script
+        self.age = torch.zeros(n, dtype=torch.long)
+
+    def _reset_idx(self, env_ids):
+        super()._reset_idx(env_ids)
+        self.age[env_ids] = 0
+
+    def step(self, action):
+        self.substep_calls += 1
+        self.age += 1
+        truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+        for court, (substep, kind) in self.script.items():
+            if int(self.age[court]) != substep:
+                continue
+            if kind == "timeout":
+                truncated[court] = True
+                continue
+            if kind == "serve_only":  # a legal opening serve that never resolves the rally
+                self.hit_count[court, int(self.initial_hitter[court])] = 1
+                self.serve_contact[court, int(self.initial_hitter[court])] = True
+                self.serve_legal[court, int(self.initial_hitter[court])] = True
+                continue
+            self.rally_resolved[court] = True
+            self.rally_loser[court] = 1 if kind == "win0" else 0
+            self.hit_count[court, 0] = 2
+            self.serve_contact[court, int(self.initial_hitter[court])] = True
+            self.serve_legal[court, int(self.initial_hitter[court])] = True
+        return {}, torch.zeros(self.num_envs), self.rally_resolved.clone(), truncated, {}
+
+
+def _eval_vec(n: int, script: dict[int, tuple[int, str]]):
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (16, 16))
+    vec = SelfPlayHierarchicalVecEnv(_ScriptedCourts(n, script), ll_actor, selfplay_cfg=_EVAL_SP_CFG)
+    hl_actor = TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (16, 16))
+    return vec, hl_actor
+
+
+def test_eval_matchup_counts_every_trial_and_uses_the_pre_reset_learner_side():
+    # Courts alternate learner side (0,1,0,1). Side 0 always wins on court 0/1/2, a timeout hits court 3,
+    # so the learner (side = court % 2) wins only where it is side 0, i.e. court 0 and court 2.
+    n = 4
+    vec, hl = _eval_vec(n, {0: (2, "win0"), 1: (2, "win0"), 2: (3, "win0"), 3: (4, "timeout")})
+    res = eval_matchup(vec, hl, mode="baseline", style_id=0, macro_steps=1, target_rallies=n, max_macro_steps=10)
+    assert res["rallies"] == 4 and res["finished"] == 4 and res["unfinished"] == 0
+    assert res["decided"] == 3 and res["timeouts"] == 1
+    assert res["win_rate"] == 0.5  # court 0 and court 2 won out of ALL four trials
+    assert res["decided_win_rate"] == 2 / 3
+    assert res["timeout_rate"] == 0.25
+    assert res["serve_contacts"] == 3 and res["legal_serves"] == 3
+    assert res["serve_legal_rate"] == 0.75  # the timed-out court has no serve, but stays in the denominator
+
+
+def test_eval_matchup_keeps_unfinished_courts_in_the_denominator_and_ignores_later_episodes():
+    # Court 1 serves legally but never finishes; court 0 finishes after 2 substeps and is then auto-reset and
+    # replayed. The replayed second episode must not replace court 0's first-episode result, and court 1's
+    # sticky serve/hit facts must survive the budget boundary instead of being zeroed.
+    n = 2
+    vec, hl = _eval_vec(n, {0: (2, "win0"), 1: (1, "serve_only")})
+    res = eval_matchup(vec, hl, mode="baseline", style_id=0, macro_steps=1, target_rallies=n, max_macro_steps=6)
+    assert res["rallies"] == 2 and res["finished"] == 1 and res["unfinished"] == 1
+    assert res["win_rate"] == 0.5 and res["decided"] == 1
+    assert res["timeout_rate"] == 0.0  # unfinished is reported separately and is not a timeout
+    assert res["serve_opportunities"] == 2
+    assert res["serve_contacts"] == 2 and res["legal_serves"] == 2
+    assert res["mean_rally_hits"] == 1.5  # court 0 finished with 2 hits, court 1 is still in the rally with 1
+
+
+def test_eval_matchup_loss_is_not_a_win_and_serve_fault_comes_from_real_events():
+    n = 2
+    vec, hl = _eval_vec(n, {0: (2, "win1"), 1: (2, "win0")})
+    res = eval_matchup(vec, hl, mode="baseline", style_id=0, macro_steps=1, target_rallies=n, max_macro_steps=5)
+    # court 0: learner side 0, side 1 won -> loss. court 1: learner side 1, side 0 won -> loss.
+    assert res["win_rate"] == 0.0 and res["decided"] == 2
+    assert res["mean_rally_hits"] == 2.0 and res["double_hit_rate"] == 0.0
+    assert res["serve_high_fault_rate"] == 0.0
+
+
+def _timeout_latch_run(macro_steps: int, timeout_substep: int | None, n: int = 4):
+    """One macro-step on mock courts whose shuttle keeps moving; court 1 times out on ``timeout_substep``."""
+
+    class _Marker(_MockDualEnv):
+        def step(self, action):
+            self.substep_calls += 1
+            self._shuttle.data.root_pos_w[:, 2] += 0.10  # the observation changes on every substep
+            truncated = torch.zeros(self.num_envs, dtype=torch.bool)
+            if timeout_substep is not None and self.substep_calls == timeout_substep:
+                truncated[1] = True
+            return {}, torch.zeros(self.num_envs), torch.zeros(self.num_envs, dtype=torch.bool), truncated, {}
+
+    cfg = SimpleNamespace(
+        **(vars(_EVAL_SP_CFG) | {"macro_steps": macro_steps, "macro_steps_min": macro_steps, "macro_steps_max": macro_steps})
+    )
+    torch.manual_seed(0)
+    ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (16, 16))
+    vec = SelfPlayHierarchicalVecEnv(_Marker(n), ll_actor, selfplay_cfg=cfg)
+    vec.pool.learner_side[:] = 0
+    return vec, vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+
+
+def test_timeout_terminal_obs_is_latched_on_the_timeout_substep_not_the_macro_boundary():
+    # Reference A: the macro-step ends exactly on the timeout substep, so nothing can have moved afterwards.
+    _, (_, _, _, extras_at) = _timeout_latch_run(macro_steps=2, timeout_substep=2)
+    expected = extras_at["terminal_obs"]["policy"][1]
+    # Reference B: what a fresh read at the macro boundary would give (4 more substeps of a live rally).
+    _, (stale_obs, _, _, _) = _timeout_latch_run(macro_steps=6, timeout_substep=None)
+    stale = stale_obs["policy"][1]
+    assert not torch.allclose(expected, stale, atol=1e-6), "stub must make the two instants distinguishable"
+
+    # Subject: court 1 times out on substep 2 of a 6-substep macro-step.
+    _, (_, _, dones, extras) = _timeout_latch_run(macro_steps=6, timeout_substep=2)
+    assert dones.tolist() == [0, 1, 0, 0] and extras["time_outs"].tolist() == [False, True, False, False]
+    latched = extras["terminal_obs"]["policy"][1]
+    assert torch.allclose(latched, expected, atol=1e-6)
+    assert not torch.allclose(latched, stale, atol=1e-6)
+
+
+def test_resume_first_rollout_observation_matches_the_restored_learner_sides():
+    """OnPolicyRunner caches the wrapper obs before the pool is restored; the first action must not use it."""
+    from badmintonlab_game.be2e.stage3_schedule import prepare_first_rollout
+
+    cfg = SimpleNamespace(**(vars(_EVAL_SP_CFG) | {"initial_phase": "auto"}))
+
+    def build():
+        ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (16, 16))
+        return SelfPlayHierarchicalVecEnv(_ScriptedCourts(64, {}), ll_actor, selfplay_cfg=cfg)
+
+    torch.manual_seed(1)
+    saved_pool = build().pool.state_dict()
+    resumed = build()
+    resumed.get_observations()  # OnPolicyRunner.__init__ reads this once, before any resume logic
+    sides_before = resumed.pool.learner_side.clone()
+    resumed.pool.load_state_dict(saved_pool)
+    assert (resumed.pool.learner_side != sides_before).any(), "setup must actually re-assign some learner sides"
+
+    prepare_first_rollout(
+        resumed, next_iteration=5, training_state=None, jitter_start_iter=0, fine50hz_start_iter=0, base_macro_steps=1
+    )
+    handed_to_first_action = resumed.get_observations()["policy"]  # what runner.learn() reads next
+    assert torch.equal(handed_to_first_action, resumed._refresh_hl_obs()["policy"])
 
 
 def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):
@@ -891,6 +1128,67 @@ def test_both_sides_selfplay_1p5n_and_checkpoint_loader(tmp_path):
     assert all(not p.requires_grad for p in loaded.parameters())
     with torch.inference_mode():
         assert torch.allclose(ac.actor(dummy_obs["policy"]), loaded(dummy_obs["policy"]), atol=1e-6)
+
+
+def _fast_latch_run(macro_steps: int, timeout_at: int | None, n: int = 4):
+    """One macro-step where court 1 times out on substep ``timeout_at`` and the rest keep playing."""
+    from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv
+
+    torch.manual_seed(0)
+    cfg = FastSelfPlayCfg(
+        num_courts=n,
+        episode_length_s=2.0,  # 100 substeps, so only the court we age by hand can time out
+        dt=0.02,
+        macro_steps=macro_steps,
+        macro_steps_min=macro_steps,
+        macro_steps_max=macro_steps,
+        early_cross_bonus=0.0,
+        initial_phase="auto",
+        min_warmup_rallies=10**9,
+    )
+    vec = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu")
+    vec.pool.learner_side[:] = 0
+    if timeout_at is not None:
+        vec.sim_step[1] = vec.max_sim_steps - timeout_at
+    result = vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
+    boundary = vec._compute_hl_obs_both()[0]  # learner side is 0 on every court
+    return vec, result, boundary
+
+
+def test_fast_wrapper_latches_timeout_obs_on_the_timeout_substep_not_the_macro_boundary():
+    _, (_, _, dones, extras), _ = _fast_latch_run(macro_steps=6, timeout_at=2)
+    assert dones.tolist() == [0, 1, 0, 0] and extras["time_outs"].tolist() == [False, True, False, False]
+    latched = extras["terminal_obs"]["policy"][1]
+
+    # Same instant with fewer remaining substeps: a macro-boundary read would drift with the length.
+    _, (_, _, _, extras_short), _ = _fast_latch_run(macro_steps=3, timeout_at=2)
+    assert extras_short["time_outs"].tolist() == [False, True, False, False]
+    torch.testing.assert_close(extras_short["terminal_obs"]["policy"][1], latched, atol=1e-6, rtol=0)
+
+    # A live court read at the macro boundary is a genuinely different instant (80 ms of extra flight).
+    _, _, boundary_live = _fast_latch_run(macro_steps=6, timeout_at=None)
+    assert not torch.allclose(boundary_live[1], latched, atol=1e-6)
+
+
+def test_fast_wrapper_first_rollout_observation_matches_the_restored_learner_sides():
+    """OnPolicyRunner caches the wrapper obs before the pool is restored; the first action must not use it."""
+    from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv
+    from badmintonlab_game.be2e.stage3_schedule import prepare_first_rollout
+
+    cfg = FastSelfPlayCfg(num_courts=64, initial_phase="auto", macro_steps=1, macro_steps_min=1, macro_steps_max=1)
+    torch.manual_seed(1)
+    saved_pool = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu").pool.state_dict()
+    resumed = FastTacticalSelfPlayVecEnv(cfg=cfg, device="cpu")
+    resumed.get_observations()  # OnPolicyRunner.__init__ reads this once, before any resume logic
+    sides_before = resumed.pool.learner_side.clone()
+    resumed.pool.load_state_dict(saved_pool)
+    assert (resumed.pool.learner_side != sides_before).any(), "setup must actually re-assign some learner sides"
+
+    prepare_first_rollout(
+        resumed, next_iteration=5, training_state=None, jitter_start_iter=0, fine50hz_start_iter=0, base_macro_steps=1
+    )
+    handed_to_first_action = resumed.get_observations()["policy"]  # what runner.learn() reads next
+    assert torch.equal(handed_to_first_action, resumed._refresh_hl_obs()["policy"])
 
 
 def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():

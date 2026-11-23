@@ -158,22 +158,26 @@ def interval_approach_progress(
     dist: torch.Tensor,
     best_kern: torch.Tensor,
     contact_now: torch.Tensor,
-    weight: float = 8.0,
+    weight: float | torch.Tensor = 8.0,
     sigma: float = 0.30,
     sigma_wide: float = 0.95,
+    face_gate: torch.Tensor | None = None,
+    contact_face_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Monotonic telescoping dual-kernel approach progress (zero delay, zero backswing penalty).
 
-    Pays ``weight * max(0, kern(d_t) - best_kern)`` immediately on the exact control step the
-    racket achieves a new closest approach (or ``kern = 1.0`` on legal contact). Over a shot,
-    the sum telescopes strictly to ``weight * kern(min_t d_t)`` (mathematically identical total
-    to ``interval_approach_event``) while eliminating cross-rollout credit-assignment truncation.
+    Pays ``weight * max(0, kern(d_t) * face_gate - best_kern)`` immediately on the exact control
+    step the racket achieves a new closest approach with the desired signed racket face.
     """
-    k_now = torch.where(
-        contact_now,
-        torch.ones_like(best_kern),
-        interval_approach_kernel(dist, sigma=sigma, sigma_wide=sigma_wide),
+    raw_k = interval_approach_kernel(dist, sigma=sigma, sigma_wide=sigma_wide)
+    if face_gate is not None:
+        raw_k = raw_k * torch.nan_to_num(face_gate, nan=0.0).clamp(0.0, 1.0)
+    c_k = (
+        torch.nan_to_num(contact_face_gate, nan=0.0).clamp(0.0, 1.0)
+        if contact_face_gate is not None
+        else torch.ones_like(best_kern)
     )
+    k_now = torch.where(contact_now, c_k, raw_k)
     elig = active | contact_now
     delta = (k_now - best_kern).clamp_min(0.0) * elig.float()
     updated = torch.where(elig, torch.maximum(best_kern, k_now), best_kern)
@@ -319,27 +323,112 @@ def badminton_face_net_penalty(
     return weight * excess.square() * active.to(dtype=yaw.dtype)
 
 
+def racket_face_align_reward(
+    racket_normal_w_x: torch.Tensor,
+    prefer_forehand: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    racket_normal_w_z: torch.Tensor | None = None,
+    racket_y_h: torch.Tensor | None = None,
+    weight: float = 1.2,
+) -> torch.Tensor:
+    """Dense pre-contact shaping aligning BOTH signed 3D racket face (+X/-X forward-upward) and striking side.
+
+    Booster T1 ``racket_link`` local ``+X`` axis (``normal = rot[:, :, 0]``) is the natural forehand
+    face (right side ``racket_y_h < 0``), while ``-X`` is the natural backhand face (left side
+    ``racket_y_h > 0``). Aligning ``desired * normal_w`` toward ``(+0.91, 0, +0.41)`` (24 deg upward
+    toward the net) prevents the ``+X`` face from pointing downward into the floor (``nz = -0.76``),
+    while ``0.35 * side_score`` guarantees a convex gradient straight into textbook forehand/backhand poses.
+    """
+    desired = torch.where(prefer_forehand, 1.0, -1.0)
+    safe_nx = torch.nan_to_num(racket_normal_w_x, nan=0.0)
+    if racket_normal_w_z is not None:
+        safe_nz = torch.nan_to_num(racket_normal_w_z, nan=0.0)
+        face_score = (desired * (0.91 * safe_nx + 0.41 * safe_nz)).clamp(-1.0, 1.0)
+    else:
+        face_score = (desired * safe_nx).clamp(-1.0, 1.0)
+    if racket_y_h is not None:
+        safe_ry = torch.nan_to_num(racket_y_h, nan=0.0)
+        side_score = torch.where(
+            prefer_forehand,
+            (-safe_ry / 0.50).clamp(-1.0, 1.0),
+            (safe_ry / 0.35).clamp(-1.0, 1.0),
+        )
+        score = 0.65 * face_score + 0.35 * side_score
+    else:
+        score = face_score
+    return torch.where(active, float(weight) * score, torch.zeros_like(score))
+
+
+def racket_face_match_multiplier(
+    contact_face_nx: torch.Tensor,
+    prefer_forehand: torch.Tensor,
+    is_serve: torch.Tensor,
+    *,
+    contact_face_nz: torch.Tensor | None = None,
+    min_align: float = 0.25,
+    wrong_face_scale: float = 0.15,
+) -> torch.Tensor:
+    """Signed 3D racket-face outcome multiplier in ``[wrong_face_scale, 1.0]`` (serves always ``1.0``).
+
+    Right-side balls require the ``+X`` forehand face pointing forward (``nx >= min_align``) AND not
+    angled into the floor (``nz >= -0.15``, ramping smoothly on ``[-0.30, +0.10]``); left-side balls
+    mirror identically on the ``-X`` backhand face.
+    """
+    safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
+    desired = torch.where(prefer_forehand, 1.0, -1.0)
+    ramp = ((desired * safe_nx) / max(float(min_align), 1e-3)).clamp(0.0, 1.0)
+    if contact_face_nz is not None:
+        safe_nz = torch.nan_to_num(contact_face_nz, nan=0.0)
+        up_ramp = ((desired * safe_nz + 0.30) / 0.40).clamp(0.0, 1.0)
+        ramp = ramp * up_ramp
+    mult = float(wrong_face_scale) + (1.0 - float(wrong_face_scale)) * ramp
+    return torch.where(is_serve, torch.ones_like(mult), mult)
+
+
 def clean_stroke_posture_bonus(
     contact_y_h: torch.Tensor,
     yaw: torch.Tensor,
     prefer_forehand: torch.Tensor,
     eligible: torch.Tensor,
     *,
-    side_min_y: float = 0.18,
+    contact_face_nx: torch.Tensor | None = None,
+    contact_face_nz: torch.Tensor | None = None,
+    face_min_align: float = 0.25,
+    side_min_y: float = 0.12,
     max_yaw_rad: float = 1.35,
     weight: float = 2.0,
 ) -> torch.Tensor:
-    """Reward un-jammed forehand/backhand contact in natural face-net posture (right side for forehand,
-    left side for backhand, zero bonus for jammed torso/backward hits)."""
-    facing_ok = (yaw.abs() <= max_yaw_rad).to(dtype=contact_y_h.dtype)
-    fh = (( -contact_y_h - side_min_y) / 0.25).clamp(0.0, 1.0)
-    bh = (( contact_y_h - side_min_y) / 0.25).clamp(0.0, 1.0)
-    score = torch.where(
-        prefer_forehand,
-        torch.maximum(fh, 0.35 * bh),
-        torch.maximum(bh, 0.85 * fh),
-    )
-    return weight * score * facing_ok * eligible.to(dtype=contact_y_h.dtype)
+    """Reward true right-side upward-forward forehand (+X) on right balls and left-side backhand (-X) on left balls."""
+    safe_y = torch.nan_to_num(contact_y_h, nan=0.0)
+    fh_yaw_ok = (yaw >= -max_yaw_rad) & (yaw <= 0.45)
+    bh_yaw_ok = (yaw >= -0.45) & (yaw <= max_yaw_rad)
+    facing_ok = torch.where(prefer_forehand, fh_yaw_ok, bh_yaw_ok).to(dtype=safe_y.dtype)
+    fh_side = ((-safe_y - side_min_y) / 0.25).clamp(0.0, 1.0)
+    bh_side = ((safe_y - 0.02) / 0.25).clamp(0.0, 1.0)
+    if contact_face_nx is not None:
+        safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
+        fh_face = ((safe_nx - 0.10) / 0.45).clamp(0.0, 1.0)
+        bh_face = ((-safe_nx - 0.10) / 0.45).clamp(0.0, 1.0)
+        fh_ok = (safe_nx >= float(face_min_align)).to(dtype=safe_y.dtype)
+        bh_ok = (safe_nx <= -float(face_min_align)).to(dtype=safe_y.dtype)
+        if contact_face_nz is not None:
+            safe_nz = torch.nan_to_num(contact_face_nz, nan=0.0)
+            fh_ok = fh_ok * ((safe_nz + 0.25) / 0.35).clamp(0.0, 1.0)
+            bh_ok = bh_ok * ((-safe_nz + 0.25) / 0.35).clamp(0.0, 1.0)
+        score = torch.where(
+            prefer_forehand,
+            (0.60 * fh_face + 0.40 * fh_side) * fh_ok,
+            (0.60 * bh_face + 0.40 * bh_side) * bh_ok,
+        )
+    else:
+        facing_ok = (yaw.abs() <= max_yaw_rad).to(dtype=safe_y.dtype)
+        score = torch.where(
+            prefer_forehand,
+            torch.maximum(fh_side, 0.35 * bh_side),
+            torch.maximum(bh_side, 0.85 * fh_side),
+        )
+    return torch.where(eligible, weight * score * facing_ok, torch.zeros_like(safe_y))
 
 
 def serve_height_warning_penalty(
@@ -368,6 +457,26 @@ def smooth_fall_clawback(
     decay = (1.0 - time_since_hit / window_s).clamp(0.0, 1.0)
     active = fell & has_contact & (time_since_hit >= 0.0) & (time_since_hit < window_s)
     return -c_max * decay * shot_paid.clamp(0.0, cap_paid) * active.float()
+
+
+def timeout_land_fallback(
+    episode_length_buf: torch.Tensor,
+    max_episode_length: int,
+    has_contact: torch.Tensor,
+    land_paid: torch.Tensor,
+    fault: torch.Tensor,
+    fallen: torch.Tensor,
+    land_in_opp: torch.Tensor,
+) -> torch.Tensor:
+    """Episode-length-cut landing fallback for the one-shot ``land_in`` event.
+
+    The episode is cut before the shuttle's actual landing can be observed, so a hit whose preview
+    still lands in the opponent court is paid immediately. Only the external episode-length cut may
+    trigger this: shot-end ``task_done`` fires after the shuttle has already landed (or faulted), so
+    the real event or its exclusion has already been settled and including it would pay twice.
+    """
+    will_timeout = (episode_length_buf >= max_episode_length - 1) & (~fallen)
+    return will_timeout & has_contact & (~land_paid) & (~fault) & land_in_opp
 
 
 def phase_joint_power_cost(

@@ -11,7 +11,7 @@ Eliminates PhysX overhead during initial tactical AlphaGo pretraining while pres
   net-clearance & out-of-bounds geometry (zero fake fault rules).
 * Second-order constrained 2D humanoid chassis kinematics & stress-dependent landing/arc error
   calibrated directly to the frozen Stage 2 ``model_200.pt`` 1 ms evaluation telemetry.
-* Checkpoints (``model_*.pt`` + ``pfsp_pool.pt``) load seamlessly into real 1 ms PhysX
+* Checkpoints (``model_N.pt`` + versioned ``pfsp_pool_N.pt``) load seamlessly into real 1 ms PhysX
   ``train_stage3.py --resume`` for final 100–150 iter real-physics adaptation.
 """
 
@@ -403,7 +403,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         )
         if entry is not None:
             print(
-                f"[PFSP-Fast] Archived snapshot '{entry.tag}' [{reason}] (pool_size={len(self.pool.snapshots)}, "
+                f"[PFSP-Fast] Archived snapshot '{entry.tag}' [{reason}] (pool_size={self.pool.num_active_snapshots}, "
                 f"win_base={self.pool.ema_win_base:.3f}, win_hist={win_h_before:.3f})",
                 flush=True,
             )
@@ -1007,7 +1007,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
         log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
-        log["SP/pool_size"] = torch.tensor(float(len(self.pool.snapshots)), device=self.device)
+        log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(self._last_macro_steps), device=self.device)
         if float(opp_inc_steps.item()) > 0.0:
             log["SP/leave_rate"] = (leave_steps / opp_inc_steps).squeeze(0)

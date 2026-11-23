@@ -13,6 +13,7 @@ from isaaclab.sensors import ContactSensor
 from isaaclab.utils.math import matrix_from_quat, quat_apply, quat_apply_inverse, quat_from_euler_xyz
 
 from badmintonlab_game.assets.robots.booster import T1_ACTION_SCALE
+from badmintonlab_game.be2e import curriculum_state
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.action_contract import Be2eActionContract, action_overshoot_mask
@@ -1063,3 +1064,21 @@ class T1Be2eEnv(DirectRLEnv):
                     f"[be2e_loco] curriculum -> L2 (ready={self.ema_ready:.3f}, fall={self.ema_fall:.3f})",
                     flush=True,
                 )
+
+    # ------------------------------------------------------------ curriculum persistence
+    def curriculum_state_dict(self) -> dict[str, object]:
+        """Snapshot the global Loco curriculum so ``--resume`` continues instead of restarting it."""
+        return curriculum_state.snapshot(self, curriculum_state.LOCO_CURRICULUM_SCALARS)
+
+    def load_curriculum_state(self, state: dict[str, object], *, allow_resize: bool = False) -> None:
+        """Restore the global Loco curriculum from a checkpoint payload (see :mod:`.curriculum_state`)."""
+        cur = self.cfg.curriculum
+        values = curriculum_state.restore(
+            state,
+            scalar_keys=curriculum_state.LOCO_CURRICULUM_SCALARS,
+            num_envs=self.num_envs,
+            allow_resize=allow_resize,
+            max_level=cur.max_level if cur.enabled else None,
+        )
+        for key, value in values.items():
+            setattr(self, key, value)

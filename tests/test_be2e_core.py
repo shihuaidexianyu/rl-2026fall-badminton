@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 import math
+from pathlib import Path
 
 import torch
 from badmintonlab_game.be2e import action_contract as AC
 from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import curriculum_state as CS
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.network import Be2eActorCritic
@@ -242,6 +245,18 @@ def test_rewards_anti_hacking_properties():
     )
     assert math.isclose(tot_app + hit_r.item(), 8.0, rel_tol=1e-5)
 
+    # Face-gated approach progress pays ZERO when approaching/hitting with the wrong racket face
+    wrong_r, wrong_k = RW.interval_approach_progress(
+        torch.tensor([True, False]),
+        torch.tensor([0.10, 0.05]),
+        torch.tensor([0.0, 0.0]),
+        torch.tensor([False, True]),
+        weight=8.0,
+        face_gate=torch.tensor([0.0, 0.0]),
+        contact_face_gate=torch.tensor([0.0, 0.0]),
+    )
+    assert wrong_r.abs().max().item() == 0.0 and wrong_k.abs().max().item() == 0.0
+
     # 4. Positive alive baseline (default) + signed linear gradient + sway cancellation under subtracted mode
     v_ref = torch.tensor([[0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.0, 0.0]])
     v_h = torch.tensor([[0.0, 0.0], [0.0, 0.3], [-0.25, 0.0], [0.25, 0.0], [0.0, 0.0]])
@@ -288,6 +303,159 @@ def test_task_completion_is_terminal_but_external_timeout_bootstraps():
     ppo.process_env_step(obs, raw_rewards, term.long(), {"time_outs": tout, "terminal_obs": obs})
     stored = ppo.storage.rewards[0, :, 0]
     assert torch.allclose(stored, torch.tensor([2.0, 3.0 + expected_bootstrap]))
+
+
+def test_timeout_land_fallback_only_pays_on_the_episode_length_cut():
+    max_len = 500
+    # Rows: 0 pays; 1 too early; 2 mid-episode; 3 previews out; 4 faulted; 5 fallen; 6 already paid; 7 no contact.
+    buf = torch.tensor([max_len - 1, max_len - 2, 10, max_len - 1, max_len - 1, max_len - 1, max_len - 1, max_len - 1])
+    paid_flag = RW.timeout_land_fallback(
+        buf,
+        max_len,
+        has_contact=torch.tensor([True, True, True, True, True, True, True, False]),
+        land_paid=torch.tensor([False, False, False, False, False, False, True, False]),
+        fault=torch.tensor([False, False, False, False, True, False, False, False]),
+        fallen=torch.tensor([False, False, False, False, False, True, False, False]),
+        land_in_opp=torch.tensor([True, True, True, False, True, True, True, True]),
+    )
+    assert paid_flag.dtype == torch.bool
+    assert paid_flag.tolist() == [True, False, False, False, False, False, False, False]
+
+
+def test_landing_fallback_is_paid_once_and_never_by_shot_end_task_done():
+    # ``shot_end_time`` is only set after the shuttle has landed (or faulted), so pairing the fallback
+    # with ``task_done`` could only double-pay or bypass the fault exclusion. Guard the call site.
+    source = (
+        Path(__file__).resolve().parents[1]
+        / "source"
+        / "badmintonlab_game"
+        / "badmintonlab_game"
+        / "tasks"
+        / "direct"
+        / "t1_be2e"
+        / "be2e_hit_env.py"
+    ).read_text(encoding="utf-8")
+    assert "RW.timeout_land_fallback(" in source
+    offenders = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.BoolOp) or not isinstance(node.op, ast.Or):
+            continue
+        attrs = {child.attr for child in ast.walk(node) if isinstance(child, ast.Attribute)}
+        if "task_done" in attrs and "episode_length_buf" in attrs:
+            offenders.append(node.lineno)
+    assert offenders == [], f"shot-end task_done reintroduced into the episode-timeout mask at lines {offenders}"
+
+
+class _CurriculumStub:
+    curriculum_level = 2
+    ema_track = 0.61
+    ema_ready = 0.43
+    ema_fall = 0.02
+    level_episodes = 777
+    bridge_scale = 0.4
+    bridge_anneal_step = 1200
+    cur_receive_dist = 1.85
+    cur_stage_shots = 24000
+    cur_expand_shots = 500
+    ema_return = 0.83
+    ema_serve = 0.71
+    ema_serve_high = 0.004
+    ema_hit_fall = 0.01
+    in_2b_plus = True
+
+    def __init__(self) -> None:
+        self.env_dist_level = torch.tensor([0, 3, 7, 2])
+
+
+def test_curriculum_state_roundtrip_keeps_stage_and_distance_levels():
+    stub = _CurriculumStub()
+    state = CS.snapshot(stub, CS.LOCO_CURRICULUM_SCALARS)
+    state.update(CS.snapshot(stub, CS.HIT_CURRICULUM_SCALARS, stage_attrs=True))
+    assert state["version"] == CS.CURRICULUM_STATE_VERSION
+    assert state["in_2b_plus"] is True and state["env_dist_level"].tolist() == [0, 3, 7, 2]
+
+    loco = CS.restore(state, scalar_keys=CS.LOCO_CURRICULUM_SCALARS, num_envs=4, max_level=2)
+    assert loco == {
+        "curriculum_level": 2,
+        "ema_track": 0.61,
+        "ema_ready": 0.43,
+        "ema_fall": 0.02,
+        "level_episodes": 777,
+    }
+    hit = CS.restore(
+        state,
+        scalar_keys={**CS.LOCO_CURRICULUM_SCALARS, **CS.HIT_CURRICULUM_SCALARS},
+        num_envs=4,
+        init_dist_level=0,
+        max_dist_level=7,
+        stage_attrs=True,
+    )
+    assert hit["in_2b_plus"] is True and hit["env_dist_level"].dtype == torch.long
+    assert hit["env_dist_level"].tolist() == [0, 3, 7, 2]
+    assert hit["cur_receive_dist"] == 1.85 and hit["cur_stage_shots"] == 24000
+
+
+def test_curriculum_state_rejects_bad_payloads_and_clamps_ranges():
+    good = CS.snapshot(_CurriculumStub(), CS.LOCO_CURRICULUM_SCALARS)
+    bad_version = dict(good, version=CS.CURRICULUM_STATE_VERSION + 1)
+    for state in (bad_version, {k: v for k, v in good.items() if k != "ema_track"}):
+        try:
+            CS.restore(state, scalar_keys=CS.LOCO_CURRICULUM_SCALARS, num_envs=4)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for {state}")
+    nan_state = dict(good, ema_track=float("nan"))
+    try:
+        CS.restore(nan_state, scalar_keys=CS.LOCO_CURRICULUM_SCALARS, num_envs=4)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("non-finite EMA must be rejected")
+
+    clamped = CS.restore(
+        dict(good, curriculum_level=9, level_episodes=-3),
+        scalar_keys=CS.LOCO_CURRICULUM_SCALARS,
+        num_envs=4,
+        max_level=2,
+    )
+    assert clamped["curriculum_level"] == 2 and clamped["level_episodes"] == 0
+    bridge = CS.restore(
+        {"version": CS.CURRICULUM_STATE_VERSION, "bridge_scale": 3.0},
+        scalar_keys={"bridge_scale": float},
+        num_envs=4,
+    )
+    assert bridge["bridge_scale"] == 1.0
+
+
+def test_curriculum_distance_levels_resize_only_with_explicit_opt_in():
+    state = CS.snapshot(_CurriculumStub(), CS.HIT_CURRICULUM_SCALARS, stage_attrs=True)
+    try:
+        CS.restore(state, scalar_keys=CS.HIT_CURRICULUM_SCALARS, num_envs=2, stage_attrs=True)
+    except ValueError as exc:
+        assert "reset_curriculum_on_resize" in str(exc)
+    else:
+        raise AssertionError("a num_envs mismatch must not silently drop per-env levels")
+    shrunk = CS.restore(state, scalar_keys=CS.HIT_CURRICULUM_SCALARS, num_envs=2, allow_resize=True, stage_attrs=True)
+    assert shrunk["env_dist_level"].tolist() == [0, 3]
+    grown = CS.restore(
+        state,
+        scalar_keys=CS.HIT_CURRICULUM_SCALARS,
+        num_envs=6,
+        allow_resize=True,
+        init_dist_level=0,
+        stage_attrs=True,
+    )
+    assert grown["env_dist_level"].tolist() == [0, 3, 7, 2, 0, 0]
+    capped = CS.restore(
+        state,
+        scalar_keys=CS.HIT_CURRICULUM_SCALARS,
+        num_envs=4,
+        allow_resize=True,
+        max_dist_level=5,
+        stage_attrs=True,
+    )
+    assert capped["env_dist_level"].tolist() == [0, 3, 5, 2]
 
 
 def test_be2e_actor_critic_and_ppo_lifecycle():
@@ -666,23 +834,56 @@ def test_stage2c_clean_precision_contract():
     assert fn_pen[0].item() == 0.0 and fn_pen[1].item() == 0.0 and fn_pen[2].item() == 0.0
     assert fn_pen[3].item() < -2.0
 
-    # Clean stroke posture bonus: un-jammed forehand/backhand beat jammed torso or backward hits
+    # Clean stroke posture bonus + signed racket face (+X forehand on right, -X backhand on left):
+    #   0) Right ball + right side + +X forehand face -> full bonus (2.0)
+    #   1) Left ball + left side + -X backhand face -> full bonus (2.0)
+    #   2) Right ball + right side + WRONG -X backhand face (fake right-side backhand!) -> 0.0!
+    #   3) Backward twist yaw=2.20 -> 0.0!
     st_b = RW.clean_stroke_posture_bonus(
-        contact_y_h=torch.tensor([-0.50, 0.45, 0.02, -0.50]),
-        yaw=torch.tensor([-0.50, 0.50, 0.0, 2.20]),
-        prefer_forehand=torch.tensor([True, False, True, True]),
-        eligible=torch.tensor([True, True, True, True]),
+        contact_y_h=torch.tensor([-0.50, 0.45, -0.50, -0.50, float("nan")]),
+        yaw=torch.tensor([-0.50, 0.50, 0.30, 2.20, 0.0]),
+        prefer_forehand=torch.tensor([True, False, True, True, True]),
+        eligible=torch.tensor([True, True, True, True, False]),
+        contact_face_nx=torch.tensor([0.85, -0.85, -0.80, 0.85, float("nan")]),
     )
     assert math.isclose(st_b[0].item(), 2.0, abs_tol=1e-5)
     assert math.isclose(st_b[1].item(), 2.0, abs_tol=1e-5)
-    assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0
+    assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0 and st_b[4].item() == 0.0
+    assert torch.isfinite(st_b).all()
 
-    # Unified per_joint_std_bounds profiles cover default, finetune, precision, and athletic cleanly
+    # Dense 3D pre-contact racket-face + body-side alignment:
+    #   upward-forward +X on right side beats downward floor-pointing +X (nz=-0.76)!
+    fa = RW.racket_face_align_reward(
+        racket_normal_w_x=torch.tensor([0.91, 0.65, -0.91, 0.80]),
+        prefer_forehand=torch.tensor([True, True, False, False]),
+        active=torch.tensor([True, True, True, True]),
+        racket_normal_w_z=torch.tensor([0.41, -0.76, -0.41, 0.41]),
+        racket_y_h=torch.tensor([-0.50, -0.50, 0.35, -0.50]),
+        weight=1.0,
+    )
+    assert fa[0].item() > 0.95 and fa[0].item() > fa[1].item() + 0.40
+    assert fa[2].item() > 0.95 and fa[3].item() < -0.70
+
+    # Signed 3D racket-face multiplier: floor-pointing forehand (nz=-0.76) gets 0.0 (wrong_face_scale)!
+    fm = RW.racket_face_match_multiplier(
+        contact_face_nx=torch.tensor([0.90, 0.65, -0.90, -0.80]),
+        prefer_forehand=torch.tensor([True, True, False, True]),
+        is_serve=torch.tensor([False, False, False, True]),
+        contact_face_nz=torch.tensor([0.40, -0.76, -0.40, 0.40]),
+        min_align=0.25,
+        wrong_face_scale=0.15,
+    )
+    assert math.isclose(fm[0].item(), 1.0, abs_tol=1e-5)
+    assert math.isclose(fm[1].item(), 0.15, abs_tol=1e-5)
+    assert math.isclose(fm[2].item(), 1.0, abs_tol=1e-5)
+    assert math.isclose(fm[3].item(), 1.0, abs_tol=1e-5)
+
+    # Unified per_joint_std_bounds profiles cover default, finetune, precision, athletic, and stroke cleanly
     sample_joints = ["Left_Hip_Pitch", "Left_Ankle_Pitch", "Right_Shoulder_Pitch", "AAHead_yaw"]
-    for prof in ("default", "finetune", "precision", "athletic"):
+    for prof in ("default", "finetune", "precision", "athletic", "stroke"):
         i_s, lo_s, hi_s = AC.per_joint_std_bounds(sample_joints, profile=prof)
         assert all(lo < i <= hi for i, lo, hi in zip(i_s, lo_s, hi_s))
-        assert i_s[0] >= i_s[1] >= i_s[2] > i_s[3]  # leg >= ankle >= arm > head
+        assert i_s[0] >= i_s[1] > i_s[3] and i_s[2] > i_s[3]
     assert AC.per_joint_std_bounds(sample_joints, "precision")[2][0] < AC.per_joint_std_bounds(sample_joints, "default")[2][0]
 
     try:
@@ -708,7 +909,7 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     from badmintonlab_game.be2e.skill_ladder import PerEnvSkillLadder, SkillLadderCfg
 
     n = 8
-    ladder = PerEnvSkillLadder(n, "cpu", cfg=SkillLadderCfg(replay_prob=0.0, fail_demote_streak=2), init_level=0)
+    ladder = PerEnvSkillLadder(n, "cpu", cfg=SkillLadderCfg(replay_prob=0.0), init_level=0)
     ids = torch.arange(n)
 
     # L0 gate: requires net_clear, err <= 1.25, |y_h| >= 0.12 (un-jammed side), |yaw| <= 1.65
@@ -736,7 +937,7 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         missed=torch.tensor([False, False, False]),
         fault=torch.tensor([False, False, False]),
         fallen=torch.tensor([False, True, False]),
-        land_err=torch.tensor([0.50, 0.40, 0.90]),  # 0 -> L2; 5 falls/stays L1; 7 streak=1/stays L1
+        land_err=torch.tensor([0.50, 0.40, 0.90]),  # 0 passes -> L2; 5 falls/stays L1; 7 streak=1/stays L1
         peak_speed=torch.tensor([1.6, 1.6, 1.6]),
         contact_y_h=torch.tensor([-0.4, -0.4, -0.4]),
         contact_yaw_abs=torch.tensor([0.3, 0.3, 0.3]),
@@ -786,23 +987,44 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     )
     assert p_fast[0].item() and ladder.level[0].item() == 3
 
-    # Anti-forgetting replay: samples strictly < frontier; pass gates are measured without demotion.
+    # Anti-forgetting replay: samples strictly < frontier; full pass gates are measured without demotion.
     r_lad = PerEnvSkillLadder(64, "cpu", cfg=SkillLadderCfg(replay_prob=1.0), init_level=3)
     ep_l, is_rep = r_lad.sample_episode_levels(torch.arange(64), generator=torch.Generator().manual_seed(5))
     assert is_rep.all() and (ep_l >= 0).all() and (ep_l < 3).all()
     replay_passed = r_lad.update(
-        torch.tensor([0, 1]),
-        net_clear=torch.tensor([True, False]),
-        missed=torch.tensor([False, True]),
-        fault=torch.tensor([False, False]),
-        fallen=torch.tensor([False, False]),
-        land_err=torch.tensor([0.4, float("nan")]),
-        peak_speed=torch.tensor([2.5, 1.2]),
-        contact_y_h=torch.tensor([-0.4, float("nan")]),
-        contact_yaw_abs=torch.tensor([0.2, float("nan")]),
+        torch.tensor([0, 1, 2]),
+        net_clear=torch.tensor([True, False, True]),
+        missed=torch.tensor([False, True, False]),
+        fault=torch.tensor([False, False, False]),
+        fallen=torch.tensor([False, False, False]),
+        land_err=torch.tensor([0.4, float("nan"), 0.4]),
+        peak_speed=torch.tensor([2.5, 1.2, 2.5]),
+        contact_y_h=torch.tensor([-0.4, float("nan"), -0.4]),
+        contact_yaw_abs=torch.tensor([0.2, float("nan"), 0.3]),
+        prefer_forehand=torch.tensor([True, True, True]),
+        contact_face_nx=torch.tensor([0.85, float("nan"), -0.80]),  # env 2 relapsed to -X backhand on right ball!
     )
-    assert replay_passed.tolist() == [True, False]
-    assert r_lad.level[:2].tolist() == [3, 3]  # replay pass/miss never rewrite highest mastery
+    assert replay_passed.tolist() == [True, False, False]
+    assert r_lad.level[:3].tolist() == [3, 3, 3]  # replay pass/miss/wrong-face never rewrite highest mastery
+
+    # Signed racket-face gate on L0: right ball with -X backhand face MUST fail even if y_h < -0.10!
+    f_lad = PerEnvSkillLadder(4, "cpu", cfg=SkillLadderCfg(replay_prob=0.0), init_level=0)
+    f_lad.sample_episode_levels(torch.arange(4))
+    p_face = f_lad.update(
+        torch.arange(4),
+        net_clear=torch.tensor([True, True, True, True]),
+        missed=torch.tensor([False, False, False, False]),
+        fault=torch.tensor([False, False, False, False]),
+        fallen=torch.tensor([False, False, False, False]),
+        land_err=torch.tensor([0.5, 0.5, 0.5, 0.5]),
+        peak_speed=torch.tensor([1.5, 1.5, 1.5, 1.5]),
+        contact_y_h=torch.tensor([-0.45, -0.45, 0.35, 0.35]),
+        contact_yaw_abs=torch.tensor([0.3, 0.3, 0.4, 0.4]),
+        prefer_forehand=torch.tensor([True, True, False, False]),
+        contact_face_nx=torch.tensor([0.85, -0.80, -0.85, 0.80]),  # 0=true FH, 1=fake right BH, 2=true BH, 3=wrong left FH
+    )
+    assert p_face.tolist() == [True, False, True, False]
+    assert f_lad.level.tolist() == [1, 0, 1, 0]
 
     # Ball feeder respects per-env [dist_min_per_env, dist_max_per_env] strictly
     rxy = torch.tensor([[-3.5, 0.0]]).repeat(64, 1)

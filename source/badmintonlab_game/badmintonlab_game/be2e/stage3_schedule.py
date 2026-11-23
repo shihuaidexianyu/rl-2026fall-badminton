@@ -59,6 +59,11 @@ def prepare_first_rollout(
 
     Legacy checkpoints have no runtime payload, so their schedule is deterministically reconstructed
     from ``model_N + 1``. New checkpoints verify their saved runtime belongs to exactly model N.
+
+    Also rebuilds the wrapper's cached observation. ``OnPolicyRunner.__init__`` reads it once, before the
+    pool is restored; restoring the pool re-assigns every court's ``learner_side``, and
+    ``runner.learn()`` hands that cached tensor to the first action. Without the refresh, courts whose side
+    changed would act on the other player's observation for one macro-step.
     """
     next_iteration = int(next_iteration)
     if next_iteration < 0:
@@ -79,4 +84,5 @@ def prepare_first_rollout(
         macro_range = (int(training_state["macro_steps_min"]), int(training_state["macro_steps_max"]))
     vec_env.current_iteration = next_iteration
     vec_env.set_macro_steps_range(*macro_range)
+    vec_env._refresh_hl_obs()
     return int(vec_env.macro_steps_min), int(vec_env.macro_steps_max)

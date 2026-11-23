@@ -415,3 +415,26 @@ def test_batched_preprocessing_matches_unbatched_reference():
         policy(raw)
     torch.testing.assert_close(high_capture.last_obs, expected_hl, atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(low_capture.last_obs, expected_ll, atol=2e-5, rtol=2e-5)
+
+
+def test_torchscript_inlined_constants_stay_pinned_to_their_python_sources():
+    # TorchScript cannot read module-level floats, so these literals are duplicated in scripted code.
+    assert OL.OBS_CLIP == 5.0
+    hl = OL.build_hl_obs(
+        self_hist=torch.full((1, 14), 99.0),
+        opp_hist=torch.full((1, 14), -99.0),
+        ball_hist=torch.zeros((1, 30)),
+        preview=BS.preview_ball_trajectory(torch.tensor([[-2.0, 0.0, 1.2]]), torch.tensor([[2.0, 0.0, -1.0]])),
+        ball_incoming=torch.ones(1, dtype=torch.bool),
+        is_serve=torch.zeros(1, dtype=torch.bool),
+        opp_is_serve=torch.zeros(1, dtype=torch.bool),
+        ball_outgoing=torch.zeros(1, dtype=torch.bool),
+    )
+    assert hl.max().item() == OL.OBS_CLIP and hl.min().item() == -OL.OBS_CLIP
+
+    below = math.atanh(TAC.INTERCEPT_THRESHOLD - 1e-3)
+    above = math.atanh(TAC.INTERCEPT_THRESHOLD + 1e-3)
+    gate = TAC.decode_tactical_action(
+        torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, below], [0.0, 0.0, 0.0, 0.0, 0.0, above]])
+    )[3]
+    assert gate.tolist() == [False, True]

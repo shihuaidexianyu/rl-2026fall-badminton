@@ -32,7 +32,7 @@ parser.add_argument(
 )
 parser.add_argument(
     "--std_profile",
-    choices=("default", "finetune", "precision", "athletic"),
+    choices=("default", "finetune", "precision", "athletic", "stroke"),
     default=None,
     help=(
         "Per-joint exploration std profile from action_contract.STD_PROFILES. Fresh runs and --init_checkpoint "
@@ -73,6 +73,7 @@ import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
 from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
+    CURRICULUM_STATE_KEY,
     SKILL_LADDER_STATE_KEY,
     apply_resume_std_override,
     load_actor_transfer,
@@ -168,20 +169,32 @@ def main(env_cfg, agent_cfg):
             if args_cli.std_profile is not None:
                 print(f"[INFO] Applied explicit std_profile override after checkpoint load: {std_profile}")
             resume_payload = torch.load(path, map_location="cpu", weights_only=False)
-            ladder = getattr(vec_env.unwrapped, "skill_ladder", None)
+            env_u = vec_env.unwrapped
+            ladder = getattr(env_u, "skill_ladder", None)
             ladder_state = resume_payload.get(SKILL_LADDER_STATE_KEY)
+            curriculum_payload = resume_payload.get(CURRICULUM_STATE_KEY)
+            load_curriculum = getattr(env_u, "load_curriculum_state", None)
             if ladder is None and ladder_state is not None:
                 raise ValueError("Checkpoint contains a skill ladder, but the selected resume task does not")
-            if ladder is not None:
-                if ladder_state is None:
-                    print("[INFO] Legacy checkpoint has no curriculum state; using configured initial levels.")
-                else:
-                    restored = ladder.load_state_dict(
-                        ladder_state,
-                        allow_resize=args_cli.reset_curriculum_on_resize,
-                        resize_init_level=env_cfg.hit_curriculum.ladder_init_level,
-                    )
-                    print(f"[INFO] Curriculum restore: restored={restored} num_envs={ladder.num_envs}")
+            if load_curriculum is None and curriculum_payload is not None:
+                raise ValueError("Checkpoint contains global curriculum state, but the selected resume task does not")
+            if ladder is not None and ladder_state is not None:
+                restored = ladder.load_state_dict(
+                    ladder_state,
+                    allow_resize=args_cli.reset_curriculum_on_resize,
+                    resize_init_level=env_cfg.hit_curriculum.ladder_init_level,
+                )
+                print(f"[INFO] Per-env skill ladder restore: restored={restored} num_envs={ladder.num_envs}")
+            if load_curriculum is not None and curriculum_payload is not None:
+                load_curriculum(curriculum_payload, allow_resize=args_cli.reset_curriculum_on_resize)
+                print(
+                    f"[INFO] Global curriculum restore: level={env_u.curriculum_level} "
+                    f"stage={getattr(env_u, 'hit_stage', '-')} "
+                    f"in_2b_plus={getattr(env_u, 'in_2b_plus', '-')}"
+                )
+            if (ladder_state is None and ladder is not None) or (curriculum_payload is None and load_curriculum):
+                print("[INFO] Legacy checkpoint lacks curriculum state; using configured initial levels.")
+            if ladder is not None or curriculum_payload is not None:
                 print("[INFO] Training-state resume: restarting all physical episodes with restored curriculum.")
                 vec_env.reset()
         elif args_cli.init_checkpoint:
@@ -218,13 +231,16 @@ def main(env_cfg, agent_cfg):
         low_level_contract = make_low_level_contract(args_cli.task, env_cfg.action_target_overshoot_scale)
 
         def save_and_prune(path, infos=None):
-            ladder = getattr(vec_env.unwrapped, "skill_ladder", None)
+            env_u = vec_env.unwrapped
+            ladder = getattr(env_u, "skill_ladder", None)
             ladder_state = ladder.state_dict() if ladder is not None else None
+            snapshot = getattr(env_u, "curriculum_state_dict", None)
             save_low_level_checkpoint(
                 path,
                 lambda temporary: orig_save(temporary, infos=infos),
                 ladder_state,
                 low_level_contract,
+                snapshot() if snapshot is not None else None,
             )
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 

@@ -11,6 +11,7 @@ import torch
 from .low_level_contract import LOW_LEVEL_CONTRACT_KEY
 
 SKILL_LADDER_STATE_KEY = "skill_ladder_state"
+CURRICULUM_STATE_KEY = "curriculum_state"
 
 
 def load_actor_transfer(
@@ -61,6 +62,7 @@ def save_low_level_checkpoint(
     save_model: Callable[[str], None],
     skill_ladder_state: dict | None,
     low_level_contract: dict | None = None,
+    curriculum_state: dict | None = None,
 ) -> None:
     """Atomically publish a low-level model with its curriculum and physical action contract."""
     directory = os.path.dirname(os.path.abspath(path))
@@ -72,6 +74,7 @@ def save_low_level_checkpoint(
         payload = torch.load(temporary, map_location="cpu", weights_only=False)
         payload[SKILL_LADDER_STATE_KEY] = skill_ladder_state
         payload[LOW_LEVEL_CONTRACT_KEY] = low_level_contract
+        payload[CURRICULUM_STATE_KEY] = curriculum_state
         torch.save(payload, temporary)
         os.replace(temporary, path)
     finally:

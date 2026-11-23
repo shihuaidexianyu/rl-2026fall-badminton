@@ -105,6 +105,10 @@ class _RuntimeVecEnv:
         self.current_iteration = 0
         self.macro_steps_min = 10
         self.macro_steps_max = 10
+        self.obs_refreshes = 0
+
+    def _refresh_hl_obs(self) -> None:
+        self.obs_refreshes += 1
 
     def set_macro_steps_range(self, minimum: int, maximum: int) -> None:
         self.macro_steps_min = max(1, int(minimum))
@@ -133,6 +137,7 @@ def test_resume_restores_shaping_iteration_and_macro_boundaries_before_rollout(t
 
     resumed = _RuntimeVecEnv()
     assert _prepare(resumed, 380, payload[TRAINING_STATE_KEY]) == (1, 10)
+    assert resumed.obs_refreshes == 1  # the cached first-rollout observation is rebuilt, not reused
     assert resumed.current_iteration == 380  # early-cross shaping never restarts at iteration zero
 
     env.set_macro_steps_range(1, 1)

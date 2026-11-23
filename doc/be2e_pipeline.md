@@ -2,6 +2,10 @@
 
 Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codebase on branch `be2e`.
 
+训练中的失败案例、评测数字校对和复测口径见 [训练踩坑复盘](be2e_training_lessons.md)。
+
+当前 6D 自对弈、评测、续训和课程的修复优先级见 [强化学习代码复审](be2e_code_review.md)。
+
 ## 1. Architecture & Module Map
 
 ### Core Library (`source/badmintonlab_game/badmintonlab_game/be2e/`)
@@ -74,8 +78,8 @@ python scripts/be2e/record_hit.py --checkpoint <ckpt> --task T1-Be2e-Hit2C-v0 --
 
 | Milestone | Path | Key Verified Metrics |
 |---|---|---|
-| Stage 1 (1 ms polish) | `logs/rsl_rl/t1_be2e/2026-11-20_23-51-05_s1_polish/model_3200.pt` | Clean 1 ms agile locomotion baseline |
-| Stage 2B (1 ms crisp precision) | `logs/rsl_rl/t1_be2e_hit/2026-11-21_14-28-43_s2b_polish1ms_pro6k/model_200.pt` | `99.6%` serve, `92.7%` return, `0.29 m` median err, `0.59%` fall, `1.48 m/s` |
-| Stage 2C (max contact, zero bunny-hop) | `logs/rsl_rl/t1_be2e_hit/2026-11-22_14-12-29_s2cd_jump_v2/model_499.pt` | `~81%` contact, `93.2%` serve, `3.5%` fall, `2.46 m/s` |
+| Stage 1 (1 ms polish) | `logs/rsl_rl/t1_be2e/2026-11-20_23-51-05_s1_polish/model_3200.pt` | S1b `passed=false`, travel speed `0.541 m/s` against `0.58 m/s`, fall rate `0.20%` |
+| Stage 2B (1 ms precision) | `logs/rsl_rl/t1_be2e_hit/2026-11-21_14-28-43_s2b_polish1ms_pro6k/model_200.pt` | Saved report `passed=false`, three-shot clean rate `61.72%` against `65%`, single return `92.68%`, median error `0.292 m` |
+| Stage 2C (`jump_v2` training snapshot) | `logs/rsl_rl/t1_be2e_hit/2026-11-22_14-12-29_s2cd_jump_v2/model_499.pt` | Training `~81%` contact, `93.2%` serve, `3.5%` fall, `2.46 m/s` peak speed |
 | Stage 2C (de-cluttered clean v5) | `logs/rsl_rl/t1_be2e_hit/2026-11-22_19-22-19_s2cd_clean_v5/model_299.pt` | 1 ms fullcourt demo `8/8` sweet legal-in (`0.43 m` median err, `0%` fall); train `79.5%` contact, `2.50 m/s` |
-| Stage 3 (legacy 5D PFSP) | `logs/rsl_rl/t1_be2e_selfplay/2026-11-21_18-52-59_s3_physx_alphago/model_75.pt` | `89.9%` win rate vs 8 tactical styles |
+| Stage 3 (legacy 5D PFSP) | `logs/rsl_rl/t1_be2e_selfplay/2026-11-21_18-52-59_s3_physx_alphago/model_75.pt` | Historical training metric of `89.9%` wins vs 8 tactical styles |

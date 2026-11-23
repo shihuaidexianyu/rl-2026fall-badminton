@@ -103,7 +103,7 @@ def _run_suite(
     n = base.num_envs
     num_waves = max(1, (target_trials + n - 1) // n)
     shot_records_out: list[dict[str, float]] = []
-    rally_outcomes: list[tuple[int, bool]] = []
+    rally_outcomes: list[tuple[int, bool, bool, bool]] = []
     power_acc = 0.0
     power_steps = 0
 
@@ -175,7 +175,8 @@ def _run_suite(
                 break
 
         # Emit explicit unfinished records at the evaluation budget boundary. These retain contact/arc
-        # facts but finished=0, so they remain in every denominator and cannot pass a completion gate.
+        # facts but finished=0, so they stay in every denominator. Only the three-shot rally gate reads
+        # finished/task_done; the serve and receive gates count legal_in and fell on the record itself.
         unfinished_ids = (~wave_done).nonzero(as_tuple=False).squeeze(-1)
         base._record_completed_shots(unfinished_ids, finished=False)
         while rec_cursor < len(base.shot_records):

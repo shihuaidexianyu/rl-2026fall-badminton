@@ -252,7 +252,8 @@ def main() -> None:
                 obs, _, dones, _ = vec_env.step(action)
 
                 if bool(dones[0]):
-                    fell = bool(base.reset_terminated[0])
+                    # reset_terminated also contains task_done (a completed hold window), so read the fall flag.
+                    fell = bool(base.fallen[0])
                     if last_frame is not None:
                         badged = _badge(last_frame, "摔倒" if fell else "结束", (255, 85, 85))
                         for _ in range(35):

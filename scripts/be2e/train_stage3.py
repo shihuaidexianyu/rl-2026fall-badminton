@@ -237,7 +237,7 @@ def main(env_cfg, agent_cfg):
             print(
                 f"[Stage3] Restored PFSP pool from {pool_source} "
                 f"(warmstart={pool_warmstart}, in_selfplay={vec_env.pool.in_selfplay}, "
-                f"snapshots={len(vec_env.pool.snapshots)})",
+                f"snapshots={vec_env.pool.num_active_snapshots})",
                 flush=True,
             )
 

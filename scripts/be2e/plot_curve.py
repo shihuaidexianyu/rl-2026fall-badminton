@@ -260,8 +260,15 @@ _CN_TITLES: dict[str, str] = {
     "Hit/miss_rate": "漏球率",
     "Hit/land_err_m": "落点误差 (米)",
     "Hit/target_hit_1m_rate": "指哪打哪≤1m命中率",
-    "Hit/forehand_rate": "正手击球占比",
-    "Hit/backhand_rate": "反手击球占比",
+    "Hit/forehand_rate": "真正手占比(右侧+正拍面)",
+    "Hit/backhand_rate": "真反手占比(左侧+反拍面)",
+    "Hit/forehand_face_rate": "正拍面(+X)击球占比",
+    "Hit/backhand_face_rate": "反拍面(-X)击球占比",
+    "Hit/right_ball_fh_rate": "右侧球正手达标率",
+    "Hit/left_ball_bh_rate": "左侧球反手达标率",
+    "Hit/fh_net_cross_rate": "正手真实过网率",
+    "Hit/bh_net_cross_rate": "反手真实过网率",
+    "Hit/fh_face_nz": "正拍面仰角法向 nz",
     "Hit/face_net_yaw_deg": "追球面网偏角 (°)",
     "Skill/mean_level": "逐环境闯关均级 (0→4)",
     "Skill/frac_L4": "L4 毕业环境占比",
@@ -328,7 +335,17 @@ def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
         if key == "Hit/fall_rate":
             return (0.04, "≤0.04", True)
         if key == "Hit/forehand_rate":
-            return (0.55, "≥0.55", False)
+            return (0.40, "≥0.40", False)
+        if key == "Hit/right_ball_fh_rate":
+            return (0.80, "≥0.80", False)
+        if key == "Hit/left_ball_bh_rate":
+            return (0.80, "≥0.80", False)
+        if key == "Hit/fh_net_cross_rate":
+            return (0.70, "≥0.70", False)
+        if key == "Hit/bh_net_cross_rate":
+            return (0.70, "≥0.70", False)
+        if key == "Hit/forehand_face_rate":
+            return (0.45, "≥0.45", False)
         if key == "Hit/face_net_yaw_deg":
             return (75.0, "≤75°", True)
         if key == "Skill/mean_level":
@@ -416,8 +433,8 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
                 "Hit/contact_rate",
                 "Hit/legal_return_rate",
                 "Hit/land_err_m",
-                "Hit/forehand_rate",
-                "Hit/face_net_yaw_deg",
+                "Hit/right_ball_fh_rate" if "Hit/right_ball_fh_rate" in log.series else "Hit/forehand_rate",
+                "Hit/left_ball_bh_rate" if "Hit/left_ball_bh_rate" in log.series else "Hit/face_net_yaw_deg",
                 "Hit/fall_rate",
             ]
         elif "Hit/forehand_rate" in log.series:
@@ -574,10 +591,15 @@ def diagnose_health(log: ParsedLog) -> list[str]:
             if j_lead is not None:
                 air_txt = f" · 同步空接 {j_air:.1%}" if j_air is not None else ""
                 parts.append(f"起跳提前 {j_lead:.2f}s (总跳 {j_all or 0.0:.1%}{air_txt})")
+            rfh = log.latest("Hit/right_ball_fh_rate")
+            lbh = log.latest("Hit/left_ball_bh_rate")
             fh = log.latest("Hit/forehand_rate")
             bh = log.latest("Hit/backhand_rate")
             yaw_d = log.latest("Hit/face_net_yaw_deg")
-            if fh is not None:
+            if rfh is not None:
+                yaw_txt = f" · 偏角 {yaw_d:.0f}°" if yaw_d is not None else ""
+                parts.append(f"右球正手 {rfh:.1%}/左球反手 {lbh or 0.0:.1%}{yaw_txt}")
+            elif fh is not None:
                 yaw_txt = f" · 偏角 {yaw_d:.0f}°" if yaw_d is not None else ""
                 parts.append(f"正手 {fh:.1%}/反手 {bh or 0.0:.1%}{yaw_txt}")
             if "Skill/mean_level" in log.series:

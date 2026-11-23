@@ -72,6 +72,13 @@ def _resolve_named_values(
 
 
 def _action_contract(low_level_contract: dict) -> tuple[Be2eActionContract, list[str]]:
+    train_scale = float(low_level_contract["train_action_scale"])
+    if not math.isclose(train_scale, 0.5, abs_tol=1e-9):
+        # Stage4HierarchicalPolicy hardcodes ``default_q + 0.5 * a_raw`` (TorchScript cannot read the module
+        # constant), so any other training scale would be exported silently wrong instead of failing.
+        raise ValueError(
+            f"Checkpoint train_action_scale={train_scale} is not the 0.5 hardcoded by Stage4HierarchicalPolicy"
+        )
     kinematics = T1Kinematics()
     urdf_joint_names = list(kinematics.revolute)
     joint_names = list(OFFICIAL_T1_JOINT_NAMES)
@@ -79,6 +86,8 @@ def _action_contract(low_level_contract: dict) -> tuple[Be2eActionContract, list
         raise ValueError(
             f"Official PhysX joint contract does not match the T1 URDF: official={joint_names}, URDF={urdf_joint_names}"
         )
+    if sum(RAW_FIELDS.values()) != RAW_OBS_DIM or RAW_OBS_DIM != 116:
+        raise ValueError(f"RAW_FIELDS widths ({sum(RAW_FIELDS.values())}) do not match RAW_OBS_DIM ({RAW_OBS_DIM})")
     default_q = _resolve_named_values(
         BOOSTER_T1_CFG.init_state.joint_pos,
         joint_names,
@@ -177,9 +186,24 @@ def main() -> None:
         # A fresh batch size must allocate/reset both implementations identically.
         raw = _smoke_raw(3, 0)
         torch.testing.assert_close(loaded(raw), eager(raw), atol=2e-6, rtol=2e-6)
+        # The exported action must map back onto the contract's joint-target bounds and not be a frozen constant.
+        exported = loaded(_smoke_raw(2, 1))
+        q_exported = contract.default_q + contract.official_scale * exported
+        if not torch.isfinite(q_exported).all():
+            raise RuntimeError("Exported Stage 4 action reconstructs non-finite joint targets")
+        if bool((q_exported < contract.target_lower - 1e-5).any() or (q_exported > contract.target_upper + 1e-5).any()):
+            raise RuntimeError("Exported Stage 4 action reconstructs joint targets outside the declared bounds")
+        if torch.equal(loaded(_smoke_raw(2, 2)), exported):
+            raise RuntimeError("Policy output did not change with the observation; the exported graph may be frozen")
         q_target, a_sent, _ = contract(low_actor(torch.zeros((3, OL.ACTOR_DIM))))
         q_reconstructed = contract.default_q + contract.official_scale * a_sent
         torch.testing.assert_close(q_reconstructed, q_target, atol=1e-6, rtol=1e-6)
+        action_check = {
+            "train_action_scale_hardcoded": 0.5,
+            "joint_target_reconstruction": "default_q + official_scale * a_sent",
+            "bounds_respected": True,
+            "observation_sensitivity": True,
+        }
 
     template = _TEMPLATE_PATH.read_text(encoding="utf-8")
     for side in (0, 1):
@@ -216,12 +240,15 @@ def main() -> None:
         "target_lower": contract.target_lower.tolist(),
         "target_upper": contract.target_upper.tolist(),
         "numeric_check": {
+            "scope": "eager_reference_vs_torchscript_save_load",
             "save_load_steps": 4,
             "batch_sizes": [2, 3],
             "max_abs_tolerance": 2e-6,
             "passed": True,
             "official_physx_closed_loop": False,
+            "note": "Closed-loop robot/shuttle behaviour is validated only by the official play.py run, not here.",
         },
+        "action_contract_check": action_check,
         "official_play_command": (
             f"python scripts/rsl_rl/play.py --player0_checkpoint {model_path} --player1_checkpoint {model_path}"
         ),

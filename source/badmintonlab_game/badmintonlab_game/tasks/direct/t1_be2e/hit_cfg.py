@@ -111,7 +111,9 @@ class Be2eHitRewardCfg:
     clawback_window_s: float = 1.5
     clawback_cap: float = 10.0
 
-    # --- 4. Incoming-ball chase, nearest-side stance anchor & face-net footwork
+    # --- 4. Incoming-ball chase, nearest-side stance anchor & signed racket-face forehand/backhand
+    # Enabled across ALL Stage 2 stages (2A/2B/2C) so end-to-end Stage 1 -> 2A -> 2C training learns
+    # true +X forehand on right balls and -X backhand on left balls cleanly from iteration 1!
     chase_progress_per_m: float = 1.5
     chase_radius_floor: float = 0.35
     chase_vel_weight: float = 0.0
@@ -119,14 +121,20 @@ class Be2eHitRewardCfg:
     chase_vel_radius: float = 0.65
     chase_turn_boost: float = 0.0
     chase_turn_radius: float = 1.05
-    use_stance_anchor: bool = False
-    forehand_y_bias: float = 0.25
+    use_stance_anchor: bool = True
+    forehand_y_bias: float = 0.0  # right side (ball_y <= root_y) -> forehand (+X); left side -> backhand (-X)
     forehand_y_offset: float = 0.50
     backhand_y_offset: float = 0.35
     stance_x_back_offset: float = 0.30
-    face_net_chase_weight: float = 0.0
-    face_net_free_yaw_rad: float = 1.05
-    clean_stroke_bonus: float = 0.0
+    face_net_chase_weight: float = -1.0
+    face_net_free_yaw_rad: float = 1.25
+    racket_face_align_weight: float = 2.0
+    wrong_face_reward_scale: float = 0.0
+    wrong_face_penalty: float = -3.0
+    face_min_align: float = 0.25
+    clean_stroke_bonus: float = 3.5
+    ladder_l0_approach: float = 6.0
+    ladder_l0_out_progress: float = 2.5
 
     # --- 5. Causal balance, optional motor power (2BPolish) & lightweight stabilization
     swing_pre_window_s: float = 0.30
@@ -170,7 +178,6 @@ class Be2eHitCurriculumCfg:
     use_skill_ladder: bool = False
     ladder_init_level: int = 0
     ladder_replay_prob: float = 0.25
-    ladder_fail_demote_streak: int = 2
     ladder_l4_rally_prob: float = 0.70
 
 
@@ -319,7 +326,6 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_curriculum.use_skill_ladder = True
         self.hit_curriculum.ladder_init_level = 0
         self.hit_curriculum.ladder_replay_prob = 0.25
-        self.hit_curriculum.ladder_fail_demote_streak = 2
         self.hit_curriculum.ladder_l4_rally_prob = 0.70
 
         # 1. Sprint & nearest-side forehand/backhand badminton footwork
@@ -345,16 +351,22 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_vel_weight = 2.8
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.use_stance_anchor = True
-        self.hit_rewards.forehand_y_bias = 0.15  # right & center -> forehand (+0.50 y); left -> closer backhand (-0.35 y)
+        self.hit_rewards.forehand_y_bias = 0.0  # ball on right (dy <= 0) -> forehand (+X); ball on left -> backhand (-X)
         self.hit_rewards.forehand_y_offset = 0.50
         self.hit_rewards.backhand_y_offset = 0.35
         self.hit_rewards.stance_x_back_offset = 0.30
         self.hit_rewards.chase_vel_radius = 0.60
         self.hit_rewards.chase_turn_boost = 0.0
         self.hit_rewards.chase_turn_radius = 1.05
-        self.hit_rewards.face_net_chase_weight = -0.8  # free +/-90 deg cross-step; gentle penalty >90 deg back-to-net
-        self.hit_rewards.face_net_free_yaw_rad = 1.57
-        self.hit_rewards.clean_stroke_bonus = 2.0
+        self.hit_rewards.face_net_chase_weight = -1.2  # free +/-72 deg open stance; discourages +108 deg back-twist
+        self.hit_rewards.face_net_free_yaw_rad = 1.25
+        self.hit_rewards.racket_face_align_weight = 2.0  # dense convex pre-contact +X/right vs -X/left alignment
+        self.hit_rewards.wrong_face_reward_scale = 0.0  # wrong racket face earns ZERO shot upside!
+        self.hit_rewards.wrong_face_penalty = -3.0
+        self.hit_rewards.face_min_align = 0.25
+        self.hit_rewards.clean_stroke_bonus = 4.0
+        self.hit_rewards.ladder_l0_approach = 6.0
+        self.hit_rewards.ladder_l0_out_progress = 2.5
         self.hit_rewards.sprint_grav_scale = 0.10
         self.hit_rewards.sprint_dist_thresh = 0.45
 

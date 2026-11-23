@@ -125,7 +125,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 min_warmup_rallies=int(getattr(sp, "min_warmup_rallies", 30000)),
                 promote_max_serve_fault=float(getattr(sp, "promote_max_serve_fault", 0.02)),
                 promote_max_fall_rate=float(getattr(sp, "promote_max_fall_rate", 0.05)),
-                promote_min_rally_hits=float(getattr(sp, "promote_min_rally_hits", 3.0)),
+                promote_min_rally_hits=float(getattr(sp, "promote_min_rally_hits", 1.5)),
                 frac_self=float(getattr(sp, "frac_self", 0.50)),
                 frac_hist=float(getattr(sp, "frac_hist", 0.30)),
                 frac_base=float(getattr(sp, "frac_base", 0.20)),
@@ -254,7 +254,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         )
         if entry is not None:
             print(
-                f"[PFSP] Archived snapshot '{entry.tag}' [{reason}] (pool_size={len(self.pool.snapshots)}, "
+                f"[PFSP] Archived snapshot '{entry.tag}' [{reason}] (pool_size={self.pool.num_active_snapshots}, "
                 f"win_base={self.pool.ema_win_base:.3f}, win_hist={win_h_before:.3f})",
                 flush=True,
             )
@@ -750,7 +750,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
         log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
-        log["SP/pool_size"] = torch.tensor(float(len(self.pool.snapshots)), device=self.device)
+        log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(self._last_macro_steps), device=self.device)
         if float(opp_inc_steps.item()) > 0.0:
             log["SP/leave_rate"] = (leave_steps / opp_inc_steps).squeeze(0)

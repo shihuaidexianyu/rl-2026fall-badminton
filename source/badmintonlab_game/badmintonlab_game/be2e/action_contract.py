@@ -50,6 +50,12 @@ STD_PROFILES: dict[str, dict[str, tuple[float, float]]] = {
         "arm": (0.15, 0.28),
         "head": (0.06, 0.10),
     },
+    "stroke": {
+        "leg": (0.24, 0.45),
+        "ankle": (0.18, 0.32),
+        "arm": (0.30, 0.60),
+        "head": (0.06, 0.10),
+    },
 }
 
 
