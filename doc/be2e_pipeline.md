@@ -231,18 +231,20 @@ The full per-stage reward registry — weights, gates, numeric zero points and c
 流水线会为各阶段自动启用 SwanLab。单独训练时加 `--swanlab`，也可在离线环境加
 `--swanlab_mode offline`。`params/swanlab.json` 会保存实际模式、看板格式和 run ID。
 
-### 一页简报（本儿）
+### 关键指标页
 
-`simple` 看板的 **关键** 分组只保留每个阶段的五六个决定性指标。需要一次性看完整条流水线时用：
+`simple` 看板里，所有阶段的决定性指标都写在同一个 **① 关键指标** 分组下，SwanLab 会把它渲染成
+一个独立的图表区，只有这几张图，其余分组不用展开。
 
-```bash
-python scripts/be2e/brief.py --name full_v1          # 打印并写入 brief.md / brief.html
-python scripts/be2e/brief.py --name full_v1 --watch 60   # 每 60 秒刷新
-```
+| 阶段 | 这一页上的图 |
+|---|---|
+| Stage 1 | 移动跟踪 (0-1)、移动速度、峰值速度、跌倒率、L1 攻关通过率 |
+| Stage 2 | 触球率、落点误差、发球过高、追球速度、跌倒率 |
+| Stage 3 | 对基线胜率、每分平均拍数、本方发球违例、本方跌倒率、自对弈切换进度 |
 
-它读取 `state.json` 和各阶段最新一段控制台日志，为每个阶段给出一行「状态 / 进度 / 关键数字」，
-验收阶段直接显示通过项数。全部离线可算，所以对已经用英文全量格式跑过的历史 run 同样有效。
-文件写到 `logs/pipelines/<name>/brief.md` 和 `brief.html`。
+`已训练轮数` 由三个阶段共用，因此在同一张图上跨阶段连成一条线。指标名在各阶段之间保持一致，
+所以 `full_v1` 组里打开这个分组，就是整条流水线的一页。需要固定成独立的看板时，在 SwanLab 网页
+上新建自定义看板，把这一组图加进去即可。
 
 | 想看什么 | 打开哪个分组 | 常用指标 |
 |---|---|---|

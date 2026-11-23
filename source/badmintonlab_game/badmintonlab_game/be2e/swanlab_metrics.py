@@ -113,12 +113,16 @@ def stage_family(raw: dict[str, float]) -> str | None:
     return None
 
 
+KEY_GROUP = "① 关键指标"
+"""One dashboard section holding only the decisive chart for each stage."""
+
+
 def key_metrics(raw: dict[str, float]) -> dict[str, float]:
     """Headline numbers for the stage, in display units, missing keys simply skipped."""
     family = stage_family(raw)
     if family is None:
         return {}
-    return {f"关键/{label}": raw[key] * scale for key, label, scale in STAGE_KEY_METRICS[family] if key in raw}
+    return {f"{KEY_GROUP}/{label}": raw[key] * scale for key, label, scale in STAGE_KEY_METRICS[family] if key in raw}
 
 
 def training_metrics(raw: dict[str, float]) -> dict[str, float]:
