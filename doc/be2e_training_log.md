@@ -1314,7 +1314,8 @@ Episode_Reward/airborne_contact: 暴涨 8.7 倍（0.0078 → 0.0678），但击�
 #### 定位与做了什么：回溯干净底盘 `model_200.pt` + 就近站位锚点 & 面网步法（提交 `c56fe65`，`s2cd_forehand_v6`）
 于 `2026-11-22 20:54` 提交 **`c56fe65`**（`pytest` + `ruff` 全过），并果断放弃被 `chase_turn_boost` 与 `v4` 乱跳污染的 `v4/v5` 血脉，**回溯从最干净的黄金底盘 1.0 —— `s2b_polish1ms_pro6k/model_200.pt`**（完整单系血统：0 随机 MLP → Stage 1 3,200 轮 → Stage 2A/2B 2,700 轮 → 1 ms 精修 200 轮，毕业成绩 `99.6%` 发球 / `92.7%` 回球 / `0.29 m` 误差 / `0.59%` 跌倒，唯一历史短板仅是当年未解锁 `1.5×` 超调、速度停在 `1.48 m/s`）热启动 **`bl-game-be2e-s2cd_forehand_v6`**（32,768 环境、400 轮，日志 `be2e_s2cd_forehand_v6_20261122_205406.log`），合入 4 项治本升级：
 1. **就近正/反手击球站位锚点（`nearest_side_stance_anchor`，`rewards.py`、`be2e_hit_env.py`）**：
-   - 每拍首个追球步锁存一次（零步中左右抖动）：当 `dy_ball ≤ forehand_y_bias (0.25 m)` 选择**正手**（停在球后 `0.30 m`、球左 `0.50 m`），左侧远球就近选择**反手**（停在球后 `0.30 m`、球右 `0.35 m`）；
+   - 每拍首个追球步锁存一次（零步中左右抖动）：球在机器人**朝向系右侧**（`dy_ball ≤ forehand_y_bias = 0.0 m`）选择**正手**（停在球后 `0.30 m`、球左 `0.50 m`），左侧远球就近选择**反手**（停在球后 `0.30 m`、球右 `0.35 m`）；左右判定与拍面判定同用朝向系 y。
+     - **勘误（2026-11-23）**：本节原写 `forehand_y_bias (0.25 m)`，与代码不符——`hit_cfg.py` 与全部 7 个 v6 期 run 的 `params/env.yaml` 一致为 `0.0`。同时原实现把 `dy_ball` 与站位偏移都算在**场地系 y**，而接触侧判定（`shot_contact_on_right`）与姿态奖励算在**朝向系 y**；`face_net_free_yaw_rad = 1.25` 允许 ±72° 斜站位时两者符号可相反，同一拍会出现"跑向反手侧、接触时要求正手拍面"的矛盾。现已统一到朝向系（`rewards.nearest_side_stance_anchor` 改为朝向系偏移，锚点再用 `heading_to_world` 转回场地系并经 `clamp_court_xy` 夹取），`pytest` 用例 `test_side_decision_uses_heading_frame_not_court_y` 覆盖 yaw ±60° 下的判定不变性。
    - 彻底根除“质心怼球挤胸”，同时在边线球上天然省去 **`0.35–0.50 m`** 跑动距离！
 2. **恢复真实羽毛球面网步法（`badminton_face_net_penalty`）**：
    - 彻底关停 `chase_turn_boost = 0.0` 与 `agile_face_travel = False`（恢复 `agile_face_net_prob = 0.75`）；

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import torch
 
+from ..skill.contract import heading_to_world
 from .ball_state import net_height_at_y
 
 
@@ -289,25 +290,49 @@ def airborne_contact_score(
 def nearest_side_stance_anchor(
     ball_xy: torch.Tensor,
     prefer_forehand: torch.Tensor,
+    yaw: torch.Tensor,
     *,
     forehand_y_offset: float = 0.50,
     backhand_y_offset: float = 0.35,
     x_back_offset: float = 0.30,
+    x_bounds: tuple[float, float] = (-7.50, -0.40),
+    y_bounds: tuple[float, float] = (-3.30, 3.30),
 ) -> torch.Tensor:
-    """Biomechanically optimal striking-stance pelvis anchor choosing whichever side (forehand/backhand) is closer.
+    """Court-frame striking-stance target: the shuttle minus a body-relative offset.
+
+    The offset is built in the robot's heading frame ``H`` (x forward toward the net, y left) -- 0.30 m
+    behind the shuttle along the body's own forward axis, plus 0.50 m (forehand) or 0.35 m (backhand) to the
+    inner side of the striking arm -- and rotated into the court by ``yaw``. Because ``H`` is also the frame
+    the contact-side rule uses (``world_to_heading``), the stance the robot runs to and the racket face it is
+    asked to strike with cannot disagree.
+
+    ``yaw`` must be the yaw that was **latched together with the side decision** and held fixed for the whole
+    shot. Feeding the live yaw instead lets the target orbit around a spinning robot, which a telescoping
+    chase reward would collect as free "distance closed". It is an input the caller owns, not a pose lookup.
 
     Booster T1's right-hand racket workspace is 8-18x larger on the forehand side (y_h in [-1.05, -0.30],
     x_h in [+0.15, +0.52]) than backhand (y_h in [+0.20, +0.53]). Offsetting the chase anchor behind and
     beside the shuttle prevents running pelvis-first into the ball (jamming the chest / twisting backhand)
     while shortening the sprint distance by 0.35-0.50 m on sideline shots.
     """
-    sx = (ball_xy[:, 0] - x_back_offset).clamp(-7.50, -0.40)
-    sy = torch.where(
-        prefer_forehand,
-        ball_xy[:, 1] + forehand_y_offset,
-        ball_xy[:, 1] - backhand_y_offset,
-    ).clamp(-3.30, 3.30)
-    return torch.stack((sx, sy), dim=-1)
+    neg_back = torch.full_like(ball_xy[:, :1], -x_back_offset)
+    off_y = torch.where(
+        prefer_forehand.unsqueeze(-1),
+        torch.full_like(ball_xy[:, 1:2], forehand_y_offset),
+        torch.full_like(ball_xy[:, 1:2], -backhand_y_offset),
+    )
+    off_h = torch.cat((neg_back, off_y), dim=-1)
+    return clamp_court_xy(ball_xy + heading_to_world(off_h, yaw), x_bounds=x_bounds, y_bounds=y_bounds)
+
+
+def clamp_court_xy(
+    xy: torch.Tensor,
+    *,
+    x_bounds: tuple[float, float] = (-7.50, -0.40),
+    y_bounds: tuple[float, float] = (-3.30, 3.30),
+) -> torch.Tensor:
+    """Clamp court-frame xy targets: x keeps the robot on its own half and off the net, y inside the run-off."""
+    return torch.stack((xy[:, 0].clamp(*x_bounds), xy[:, 1].clamp(*y_bounds)), dim=-1)
 
 
 def badminton_face_net_penalty(
@@ -323,65 +348,26 @@ def badminton_face_net_penalty(
     return weight * excess.square() * active.to(dtype=yaw.dtype)
 
 
-def racket_face_align_reward(
-    racket_normal_w_x: torch.Tensor,
-    prefer_forehand: torch.Tensor,
-    active: torch.Tensor,
-    *,
-    racket_normal_w_z: torch.Tensor | None = None,
-    racket_y_h: torch.Tensor | None = None,
-    weight: float = 1.2,
-) -> torch.Tensor:
-    """Dense pre-contact shaping aligning BOTH signed 3D racket face (+X/-X forward-upward) and striking side.
-
-    Booster T1 ``racket_link`` local ``+X`` axis (``normal = rot[:, :, 0]``) is the natural forehand
-    face (right side ``racket_y_h < 0``), while ``-X`` is the natural backhand face (left side
-    ``racket_y_h > 0``). Aligning ``desired * normal_w`` toward ``(+0.91, 0, +0.41)`` (24 deg upward
-    toward the net) prevents the ``+X`` face from pointing downward into the floor (``nz = -0.76``),
-    while ``0.35 * side_score`` guarantees a convex gradient straight into textbook forehand/backhand poses.
-    """
-    desired = torch.where(prefer_forehand, 1.0, -1.0)
-    safe_nx = torch.nan_to_num(racket_normal_w_x, nan=0.0)
-    if racket_normal_w_z is not None:
-        safe_nz = torch.nan_to_num(racket_normal_w_z, nan=0.0)
-        face_score = (desired * (0.91 * safe_nx + 0.41 * safe_nz)).clamp(-1.0, 1.0)
-    else:
-        face_score = (desired * safe_nx).clamp(-1.0, 1.0)
-    if racket_y_h is not None:
-        safe_ry = torch.nan_to_num(racket_y_h, nan=0.0)
-        side_score = torch.where(
-            prefer_forehand,
-            (-safe_ry / 0.50).clamp(-1.0, 1.0),
-            (safe_ry / 0.35).clamp(-1.0, 1.0),
-        )
-        score = 0.65 * face_score + 0.35 * side_score
-    else:
-        score = face_score
-    return torch.where(active, float(weight) * score, torch.zeros_like(score))
-
-
 def racket_face_match_multiplier(
     contact_face_nx: torch.Tensor,
-    prefer_forehand: torch.Tensor,
+    ball_on_right: torch.Tensor,
     is_serve: torch.Tensor,
     *,
-    contact_face_nz: torch.Tensor | None = None,
     min_align: float = 0.25,
     wrong_face_scale: float = 0.15,
 ) -> torch.Tensor:
-    """Signed 3D racket-face outcome multiplier in ``[wrong_face_scale, 1.0]`` (serves always ``1.0``).
+    """Racket-face match in ``[wrong_face_scale, 1.0]`` (serves always ``1.0``).
 
-    Right-side balls require the ``+X`` forehand face pointing forward (``nx >= min_align``) AND not
-    angled into the floor (``nz >= -0.15``, ramping smoothly on ``[-0.30, +0.10]``); left-side balls
-    mirror identically on the ``-X`` backhand face.
+    The T1 has no wrist joint, so the racket is rigidly attached to the right hand: ``racket_link``
+    local ``+X`` (``normal = rot[:, :, 0]``) is always one physical face and ``-X`` the other. The
+    shuttle arrives from the opponent's half, so whichever face strikes it must point forward; the side
+    the ball arrives on therefore alone fixes the correct face: ball on the right (``y_h <= 0``) -> ``+X``
+    forehand face, ball on the left -> ``-X`` backhand face. The ramp is zero at a side-on face and
+    reaches 1.0 at ``min_align``, so there is no hard step at ``nx = 0``.
     """
+    desired = torch.where(ball_on_right, 1.0, -1.0)
     safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
-    desired = torch.where(prefer_forehand, 1.0, -1.0)
-    ramp = ((desired * safe_nx) / max(float(min_align), 1e-3)).clamp(0.0, 1.0)
-    if contact_face_nz is not None:
-        safe_nz = torch.nan_to_num(contact_face_nz, nan=0.0)
-        up_ramp = ((desired * safe_nz + 0.30) / 0.40).clamp(0.0, 1.0)
-        ramp = ramp * up_ramp
+    ramp = (desired * safe_nx / max(float(min_align), 1e-3)).clamp(0.0, 1.0)
     mult = float(wrong_face_scale) + (1.0 - float(wrong_face_scale)) * ramp
     return torch.where(is_serve, torch.ones_like(mult), mult)
 
@@ -389,46 +375,35 @@ def racket_face_match_multiplier(
 def clean_stroke_posture_bonus(
     contact_y_h: torch.Tensor,
     yaw: torch.Tensor,
-    prefer_forehand: torch.Tensor,
     eligible: torch.Tensor,
     *,
     contact_face_nx: torch.Tensor | None = None,
-    contact_face_nz: torch.Tensor | None = None,
     face_min_align: float = 0.25,
     side_min_y: float = 0.12,
     max_yaw_rad: float = 1.35,
     weight: float = 2.0,
 ) -> torch.Tensor:
-    """Reward true right-side upward-forward forehand (+X) on right balls and left-side backhand (-X) on left balls."""
+    """Bonus for striking with the face that matches the side the ball arrived on.
+
+    Right-side ball (``contact_y_h <= 0``) must use the fixed ``+X`` face, left-side ball the ``-X``
+    face; the side is taken from the ball itself, not from a latched intent.
+    """
     safe_y = torch.nan_to_num(contact_y_h, nan=0.0)
+    forehand = safe_y <= 0.0
     fh_yaw_ok = (yaw >= -max_yaw_rad) & (yaw <= 0.45)
     bh_yaw_ok = (yaw >= -0.45) & (yaw <= max_yaw_rad)
-    facing_ok = torch.where(prefer_forehand, fh_yaw_ok, bh_yaw_ok).to(dtype=safe_y.dtype)
+    facing_ok = torch.where(forehand, fh_yaw_ok, bh_yaw_ok).to(dtype=safe_y.dtype)
     fh_side = ((-safe_y - side_min_y) / 0.25).clamp(0.0, 1.0)
     bh_side = ((safe_y - 0.02) / 0.25).clamp(0.0, 1.0)
+    side = torch.where(forehand, fh_side, bh_side)
     if contact_face_nx is not None:
         safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
-        fh_face = ((safe_nx - 0.10) / 0.45).clamp(0.0, 1.0)
-        bh_face = ((-safe_nx - 0.10) / 0.45).clamp(0.0, 1.0)
-        fh_ok = (safe_nx >= float(face_min_align)).to(dtype=safe_y.dtype)
-        bh_ok = (safe_nx <= -float(face_min_align)).to(dtype=safe_y.dtype)
-        if contact_face_nz is not None:
-            safe_nz = torch.nan_to_num(contact_face_nz, nan=0.0)
-            fh_ok = fh_ok * ((safe_nz + 0.25) / 0.35).clamp(0.0, 1.0)
-            bh_ok = bh_ok * ((-safe_nz + 0.25) / 0.35).clamp(0.0, 1.0)
-        score = torch.where(
-            prefer_forehand,
-            (0.60 * fh_face + 0.40 * fh_side) * fh_ok,
-            (0.60 * bh_face + 0.40 * bh_side) * bh_ok,
-        )
+        desired = torch.where(forehand, 1.0, -1.0)
+        face = (desired * safe_nx / max(float(face_min_align), 1e-3)).clamp(0.0, 1.0)
+        score = face * (0.60 + 0.40 * side)
     else:
-        facing_ok = (yaw.abs() <= max_yaw_rad).to(dtype=safe_y.dtype)
-        score = torch.where(
-            prefer_forehand,
-            torch.maximum(fh_side, 0.35 * bh_side),
-            torch.maximum(bh_side, 0.85 * fh_side),
-        )
-    return torch.where(eligible, weight * score * facing_ok, torch.zeros_like(safe_y))
+        score = side
+    return torch.where(eligible, float(weight) * score * facing_ok, torch.zeros_like(safe_y))
 
 
 def serve_height_warning_penalty(

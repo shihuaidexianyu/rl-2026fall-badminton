@@ -1,5 +1,9 @@
 # T1 步法与击球奖励设计审查
 
+> **历史文档（2026-11-23 标注）**：本文针对 **manager-based M1/M2 老链条**（`T1-Skill-*`），文中 §1.1/§1.2/§3 的待修项已在后继实现中落地（`racket_fail=-2.0`、`stop_ang_vel=1.5`、`non_foot_support=-0.3` 等），现状请勿以本文为准。
+> **`be2e` 链条的奖励定义以 [`be2e_reward_spec.md`](be2e_reward_spec.md) 为准。**
+> 保留本文是因为 `skill_pipeline.md`、`goal.md`、`progress.md`、`be2e_training_lessons.md` 仍按本文的章节号引用其历史依据。
+
 本文根据当前奖励代码、配置、TensorBoard/评测结果整理，供后续修改训练奖励时参考。目标不是增加奖励项数量，而是让训练信号与 S1b、合法击球、目标球路和击后恢复这些实际目标一致。
 
 ## 结论

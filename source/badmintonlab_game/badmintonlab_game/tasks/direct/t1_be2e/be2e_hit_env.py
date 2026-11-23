@@ -252,7 +252,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_airborne_hit = torch.zeros(n, dtype=torch.bool, device=dev)
         # Nearest-side forehand/backhand stance latch & signed racket-face telemetry
         self.shot_side_latched = torch.zeros(n, dtype=torch.bool, device=dev)
+        # Intended stroke, latched once per shot for stance/anchor and approach shaping only.
         self.shot_prefer_forehand = torch.ones(n, dtype=torch.bool, device=dev)
+        # Body yaw latched with the side decision. The stance offset is rotated by THIS yaw, not the live one:
+        # a live yaw would let the chase target orbit around a spinning robot (free telescoping progress).
+        self.shot_latch_yaw = torch.zeros(n, device=dev)
+        # Fixed grip (no wrist joint): the ball side at contact alone fixes the correct racket face.
+        self.shot_contact_on_right = torch.ones(n, dtype=torch.bool, device=dev)
         self.shot_contact_y_h = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_yaw_abs = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_racket_vel_h = torch.full((n, 3), float("nan"), device=dev)
@@ -380,14 +386,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.shot_contact_racket_vel_h[ids] = world_to_heading(
                 self.robot.data.body_com_lin_vel_w[ids, self.sweet_id], contact_yaw
             )
+            on_right = world_to_heading(ball_p - self.robot.data.root_pos_w[ids], contact_yaw)[:, 1] <= 0.0
+            self.shot_contact_on_right[ids] = on_right
             self.shot_eval_face_nx[ids] = normal[:, 0]
             self.shot_contact_face_nx[ids] = normal[:, 0]
             self.shot_contact_face_nz[ids] = normal[:, 2]
             self.shot_face_mult[ids] = RW.racket_face_match_multiplier(
                 normal[:, 0],
-                self.shot_prefer_forehand[ids],
+                on_right,
                 self.is_serve_shot[ids],
-                contact_face_nz=normal[:, 2],
                 min_align=hr.face_min_align,
                 wrong_face_scale=hr.wrong_face_reward_scale,
             )
@@ -496,6 +503,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_airborne_hit[env_ids] = False
         self.shot_side_latched[env_ids] = False
         self.shot_prefer_forehand[env_ids] = True
+        self.shot_latch_yaw[env_ids] = 0.0
+        self.shot_contact_on_right[env_ids] = True
         self.shot_contact_y_h[env_ids] = float("nan")
         self.shot_contact_yaw_abs[env_ids] = float("nan")
         self.shot_contact_racket_vel_h[env_ids] = float("nan")
@@ -1103,18 +1112,25 @@ class T1Be2eHitEnv(T1Be2eEnv):
         anchor_dist = (root[:, :2] - p_anchor_xy).norm(dim=-1)
         chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
 
+        # Ball anchor in the robot's heading frame (x forward toward the net, y left). This is the ONE side
+        # definition: the stance latch below and the contact-side rule in `_latch_ball_events` both read y_h,
+        # so a yawed open stance can no longer demand one racket face while walking the stance to the other side.
+        rel_anchor_h = world_to_heading(p_anchor_xy - root[:, :2], yaw)
+
         # Latch nearest-side forehand/backhand decision once per shot on first active chase step
         latch_now = chase_active & (~self.shot_side_latched)
         if latch_now.any():
-            dy_ball = p_anchor_xy[:, 1] - root[:, 1]
+            dy_ball = rel_anchor_h[:, 1]
             self.shot_prefer_forehand = torch.where(
                 latch_now, dy_ball <= hrcfg.forehand_y_bias, self.shot_prefer_forehand
             )
+            self.shot_latch_yaw = torch.where(latch_now, yaw, self.shot_latch_yaw)
             self.shot_side_latched |= latch_now
         if hrcfg.use_stance_anchor:
             stance_xy = RW.nearest_side_stance_anchor(
                 p_anchor_xy,
                 self.shot_prefer_forehand,
+                self.shot_latch_yaw,
                 forehand_y_offset=hrcfg.forehand_y_offset,
                 backhand_y_offset=hrcfg.backhand_y_offset,
                 x_back_offset=hrcfg.stance_x_back_offset,
@@ -1223,20 +1239,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 free_yaw_rad=hrcfg.face_net_free_yaw_rad,
                 weight=hrcfg.face_net_chase_weight,
             )
-        if hrcfg.racket_face_align_weight != 0.0:
-            racket_normal_w = quat_apply(
-                data.body_link_quat_w[:, self.racket_id], self._unit[0].expand(self.num_envs, 3)
-            )
-            racket_pos_h = world_to_heading(data.body_link_pos_w[:, self.sweet_id] - data.root_pos_w, yaw)
-            terms["racket_face_align"] = RW.racket_face_align_reward(
-                racket_normal_w[:, 0],
-                self.shot_prefer_forehand,
-                chase_active & (~self.is_serve_shot),
-                racket_normal_w_z=racket_normal_w[:, 2],
-                racket_y_h=racket_pos_h[:, 1],
-                weight=hrcfg.racket_face_align_weight,
-            )
-
         dq = (self.q_target - self.prev_q_target) / dt
         terms["action_rate_legs"] = cfg.action_rate_legs * (
             dq[:, self.leg_ids] / cfg.action_rate_legs_scale
@@ -1341,15 +1343,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 r_norm_w[:, 0],
                 self.shot_prefer_forehand,
                 self.is_serve_shot,
-                contact_face_nz=r_norm_w[:, 2],
                 min_align=hrcfg.face_min_align,
                 wrong_face_scale=0.0,
             )
             contact_face_gate = RW.racket_face_match_multiplier(
                 self.shot_contact_face_nx,
-                self.shot_prefer_forehand,
+                self.shot_contact_on_right,
                 self.is_serve_shot,
-                contact_face_nz=self.shot_contact_face_nz,
                 min_align=hrcfg.face_min_align,
                 wrong_face_scale=0.0,
             )
@@ -1379,11 +1379,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
             c_val = torch.full_like(self.clock, hrcfg.contact_sweet)
         contact_ev = legal_contact.float() * self.shot_face_mult * (c_val + self.bridge_scale * hrcfg.contact_bridge_2a)
         new_rec_hit = legal_contact & (~self.is_serve_shot)
-        desired_face = torch.where(self.shot_prefer_forehand, 1.0, -1.0)
+        desired_face = torch.where(self.shot_contact_on_right, 1.0, -1.0)
+        # Penalize only a clearly opposite face; an edge-on graze (|nx| < face_min_align) is left to the
+        # smooth multiplier so the same threshold means "this is the wrong face" everywhere.
         wrong_face_hit = (
             new_rec_hit
             & torch.isfinite(self.shot_contact_face_nx)
-            & ((desired_face * self.shot_contact_face_nx) < 0.0)
+            & ((desired_face * self.shot_contact_face_nx) <= -hrcfg.face_min_align)
         )
         wrong_face_ev = (
             hrcfg.wrong_face_penalty * wrong_face_hit.float()
@@ -1397,10 +1399,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
             contact_ev = contact_ev + RW.clean_stroke_posture_bonus(
                 ball_rel_h[:, 1],
                 yaw,
-                self.shot_prefer_forehand,
                 new_rec_hit,
                 contact_face_nx=self.shot_contact_face_nx,
-                contact_face_nz=self.shot_contact_face_nz,
                 face_min_align=hrcfg.face_min_align,
                 weight=hrcfg.clean_stroke_bonus,
             )
@@ -1527,7 +1527,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             bstate["preview"]["land_in_opp"],
         )
         land_now = (self.has_landed_in | timeout_pred_in) & (~self.land_paid) & (~self.fault) & (~self.fallen)
-        land_ev = hrcfg.land_in * land_now.float()
+        # Gated by the same signed-face multiplier as contact / net cross / placement, so "wrong racket face
+        # earns ZERO shot upside" holds for every outcome term, not just the ones paid at contact.
+        land_ev = hrcfg.land_in * land_now.float() * self.shot_face_mult
         self.land_paid |= land_now
         self.landed_in_final |= land_now
         self.shot_paid += land_ev
@@ -1792,7 +1794,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "pred_net_z": float(self.pred40_net_z[i].item()),
                     "contact_y_h": float(self.shot_contact_y_h[i].item()),
                     "contact_yaw_abs": float(self.shot_contact_yaw_abs[i].item()),
-                    "prefer_forehand": float(self.shot_prefer_forehand[i].item()),
+                    "prefer_forehand": float(self.shot_contact_on_right[i].item()),
+                    "intended_forehand": float(self.shot_prefer_forehand[i].item()),
                     "contact_face_nx": float(self.shot_eval_face_nx[i].item()),
                     "contact_racket_vx_h": float(self.shot_contact_racket_vel_h[i, 0].item()),
                     "contact_racket_vy_h": float(self.shot_contact_racket_vel_h[i, 1].item()),
@@ -1968,28 +1971,27 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     cy = self.shot_contact_y_h[rec_ids][has_cy]
                     fnx = self.shot_contact_face_nx[rec_ids][has_cy]
                     fnz = torch.nan_to_num(self.shot_contact_face_nz[rec_ids][has_cy], nan=0.0)
-                    pfh = self.shot_prefer_forehand[rec_ids][has_cy]
-                    fh_face = (fnx >= self.cfg.hit_rewards.face_min_align) & (fnz >= -0.20)
-                    bh_face = (fnx <= -self.cfg.hit_rewards.face_min_align) & (fnz <= 0.20)
+                    right_ball = cy <= 0.0
+                    fh_face = fnx >= self.cfg.hit_rewards.face_min_align
+                    bh_face = fnx <= -self.cfg.hit_rewards.face_min_align
                     log["Hit/forehand_face_rate"] = fh_face.float().mean()
                     log["Hit/backhand_face_rate"] = bh_face.float().mean()
                     log["Hit/forehand_rate"] = ((cy < -0.10) & fh_face).float().mean()
                     log["Hit/backhand_rate"] = ((cy > 0.02) & bh_face).float().mean()
-                    if pfh.any():
-                        log["Hit/right_ball_fh_rate"] = fh_face[pfh].float().mean()
-                        log["Hit/fh_face_nz"] = fnz[pfh].mean()
-                    if (~pfh).any():
-                        log["Hit/left_ball_bh_rate"] = bh_face[~pfh].float().mean()
+                    if right_ball.any():
+                        log["Hit/right_ball_fh_rate"] = fh_face[right_ball].float().mean()
+                        log["Hit/fh_face_nz"] = fnz[right_ball].mean()
+                    if (~right_ball).any():
+                        log["Hit/left_ball_bh_rate"] = bh_face[~right_ball].float().mean()
                 # Honest per-side OVER-THE-NET return rates (true +X forehand / true -X backhand that actually crossed!)
-                rec_pfh = self.shot_prefer_forehand[rec_ids]
+                rec_right = self.shot_contact_on_right[rec_ids]
                 rec_clear_all = self.has_crossed_net[rec_ids] & (~self.has_net_fault[rec_ids]) & (~self.fault[rec_ids])
                 rec_fnx = torch.nan_to_num(self.shot_contact_face_nx[rec_ids], nan=0.0)
-                rec_fnz = torch.nan_to_num(self.shot_contact_face_nz[rec_ids], nan=0.0)
-                if rec_pfh.any():
-                    fh_ok_net = rec_clear_all[rec_pfh] & (rec_fnx[rec_pfh] >= self.cfg.hit_rewards.face_min_align) & (rec_fnz[rec_pfh] >= -0.20)
+                if rec_right.any():
+                    fh_ok_net = rec_clear_all[rec_right] & (rec_fnx[rec_right] >= self.cfg.hit_rewards.face_min_align)
                     log["Hit/fh_net_cross_rate"] = fh_ok_net.float().mean()
-                if (~rec_pfh).any():
-                    bh_ok_net = rec_clear_all[~rec_pfh] & (rec_fnx[~rec_pfh] <= -self.cfg.hit_rewards.face_min_align) & (rec_fnz[~rec_pfh] <= 0.20)
+                if (~rec_right).any():
+                    bh_ok_net = rec_clear_all[~rec_right] & (rec_fnx[~rec_right] <= -self.cfg.hit_rewards.face_min_align)
                     log["Hit/bh_net_cross_rate"] = bh_ok_net.float().mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
@@ -2011,9 +2013,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         peak_speed=chase_peak_speed_snap[rec_ids],
                         contact_y_h=self.shot_contact_y_h[rec_ids],
                         contact_yaw_abs=self.shot_contact_yaw_abs[rec_ids],
-                        prefer_forehand=self.shot_prefer_forehand[rec_ids],
                         contact_face_nx=self.shot_contact_face_nx[rec_ids],
-                        contact_face_nz=self.shot_contact_face_nz[rec_ids],
                     )
                     log.update(
                         l4_sample_metrics(

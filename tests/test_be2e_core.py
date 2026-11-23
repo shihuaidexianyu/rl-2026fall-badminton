@@ -15,7 +15,42 @@ from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.ppo import Be2ePPO
 from badmintonlab_game.be2e.termination import episode_end_flags
+from badmintonlab_game.skill.contract import world_to_heading
 from tensordict import TensorDict
+
+
+def test_side_decision_uses_heading_frame_not_court_y():
+    """One side definition for the whole shot: stance latch and contact rule both read y_h.
+
+    A robot yawed +60 deg (open stance toward court-left) sees a ball that is court-left of it as being on
+    its RIGHT in body frame (y_h < 0). Reading court y instead would latch a backhand stance for a ball the
+    contact rule then demands a forehand face on -- the same shot gated in opposite directions.
+    """
+    yaw = torch.tensor([0.0, math.pi / 3.0, -math.pi / 3.0])
+    ball_rel_w = torch.tensor([[0.60, 0.50], [0.60, 0.50], [0.60, 0.50]])  # ahead and court-left
+    rel_h = world_to_heading(ball_rel_w, yaw)
+
+    assert rel_h[0, 1].item() > 0.0  # facing the net: court-left is body-left
+    assert rel_h[1, 1].item() < 0.0  # yawed +60 deg: the same ball is body-RIGHT
+    assert rel_h[2, 1].item() > 0.0  # yawed -60 deg: body-left again
+    # Court-frame reading (the old bug) disagrees with the body-frame reading exactly when yawed.
+    assert (ball_rel_w[:, 1] > 0).all()
+
+    # Stance anchor = shuttle minus a body-relative offset, rotated by the LATCHED yaw. The offset length is
+    # yaw-invariant (same stance shape in the body frame), but the point itself really does move with yaw --
+    # which is why the caller must feed the latched yaw, never the live pose.
+    ball = torch.tensor([[-3.0, 0.0], [-3.0, 0.0], [-3.0, 0.0]])
+    anchor = RW.nearest_side_stance_anchor(ball, torch.tensor([True, True, True]), yaw)
+    dist = (anchor - ball).norm(dim=-1)
+    assert torch.allclose(dist, torch.full_like(dist, math.hypot(0.30, 0.50)), atol=1e-5)
+    assert not torch.allclose(anchor[0], anchor[1], atol=1e-3)
+
+    # Clamping keeps the target on the own half and off the net.
+    court = RW.clamp_court_xy(torch.tensor([[0.10, -9.0], [-9.0, 9.0]]))
+    assert math.isclose(court[0, 0].item(), -0.40, abs_tol=1e-6)
+    assert math.isclose(court[0, 1].item(), -3.30, abs_tol=1e-6)
+    assert math.isclose(court[1, 0].item(), -7.50, abs_tol=1e-6)
+    assert math.isclose(court[1, 1].item(), 3.30, abs_tol=1e-6)
 
 
 def test_stateless_ball_flags_all_regimes():
@@ -814,12 +849,14 @@ def test_stage2c_clean_precision_contract():
     assert math.isclose(score[2].item(), 1.0, abs_tol=1e-5) and in_air[2].item()
     assert score[3].item() > 1.30 and in_air[3].item()
 
-    # Nearest-side forehand/backhand striking stance anchor:
-    #   right ball (-3.0, -2.0) -> forehand offset (+0.50 y, -0.30 x) = (-3.30, -1.50) [saves 0.50 m!]
-    #   left ball  (-3.0, +2.0) -> backhand offset (-0.35 y, -0.30 x) = (-3.30, +1.65) [saves 0.35 m!]
+    # Nearest-side striking stance anchor: shuttle minus a body-relative offset, rotated by the LATCHED yaw.
+    # Facing the net (yaw=0):
+    #   right ball (-3.0, -2.0) -> forehand (-0.30 fwd, +0.50 left) = (-3.30, -1.50) [saves 0.50 m!]
+    #   left ball  (-3.0, +2.0) -> backhand (-0.30 fwd, -0.35 left) = (-3.30, +1.65) [saves 0.35 m!]
     stance = RW.nearest_side_stance_anchor(
         ball_xy=torch.tensor([[-3.0, -2.0], [-3.0, 2.0]]),
         prefer_forehand=torch.tensor([True, False]),
+        yaw=torch.zeros(2),
     )
     assert math.isclose(stance[0, 0].item(), -3.30, abs_tol=1e-5)
     assert math.isclose(stance[0, 1].item(), -1.50, abs_tol=1e-5)
@@ -834,15 +871,14 @@ def test_stage2c_clean_precision_contract():
     assert fn_pen[0].item() == 0.0 and fn_pen[1].item() == 0.0 and fn_pen[2].item() == 0.0
     assert fn_pen[3].item() < -2.0
 
-    # Clean stroke posture bonus + signed racket face (+X forehand on right, -X backhand on left):
-    #   0) Right ball + right side + +X forehand face -> full bonus (2.0)
-    #   1) Left ball + left side + -X backhand face -> full bonus (2.0)
-    #   2) Right ball + right side + WRONG -X backhand face (fake right-side backhand!) -> 0.0!
-    #   3) Backward twist yaw=2.20 -> 0.0!
+    # Clean stroke bonus: the fixed grip has no wrist joint, so the ball's side alone fixes the face.
+    #   0) Right ball (y=-0.50) + +X forehand face -> full bonus (2.0)
+    #   1) Left ball (y=+0.45) + -X backhand face -> full bonus (2.0)
+    #   2) Right ball + -X backhand face (wrong face for that side) -> 0.0
+    #   3) Backward twist yaw=2.20 -> 0.0
     st_b = RW.clean_stroke_posture_bonus(
         contact_y_h=torch.tensor([-0.50, 0.45, -0.50, -0.50, float("nan")]),
         yaw=torch.tensor([-0.50, 0.50, 0.30, 2.20, 0.0]),
-        prefer_forehand=torch.tensor([True, False, True, True, True]),
         eligible=torch.tensor([True, True, True, True, False]),
         contact_face_nx=torch.tensor([0.85, -0.85, -0.80, 0.85, float("nan")]),
     )
@@ -851,32 +887,22 @@ def test_stage2c_clean_precision_contract():
     assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0 and st_b[4].item() == 0.0
     assert torch.isfinite(st_b).all()
 
-    # Dense 3D pre-contact racket-face + body-side alignment:
-    #   upward-forward +X on right side beats downward floor-pointing +X (nz=-0.76)!
-    fa = RW.racket_face_align_reward(
-        racket_normal_w_x=torch.tensor([0.91, 0.65, -0.91, 0.80]),
-        prefer_forehand=torch.tensor([True, True, False, False]),
-        active=torch.tensor([True, True, True, True]),
-        racket_normal_w_z=torch.tensor([0.41, -0.76, -0.41, 0.41]),
-        racket_y_h=torch.tensor([-0.50, -0.50, 0.35, -0.50]),
-        weight=1.0,
-    )
-    assert fa[0].item() > 0.95 and fa[0].item() > fa[1].item() + 0.40
-    assert fa[2].item() > 0.95 and fa[3].item() < -0.70
-
-    # Signed 3D racket-face multiplier: floor-pointing forehand (nz=-0.76) gets 0.0 (wrong_face_scale)!
+    # Fixed-grip face multiplier: ball on the right -> +X face, ball on the left -> -X face.
+    # Smooth ramp (no hard step at nx=0), serves always pay 1.0.
     fm = RW.racket_face_match_multiplier(
-        contact_face_nx=torch.tensor([0.90, 0.65, -0.90, -0.80]),
-        prefer_forehand=torch.tensor([True, True, False, True]),
-        is_serve=torch.tensor([False, False, False, True]),
-        contact_face_nz=torch.tensor([0.40, -0.76, -0.40, 0.40]),
+        contact_face_nx=torch.tensor([0.90, 0.125, 0.0, -0.90, -0.80, 0.80, -0.80]),
+        ball_on_right=torch.tensor([True, True, True, True, False, False, True]),
+        is_serve=torch.tensor([False, False, False, False, False, False, True]),
         min_align=0.25,
         wrong_face_scale=0.15,
     )
-    assert math.isclose(fm[0].item(), 1.0, abs_tol=1e-5)
-    assert math.isclose(fm[1].item(), 0.15, abs_tol=1e-5)
-    assert math.isclose(fm[2].item(), 1.0, abs_tol=1e-5)
-    assert math.isclose(fm[3].item(), 1.0, abs_tol=1e-5)
+    assert math.isclose(fm[0].item(), 1.0, abs_tol=1e-5)  # right ball, +X forehand face
+    assert math.isclose(fm[1].item(), 0.575, abs_tol=1e-5)  # half-way up the ramp
+    assert math.isclose(fm[2].item(), 0.15, abs_tol=1e-5)  # side-on face is the floor, not a cliff
+    assert math.isclose(fm[3].item(), 0.15, abs_tol=1e-5)  # right ball, wrong -X face
+    assert math.isclose(fm[4].item(), 1.0, abs_tol=1e-5)  # left ball, -X backhand face
+    assert math.isclose(fm[5].item(), 0.15, abs_tol=1e-5)  # left ball, wrong +X face
+    assert math.isclose(fm[6].item(), 1.0, abs_tol=1e-5)  # serves are never face-gated
 
     # Unified per_joint_std_bounds profiles cover default, finetune, precision, athletic, and stroke cleanly
     sample_joints = ["Left_Hip_Pitch", "Left_Ankle_Pitch", "Right_Shoulder_Pitch", "AAHead_yaw"]
@@ -1001,7 +1027,6 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         peak_speed=torch.tensor([2.5, 1.2, 2.5]),
         contact_y_h=torch.tensor([-0.4, float("nan"), -0.4]),
         contact_yaw_abs=torch.tensor([0.2, float("nan"), 0.3]),
-        prefer_forehand=torch.tensor([True, True, True]),
         contact_face_nx=torch.tensor([0.85, float("nan"), -0.80]),  # env 2 relapsed to -X backhand on right ball!
     )
     assert replay_passed.tolist() == [True, False, False]
@@ -1020,7 +1045,6 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
         peak_speed=torch.tensor([1.5, 1.5, 1.5, 1.5]),
         contact_y_h=torch.tensor([-0.45, -0.45, 0.35, 0.35]),
         contact_yaw_abs=torch.tensor([0.3, 0.3, 0.4, 0.4]),
-        prefer_forehand=torch.tensor([True, True, False, False]),
         contact_face_nx=torch.tensor([0.85, -0.80, -0.85, 0.80]),  # 0=true FH, 1=fake right BH, 2=true BH, 3=wrong left FH
     )
     assert p_face.tolist() == [True, False, True, False]

@@ -102,43 +102,38 @@ class PerEnvSkillLadder:
         peak_speed: torch.Tensor,
         contact_y_h: torch.Tensor,
         contact_yaw_abs: torch.Tensor,
-        prefer_forehand: torch.Tensor | None = None,
         contact_face_nx: torch.Tensor | None = None,
-        contact_face_nz: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Evaluate whether each shot satisfied the promotion/retention gate of its active ``ep_lvl``."""
         clean_hit = net_clear & (~fault) & (~fallen)
         err_ok = torch.isfinite(land_err) & (land_err <= self._err_cap[ep_lvl])
         spd_ok = peak_speed >= self._min_spd[ep_lvl]
 
-        # Signed 3D racket-face gate: right balls must use forward-upward +X face, left balls -X face
-        if prefer_forehand is not None and contact_face_nx is not None:
-            desired = torch.where(prefer_forehand, 1.0, -1.0)
+        # Fixed grip (no wrist joint): the side the ball arrives on alone fixes the correct face.
+        # Ball on the right (contact_y_h <= 0) -> +X forehand face; ball on the left -> -X backhand face.
+        forehand = contact_y_h <= 0.0
+        if contact_face_nx is not None:
+            desired = torch.where(forehand, 1.0, -1.0)
             min_f = torch.where(ep_lvl <= 1, float(self.cfg.min_face_align), float(self.cfg.min_face_align) * 0.6)
             face_ok = torch.isfinite(contact_face_nx) & ((desired * contact_face_nx) >= min_f)
-            if contact_face_nz is not None:
-                face_ok = face_ok & torch.isfinite(contact_face_nz) & ((desired * contact_face_nz) >= -0.20)
         else:
             face_ok = torch.ones_like(clean_hit)
 
         # L0 additionally checks un-jammed matching body side & face-net posture
         is_l0 = ep_lvl == 0
-        if prefer_forehand is not None:
+        if contact_face_nx is not None:
             matched_side = torch.where(
-                prefer_forehand,
+                forehand,
                 contact_y_h <= -float(self.cfg.l0_min_side_y),
                 contact_y_h >= float(self.cfg.l0_bh_min_y),
             )
         else:
             matched_side = contact_y_h.abs() >= float(self.cfg.l0_min_side_y)
-        side_ok = (
-            (~is_l0)
-            | (
-                torch.isfinite(contact_y_h)
-                & matched_side
-                & torch.isfinite(contact_yaw_abs)
-                & (contact_yaw_abs <= float(self.cfg.l0_max_yaw_rad))
-            )
+        side_ok = (~is_l0) | (
+            torch.isfinite(contact_y_h)
+            & matched_side
+            & torch.isfinite(contact_yaw_abs)
+            & (contact_yaw_abs <= float(self.cfg.l0_max_yaw_rad))
         )
         return clean_hit & err_ok & spd_ok & face_ok & side_ok
 
@@ -154,9 +149,7 @@ class PerEnvSkillLadder:
         peak_speed: torch.Tensor,
         contact_y_h: torch.Tensor,
         contact_yaw_abs: torch.Tensor,
-        prefer_forehand: torch.Tensor | None = None,
         contact_face_nx: torch.Tensor | None = None,
-        contact_face_nz: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Update per-env mastery ``level`` and ``fail_streak`` after completed receive/rally shots.
 
@@ -179,9 +172,7 @@ class PerEnvSkillLadder:
             peak_speed=peak_speed,
             contact_y_h=contact_y_h,
             contact_yaw_abs=contact_yaw_abs,
-            prefer_forehand=prefer_forehand,
             contact_face_nx=contact_face_nx,
-            contact_face_nz=contact_face_nz,
         )
 
         # Highest mastered level is monotone: a frontier pass advances exactly one level, while every

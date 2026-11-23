@@ -128,7 +128,6 @@ class Be2eHitRewardCfg:
     stance_x_back_offset: float = 0.30
     face_net_chase_weight: float = -1.0
     face_net_free_yaw_rad: float = 1.25
-    racket_face_align_weight: float = 2.0
     wrong_face_reward_scale: float = 0.0
     wrong_face_penalty: float = -3.0
     face_min_align: float = 0.25
@@ -351,7 +350,8 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_vel_weight = 2.8
         self.hit_rewards.chase_vel_target = 3.4
         self.hit_rewards.use_stance_anchor = True
-        self.hit_rewards.forehand_y_bias = 0.0  # ball on right (dy <= 0) -> forehand (+X); ball on left -> backhand (-X)
+        # Ball on the robot's right (y_h <= 0) -> forehand (+X face); ball on the left -> backhand (-X face).
+        self.hit_rewards.forehand_y_bias = 0.0
         self.hit_rewards.forehand_y_offset = 0.50
         self.hit_rewards.backhand_y_offset = 0.35
         self.hit_rewards.stance_x_back_offset = 0.30
@@ -360,7 +360,6 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_turn_radius = 1.05
         self.hit_rewards.face_net_chase_weight = -1.2  # free +/-72 deg open stance; discourages +108 deg back-twist
         self.hit_rewards.face_net_free_yaw_rad = 1.25
-        self.hit_rewards.racket_face_align_weight = 2.0  # dense convex pre-contact +X/right vs -X/left alignment
         self.hit_rewards.wrong_face_reward_scale = 0.0  # wrong racket face earns ZERO shot upside!
         self.hit_rewards.wrong_face_penalty = -3.0
         self.hit_rewards.face_min_align = 0.25

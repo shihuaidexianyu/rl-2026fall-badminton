@@ -83,3 +83,18 @@ python scripts/be2e/record_hit.py --checkpoint <ckpt> --task T1-Be2e-Hit2C-v0 --
 | Stage 2C (`jump_v2` training snapshot) | `logs/rsl_rl/t1_be2e_hit/2026-11-22_14-12-29_s2cd_jump_v2/model_499.pt` | Training `~81%` contact, `93.2%` serve, `3.5%` fall, `2.46 m/s` peak speed |
 | Stage 2C (de-cluttered clean v5) | `logs/rsl_rl/t1_be2e_hit/2026-11-22_19-22-19_s2cd_clean_v5/model_299.pt` | 1 ms fullcourt demo `8/8` sweet legal-in (`0.43 m` median err, `0%` fall); train `79.5%` contact, `2.50 m/s` |
 | Stage 3 (legacy 5D PFSP) | `logs/rsl_rl/t1_be2e_selfplay/2026-11-21_18-52-59_s3_physx_alphago/model_75.pt` | Historical training metric of `89.9%` wins vs 8 tactical styles |
+
+---
+
+## 5. Reward definitions
+
+The full per-stage reward registry — weights, gates, numeric zero points and cross-stage handoffs — lives in
+[`be2e_reward_spec.md`](be2e_reward_spec.md). Two rules from it are load-bearing and easy to break:
+
+- **One side definition.** Forehand vs backhand is decided purely by the ball's lateral coordinate in the
+  robot's heading frame `H` (`world_to_heading`, x forward toward the net, y left): `y_h <= forehand_y_bias`
+  means the forehand face (racket local `+X`). The stance latch, the stance anchor, the contact-side rule, the
+  posture bonus and `face_min_align = 0.25` all read that same frame and that same threshold.
+- **Hierarchy of rules.** Stage 2B pays `land_in` (learn to land inside); Stage 2C sets `land_in = 0` and
+  `miss = 0` (aim only at the commanded point); Stage 3's `win ±1` decides in/out and whether to take the
+  shot. A high Stage 2C out-of-bounds rate is therefore by design, not a regression.
