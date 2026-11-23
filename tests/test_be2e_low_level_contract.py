@@ -84,3 +84,21 @@ def test_invalid_overshoot_is_rejected(tmp_path, value):
     _save_payload(checkpoint, {"model_state_dict": {}})
     with pytest.raises(ValueError, match="non-negative"):
         resolve_low_level_contract(str(checkpoint), target_overshoot_override=value)
+
+
+@pytest.mark.parametrize("stage", ["B", "C"])
+def test_fast_checkpoint_uses_same_stage_1ms_evaluator(stage):
+    contract = make_low_level_contract(f"T1-Be2e-Hit2{stage}Fast-v0", 1.5)
+    payload = {LOW_LEVEL_CONTRACT_KEY: contract}
+    resolved = resolve_low_level_contract("unused", payload=payload, stage2_eval_task=f"T1-Be2e-Hit2{stage}-v0")
+    assert resolved["target_overshoot_scale"] == 1.5
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_low_level_contract("unused", payload=payload, stage2_eval_task="T1-Be2e-Hit2BPolish-v0")
+
+
+def test_only_promoted_2a_can_use_2b_evaluator():
+    payload = {LOW_LEVEL_CONTRACT_KEY: make_low_level_contract("T1-Be2e-Hit2AFast-v0", 0.0)}
+    with pytest.raises(ValueError, match="does not match"):
+        resolve_low_level_contract("unused", payload=payload, stage2_eval_task="T1-Be2e-Hit2B-v0")
+    payload["curriculum_state"] = {"in_2b_plus": True}
+    resolve_low_level_contract("unused", payload=payload, stage2_eval_task="T1-Be2e-Hit2B-v0")

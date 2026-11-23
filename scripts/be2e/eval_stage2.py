@@ -8,7 +8,7 @@ Evaluates one explicitly selected 1 ms task across all three Stage 2 suites with
     python scripts/be2e/eval_stage2.py --headless --task T1-Be2e-Hit2B-v0 \
       --checkpoint logs/rsl_rl/t1_be2e_hit/<run>/model_N.pt
 
-The task must match the checkpoint's trained action/reward contract (2B, 2B-Polish, or 2C).
+The evaluator selects the 1 ms counterpart of compatible Stage 2 checkpoints.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from isaaclab.app import AppLauncher
 STAGE2_TASKS = ("T1-Be2e-Hit2B-v0", "T1-Be2e-Hit2BPolish-v0", "T1-Be2e-Hit2C-v0")
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--task", required=True, choices=STAGE2_TASKS, help="1 ms task contract used for training.")
+parser.add_argument("--task", required=True, choices=STAGE2_TASKS, help="1 ms task used for acceptance evaluation.")
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument(
     "--ll_overshoot_scale",
@@ -221,9 +221,8 @@ def main():
     ll_contract = resolve_low_level_contract(
         args.checkpoint,
         target_overshoot_override=args.ll_overshoot_scale,
+        stage2_eval_task=args.task,
     )
-    if ll_contract.get("task") not in (None, "legacy_unknown", args.task):
-        raise ValueError(f"Checkpoint task {ll_contract['task']} does not match evaluator task {args.task}")
     env_cfg.action_target_overshoot_scale = ll_contract["target_overshoot_scale"]
     print(
         f"[Stage2] Low-level contract: overshoot={ll_contract['target_overshoot_scale']:.3f} "

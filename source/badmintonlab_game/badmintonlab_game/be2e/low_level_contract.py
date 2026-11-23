@@ -54,6 +54,7 @@ def resolve_low_level_contract(
     *,
     payload: dict[str, Any] | None = None,
     target_overshoot_override: float | None = None,
+    stage2_eval_task: str | None = None,
 ) -> dict[str, Any]:
     """Resolve a checkpoint's low-level contract, recording every explicit override.
 
@@ -106,5 +107,21 @@ def resolve_low_level_contract(
             raise ValueError(f"Low-level target overshoot override must be finite and non-negative, got {override}")
         resolved["target_overshoot_scale"] = override
         resolved["overshoot_overridden"] = not math.isclose(override, saved_overshoot, abs_tol=1e-12)
+    if stage2_eval_task is not None:
+        task = resolved.get("task")
+        fast_tasks = {
+            "T1-Be2e-Hit2BFast-v0": "T1-Be2e-Hit2B-v0",
+            "T1-Be2e-Hit2CFast-v0": "T1-Be2e-Hit2C-v0",
+        }
+        effective_task = fast_tasks.get(task, task)
+        curriculum = payload.get("curriculum_state")
+        if (
+            task in ("T1-Be2e-Hit2A-v0", "T1-Be2e-Hit2AFast-v0")
+            and isinstance(curriculum, dict) and curriculum.get("in_2b_plus") is True
+        ):
+            effective_task = "T1-Be2e-Hit2B-v0"
+        if effective_task not in (None, "legacy_unknown", stage2_eval_task):
+            raise ValueError(f"Checkpoint task {task} does not match evaluator task {stage2_eval_task}")
+        resolved["stage2_eval_task"] = stage2_eval_task
     resolved["checkpoint_path"] = os.path.abspath(checkpoint_path)
     return resolved
