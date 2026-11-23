@@ -1,0 +1,598 @@
+"""Stateful, gate-driven orchestration for the complete be2e training chain.
+
+This module is deliberately simulator-free. It owns subprocesses, run lineage, atomic state,
+remaining-iteration arithmetic and acceptance reports; Isaac Sim stays in the existing entry points.
+A failed acceptance gate stops the chain. Only process failures are automatically retried, and a
+training retry always uses ``--resume`` with the newest checkpoint, never a silent fresh restart.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA_VERSION = 1
+CHECKPOINT_RE = re.compile(r"model_(\d+)\.pt$")
+
+
+class PipelineError(RuntimeError):
+    pass
+
+
+class GateFailed(PipelineError):
+    pass
+
+
+@dataclass(frozen=True)
+class Stage:
+    id: str
+    kind: str
+    inputs: dict[str, str] = field(default_factory=dict)
+    task: str | None = None
+    num_envs: int | None = None
+    iterations: int | None = None
+    std_profile: str | None = None
+    zero_stage2_obs: bool = False
+    gate_key: str | None = None
+
+    @property
+    def is_training(self) -> bool:
+        return self.kind in ("train", "train3", "train3_fast")
+
+
+DEFAULT_STAGES: tuple[Stage, ...] = (
+    Stage("s1_fast", "train", task="T1-Be2e-LocoFast-v0", num_envs=49152, iterations=3000),
+    Stage(
+        "s1_polish",
+        "train",
+        inputs={"checkpoint": "s1_fast"},
+        task="T1-Be2e-Loco-v0",
+        num_envs=32768,
+        iterations=200,
+        std_profile="precision",
+    ),
+    Stage("s1_gate", "eval", inputs={"checkpoint": "s1_polish"}, gate_key="stage1_gate"),
+    Stage(
+        "s2a_fast",
+        "train",
+        inputs={"checkpoint": "s1_polish", "report": "s1_gate"},
+        task="T1-Be2e-Hit2AFast-v0",
+        num_envs=32768,
+        iterations=2700,
+        zero_stage2_obs=True,
+    ),
+    Stage(
+        "s2b_polish",
+        "train",
+        inputs={"checkpoint": "s2a_fast"},
+        task="T1-Be2e-Hit2BPolish-v0",
+        num_envs=32768,
+        iterations=200,
+        std_profile="precision",
+    ),
+    Stage(
+        "s2b_gate",
+        "eval",
+        inputs={"checkpoint": "s2b_polish"},
+        task="T1-Be2e-Hit2BPolish-v0",
+        gate_key="stage2_gate",
+    ),
+    Stage("s2c_pool", "pool", inputs={"checkpoint": "s2b_polish"}),
+    Stage(
+        "s2c_fast",
+        "train",
+        inputs={"checkpoint": "s2b_polish", "pool": "s2c_pool", "report": "s2b_gate"},
+        task="T1-Be2e-Hit2CFast-v0",
+        num_envs=32768,
+        iterations=400,
+        std_profile="athletic",
+    ),
+    Stage(
+        "s2c_polish",
+        "train",
+        inputs={"checkpoint": "s2c_fast", "pool": "s2c_pool"},
+        task="T1-Be2e-Hit2C-v0",
+        num_envs=32768,
+        iterations=150,
+        std_profile="precision",
+    ),
+    Stage(
+        "s2c_gate",
+        "eval",
+        inputs={"checkpoint": "s2c_polish"},
+        task="T1-Be2e-Hit2C-v0",
+        gate_key="stage2_gate",
+    ),
+    Stage("s3_fast", "train3_fast", inputs={"report": "s2c_gate"}, num_envs=65536, iterations=400),
+    Stage(
+        "s3_physx",
+        "train3",
+        inputs={"low_level": "s2c_polish", "init_weights": "s3_fast", "report": "s2c_gate"},
+        task="T1-Be2e-SelfPlay-v0",
+        num_envs=16384,
+        iterations=600,
+    ),
+    Stage(
+        "s3_gate",
+        "eval",
+        inputs={"low_level": "s2c_polish", "high_level": "s3_physx"},
+        gate_key="stage3_gate",
+    ),
+    Stage("s4_export", "export", inputs={"low_level": "s2c_polish", "high_level": "s3_physx"}),
+)
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def checkpoint_iteration(path: str | Path) -> int:
+    match = CHECKPOINT_RE.search(Path(path).name)
+    if not match:
+        raise ValueError(f"Not a numbered model checkpoint: {path}")
+    return int(match.group(1))
+
+
+def latest_checkpoint(run_dir: str | Path) -> str | None:
+    directory = Path(run_dir)
+    candidates = []
+    if directory.is_dir():
+        for path in directory.glob("model_*.pt"):
+            match = CHECKPOINT_RE.search(path.name)
+            if match and path.stat().st_size > 0:
+                candidates.append((int(match.group(1)), str(path.resolve())))
+    return max(candidates)[1] if candidates else None
+
+
+def remaining_iterations(stage: Stage, checkpoint: str | Path) -> int:
+    """Iterations still to run so the final checkpoint is ``model_<target-1>.pt``.
+
+    Low-level RSL-RL resumes at iteration N (and therefore repeats that update once). Both Stage 3
+    entry points explicitly advance to N+1 after loading. A final checkpoint needs no new process.
+    """
+    if stage.iterations is None:
+        raise ValueError(f"{stage.id} has no iteration target")
+    index = checkpoint_iteration(checkpoint)
+    if index >= stage.iterations - 1:
+        return 0
+    next_iteration = index + 1 if stage.kind in ("train3", "train3_fast") else index
+    return max(0, stage.iterations - next_iteration)
+
+
+def load_json(path: str | Path) -> dict[str, Any]:
+    with Path(path).open(encoding="utf-8") as stream:
+        return json.load(stream)
+
+
+def atomic_json(path: str | Path, payload: dict[str, Any]) -> None:
+    destination = Path(path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".state_", suffix=".json", dir=destination.parent, text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+
+
+def swanlab_metadata(run_dir: str | Path) -> dict[str, Any] | None:
+    path = Path(run_dir) / "params" / "swanlab.json"
+    return load_json(path) if path.is_file() else None
+
+
+def _swanlab_args(settings: dict[str, Any], previous_run_dir: str | None = None) -> list[str]:
+    if settings.get("mode") == "disabled":
+        return []
+    args = [
+        "--swanlab",
+        "--swanlab_mode",
+        settings.get("mode", "online"),
+        "--swanlab_project",
+        settings["project"],
+        "--swanlab_group",
+        settings["group"],
+    ]
+    if previous_run_dir:
+        metadata = swanlab_metadata(previous_run_dir)
+        if metadata and metadata.get("mode") == "online" and settings.get("mode") == "online":
+            args += ["--swanlab_run_id", str(metadata["id"]), "--swanlab_resume", "allow"]
+    return args
+
+
+def build_stage_command(
+    stage: Stage,
+    *,
+    artifacts: dict[str, dict[str, Any]],
+    run_dir: str,
+    output_path: str,
+    swanlab: dict[str, Any],
+    resume_from: str | None = None,
+    previous_run_dir: str | None = None,
+) -> list[str]:
+    """Build one auditable subprocess command from resolved upstream artifacts."""
+    python = os.environ.get("PYTHON", "python")
+    common_swanlab = _swanlab_args(swanlab, previous_run_dir)
+    if stage.is_training:
+        script = {
+            "train": "scripts/be2e/train.py",
+            "train3": "scripts/be2e/train_stage3.py",
+            "train3_fast": "scripts/be2e/train_stage3_fast.py",
+        }[stage.kind]
+        remaining = remaining_iterations(stage, resume_from) if resume_from else stage.iterations
+        command = [
+            python,
+            script,
+            "--log_dir",
+            run_dir,
+            "--max_iterations",
+            str(remaining),
+            "--seed",
+            "42",
+            "--keep_checkpoints",
+            "8",
+        ]
+        if stage.kind != "train3_fast":
+            command.append("--headless")
+        if stage.task:
+            command += ["--task", stage.task]
+        if stage.num_envs is not None:
+            command += ["--num_envs", str(stage.num_envs)]
+        if resume_from:
+            command += ["--resume", "--checkpoint", resume_from]
+        else:
+            if "checkpoint" in stage.inputs:
+                command += ["--init_checkpoint", artifacts[stage.inputs["checkpoint"]]["checkpoint"]]
+            if "init_weights" in stage.inputs:
+                command += ["--init_weights", artifacts[stage.inputs["init_weights"]]["checkpoint"]]
+            if stage.std_profile:
+                command += ["--std_profile", stage.std_profile]
+            if stage.zero_stage2_obs:
+                command.append("--zero_stage2_obs_weights")
+        if stage.kind == "train3":
+            command += ["--low_level_checkpoint", artifacts[stage.inputs["low_level"]]["checkpoint"]]
+        if "pool" in stage.inputs:
+            command += ["--pool_path", artifacts[stage.inputs["pool"]]["pool"]]
+        if "report" in stage.inputs:
+            command += ["--source_eval_report", artifacts[stage.inputs["report"]]["report"]]
+        return command + common_swanlab
+
+    if stage.kind == "eval":
+        if stage.id == "s1_gate":
+            script = "scripts/be2e/eval_s1b.py"
+            command = [
+                python,
+                script,
+                "--headless",
+                "--checkpoint",
+                artifacts[stage.inputs["checkpoint"]]["checkpoint"],
+            ]
+        elif stage.id in ("s2b_gate", "s2c_gate"):
+            command = [
+                python,
+                "scripts/be2e/eval_stage2.py",
+                "--headless",
+                "--task",
+                str(stage.task),
+                "--checkpoint",
+                artifacts[stage.inputs["checkpoint"]]["checkpoint"],
+            ]
+        elif stage.id == "s3_gate":
+            command = [
+                python,
+                "scripts/be2e/eval_stage3.py",
+                "--headless",
+                "--low_level_checkpoint",
+                artifacts[stage.inputs["low_level"]]["checkpoint"],
+                "--high_level_checkpoint",
+                artifacts[stage.inputs["high_level"]]["checkpoint"],
+            ]
+        else:
+            raise ValueError(f"Unknown evaluator for {stage.id}")
+        return command + ["--output", output_path]
+
+    if stage.kind == "pool":
+        return [
+            python,
+            "scripts/be2e/collect_pool_2c.py",
+            "--headless",
+            "--checkpoint",
+            artifacts[stage.inputs["checkpoint"]]["checkpoint"],
+            "--output",
+            output_path,
+        ]
+
+    if stage.kind == "export":
+        return [
+            python,
+            "scripts/be2e/export_stage4.py",
+            "--headless",
+            "--low_level_checkpoint",
+            artifacts[stage.inputs["low_level"]]["checkpoint"],
+            "--high_level_checkpoint",
+            artifacts[stage.inputs["high_level"]]["checkpoint"],
+            "--output_dir",
+            output_path,
+        ]
+    raise ValueError(f"Unknown stage kind: {stage.kind}")
+
+
+def default_executor(
+    command: list[str],
+    *,
+    cwd: Path,
+    log_path: Path,
+    env: dict[str, str],
+    on_start: Callable[[int], None],
+) -> int:
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(f"\n$ {shlex.join(command)}\n")
+        stream.flush()
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        on_start(process.pid)
+        return process.wait()
+
+
+def _pid_is_same_command(pid: int | None, run_dir: str | None) -> bool:
+    if not pid or not run_dir:
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return False
+    return run_dir in cmdline
+
+
+class Pipeline:
+    def __init__(
+        self,
+        *,
+        repo: Path,
+        pipeline_dir: Path,
+        name: str,
+        stages: tuple[Stage, ...] = DEFAULT_STAGES,
+        max_attempts: int = 3,
+        swanlab: dict[str, Any] | None = None,
+        executor: Callable[..., int] = default_executor,
+        event_logger: Any = None,
+    ):
+        self.repo = repo.resolve()
+        self.pipeline_dir = pipeline_dir.resolve()
+        self.name = name
+        self.stages = stages
+        self.max_attempts = max_attempts
+        self.swanlab = swanlab or {"mode": "disabled", "project": "badmintonlab-be2e", "group": name}
+        self.executor = executor
+        self.events = event_logger
+        self.state_path = self.pipeline_dir / "state.json"
+        if self.state_path.exists():
+            self.state = load_json(self.state_path)
+            if self.state.get("schema_version") != SCHEMA_VERSION or self.state.get("name") != name:
+                raise PipelineError(f"Incompatible pipeline state: {self.state_path}")
+            if [stage["id"] for stage in self.state.get("plan", [])] != [stage.id for stage in stages]:
+                raise PipelineError("The stage plan changed; use a new pipeline name instead of mixing lineages")
+        else:
+            self.state = {
+                "schema_version": SCHEMA_VERSION,
+                "name": name,
+                "status": "pending",
+                "created_at": utc_now(),
+                "updated_at": utc_now(),
+                "plan": [
+                    {"id": stage.id, "kind": stage.kind, "task": stage.task, "iterations": stage.iterations}
+                    for stage in self.stages
+                ],
+                "stages": {},
+            }
+            self.save()
+
+    def save(self) -> None:
+        self.state["updated_at"] = utc_now()
+        atomic_json(self.state_path, self.state)
+
+    def stage_state(self, stage_id: str) -> dict[str, Any]:
+        return self.state["stages"].setdefault(stage_id, {"status": "pending", "artifacts": {}, "attempts": []})
+
+    def upstream_artifacts(self) -> dict[str, dict[str, Any]]:
+        return {stage_id: value["artifacts"] for stage_id, value in self.state["stages"].items()}
+
+    def _event(self, stage: str, status: str, **metrics: float) -> None:
+        if self.events is not None:
+            self.events.event(stage, status, **metrics)
+
+    def _recover_orphan_state(self, stage: Stage, state: dict[str, Any]) -> None:
+        if state["status"] != "running" or not state["attempts"]:
+            return
+        attempt = state["attempts"][-1]
+        if _pid_is_same_command(attempt.get("pid"), attempt.get("run_dir")):
+            raise PipelineError(
+                f"Previous process {attempt['pid']} for {stage.id} is still alive; refusing to start a duplicate"
+            )
+        attempt["ended_at"] = utc_now()
+        attempt["error"] = "orchestrator restarted while the subprocess was no longer alive"
+        state["status"] = "failed"
+        self.save()
+
+    def _new_attempt_paths(self, stage: Stage, number: int) -> tuple[str, str, str]:
+        run_dir = self.pipeline_dir / "runs" / stage.id / f"attempt_{number:03d}"
+        log_path = self.pipeline_dir / "logs" / f"{stage.id}_attempt_{number:03d}.log"
+        if stage.kind == "eval":
+            output = self.pipeline_dir / "reports" / f"{stage.id}_attempt_{number:03d}.json"
+        elif stage.kind == "pool":
+            output = self.pipeline_dir / "artifacts" / f"pool_2c_attempt_{number:03d}.pt"
+        elif stage.kind == "export":
+            output = self.pipeline_dir / f".stage4_attempt_{number:03d}_{os.getpid()}"
+        else:
+            output = run_dir
+        return str(run_dir), str(log_path), str(output)
+
+    def _record_swanlab(self, attempt: dict[str, Any]) -> None:
+        metadata = swanlab_metadata(attempt["run_dir"])
+        if metadata:
+            attempt["swanlab"] = metadata
+            url = metadata.get("url")
+            if url:
+                print(f"[pipeline] SwanLab: {url}", flush=True)
+
+    def _complete_training_if_done(self, stage: Stage, state: dict[str, Any], checkpoint: str) -> bool:
+        if remaining_iterations(stage, checkpoint) != 0:
+            return False
+        state["status"] = "completed"
+        state["artifacts"] = {"checkpoint": checkpoint}
+        self.save()
+        return True
+
+    def run_stage(self, stage: Stage) -> None:
+        state = self.stage_state(stage.id)
+        if state["status"] == "completed":
+            print(f"[pipeline] skip completed {stage.id}", flush=True)
+            return
+        if state["status"] == "gate_failed":
+            raise GateFailed(f"{stage.id} previously failed its acceptance gate; not advancing")
+        self._recover_orphan_state(stage, state)
+
+        while len(state["attempts"]) < self.max_attempts:
+            number = len(state["attempts"]) + 1
+            run_dir, log_path, output_path = self._new_attempt_paths(stage, number)
+            previous = state["attempts"][-1] if state["attempts"] else None
+            resume_from = None
+            previous_run_dir = previous.get("run_dir") if previous else None
+            if stage.is_training and previous:
+                resume_from = latest_checkpoint(previous["run_dir"])
+                if not resume_from:
+                    raise PipelineError(
+                        f"{stage.id} failed before producing a checkpoint; refusing to restart training from scratch"
+                    )
+                if self._complete_training_if_done(stage, state, resume_from):
+                    return
+
+            command = build_stage_command(
+                stage,
+                artifacts=self.upstream_artifacts(),
+                run_dir=run_dir,
+                output_path=output_path,
+                swanlab=self.swanlab,
+                resume_from=resume_from,
+                previous_run_dir=previous_run_dir,
+            )
+            attempt = {
+                "number": number,
+                "run_dir": run_dir,
+                "log": log_path,
+                "output": output_path,
+                "command": command,
+                "resume_from": resume_from,
+                "started_at": utc_now(),
+                "pid": None,
+                "returncode": None,
+            }
+            state["attempts"].append(attempt)
+            state["status"] = "running"
+            self.state["status"] = "running"
+            self.save()
+            print(f"[pipeline] START {stage.id} attempt={number}/{self.max_attempts}", flush=True)
+            print(f"[pipeline] log={log_path}", flush=True)
+            self._event(stage.id, "started", attempt=float(number), stage_index=float(self.stages.index(stage) + 1))
+
+            env = os.environ.copy()
+            source = str(self.repo / "source" / "badmintonlab_game")
+            env["PYTHONPATH"] = source + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+            env["PYTHONUNBUFFERED"] = "1"
+
+            def on_start(pid: int) -> None:
+                attempt["pid"] = pid
+                self.save()
+
+            returncode = self.executor(command, cwd=self.repo, log_path=Path(log_path), env=env, on_start=on_start)
+            attempt["returncode"] = int(returncode)
+            attempt["ended_at"] = utc_now()
+            self._record_swanlab(attempt)
+
+            if stage.is_training:
+                checkpoint = latest_checkpoint(run_dir)
+                if checkpoint:
+                    attempt["checkpoint"] = checkpoint
+                done = bool(checkpoint and remaining_iterations(stage, checkpoint) == 0)
+                if returncode == 0 and not done:
+                    attempt["error"] = "process exited successfully before the target iteration"
+                elif returncode != 0 and done:
+                    attempt["error"] = "nonzero exit after the final checkpoint; retained for independent evaluation"
+                if done:
+                    state["status"] = "completed"
+                    state["artifacts"] = {"checkpoint": checkpoint}
+                    self.save()
+                    self._event(stage.id, "completed", checkpoint_iteration=float(checkpoint_iteration(checkpoint)))
+                    return
+            elif stage.kind == "eval":
+                if returncode == 0 and Path(output_path).is_file():
+                    report = load_json(output_path)
+                    state["artifacts"] = {"report": str(Path(output_path).resolve())}
+                    passed = bool(report.get(stage.gate_key, {}).get("passed", False))
+                    state["status"] = "completed" if passed else "gate_failed"
+                    self.state["status"] = "running" if passed else "gate_failed"
+                    self.save()
+                    if self.events is not None:
+                        self.events.report(stage.id, report, Path(output_path))
+                    self._event(stage.id, "completed" if passed else "gate_failed", passed=float(passed))
+                    if not passed:
+                        failed = [key for key, value in report[stage.gate_key].items() if value is False]
+                        raise GateFailed(f"{stage.id} acceptance failed: {', '.join(failed)}; report={output_path}")
+                    return
+                attempt["error"] = "evaluator failed or did not write a report"
+            elif stage.kind == "pool":
+                if returncode == 0 and Path(output_path).is_file() and Path(output_path).stat().st_size > 0:
+                    state["status"] = "completed"
+                    state["artifacts"] = {"pool": str(Path(output_path).resolve())}
+                    self.save()
+                    self._event(stage.id, "completed")
+                    return
+                attempt["error"] = "pool collection failed or wrote no output"
+            elif stage.kind == "export":
+                metadata_path = Path(output_path) / "export_metadata.json"
+                if returncode == 0 and metadata_path.is_file():
+                    metadata = load_json(metadata_path)
+                    if not metadata.get("numeric_check", {}).get("passed", False):
+                        raise PipelineError(f"Exporter did not pass numeric checks: {metadata_path}")
+                    final_dir = self.pipeline_dir / "stage4"
+                    if final_dir.exists():
+                        raise PipelineError(f"Refusing to overwrite existing export: {final_dir}")
+                    os.replace(output_path, final_dir)
+                    state["status"] = "completed"
+                    state["artifacts"] = {
+                        "export_dir": str(final_dir),
+                        "model": str(final_dir / "stage4.pt"),
+                        "metadata": str(final_dir / "export_metadata.json"),
+                    }
+                    self.save()
+                    if self.events is not None:
+                        self.events.artifact(stage.id, final_dir / "export_metadata.json")
+                    self._event(stage.id, "completed")
+                    return
+                attempt["error"] = "export failed or did not write metadata"
+
+            state["status"] = "failed"
+            self.state["status"] = "failed"
+            self.save()
+            self._event(stage.id, "failed", returncode=float(returncode))
+            print(f"[pipeline] FAIL {stage.id} rc={returncode}; see {log_path}", flush=True)
+
+        raise PipelineError(f"{stage.id} exhausted {self.max_attempts} attempts; checkpoint lineage is preserved")
+
+    def run(self) -> None:
+        for stage in self.stages:
+            self.run_stage(stage)
+        self.state["status"] = "completed"
+        self.save()
+        print(f"[pipeline] COMPLETE export={self.pipeline_dir / 'stage4'}", flush=True)

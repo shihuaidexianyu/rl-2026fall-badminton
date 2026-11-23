@@ -259,6 +259,9 @@ class Be2ePPO(TerminalBootstrapPPO):
         self.optimizer.meta["actor_target_lr"] = self.actor_target_lr
         self.optimizer.meta["actor_lr"] = self.actor_target_lr
         self.last_critic_ev: float = 0.0
+        # Rich, read-only telemetry for the runner's SwanLab channel. Kept separate from loss_dict so
+        # optimizer state is visible without changing the legacy console/Loss metric schema.
+        self.last_update_metrics: dict[str, float] = {}
 
     def _current_actor_lr(self) -> float:
         target, current = _resolve_actor_lr(
@@ -307,6 +310,8 @@ class Be2ePPO(TerminalBootstrapPPO):
         actor_steps = 0
         total_batches = 0
         early_stopped = False
+        actor_grad_norms: list[torch.Tensor] = []
+        critic_grad_norms: list[torch.Tensor] = []
 
         meta = self.optimizer.meta
         actor_active = bool(meta["unfrozen"])
@@ -345,7 +350,8 @@ class Be2ePPO(TerminalBootstrapPPO):
 
             self.critic_optimizer.zero_grad()
             (self.value_loss_coef * value_loss).backward()
-            nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
+            critic_grad_norm = nn.utils.clip_grad_norm_(self.critic_params, self.max_grad_norm)
+            critic_grad_norms.append(critic_grad_norm.detach())
             self.critic_optimizer.step()
             mean_value_loss += float(value_loss.item())
 
@@ -403,7 +409,8 @@ class Be2ePPO(TerminalBootstrapPPO):
 
             self.actor_optimizer.zero_grad()
             actor_loss.backward()
-            nn.utils.clip_grad_norm_(self.actor_params, self.max_grad_norm)
+            actor_grad_norm = nn.utils.clip_grad_norm_(self.actor_params, self.max_grad_norm)
+            actor_grad_norms.append(actor_grad_norm.detach())
             self.actor_optimizer.step()
             if hasattr(self.policy, "clamp_log_std_"):
                 self.policy.clamp_log_std_()
@@ -418,6 +425,42 @@ class Be2ePPO(TerminalBootstrapPPO):
         self.storage.clear()
         n_val = max(total_batches, 1)
         n_act = max(actor_steps, 1)
+        actor_norms = torch.stack(actor_grad_norms) if actor_grad_norms else None
+        critic_norms = torch.stack(critic_grad_norms) if critic_grad_norms else None
+        actor_grad_norm_mean = float(actor_norms.mean().item()) if actor_norms is not None else 0.0
+        actor_grad_norm_max = float(actor_norms.max().item()) if actor_norms is not None else 0.0
+        critic_grad_norm_mean = float(critic_norms.mean().item()) if critic_norms is not None else 0.0
+        critic_grad_norm_max = float(critic_norms.max().item()) if critic_norms is not None else 0.0
+        self.last_update_metrics = {
+            "actor_frozen": float(not actor_active),
+            "critic_frozen": 0.0,
+            "actor_lr": float(cur_actor_lr),
+            "actor_target_lr": float(meta.get("actor_target_lr", self.actor_target_lr)),
+            "critic_lr": float(self.critic_optimizer.param_groups[0]["lr"]),
+            "actor_update_batches": float(actor_steps),
+            "critic_update_batches": float(total_batches),
+            "actor_update_batch_fraction": float(actor_steps / max(total_batches, 1)),
+            "actor_unfrozen_iterations": float(meta["unfrozen_iters"]),
+            "actor_warmup_remaining": float(
+                max(0, self.actor_warmup_iterations - int(meta["unfrozen_iters"])) if actor_active else 0
+            ),
+            "critic_warmup_iterations": float(meta["warmup_iters"]),
+            "critic_warmup_remaining": float(
+                max(0, self.critic_warmup_max_iterations - int(meta["warmup_iters"]))
+                if not actor_active
+                else 0
+            ),
+            "critic_ev": float(self.last_critic_ev),
+            "critic_ev_streak": float(meta["ev_streak"]),
+            "critic_ev_target": float(self.critic_unfreeze_ev),
+            "critic_ev_patience_target": float(self.critic_unfreeze_patience),
+            "actor_grad_norm_mean": actor_grad_norm_mean,
+            "actor_grad_norm_max": actor_grad_norm_max,
+            "critic_grad_norm_mean": critic_grad_norm_mean,
+            "critic_grad_norm_max": critic_grad_norm_max,
+            "kl_early_stop": float(early_stopped),
+            "value_clip_active": float(actor_active and self.use_clipped_value_loss),
+        }
         return {
             "value_function": mean_value_loss / n_val,
             "surrogate": mean_surrogate_loss / n_act if actor_steps > 0 else 0.0,

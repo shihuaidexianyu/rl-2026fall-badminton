@@ -1,0 +1,339 @@
+"""Live, decision-oriented telemetry collected once per PPO iteration (pure torch, no Isaac imports)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import torch
+
+from .skill_ladder import LEVEL_DIST_HI, LEVEL_DIST_LO, LEVEL_ERR_CAP, LEVEL_MIN_SPEED, NUM_SKILL_LEVELS
+
+_SUBTASK_NAMES = ("agile", "s1b", "stand")
+_HIT_TASK_NAMES = ("loco", "serve", "receive", "rally")
+_MATCH_NAMES = ("baseline", "historical", "latest_self")
+_TACTICAL_NAMES = ("target_x", "target_y", "shot_arc", "home_x", "home_y", "intercept_logit")
+
+
+def _float(value: Any) -> float:
+    if hasattr(value, "detach"):
+        value = value.detach()
+    if hasattr(value, "item"):
+        value = value.item()
+    return float(value)
+
+
+def _counts(metrics: dict[str, float], prefix: str, values: torch.Tensor, names: tuple[str, ...]) -> None:
+    flat = values.detach().reshape(-1).long()
+    counts = torch.bincount(flat, minlength=len(names))[: len(names)].detach().cpu().tolist()
+    total = max(int(flat.numel()), 1)
+    for index, name in enumerate(names):
+        metrics[f"{prefix}_count/{name}"] = float(counts[index])
+        metrics[f"{prefix}_fraction/{name}"] = float(counts[index] / total)
+
+
+def _distribution(metrics: dict[str, float], prefix: str, values: torch.Tensor) -> None:
+    flat = values.detach().reshape(-1).float()
+    if flat.numel() == 0:
+        return
+    metrics[f"{prefix}_mean"] = _float(flat.mean())
+    metrics[f"{prefix}_p90"] = _float(torch.quantile(flat, 0.90))
+    metrics[f"{prefix}_max"] = _float(flat.max())
+
+
+def _progress_metrics(env: Any, locs: dict[str, Any], total_time_s: float, total_samples: int) -> dict[str, float]:
+    iteration = int(locs["it"])
+    start = int(locs["start_iter"])
+    target = int(locs["tot_iter"])
+    completed = iteration + 1
+    completed_this_process = iteration - start + 1
+    remaining = max(0, target - completed)
+    average_s = total_time_s / max(completed_this_process, 1)
+    num_steps = locs.get("num_steps_per_env")
+    if num_steps is None:
+        num_steps = locs["self"].num_steps_per_env
+    num_envs = int(env.num_envs)
+    return {
+        "Progress/iterations_completed": float(completed),
+        "Progress/iterations_target": float(target),
+        "Progress/iterations_remaining": float(remaining),
+        "Progress/completion_fraction": float(completed / max(target, 1)),
+        "Progress/iterations_this_process": float(completed_this_process),
+        "Progress/total_time_s": float(total_time_s),
+        "Progress/estimated_eta_s": float(remaining * average_s),
+        "Progress/iteration_time_s": float(locs["collection_time"] + locs["learn_time"]),
+        "Progress/rollout_time_s": float(locs["collection_time"]),
+        "Progress/update_time_s": float(locs["learn_time"]),
+        "Progress/samples_this_process": float(total_samples),
+        "Progress/samples_per_iteration": float(num_steps * num_envs),
+        "Progress/learner_envs": float(num_envs),
+    }
+
+
+def _learning_metrics(env: Any, alg: Any) -> dict[str, float]:
+    metrics = {f"LearningState/{key}": float(value) for key, value in getattr(alg, "last_update_metrics", {}).items()}
+    if "LearningState/actor_frozen" in metrics:
+        metrics["LearningState/actor_active"] = 1.0 - metrics["LearningState/actor_frozen"]
+    if "LearningState/critic_frozen" in metrics:
+        metrics["LearningState/critic_active"] = 1.0 - metrics["LearningState/critic_frozen"]
+    metrics["Target/PPO/desired_kl"] = float(getattr(alg, "desired_kl", 0.0) or 0.0)
+    metrics["Target/PPO/max_kl"] = float(getattr(alg, "max_kl", 0.0))
+    metrics["Target/PPO/critic_unfreeze_ev"] = float(getattr(alg, "critic_unfreeze_ev", 0.0))
+    metrics["Target/PPO/actor_warmup_iterations"] = float(getattr(alg, "actor_warmup_iterations", 0))
+    metrics["Target/PPO/critic_warmup_max_iterations"] = float(getattr(alg, "critic_warmup_max_iterations", 0))
+
+    policy = alg.policy
+    raw_std = policy.action_std.detach()
+    std = raw_std.reshape(-1, raw_std.shape[-1]).mean(dim=0) if raw_std.ndim > 1 else raw_std.reshape(-1)
+    metrics["Policy/action_std_mean"] = _float(std.mean())
+    metrics["Policy/action_std_min"] = _float(std.min())
+    metrics["Policy/action_std_max"] = _float(std.max())
+    metrics["Policy/action_std_p90"] = _float(torch.quantile(std, 0.90))
+    base = getattr(env, "unwrapped", env)
+    names = list(getattr(base, "joint_names", getattr(policy, "joint_names", [])))
+    if len(names) != std.numel():
+        names = _TACTICAL_NAMES if std.numel() == len(_TACTICAL_NAMES) else [f"dim_{i}" for i in range(std.numel())]
+    for index, name in enumerate(names):
+        metrics[f"Policy/std_per_joint/{name}"] = _float(std[index])
+    if hasattr(policy, "min_log_std") and hasattr(policy, "max_log_std"):
+        metrics["Policy/std_bound_lower_mean"] = _float(policy.min_log_std.exp().mean())
+        metrics["Policy/std_bound_upper_mean"] = _float(policy.max_log_std.exp().mean())
+        at_lower = std <= policy.min_log_std.exp().reshape(-1) + 1e-6
+        at_upper = std >= policy.max_log_std.exp().reshape(-1) - 1e-6
+        metrics["Policy/std_at_lower_bound_fraction"] = _float(at_lower.float().mean())
+        metrics["Policy/std_at_upper_bound_fraction"] = _float(at_upper.float().mean())
+    if hasattr(policy, "parameters"):
+        parameters = list(policy.parameters())
+        metrics["LearningState/policy_trainable_parameters"] = float(
+            sum(p.numel() for p in parameters if p.requires_grad)
+        )
+        metrics["LearningState/policy_frozen_parameters"] = float(
+            sum(p.numel() for p in parameters if not p.requires_grad)
+        )
+    low_level = getattr(env, "low_level_actor", None)
+    if low_level is not None:
+        parameters = list(low_level.parameters())
+        metrics["LearningState/low_level_actor_frozen"] = float(not any(p.requires_grad for p in parameters))
+        metrics["LearningState/low_level_actor_parameters"] = float(sum(p.numel() for p in parameters))
+        metrics["LearningState/high_level_training_scope"] = 1.0
+    return metrics
+
+
+def _environment_metrics(env: Any) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    base = getattr(env, "unwrapped", env)
+    if hasattr(base, "num_envs"):
+        metrics["EnvState/physical_envs"] = float(base.num_envs)
+    step_dt = getattr(base, "step_dt", None)
+    if step_dt is None:
+        cfg = getattr(base, "cfg", None)
+        sim = getattr(cfg, "sim", None)
+        if sim is not None and hasattr(sim, "dt") and hasattr(cfg, "decimation"):
+            step_dt = float(sim.dt) * int(cfg.decimation)
+    if step_dt is not None and float(step_dt) > 0:
+        metrics["EnvState/low_level_control_dt_s"] = float(step_dt)
+        metrics["EnvState/low_level_control_hz"] = 1.0 / float(step_dt)
+    if hasattr(base, "subtask"):
+        _counts(metrics, "EnvState/subtask", base.subtask, _SUBTASK_NAMES)
+    if hasattr(base, "hit_task"):
+        _counts(metrics, "EnvState/hit_task", base.hit_task, _HIT_TASK_NAMES)
+    for name in ("fallen", "fed", "has_contact", "missed", "is_serve_shot"):
+        value = getattr(base, name, None)
+        if torch.is_tensor(value) and value.numel() > 0:
+            metrics[f"EnvState/current_{name}_fraction"] = _float(value.float().mean())
+    if hasattr(base, "episode_length_buf"):
+        _distribution(metrics, "EnvState/episode_length_steps", base.episode_length_buf)
+
+    ladder = getattr(base, "skill_ladder", None)
+    if ladder is not None:
+        names = tuple(f"L{index}" for index in range(NUM_SKILL_LEVELS))
+        _counts(metrics, "EnvState/mastered_level", ladder.level, names)
+        _counts(metrics, "EnvState/active_episode_level", ladder.ep_level, names)
+        metrics["EnvState/replay_fraction"] = _float(ladder.is_replay.float().mean())
+        metrics["EnvState/frontier_fraction"] = 1.0 - metrics["EnvState/replay_fraction"]
+        _distribution(metrics, "EnvState/frontier_fail_streak", ladder.fail_streak)
+        metrics["EnvState/catastrophic_failures_total"] = _float(ladder.catastrophic_failures.sum())
+        for index, name in enumerate(("right_forehand", "left_backhand")):
+            metrics[f"EnvState/l0_side_passed/{name}"] = _float(ladder.l0_side_pass[:, index].float().mean())
+        for index, name in enumerate(("low_arc", "high_arc")):
+            metrics[f"EnvState/l1_arc_passed/{name}"] = _float(ladder.l1_arc_pass[:, index].float().mean())
+        ladder_cfg = ladder.cfg
+        metrics["Target/Skill/replay_probability"] = float(ladder_cfg.replay_prob)
+        metrics["Target/Skill/L0/forehand_y_max_m"] = -float(ladder_cfg.l0_min_side_y)
+        metrics["Target/Skill/L0/backhand_y_min_m"] = float(ladder_cfg.l0_bh_min_y)
+        metrics["Target/Skill/L0/yaw_abs_max_rad"] = float(ladder_cfg.l0_max_yaw_rad)
+        metrics["Target/Skill/face_alignment_min"] = float(ladder_cfg.min_face_align)
+        metrics["Target/Skill/L1/net_height_error_max_m"] = float(ladder_cfg.l1_max_net_height_error)
+        metrics["Target/Skill/L1/flight_time_error_max_s"] = float(ladder_cfg.l1_max_flight_time_error)
+        metrics["Target/Skill/L1/arc_magnitude_min"] = float(ladder_cfg.l1_min_arc_magnitude)
+        metrics["Target/Skill/chase_progress_fraction_min"] = float(ladder_cfg.min_chase_progress_fraction)
+        for level in range(NUM_SKILL_LEVELS):
+            metrics[f"Target/Skill/L{level}/distance_min_m"] = float(LEVEL_DIST_LO[level])
+            metrics[f"Target/Skill/L{level}/distance_max_m"] = float(LEVEL_DIST_HI[level])
+            metrics[f"Target/Skill/L{level}/land_err_cap_m"] = float(LEVEL_ERR_CAP[level])
+            metrics[f"Target/Skill/L{level}/speed_min_mps"] = float(LEVEL_MIN_SPEED[level])
+    elif hasattr(base, "env_dist_level"):
+        table = getattr(base, "_dist_table", None)
+        count = int(table.numel()) if torch.is_tensor(table) else 8
+        _counts(metrics, "EnvState/receive_distance_level", base.env_dist_level, tuple(f"L{i}" for i in range(count)))
+
+    curriculum = getattr(getattr(base, "cfg", None), "curriculum", None)
+    loco_curriculum_fields = ("enabled", "max_level", "l0_promote_track", "l1_promote_ready")
+    if curriculum is not None and all(hasattr(curriculum, name) for name in loco_curriculum_fields):
+        metrics["Curriculum/enabled"] = float(curriculum.enabled)
+        metrics["Curriculum/max_level"] = float(curriculum.max_level)
+        metrics["Curriculum/global_level"] = float(getattr(base, "curriculum_level", 0))
+        for name in ("ema_track", "ema_ready", "ema_fall", "level_episodes"):
+            if hasattr(base, name):
+                metrics[f"Curriculum/{name}"] = float(getattr(base, name))
+        metrics["Target/Curriculum/l0_track"] = float(curriculum.l0_promote_track)
+        metrics["Target/Curriculum/l0_fall_max"] = float(curriculum.l0_promote_fall)
+        metrics["Target/Curriculum/l0_min_episodes"] = float(curriculum.l0_min_episodes)
+        metrics["Target/Curriculum/l1_ready"] = float(curriculum.l1_promote_ready)
+        metrics["Target/Curriculum/l1_fall_max"] = float(curriculum.l1_promote_fall)
+        metrics["Target/Curriculum/l1_min_episodes"] = float(curriculum.l1_min_episodes)
+        l0_checks = {
+            "min_episodes": float(getattr(base, "level_episodes", 0)) >= curriculum.l0_min_episodes,
+            "track": float(getattr(base, "ema_track", 0.0)) >= curriculum.l0_promote_track,
+            "fall": float(getattr(base, "ema_fall", 1.0)) <= curriculum.l0_promote_fall,
+        }
+        l1_checks = {
+            "min_episodes": float(getattr(base, "level_episodes", 0)) >= curriculum.l1_min_episodes,
+            "ready": float(getattr(base, "ema_ready", 0.0)) >= curriculum.l1_promote_ready,
+            "fall": float(getattr(base, "ema_fall", 1.0)) <= curriculum.l1_promote_fall,
+        }
+        for level, checks in (("l0", l0_checks), ("l1", l1_checks)):
+            for name, passed in checks.items():
+                metrics[f"TrainingReadiness/Curriculum/{level}/{name}"] = float(passed)
+            metrics[f"TrainingReadiness/Curriculum/{level}/all"] = float(all(checks.values()))
+
+    hit_curriculum = getattr(getattr(base, "cfg", None), "hit_curriculum", None)
+    if hit_curriculum is not None and hasattr(hit_curriculum, "promote_2b_return"):
+        metrics["HitCurriculum/enabled"] = float(hit_curriculum.enabled)
+        metrics["HitCurriculum/use_skill_ladder"] = float(hit_curriculum.use_skill_ladder)
+        metrics["HitCurriculum/per_env_distance"] = float(hit_curriculum.per_env_dist)
+        for name in (
+            "ema_return",
+            "ema_serve",
+            "ema_serve_high",
+            "ema_hit_fall",
+            "cur_stage_shots",
+            "cur_expand_shots",
+            "bridge_anneal_step",
+            "cur_receive_dist",
+            "bridge_scale",
+        ):
+            if hasattr(base, name):
+                metrics[f"HitCurriculum/{name}"] = float(getattr(base, name))
+        metrics["HitCurriculum/in_2b_plus"] = float(getattr(base, "in_2b_plus", False))
+        metrics["Target/HitCurriculum/promote_return"] = float(hit_curriculum.promote_2b_return)
+        metrics["Target/HitCurriculum/promote_serve"] = float(hit_curriculum.promote_2b_serve)
+        metrics["Target/HitCurriculum/promote_high_fault_max"] = float(hit_curriculum.promote_2b_high_fault)
+        metrics["Target/HitCurriculum/promote_fall_max"] = float(hit_curriculum.promote_2b_fall)
+        metrics["Target/HitCurriculum/promote_min_shots"] = float(hit_curriculum.promote_2b_min_shots)
+        metrics["Target/HitCurriculum/expand_return"] = float(hit_curriculum.expand_return)
+        metrics["Target/HitCurriculum/expand_fall_max"] = float(hit_curriculum.expand_fall)
+        metrics["Target/HitCurriculum/expand_min_shots"] = float(hit_curriculum.expand_min_shots)
+        metrics["Target/HitCurriculum/bridge_anneal_steps"] = float(hit_curriculum.bridge_anneal_steps)
+        promotion_checks = {
+            "min_shots": float(getattr(base, "cur_stage_shots", 0)) >= hit_curriculum.promote_2b_min_shots,
+            "return": float(getattr(base, "ema_return", 0.0)) >= hit_curriculum.promote_2b_return,
+            "serve": float(getattr(base, "ema_serve", 0.0)) >= hit_curriculum.promote_2b_serve,
+            "high_fault": float(getattr(base, "ema_serve_high", 1.0)) <= hit_curriculum.promote_2b_high_fault,
+            "fall": float(getattr(base, "ema_hit_fall", 1.0)) <= hit_curriculum.promote_2b_fall,
+        }
+        for name, passed in promotion_checks.items():
+            metrics[f"TrainingReadiness/HitCurriculum/promote_2b/{name}"] = float(passed)
+        metrics["TrainingReadiness/HitCurriculum/promote_2b/all"] = float(all(promotion_checks.values()))
+    return metrics
+
+
+def _pfsp_metrics(env: Any) -> dict[str, float]:
+    pool = getattr(env, "pool", None)
+    if pool is None:
+        return {}
+    metrics: dict[str, float] = {
+        "PFSP/phase_selfplay": float(pool.in_selfplay),
+        "PFSP/warmup_rallies": float(pool.warmup_rallies),
+        "PFSP/completed_rallies": float(pool.completed_rallies),
+        "PFSP/win_vs_base": float(pool.ema_win_base),
+        "PFSP/win_vs_historical": float(pool.ema_win_hist),
+        "PFSP/win_vs_latest_self": float(pool.ema_win_self),
+        "PFSP/serve_fault_rate": float(pool.ema_serve_fault),
+        "PFSP/self_fall_rate": float(pool.ema_self_fall),
+        "PFSP/rally_hits": float(pool.ema_rally_hits),
+        "PFSP/timeout_rate": float(pool.ema_timeout),
+        "PFSP/active_snapshots": float(pool.num_active_snapshots),
+        "PFSP/last_archive_iteration": float(pool.last_archive_iter),
+        "Target/PFSP/promote_win_rate": float(pool.promote_win_rate),
+        "Target/PFSP/min_warmup_rallies": float(pool.min_warmup_rallies),
+        "Target/PFSP/max_serve_fault": float(pool.promote_max_serve_fault),
+        "Target/PFSP/max_fall_rate": float(pool.promote_max_fall_rate),
+        "Target/PFSP/min_rally_hits": float(pool.promote_min_rally_hits),
+        "Target/PFSP/max_snapshots": float(pool.max_snapshots),
+    }
+    metrics["PFSP/warmup_rally_fraction"] = float(min(1.0, pool.warmup_rallies / max(pool.min_warmup_rallies, 1)))
+    has_evidence = pool.completed_rallies > 0
+    metrics["PFSP/has_completed_rally_evidence"] = float(has_evidence)
+    promotion_checks = {
+        "min_rallies": pool.warmup_rallies >= pool.min_warmup_rallies,
+        "win_rate": has_evidence and pool.ema_win_base >= pool.promote_win_rate,
+        "serve_fault": has_evidence and pool.ema_serve_fault <= pool.promote_max_serve_fault,
+        "fall_rate": has_evidence and pool.ema_self_fall <= pool.promote_max_fall_rate,
+        "rally_hits": has_evidence and pool.ema_rally_hits >= pool.promote_min_rally_hits,
+    }
+    for name, passed in promotion_checks.items():
+        metrics[f"TrainingReadiness/PFSP/promotion/{name}"] = float(passed)
+    metrics["TrainingReadiness/PFSP/promotion/all"] = float(all(promotion_checks.values()))
+    _counts(metrics, "PFSP/courts", pool.match_type, _MATCH_NAMES)
+    _counts(metrics, "PFSP/learner_side", pool.learner_side, ("player0", "player1"))
+    if hasattr(pool, "baseline_style"):
+        _counts(metrics, "PFSP/baseline_style", pool.baseline_style, ("corners", "clear", "drop", "smash"))
+    for index, snapshot in enumerate(pool.snapshots):
+        metrics[f"PFSP/snapshot_{index}/win_rate"] = float(snapshot.ema_learner_win)
+        metrics[f"PFSP/snapshot_{index}/games"] = float(snapshot.games)
+        metrics[f"PFSP/snapshot_{index}/iteration"] = float(snapshot.iteration)
+        metrics[f"PFSP/snapshot_{index}/retired"] = float(snapshot.retired)
+    return metrics
+
+
+def _tactical_metrics(env: Any) -> dict[str, float]:
+    metrics: dict[str, float] = {}
+    if hasattr(env, "macro_steps"):
+        last_macro = int(getattr(env, "_last_macro_steps", env.macro_steps))
+        metrics["Tactical/current_iteration"] = float(getattr(env, "current_iteration", 0))
+        metrics["Tactical/macro_steps_last"] = float(last_macro)
+        metrics["Tactical/decision_hz_last"] = 50.0 / max(last_macro, 1)
+        metrics["Tactical/macro_steps_min"] = float(env.macro_steps_min)
+        metrics["Tactical/macro_steps_max"] = float(env.macro_steps_max)
+        metrics["Tactical/court_count"] = float(getattr(env, "court_count", env.num_envs))
+        metrics["Tactical/both_sides_selfplay"] = float(getattr(env, "both_sides_selfplay", False))
+    actions = getattr(env, "_prev_u_hl", None)
+    if not torch.is_tensor(actions) or actions.shape[-1] != len(_TACTICAL_NAMES) or actions.numel() == 0:
+        return metrics
+    flat = actions.detach().reshape(-1, actions.shape[-1]).float()
+    saturation_margin = float(getattr(env, "action_sat_margin", 2.2))
+    metrics["Tactical/action_saturation_margin"] = saturation_margin
+    for index, name in enumerate(_TACTICAL_NAMES):
+        values = flat[:, index]
+        metrics[f"Tactical/action_mean/{name}"] = _float(values.mean())
+        metrics[f"Tactical/action_std/{name}"] = _float(values.std(unbiased=False))
+        metrics[f"Tactical/action_abs_p90/{name}"] = _float(torch.quantile(values.abs(), 0.90))
+        metrics[f"Tactical/action_saturation/{name}"] = _float((values.abs() > saturation_margin).float().mean())
+    return metrics
+
+
+def collect_live_metrics(
+    env: Any,
+    alg: Any,
+    locs: dict[str, Any],
+    *,
+    total_time_s: float,
+    total_samples: int,
+) -> dict[str, float]:
+    """Collect a consistent snapshot after one complete PPO update."""
+    metrics = _progress_metrics(env, locs, total_time_s, total_samples)
+    metrics.update(_learning_metrics(env, alg))
+    metrics.update(_environment_metrics(env))
+    metrics.update(_pfsp_metrics(env))
+    metrics.update(_tactical_metrics(env))
+    return metrics

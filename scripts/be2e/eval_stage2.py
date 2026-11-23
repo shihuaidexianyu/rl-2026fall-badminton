@@ -50,6 +50,7 @@ app = AppLauncher(args).app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e.acceptance import evaluate_acceptance  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.motion_metrics import summarize_shot_motion  # noqa: E402
@@ -309,17 +310,6 @@ def main():
     ral_n = max(len(ral_out), 1)
     ral_3shot = sum(1 for (cnt, fell, _, task_done) in ral_out if task_done and cnt >= 3 and not fell) / ral_n
 
-    gates = {
-        "serve_legal_96": srv_legal >= 0.96,
-        "serve_high_0p5": srv_high <= 0.005,
-        "serve_fall_1p0": srv_fall <= 0.01,
-        "receive_legal_80": rec_legal >= 0.80,
-        "receive_err_085": med_err <= 0.85,
-        "receive_arc_sep_090": arc_sep >= 0.90,
-        "receive_fall_4p0": rec_fall <= 0.04,
-        "rally_3shot_65": ral_3shot >= 0.65,
-    }
-    gates["passed"] = all(gates.values())
     result = {
         "task": args.task,
         "checkpoint": os.path.abspath(args.checkpoint),
@@ -350,8 +340,9 @@ def main():
             "motion_diagnostics": rec_motion,
         },
         "rally3": {"trials": len(ral_out), "three_shot_clean_rate": ral_3shot, "mean_power_w": ral_w},
-        "stage2_gate": gates,
     }
+    gates = evaluate_acceptance("stage2_gate", result)
+    result["stage2_gate"] = gates
     print(
         f"[Stage2] Serve(n={len(srv_rec)}): legal={srv_legal:.2%} high={srv_high:.2%} fall={srv_fall:.2%} ({srv_w:.0f}W) | "
         f"Receive(n={len(rec_rec)}): legal={rec_legal:.2%} [cnt={rec_contact:.1%} net={rec_net:.1%} lo={rec_lo_legal:.1%} hi={rec_hi_legal:.1%}] "

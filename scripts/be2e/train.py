@@ -14,9 +14,15 @@ from isaaclab.app import AppLauncher
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rsl_rl"))
 import cli_args  # noqa: E402
+from swanlab_cli import add_swanlab_args, apply_swanlab_args  # noqa: E402
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2e-Loco-v0")
+parser.add_argument(
+    "--log_dir",
+    default=None,
+    help="Explicit new run directory used by the pipeline; default keeps timestamped logs/rsl_rl layout.",
+)
 parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--max_iterations", type=int, default=None)
@@ -61,6 +67,7 @@ parser.add_argument(
     help="On resume with a different --num_envs, explicitly reinitialize per-env curriculum instead of raising.",
 )
 cli_args.add_rsl_rl_args(parser)
+add_swanlab_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 raw_argv = sys.argv.copy()
 args_cli, hydra_args = parser.parse_known_args()
@@ -131,7 +138,8 @@ def main(env_cfg, agent_cfg):
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", agent_cfg.experiment_name))
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{agent_cfg.run_name}" if agent_cfg.run_name else "")
-    log_dir = os.path.join(log_root, run_name)
+    log_dir = os.path.abspath(args_cli.log_dir) if args_cli.log_dir else os.path.join(log_root, run_name)
+    run_name = os.path.basename(log_dir)
     env_cfg.log_dir = log_dir
     print(f"[INFO] task={args_cli.task} envs={env_cfg.scene.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation}")
     print(f"[INFO] Logging experiment in: {log_dir}")
@@ -139,7 +147,22 @@ def main(env_cfg, agent_cfg):
     env = gym.make(args_cli.task, cfg=env_cfg)
     try:
         vec_env = Be2eVecEnv(env)
-        runner = ConsoleOnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
+        runner_cfg = apply_swanlab_args(
+            agent_cfg.to_dict(),
+            args_cli,
+            run_name=run_name,
+            context={
+                "task": args_cli.task,
+                "num_envs": env_cfg.scene.num_envs,
+                "seed": agent_cfg.seed,
+                "resume": bool(agent_cfg.resume),
+                "sim_dt": env_cfg.sim.dt,
+                "decimation": env_cfg.decimation,
+            },
+        )
+        if args_cli.swanlab:
+            agent_cfg.logger = "swanlab"
+        runner = ConsoleOnPolicyRunner(vec_env, runner_cfg, log_dir=log_dir, device=agent_cfg.device)
         runner.add_git_repo_to_log(__file__)
 
         # A fresh task starts at the selected profile. Resume restores the complete checkpoint first;

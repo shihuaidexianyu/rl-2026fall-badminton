@@ -51,6 +51,32 @@ Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codeba
 
 ## 3. Canonical End-to-End Training Commands (From Scratch MLP)
 
+### Recommended: gate-driven full automation with SwanLab
+
+```bash
+source /personal_fast_storage/badminton/activate.sh
+export PYTHONPATH=$PWD/source/badmintonlab_game
+
+# Start (or resume) the complete Stage 1 -> Stage 4 lineage.
+python scripts/be2e/pipeline.py --name full_v1
+
+# Inspect the DAG or persisted state without starting a process.
+python scripts/be2e/pipeline.py --name full_v1 --plan
+python scripts/be2e/pipeline.py --name full_v1 --status
+
+# Explicit offline mode is also supported.
+python scripts/be2e/pipeline.py --name full_v1 --swanlab_mode offline
+```
+
+The pipeline runs `s1_fast -> s1_polish -> s1_gate -> s2a_fast -> s2b_polish -> s2b_gate ->
+s2c_pool -> s2c_fast -> s2c_polish -> s2c_gate -> s3_fast -> s3_physx -> s3_gate -> s4_export`.
+State, attempt-specific console logs, reports and checkpoints live under `logs/pipelines/<name>/`.
+A crashed training process is resumed only from its newest checkpoint. A failed frozen acceptance gate
+stops the chain instead of being hidden by a retry. Stage transfer uses a fresh critic/optimizer; crash
+resume restores the optimizer, curriculum/skill ladder and PFSP pool.
+
+### Individual stages
+
 ```bash
 # Stage 1: Agile omnidirectional locomotion (5 ms fast -> 1 ms official polish)
 bash scripts/be2e/launch_tmux.sh s1_fast --task T1-Be2e-LocoFast-v0 --num_envs 49152 --max_iterations 3000 --seed 42
@@ -66,7 +92,7 @@ bash scripts/be2e/launch_tmux.sh s2c_polish --task T1-Be2e-Hit2C-v0 --num_envs 3
 
 # Stage 3: 6D Tactical PFSP Self-Play (fast surrogate warmup -> 1 ms PhysX self-play)
 bash scripts/be2e/launch_stage3_fast_tmux.sh s3_fast --max_iterations 400
-bash scripts/be2e/launch_stage3_tmux.sh s3_physx --ll_checkpoint <s2c_polish_ckpt> --init_checkpoint <s3_fast_ckpt>
+bash scripts/be2e/launch_stage3_tmux.sh s3_physx --low_level_checkpoint <s2c_polish_ckpt> --init_weights <s3_fast_ckpt>
 
 # Monitoring & Video
 python scripts/be2e/plot_curve.py --watch 10
@@ -99,3 +125,50 @@ The full per-stage reward registry — weights, gates, numeric zero points and c
 - **Hierarchy of rules.** Stage 2B pays `land_in` (learn to land inside); Stage 2C sets `land_in = 0` and
   `miss = 0` (aim only at the commanded point); Stage 3's `win ±1` decides in/out and whether to take the
   shot. A high Stage 2C out-of-bounds rate is therefore by design, not a regression.
+
+---
+
+## 6. SwanLab decision dashboard
+
+All pipeline training children use `--swanlab` automatically. The default project is
+`badmintonlab-be2e`; runs are private and grouped by pipeline name. The `...-orchestrator` run shows
+stage-level progress, while each training run shows **per-PPO-iteration** live state. The local binding
+is saved in `<run_dir>/params/swanlab.json` (run id, URL and mode only — never an API key). On an online
+crash resume, the newest attempt reuses that run id so the same chart continues.
+
+For an individual Stage 1/2 run, append `--swanlab`; Stage 3 and its fast surrogate accept the same flag.
+Use `--swanlab_mode offline` for an explicitly offline run. A transient online failure can fall back to
+offline without killing training, so check `params/swanlab.json: mode` before treating a run as cloud-visible.
+
+### Recommended panels
+
+| Panel | Actual metrics | Target / interpretation |
+|---|---|---|
+| Iteration progress | `Progress/iterations_completed`, `Progress/iterations_remaining`, `Progress/completion_fraction` | `Progress/iterations_target`; ETA is `Progress/estimated_eta_s`, throughput is `Perf/total_fps`. |
+| Actor / Critic | `LearningState/actor_frozen`, `critic_frozen`, `actor_active`, `critic_active`, actor/critic LR, update batch counts, warmup remaining | `LearningState/critic_ev` versus `Target/PPO/critic_unfreeze_ev`; `Loss/mean_kl` versus `Target/PPO/desired_kl` and `max_kl`. |
+| Optimization health | `LearningState/*grad_norm_mean`, `*grad_norm_max`, `LearningState/kl_early_stop`, `Policy/action_std_*` | `Policy/std_per_joint/<name>` exposes each low-level joint or each of the six tactical actions. |
+| Hierarchical freeze scope | `LearningState/low_level_actor_frozen`, `high_level_training_scope` | In Stage 3 the low-level executor is frozen while the tactical Actor/Critic trains. |
+| Environment levels | `EnvState/mastered_level_count/L0..L4` and matching fractions | Current per-env frontier/highest unlocked level, read directly from the ladder tensors. |
+| Actual episode levels | `EnvState/active_episode_level_count/L0..L4`, `EnvState/replay_fraction` | The episodes being simulated now, including the 25% retention replay; do not confuse these with mastered level. |
+| Ladder evidence | `EnvState/frontier_fail_streak_*`, `catastrophic_failures_total`, `l0_side_passed/*`, `l1_arc_passed/*` | `Target/Skill/...` contains the distance, landing error, speed, side, yaw, face and arc requirements. |
+| Task mix | `EnvState/subtask_*`, `EnvState/hit_task_*`, `EnvState/receive_distance_level_*` | Current environment assignments, not episode-end averages. |
+| Loco / Stage 2 curriculum | `Curriculum/*`, `HitCurriculum/*` | Compare with `Target/Curriculum/*`, `Target/HitCurriculum/*`; individual condition bits are under `TrainingReadiness/`. |
+| PFSP | `PFSP/warmup_rallies`, `win_vs_*`, serve/fall/rally EMAs, `PFSP/courts_count/*`, snapshot stats | `Target/PFSP/*` and `TrainingReadiness/PFSP/promotion/*`; `phase_selfplay=0/1` is warmup/self-play. |
+| Tactical behavior | `Tactical/action_mean/*`, `action_std/*`, `action_saturation/*` | `Tactical/decision_hz_last`, `macro_steps_min/max` show the actual schedule, not just its configured default. |
+| Whole pipeline | `Pipeline/stages_completed`, `Pipeline/stages_remaining`, `Pipeline/completion_fraction` | `Pipeline/stages_total`; this orchestrator channel is event-based, whereas child training channels update every iteration. |
+
+### Frozen acceptance: target versus actual
+
+`acceptance.py` is the single threshold source used by the three evaluators and by the SwanLab reporter.
+After each stage gate, the orchestrator uploads:
+
+- `Eval/<stage>/actual/<criterion>` — measured frozen-evaluation value;
+- `Eval/<stage>/target/<criterion>` — required threshold;
+- `Eval/<stage>/margin/<criterion>` — signed distance to the threshold, **positive means passing**;
+- `Eval/<stage>/passed/<criterion>` — `0` or `1`;
+- `Eval/<stage>/criteria_passed`, `criteria_total`, `criteria_pass_fraction`, `gate_passed` — summary.
+
+The full threshold map, comparison direction and report path are also stored in SwanLab config under
+`acceptance_targets`. `TrainingReadiness/*` is only an in-training curriculum/PFSP signal; it is **not**
+a substitute for these frozen `Eval/*` gates. Likewise, an L4 ladder count means those envs unlocked the
+L4 frontier, not that the final Stage 2/3 acceptance gates passed.

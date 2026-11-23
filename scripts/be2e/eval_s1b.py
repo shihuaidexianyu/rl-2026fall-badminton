@@ -26,6 +26,7 @@ app = AppLauncher(args).app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e.acceptance import evaluate_acceptance  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
 from badmintonlab_game.be2e.motion_metrics import summarize_sprint_brake  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
@@ -174,14 +175,9 @@ def main():
     result["torque_saturation_rate"] = float(sat_torque / sat_count.clamp_min(1))
     result["target_clip_rate"] = float(sat_clip / sat_count.clamp_min(1))
     result["recoil_stress_test"] = bool(args.recoil)
-    result["stage1_gate"] = {
-        "travel_speed_058": result["travel_speed"] >= 0.58,
-        "arrival_70": result["arrival_rate"] >= 0.70,
-        "stable_70": result["deadline_stable_rate"] >= 0.70,
-        "fall_1p5": result["fall_rate"] <= (0.03 if args.recoil else 0.015),
-        "racket_0p5": result["racket_touch_rate"] <= 0.005,
-    }
-    result["stage1_gate"]["passed"] = all(result["stage1_gate"].values())
+    result["stage1_gate"] = evaluate_acceptance(
+        "stage1_gate", result, target_overrides={"fall_1p5": 0.03 if args.recoil else 0.015}
+    )
     tag = "S1b+Recoil" if args.recoil else "S1b"
     print(
         f"[{tag}] cmds={result['commands']} travel={result['travel_speed']:.3f} "

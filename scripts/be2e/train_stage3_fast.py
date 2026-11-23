@@ -18,6 +18,7 @@ import sys
 from datetime import datetime
 
 import torch
+from swanlab_cli import add_swanlab_args, apply_swanlab_args
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "rsl_rl"))
 from badmintonlab_game.be2e.fast_selfplay_env import FastSelfPlayCfg, FastTacticalSelfPlayVecEnv  # noqa: E402
@@ -118,6 +119,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--run_name", default="s3_fast_alphago")
+    parser.add_argument("--log_dir", default=None, help="Explicit new run directory used by the pipeline.")
     parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")
     parser.add_argument("--promote_win_rate", type=float, default=0.65)
     parser.add_argument("--min_warmup_rallies", type=int, default=80000)
@@ -142,6 +144,7 @@ def main() -> None:
         action="store_true",
         help="Explicitly warm-start from an unversioned shared pfsp_pool.pt when resuming an old model.",
     )
+    add_swanlab_args(parser)
     raw_argv = sys.argv.copy()
     args = parser.parse_args()
     if args.resume and not args.checkpoint:
@@ -159,7 +162,8 @@ def main() -> None:
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", "t1_be2e_selfplay"))
     run_tag = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{args.run_name}" if args.run_name else "")
-    log_dir = os.path.join(log_root, run_tag)
+    log_dir = os.path.abspath(args.log_dir) if args.log_dir else os.path.join(log_root, run_tag)
+    run_tag = os.path.basename(log_dir)
     os.makedirs(log_dir, exist_ok=True)
     print(
         f"[Stage3-Fast] Pure-GPU Surrogate Arena | courts={args.num_envs} steps/env={args.num_steps_per_env} "
@@ -168,7 +172,18 @@ def main() -> None:
     )
 
     vec_env = FastTacticalSelfPlayVecEnv(cfg=sp_cfg, device=args.device)
-    agent_cfg = build_agent_cfg(args)
+    agent_cfg = apply_swanlab_args(
+        build_agent_cfg(args),
+        args,
+        run_name=run_tag,
+        context={
+            "task": "fast_surrogate_selfplay",
+            "num_envs": args.num_envs,
+            "seed": args.seed,
+            "resume": bool(args.resume),
+            "phase": args.phase,
+        },
+    )
     runner = ConsoleOnPolicyRunner(vec_env, agent_cfg, log_dir=log_dir, device=args.device)
     runner.alg.policy.set_std_bounds(
         list(HL_INIT_STD), list(HL_MIN_STD), list(HL_MAX_STD), reset_log_std=not args.resume

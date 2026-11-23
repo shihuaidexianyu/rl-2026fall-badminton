@@ -41,6 +41,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e import obs_layout as OL  # noqa: E402
+from badmintonlab_game.be2e.acceptance import evaluate_acceptance  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.pfsp_pool import PFSPOpponentPool  # noqa: E402
 from badmintonlab_game.be2e.selfplay_env import SelfPlayHierarchicalVecEnv  # noqa: E402
@@ -125,20 +126,15 @@ def main():
         flush=True,
     )
 
-    gates = {
-        "win_vs_corners_ge_65": styles_res["corners"]["win_rate"] >= 0.65,
-        "mirror_50hz_serve_ge_95": mirror_50hz["serve_legal_rate"] >= 0.95,
-        "mirror_50hz_hits_ge_4": mirror_50hz["mean_rally_hits"] >= 4.0,
-    }
-    gates["passed"] = all(gates.values())
     result = {
         "low_level_checkpoint": os.path.abspath(args.low_level_checkpoint),
         "high_level_checkpoint": os.path.abspath(args.high_level_checkpoint),
         "low_level_contract": ll_contract,
         "vs_baseline": styles_res,
         "mirror_50hz": mirror_50hz,
-        "stage3_gate": gates,
     }
+    gates = evaluate_acceptance("stage3_gate", result)
+    result["stage3_gate"] = gates
     out = args.output or os.path.join(os.path.dirname(os.path.abspath(args.high_level_checkpoint)), "stage3_eval.json")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
     with open(out, "w", encoding="utf-8") as f:
