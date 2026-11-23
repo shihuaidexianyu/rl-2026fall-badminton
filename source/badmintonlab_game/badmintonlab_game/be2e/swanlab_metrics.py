@@ -11,8 +11,8 @@ METRIC_VIEWS = ("simple", "full")
 
 
 def saved_metric_view(metadata: dict[str, Any]) -> str:
-    """Runs created before the compact dashboard already use the full set of keys."""
-    return metadata.get("metric_view", "full")
+    """Chinese ``simple`` is the default; only an explicitly saved choice overrides it."""
+    return metadata.get("metric_view", "simple")
 
 
 # Source key, display label, conversion. Labels share one section/metric separator.
@@ -55,9 +55,75 @@ _COURSES = (
 _EVIDENCE = re.compile(r"(L\d+)_(frontier|replay)(?:_(serve|receive|rally))?_(samples|pass)")
 _EVENT = re.compile(r"L\d+_(promoted|fallback)_count")
 
+STAGE_TITLES = {
+    "s1_fast": "1 移动 · 快速代理",
+    "s1_polish": "1 移动 · 1ms 精修",
+    "s1_gate": "1 移动 · 验收",
+    "s2a_fast": "2A 发球接发",
+    "s2b_polish": "2B 全场接球",
+    "s2b_gate": "2B 接球 · 验收",
+    "s2c_pool": "2C 球池采集",
+    "s2c_fast": "2C 击球 · 快速代理",
+    "s2c_polish": "2C 击球 · 1ms 精修",
+    "s2c_gate": "2C 击球 · 验收",
+    "s3_fast": "3 战术 · 快速代理",
+    "s3_physx": "3 战术 · 1ms 自对弈",
+    "s3_gate": "3 对打 · 验收",
+    "s4_export": "4 导出",
+}
+
+# The handful of numbers that decide whether a stage is healthy. Everything else is noise on
+# the headline page; the raw per-iteration record still holds the full set.
+STAGE_KEY_METRICS: dict[str, tuple[tuple[str, str, float], ...]] = {
+    "loco": (
+        ("Loco/track_kernel", "移动跟踪 (0-1)", 1),
+        ("Diag/move_speed_mps", "移动速度 (米每秒)", 1),
+        ("Diag/peak_speed_mps", "峰值速度 (米每秒)", 1),
+        ("Episode_Termination/fall", "跌倒率 (%)", 100),
+        ("LocoCurriculum/L1_frontier_pass", "L1 攻关通过率 (%)", 100),
+        ("Progress/iterations_completed", "已训练轮数", 1),
+    ),
+    "hit": (
+        ("Hit/contact_rate", "触球率 (%)", 100),
+        ("Hit/land_err_m", "落点误差 (米)", 1),
+        ("Hit/serve_high_fault", "发球过高 (%)", 100),
+        ("Diag/chase_speed_mps", "追球速度 (米每秒)", 1),
+        ("Episode_Termination/fall", "跌倒率 (%)", 100),
+        ("Progress/iterations_completed", "已训练轮数", 1),
+    ),
+    "selfplay": (
+        ("PFSP/win_vs_base", "对基线胜率 (%)", 100),
+        ("SP/mean_rally_hits", "每分平均拍数", 1),
+        ("SP/learner_serve_fault_rate", "本方发球违例 (%)", 100),
+        ("SP/learner_self_fall_rate", "本方跌倒率 (%)", 100),
+        ("PFSP/selfplay_ramp_progress", "自对弈切换进度 (%)", 100),
+        ("Progress/iterations_completed", "已训练轮数", 1),
+    ),
+}
+
+
+def stage_family(raw: dict[str, float]) -> str | None:
+    """Which skill family a raw metrics block belongs to, inferred from its key namespaces."""
+    if any(key.startswith(("SP/", "PFSP/")) for key in raw):
+        return "selfplay"
+    if any(key.startswith("Hit/") for key in raw):
+        return "hit"
+    if any(key.startswith("Loco/") for key in raw):
+        return "loco"
+    return None
+
+
+def key_metrics(raw: dict[str, float]) -> dict[str, float]:
+    """Headline numbers for the stage, in display units, missing keys simply skipped."""
+    family = stage_family(raw)
+    if family is None:
+        return {}
+    return {f"关键/{label}": raw[key] * scale for key, label, scale in STAGE_KEY_METRICS[family] if key in raw}
+
 
 def training_metrics(raw: dict[str, float]) -> dict[str, float]:
-    metrics = {label: raw[key] * scale for key, label, scale in _TRAIN if key in raw}
+    metrics = key_metrics(raw)
+    metrics.update({label: raw[key] * scale for key, label, scale in _TRAIN if key in raw})
     # Different termination and evidence definitions get distinct labels.
     if "Skill/serve_samples" in raw:
         metrics["表现/发球样本数"] = raw["Skill/serve_samples"]

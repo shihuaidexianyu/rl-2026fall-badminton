@@ -18,7 +18,8 @@ from .swanlab_metrics import training_metrics
 
 
 def metric_view(settings: dict[str, Any]) -> str:
-    return settings.get("metric_view") or ("full" if settings.get("run_id") else "simple")
+    """Chinese ``simple`` is the default for fresh runs and for resumes alike."""
+    return settings.get("metric_view") or "simple"
 
 
 def _json_safe(value: Any) -> Any:

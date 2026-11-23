@@ -170,7 +170,7 @@ def test_pipeline_resume_keeps_metric_view_and_splits_incompatible_run(tmp_path,
     (tmp_path / "params" / "swanlab.json").write_text(json.dumps(metadata))
     settings = {"mode": "online", "project": "unit", "group": "pipeline-unit"}
     flags = _swanlab_args(settings, str(tmp_path))
-    previous_view = saved_view or "full"
+    previous_view = saved_view or "simple"
     assert flags[flags.index("--swanlab_metrics") + 1] == previous_view
     assert flags[flags.index("--swanlab_run_id") + 1] == "existing"
 

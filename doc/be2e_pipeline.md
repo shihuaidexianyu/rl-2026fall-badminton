@@ -227,8 +227,22 @@ The full per-stage reward registry — weights, gates, numeric zero points and c
 ## 6. SwanLab 看板
 
 新建的训练和流水线默认使用 `simple`，图表只有 `分组/指标` 两层。比率用百分比，预计剩余时间用分钟。
+续训沿用已保存的格式，不再因为带 run ID 就退回英文全量看板；老 run 没有记录格式时也按 `simple` 处理。
 流水线会为各阶段自动启用 SwanLab。单独训练时加 `--swanlab`，也可在离线环境加
 `--swanlab_mode offline`。`params/swanlab.json` 会保存实际模式、看板格式和 run ID。
+
+### 一页简报（本儿）
+
+`simple` 看板的 **关键** 分组只保留每个阶段的五六个决定性指标。需要一次性看完整条流水线时用：
+
+```bash
+python scripts/be2e/brief.py --name full_v1          # 打印并写入 brief.md / brief.html
+python scripts/be2e/brief.py --name full_v1 --watch 60   # 每 60 秒刷新
+```
+
+它读取 `state.json` 和各阶段最新一段控制台日志，为每个阶段给出一行「状态 / 进度 / 关键数字」，
+验收阶段直接显示通过项数。全部离线可算，所以对已经用英文全量格式跑过的历史 run 同样有效。
+文件写到 `logs/pipelines/<name>/brief.md` 和 `brief.html`。
 
 | 想看什么 | 打开哪个分组 | 常用指标 |
 |---|---|---|
