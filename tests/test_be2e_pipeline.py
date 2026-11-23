@@ -306,6 +306,57 @@ def test_stage3_uses_real_cli_flags():
     assert fast.kind == "train3_fast"
 
 
+def test_stage3_tail_schedule_is_explicit_and_inside_budget(tmp_path, capsys):
+    fast = next(stage for stage in DEFAULT_STAGES if stage.id == "s3_fast")
+    physx = next(stage for stage in DEFAULT_STAGES if stage.id == "s3_physx")
+    for stage in (fast, physx):
+        assert stage.jitter_start_iter is not None and stage.fine50hz_start_iter is not None
+        assert 0 < stage.jitter_start_iter < stage.fine50hz_start_iter < stage.iterations
+
+    pipeline_cli.print_plan()
+    plan = capsys.readouterr().out
+    assert "jitter_start_iter=300" in plan and "fine50hz_start_iter=350" in plan
+    assert "jitter_start_iter=450" in plan and "fine50hz_start_iter=540" in plan
+
+    report = tmp_path / "report.json"
+    report.write_text("{}")
+    low = tmp_path / "model_299.pt"
+    low.write_bytes(b"low")
+    high = tmp_path / "model_399.pt"
+    high.write_bytes(b"high")
+
+    fast_command = build_stage_command(
+        fast,
+        artifacts={"s2c_gate": {"report": str(report)}},
+        run_dir=str(tmp_path / "fast"),
+        output_path=str(tmp_path / "fast"),
+        swanlab={"mode": "disabled", "project": "p", "group": "g"},
+    )
+    assert fast_command[fast_command.index("--jitter_start_iter") + 1] == str(fast.jitter_start_iter)
+    assert fast_command[fast_command.index("--fine50hz_start_iter") + 1] == str(fast.fine50hz_start_iter)
+
+    physx_command = build_stage_command(
+        physx,
+        artifacts={
+            "s2c_gate": {"report": str(report)},
+            "s2c_polish": {"checkpoint": str(low)},
+            "s3_fast": {"checkpoint": str(high)},
+        },
+        run_dir=str(tmp_path / "physx"),
+        output_path=str(tmp_path / "physx"),
+        swanlab={"mode": "disabled", "project": "p", "group": "g"},
+    )
+    assert physx_command[physx_command.index("--jitter_start_iter") + 1] == str(physx.jitter_start_iter)
+    assert physx_command[physx_command.index("--fine50hz_start_iter") + 1] == str(physx.fine50hz_start_iter)
+
+
+def test_stage2c_polish_budget_covers_recalibrating_the_stage2_gate():
+    stage = next(stage for stage in DEFAULT_STAGES if stage.id == "s2c_polish")
+    assert stage.iterations == 300
+    assert stage.eval_every == 50
+    assert stage.iterations // stage.eval_every == 6
+
+
 def _three_stage_plan():
     return (
         Stage("s1_fast", "train", task="T1-Be2e-LocoFast-v0", num_envs=4, iterations=4),
@@ -488,3 +539,37 @@ def test_crash_before_first_checkpoint_never_silently_restarts(tmp_path):
     with pytest.raises(PipelineError, match="refusing to restart"):
         pipeline.run()
     assert len(calls) == 1
+
+
+def test_stage_entry_notification_fires_once_per_stage_not_on_retry(tmp_path):
+    notices = []
+
+    def executor(command, *, cwd, log_path, env, on_start):
+        on_start(123)
+        if command[1].endswith("eval_s1b.py"):
+            output = Path(command[command.index("--output") + 1])
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps({"stage1_gate": {"travel": True, "passed": True}}))
+            return 0
+        run_dir = Path(command[command.index("--log_dir") + 1])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if "--resume" in command:
+            (run_dir / "model_3.pt").write_bytes(b"final")
+        else:
+            (run_dir / "model_0.pt").write_bytes(b"partial")
+        return 0
+
+    pipeline = Pipeline(
+        repo=tmp_path,
+        pipeline_dir=tmp_path / "pipeline",
+        name="unit",
+        stages=_three_stage_plan(),
+        executor=executor,
+        on_stage_enter=lambda context: notices.append((context["stage"].id, context["index"], context["total"])),
+    )
+    pipeline.run()
+
+    # s1_fast retries once; its second attempt must not send another briefing.
+    assert len(pipeline.state["stages"]["s1_fast"]["attempts"]) == 2
+    assert notices == [("s1_fast", 1, 3), ("s1_gate", 2, 3), ("s2a_fast", 3, 3)]
+    assert pipeline.state["status"] == "completed"

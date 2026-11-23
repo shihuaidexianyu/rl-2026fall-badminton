@@ -12,8 +12,9 @@ from isaaclab.utils import configclass
 
 from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_court
 from badmintonlab_game.assets.robots.booster import BOOSTER_T1_CFG
+from badmintonlab_game.be2e.actuator_delay import apply_delay_bounds
 from badmintonlab_game.be2e.obs_layout import ACTOR_DIM, CRITIC_DIM
-from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, NUM_JOINTS, PHYSICS_DT, delay_steps
+from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, NUM_JOINTS, PHYSICS_DT
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.badminton_scene_cfg import (
     DualAgentSceneCfg,
     _racket_sensor,
@@ -236,10 +237,7 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
     def __post_init__(self):
         for sensor in ("racket_contact", "feet_contact", "fall_contact", "support_contact"):
             getattr(self.scene, sensor).history_length = self.decimation
-        _, max_steps = delay_steps(self.sim.dt, ACTUATOR_DELAY_S)
-        for actuator in self.scene.robot.actuators.values():
-            actuator.max_delay = max_steps
-            actuator.min_delay = 0
+        apply_delay_bounds(self.scene.robot.actuators, self.sim.dt, self.delay_s)
         self.viewer.origin_type = "world"
         self.viewer.eye = (-1.0, -6.0, 3.0)
         self.viewer.lookat = (-3.5, 0.0, 0.7)

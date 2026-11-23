@@ -18,11 +18,13 @@ from __future__ import annotations
 import argparse
 import fcntl
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from badmintonlab_game.be2e.acceptance import acceptance_config, acceptance_metrics
+from badmintonlab_game.be2e.notify import SENDKEY_ENV, notify_stage_entry
 from badmintonlab_game.be2e.pipeline import (
     DEFAULT_STAGES,
     GateFailed,
@@ -201,7 +203,12 @@ def print_plan() -> None:
         inputs = ", ".join(f"{key}={value}" for key, value in stage.inputs.items()) or "from scratch"
         iterations = f", max_iterations={stage.iterations}" if stage.iterations is not None else ""
         checks = f", evaluate_every={stage.eval_every}" if stage.eval_every is not None else ""
-        print(f"{index:2d}. {stage.id:12s} {stage.kind:13s} {inputs}{iterations}{checks}")
+        schedule = ""
+        if stage.jitter_start_iter is not None:
+            schedule += f", jitter_start_iter={stage.jitter_start_iter}"
+        if stage.fine50hz_start_iter is not None:
+            schedule += f", fine50hz_start_iter={stage.fine50hz_start_iter}"
+        print(f"{index:2d}. {stage.id:12s} {stage.kind:13s} {inputs}{iterations}{checks}{schedule}")
 
 
 def main() -> int:
@@ -212,6 +219,12 @@ def main() -> int:
     parser.add_argument("--swanlab_mode", choices=("online", "offline", "local", "disabled"), default="online")
     parser.add_argument("--swanlab_project", default="badmintonlab-be2e")
     parser.add_argument("--swanlab_metrics", choices=METRIC_VIEWS, help="Select the dashboard format.")
+    parser.add_argument(
+        "--notify",
+        choices=("auto", "on", "off"),
+        default="auto",
+        help=f"Server酱 stage briefings; auto uses {SENDKEY_ENV} when set.",
+    )
     parser.add_argument("--status", action="store_true", help="Print persisted state without starting anything.")
     parser.add_argument("--plan", action="store_true", help="Print the DAG without creating processes or state.")
     args = parser.parse_args()
@@ -229,6 +242,9 @@ def main() -> int:
         print_status(pipeline_dir)
         return 0
 
+    if args.notify == "on" and not os.environ.get(SENDKEY_ENV):
+        parser.error(f"--notify on requires {SENDKEY_ENV}")
+
     pipeline_dir.mkdir(parents=True, exist_ok=True)
     lock_stream = (pipeline_dir / ".lock").open("w")
     try:
@@ -238,6 +254,13 @@ def main() -> int:
         return 2
 
     logger = PipelineEventLogger(pipeline_dir, args)
+    notifier = None
+    if args.notify != "off":
+        if os.environ.get(SENDKEY_ENV):
+            notifier = notify_stage_entry
+            print("[pipeline] Server酱 stage briefings enabled", flush=True)
+        else:
+            print(f"[pipeline] Server酱 disabled ({SENDKEY_ENV} is not set)", flush=True)
     try:
         pipeline = Pipeline(
             repo=repo,
@@ -251,6 +274,7 @@ def main() -> int:
                 "metric_view": args.swanlab_metrics,
             },
             event_logger=logger,
+            on_stage_enter=notifier,
         )
         pipeline.run()
     except GateFailed as exc:

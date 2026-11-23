@@ -43,6 +43,8 @@ class Stage:
     zero_stage2_obs: bool = False
     gate_key: str | None = None
     eval_every: int | None = None
+    jitter_start_iter: int | None = None
+    fine50hz_start_iter: int | None = None
 
     @property
     def is_training(self) -> bool:
@@ -104,7 +106,7 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         inputs={"checkpoint": "s2c_fast", "pool": "s2c_pool"},
         task="T1-Be2e-Hit2C-v0",
         num_envs=32768,
-        iterations=150,
+        iterations=300,
         std_profile="precision",
         eval_every=50,
     ),
@@ -115,7 +117,15 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         task="T1-Be2e-Hit2C-v0",
         gate_key="stage2_gate",
     ),
-    Stage("s3_fast", "train3_fast", inputs={"report": "s2c_gate"}, num_envs=65536, iterations=400),
+    Stage(
+        "s3_fast",
+        "train3_fast",
+        inputs={"report": "s2c_gate"},
+        num_envs=65536,
+        iterations=400,
+        jitter_start_iter=300,
+        fine50hz_start_iter=350,
+    ),
     Stage(
         "s3_physx",
         "train3",
@@ -124,6 +134,8 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         num_envs=16384,
         iterations=600,
         eval_every=100,
+        jitter_start_iter=450,
+        fine50hz_start_iter=540,
     ),
     Stage(
         "s3_gate",
@@ -281,6 +293,11 @@ def build_stage_command(
                 command.append("--zero_stage2_obs_weights")
         if stage.kind == "train3":
             command += ["--low_level_checkpoint", artifacts[stage.inputs["low_level"]]["checkpoint"]]
+        if stage.kind in ("train3", "train3_fast"):
+            if stage.jitter_start_iter is not None:
+                command += ["--jitter_start_iter", str(stage.jitter_start_iter)]
+            if stage.fine50hz_start_iter is not None:
+                command += ["--fine50hz_start_iter", str(stage.fine50hz_start_iter)]
         if "pool" in stage.inputs:
             command += ["--pool_path", artifacts[stage.inputs["pool"]]["pool"]]
         if "report" in stage.inputs:
@@ -386,6 +403,7 @@ class Pipeline:
         swanlab: dict[str, Any] | None = None,
         executor: Callable[..., int] = default_executor,
         event_logger: Any = None,
+        on_stage_enter: Callable[[dict[str, Any]], None] | None = None,
     ):
         self.repo = repo.resolve()
         self.pipeline_dir = pipeline_dir.resolve()
@@ -395,6 +413,7 @@ class Pipeline:
         self.swanlab = swanlab or {"mode": "disabled", "project": "badmintonlab-be2e", "group": name}
         self.executor = executor
         self.events = event_logger
+        self.on_stage_enter = on_stage_enter
         self.state_path = self.pipeline_dir / "state.json"
         if self.state_path.exists():
             self.state = load_json(self.state_path)
@@ -436,6 +455,36 @@ class Pipeline:
     def _event(self, stage: str, status: str, **metrics: float) -> None:
         if self.events is not None:
             self.events.event(stage, status, **metrics)
+
+    def _stage_entry_context(self, stage: Stage, run_dir: str, log_path: str) -> dict[str, Any]:
+        index = next(position for position, item in enumerate(self.stages, 1) if item.id == stage.id)
+        previous = self.stages[index - 2] if index > 1 else None
+        upstream = {
+            input_name: self.state["stages"].get(upstream_id, {}).get("artifacts", {})
+            for input_name, upstream_id in stage.inputs.items()
+        }
+        metadata = swanlab_metadata(self.pipeline_dir) or {}
+        return {
+            "pipeline": self.name,
+            "stage": stage,
+            "index": index,
+            "total": len(self.stages),
+            "upstream": upstream,
+            "previous": previous,
+            "previous_state": self.state["stages"].get(previous.id, {}) if previous else None,
+            "log_path": str(log_path),
+            "run_dir": str(run_dir),
+            "pipeline_dir": str(self.pipeline_dir),
+            "swanlab_url": metadata.get("url"),
+        }
+
+    def _notify_stage_entry(self, stage: Stage, run_dir: str, log_path: str) -> None:
+        if self.on_stage_enter is None:
+            return
+        try:
+            self.on_stage_enter(self._stage_entry_context(stage, run_dir, log_path))
+        except Exception as exc:  # noqa: BLE001 - a notification must never stop training
+            print(f"[pipeline] stage notification failed: {type(exc).__name__}", flush=True)
 
     def _recover_orphan_state(self, stage: Stage, state: dict[str, Any]) -> None:
         if state["status"] != "running" or not state["attempts"]:
@@ -556,6 +605,9 @@ class Pipeline:
             print(f"[pipeline] START {stage.id} attempt={number} try={used_attempts}/{self.max_attempts}", flush=True)
             print(f"[pipeline] log={log_path}", flush=True)
             self._event(stage.id, "started", attempt=float(number), stage_index=float(self.stages.index(stage) + 1))
+            if number == 1:
+                # Brief once per stage entry, not on retries or resumes of the same stage.
+                self._notify_stage_entry(stage, run_dir, log_path)
 
             env = os.environ.copy()
             source = str(self.repo / "source" / "badmintonlab_game")

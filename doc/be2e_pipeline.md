@@ -79,6 +79,27 @@ process exits, so the evaluator and training do not compete for GPU memory.
 Stage transfer uses a fresh critic and optimizer. Within a stage, resume restores the optimizer,
 curriculum or skill ladder, and PFSP pool as applicable.
 
+Stage 1/2 training applies the same 10-40 ms actuator delay window as the official evaluator
+(`be2e/actuator_delay.py`), and the pipeline passes explicit `--jitter_start_iter` /
+`--fine50hz_start_iter` values to both Stage 3 entry points, so the final high-level policy sees
+50 Hz before the mirror gate. `s2c_polish` has 300 iterations because it must re-satisfy the full
+Stage 2 gate after the 2C overshoot/ball-pool change.
+
+### Stage-entry Server酱 briefings
+
+`pipeline.py` sends one Chinese briefing the first time it enters each stage (not on retries or
+resumes of the same stage). Inject the key through the training command environment:
+
+```bash
+SERVERCHAN_SENDKEY='<your-sendkey>' python scripts/be2e/pipeline.py --name full_v1
+```
+
+`--notify auto` (default) sends only when `SERVERCHAN_SENDKEY` is set; `--notify on` requires it;
+`--notify off` disables it. The key is read at send time and never written to `state.json`, logs,
+or subprocess command lines. A failed notification prints one warning and never stops training.
+The briefing includes the stage index, task, env/iteration budget, upstream checkpoints, the
+previous stage's gate verdict, the run log path and the SwanLab URL.
+
 ### Individual stages
 
 ```bash
@@ -92,11 +113,11 @@ bash scripts/be2e/launch_tmux.sh s2b_polish --task T1-Be2e-Hit2BPolish-v0 --num_
 
 # Stage 2C: Full-court pure target-tracking executor (1.5x PD overshoot, 2 ms -> 1 ms polish)
 bash scripts/be2e/launch_tmux.sh s2c_fast --task T1-Be2e-Hit2CFast-v0 --num_envs 32768 --max_iterations 400 --init_checkpoint <s2b_polish_ckpt> --std_profile athletic --pool_path logs/pools/pool_2c_1ms.pt
-bash scripts/be2e/launch_tmux.sh s2c_polish --task T1-Be2e-Hit2C-v0 --num_envs 32768 --max_iterations 150 --init_checkpoint <s2c_fast_ckpt> --std_profile precision --pool_path logs/pools/pool_2c_1ms.pt
+bash scripts/be2e/launch_tmux.sh s2c_polish --task T1-Be2e-Hit2C-v0 --num_envs 32768 --max_iterations 300 --init_checkpoint <s2c_fast_ckpt> --std_profile precision --pool_path logs/pools/pool_2c_1ms.pt
 
 # Stage 3: 6D Tactical PFSP Self-Play (fast surrogate warmup -> 1 ms PhysX self-play)
-bash scripts/be2e/launch_stage3_fast_tmux.sh s3_fast --max_iterations 400
-bash scripts/be2e/launch_stage3_tmux.sh s3_physx --low_level_checkpoint <s2c_polish_ckpt> --init_weights <s3_fast_ckpt>
+bash scripts/be2e/launch_stage3_fast_tmux.sh s3_fast --max_iterations 400 --jitter_start_iter 300 --fine50hz_start_iter 350
+bash scripts/be2e/launch_stage3_tmux.sh s3_physx --low_level_checkpoint <s2c_polish_ckpt> --init_weights <s3_fast_ckpt> --jitter_start_iter 450 --fine50hz_start_iter 540
 
 # Monitoring & Video
 python scripts/be2e/plot_curve.py --watch 10
