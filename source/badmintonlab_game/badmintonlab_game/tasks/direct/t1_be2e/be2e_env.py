@@ -841,7 +841,9 @@ class T1Be2eEnv(DirectRLEnv):
         self.history.reset(env_ids, q_rel, torch.zeros_like(q_rel))
         self._obs_cache = None
 
-    def _sample_delays(self, env_ids: torch.Tensor):
+    def _sample_delays(
+        self, env_ids: torch.Tensor, *, generator: torch.Generator | None = None, rows: torch.Tensor | None = None
+    ):
         cur = self.cfg.curriculum
         if cur.enabled and self.curriculum_level == 0:
             lo = hi = int(round(cur.fixed_delay_s / self.physics_dt))
@@ -851,7 +853,9 @@ class T1Be2eEnv(DirectRLEnv):
             actuator = self.robot.actuators.get(name)
             if actuator is None:
                 continue
-            lags = torch.randint(lo, hi + 1, (len(env_ids),), device=self.device, dtype=torch.int)
+            lags = torch.randint(lo, hi + 1, (len(env_ids),), device=self.device, dtype=torch.int, generator=generator)
+            if rows is not None:
+                lags = lags[rows]
             actuator.positions_delay_buffer.set_time_lag(lags, env_ids)
             if getattr(actuator.cfg, "delay_vel_effort", True):
                 actuator.velocities_delay_buffer.set_time_lag(lags, env_ids)

@@ -26,6 +26,7 @@ from badmintonlab_game.be2e.skill_ladder import (
     SkillLadderCfg,
     l4_sample_metrics,
 )
+from badmintonlab_game.be2e.stage2_feed_plan import Stage2FeedPlan
 from badmintonlab_game.be2e.task_events import update_chase_peak_speed
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import (
@@ -674,7 +675,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
         return self._ball_cache
 
     # ================================================================== Task updates & multi-rally
+    eval_feed_plan: Stage2FeedPlan | None = None
+
+    def _sample_eval_command(self, ids: torch.Tensor, shot: int | torch.Tensor) -> None:
+        plan = self.eval_feed_plan
+        assert plan is not None
+        self.target_landing_court[ids] = plan.target[ids, shot]
+        self.shot_arc[ids] = plan.arc[ids, shot]
+
     def _sample_receive_and_target(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        plan = self.eval_feed_plan
+        if plan is not None:
+            shot = self.rally_shots_done[ids]
+            self._sample_eval_command(ids, shot)
+            return plan.start[ids, shot], plan.velocity[ids, shot]
         hcfg, dev = self.cfg.hit, self.device
         n = len(ids)
         # Target landing & arc
@@ -851,9 +865,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
             chain_mask = landed_hit & is_more_rally & torch.isinf(self.rally_next_feed_t)
             if chain_mask.any():
                 c_ids = chain_mask.nonzero(as_tuple=False).squeeze(-1)
-                rec_d = hcfg.rally_recover_s[0] + torch.rand(len(c_ids), device=self.device) * (
-                    hcfg.rally_recover_s[1] - hcfg.rally_recover_s[0]
-                )
+                plan = self.eval_feed_plan
+                if plan is not None:
+                    rec_d = plan.recovery[c_ids, self.rally_shots_done[c_ids]]
+                else:
+                    lo, hi = hcfg.rally_recover_s
+                    rec_d = lo + torch.rand(len(c_ids), device=self.device) * (hi - lo)
                 self.rally_next_feed_t[c_ids] = torch.maximum(self.clock[c_ids] + 0.10, self.hit_time[c_ids] + rec_d)
 
         # Launch chained next shot in multi-rally (preserving robot momentum & delay buffers!)
@@ -1625,8 +1642,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.hit_task[env_ids] = torch.multinomial(self._cur_task_weights(), n, replacement=True)
         # Keep Stage 1 subtask assigned cleanly for HIT_LOCO envs
         self.subtask[env_ids] = torch.multinomial(self.subtask_weights, n, replacement=True)
-        self._sample_delays(env_ids)
+        plan = self.eval_feed_plan
+        planning_reset = plan is not None and plan.initial_xy is None
+        if planning_reset:
+            self._sample_delays(env_ids, generator=plan.generator, rows=plan.rows)
+        else:
+            self._sample_delays(env_ids)
         self._reset_hit_robot(env_ids)
+        if planning_reset:
+            plan.build(
+                self.cfg.hit, shots=self.cfg.hit.rally_max_shots[1],
+                receive=bool((self.hit_task[env_ids] != HIT_SERVE).all()), receive_dist=self.cur_receive_dist,
+            )
         self._park_ball(env_ids)
         self._reset_task_state(env_ids)
         self._setup_hit_episodes(env_ids)
@@ -1642,20 +1669,24 @@ class T1Be2eHitEnv(T1Be2eEnv):
         hcfg = self.cfg.hit
         ht = self.hit_task[env_ids]
 
+        plan = self.eval_feed_plan
+        planning_reset = plan is not None and plan.initial_xy is None
+        generator = plan.generator if planning_reset else None
         joints = self.robot.data.default_joint_pos[env_ids].clone()
-        joints += (torch.rand_like(joints) * 2.0 - 1.0) * self.spread * s1b.POSE_SCALE
+        joints += (torch.rand(joints.shape, device=dev, generator=generator) * 2.0 - 1.0) * self.spread * s1b.POSE_SCALE
         limits = self.robot.data.soft_joint_pos_limits[env_ids]
         joints = joints.clamp(limits[..., 0], limits[..., 1])
 
-        roll, pitch = ((torch.rand(n, device=dev) * 2.0 - 1.0) * 0.01 for _ in range(2))
-        pos_xy, _ = s1b.points(n, dev)
-        yaw = (torch.rand(n, device=dev) * 2.0 - 1.0) * s1b.YAW_RANGE
+        roll, pitch = ((torch.rand(n, device=dev, generator=generator) * 2.0 - 1.0) * 0.01 for _ in range(2))
+        # Evaluation suites assign all courts to serve or receive; these coordinates are overwritten below.
+        pos_xy = torch.zeros((n, 2), device=dev) if planning_reset else s1b.points(n, dev)[0]
+        yaw = (torch.rand(n, device=dev, generator=generator) * 2.0 - 1.0) * s1b.YAW_RANGE
 
         # Serve envs spawn around optimized EventsCfg zone + training jitter
         is_srv = ht == HIT_SERVE
         if is_srv.any():
             s_xy, s_yaw = BF.sample_serve_spawn(
-                int(is_srv.sum().item()), dev, hcfg.serve_jitter_xy, hcfg.serve_jitter_yaw
+                int(is_srv.sum().item()), dev, hcfg.serve_jitter_xy, hcfg.serve_jitter_yaw, generator=generator
             )
             pos_xy[is_srv] = s_xy
             yaw[is_srv] = s_yaw
@@ -1665,11 +1696,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if is_rec.any():
             m = int(is_rec.sum().item())
             bx0, bx1, by0, by1 = hcfg.receive_spawn_bounds
-            rx = bx0 + torch.rand(m, device=dev) * (bx1 - bx0)
-            ry = by0 + torch.rand(m, device=dev) * (by1 - by0)
+            rx = bx0 + torch.rand(m, device=dev, generator=generator) * (bx1 - bx0)
+            ry = by0 + torch.rand(m, device=dev, generator=generator) * (by1 - by0)
             yj = hcfg.receive_yaw_jitter_2b if self.in_2b_plus else hcfg.receive_yaw_jitter_2a
             pos_xy[is_rec] = torch.stack((rx, ry), dim=-1)
-            yaw[is_rec] = (torch.rand(m, device=dev) * 2.0 - 1.0) * yj
+            yaw[is_rec] = (torch.rand(m, device=dev, generator=generator) * 2.0 - 1.0) * yj
+
+        if planning_reset:
+            rows = plan.rows
+            joints, pos_xy, yaw, roll, pitch = (value[rows] for value in (joints, pos_xy, yaw, roll, pitch))
+            plan.initial_xy = pos_xy
 
         state = self.robot.data.default_root_state[env_ids].clone()
         state[:, :2] = pos_xy + self.scene.env_origins[env_ids, :2]
@@ -1712,12 +1748,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
         if is_srv.any():
             s_ids = env_ids[is_srv]
             m = len(s_ids)
-            if self.in_2b_plus:
-                tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
+            if self.eval_feed_plan is not None:
+                self._sample_eval_command(s_ids, 0)
             else:
-                tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
-            self.target_landing_court[s_ids] = tgt
-            self.shot_arc[s_ids] = arc
+                if self.in_2b_plus:
+                    tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
+                else:
+                    tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
+                self.target_landing_court[s_ids] = tgt
+                self.shot_arc[s_ids] = arc
             self.feed_time[s_ids] = hcfg.serve_release_delay_s
             self.fed[s_ids] = False
 
@@ -1743,6 +1782,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 moving = moving & (self.skill_ladder.ep_level[r_ids] >= 2)
             prep = hcfg.moving_prep_s[0] + torch.rand(m, device=dev) * (hcfg.moving_prep_s[1] - hcfg.moving_prep_s[0])
             self.feed_time[r_ids] = torch.where(moving, prep, torch.full((m,), 0.04, device=dev))
+            if self.eval_feed_plan is not None:
+                self._sample_eval_command(r_ids, 0)
             self.fed[r_ids] = False
             if moving.any():
                 m_ids = r_ids[moving]

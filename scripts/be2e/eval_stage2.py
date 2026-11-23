@@ -55,6 +55,7 @@ from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract
 from badmintonlab_game.be2e.motion_metrics import summarize_shot_motion  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.be2e.skill_ladder import SkillLadderCfg  # noqa: E402
+from badmintonlab_game.be2e.stage2_feed_plan import Stage2FeedPlan  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import (  # noqa: E402
     Be2eHit2CPPORunnerCfg,
     Be2eHitPolishPPORunnerCfg,
@@ -88,6 +89,7 @@ def _run_suite(
     target_trials: int,
     max_steps: int,
     *,
+    suite_seed: int,
     receive_dist: float = 2.50,
     fixed_arc_pair: bool = False,
     rally_shots: int = 3,
@@ -101,14 +103,17 @@ def _run_suite(
     base.cfg.hit.moving_start_prob_2b = 0.0
 
     n = base.num_envs
-    num_waves = max(1, (target_trials + n - 1) // n)
+    wave_size = n - n % 2 if fixed_arc_pair else n
+    if wave_size == 0 or target_trials <= 0:
+        raise ValueError("Evaluation requires positive trial counts and at least two courts for paired receive")
+    num_waves = (target_trials + wave_size - 1) // wave_size
     shot_records_out: list[dict[str, float]] = []
     rally_outcomes: list[tuple[int, bool, bool, bool]] = []
     power_acc = 0.0
     power_steps = 0
 
     for wave_idx in range(num_waves):
-        wave_m = min(n, target_trials - wave_idx * n)
+        wave_m = min(wave_size, target_trials - wave_idx * wave_size)
         if fixed_arc_pair:
             # Preserve both arc denominators on a partial final wave instead of slicing only low-arc envs.
             half = n // 2
@@ -123,15 +128,10 @@ def _run_suite(
         selected_mask[selected_ids] = True
 
         base.record_shots = False
+        base.eval_feed_plan = Stage2FeedPlan(n, base.device, suite_seed + wave_idx, fixed_arc_pair)
         obs, _ = vec_env.reset()
         base.shot_records.clear()
         base.record_shots = True
-        if fixed_arc_pair:
-            # Pair first half with shot_arc = -0.8 (flat/fast) and second half with +0.8 (high clear)
-            half = n // 2
-            base.shot_arc[:half] = -0.8
-            base.shot_arc[half:] = 0.8
-
         # Wait for every selected env to finish its first episode. Unselected envs still simulate but are
         # marked done for cohort bookkeeping and never contribute records or acceptance denominators.
         wave_done = ~selected_mask
@@ -142,10 +142,6 @@ def _run_suite(
         rec_cursor = 0
 
         for _ in range(max_steps):
-            if fixed_arc_pair:
-                half = n // 2
-                base.shot_arc[:half] = -0.8
-                base.shot_arc[half:] = 0.8
             if force_preview_refresh:
                 base._prev_dirty.fill_(True)
             with torch.no_grad():
@@ -192,6 +188,8 @@ def _run_suite(
             records = wave_episode_records[i]
             if not records or wave_shots[i] is None:
                 raise RuntimeError(f"Stage 2: env {i} has no result for first episode {wave_episode_ids[i].item()}")
+            if fixed_arc_pair:
+                wave_shots[i]["arc_pair_id"] = wave_idx * (n // 2) + i % (n // 2)
             total_legal = sum(int(rec["legal_in"] > 0.5) for rec in records)
             fell = any(rec["fell"] > 0.5 for rec in records)
             finished = any(rec["finished"] > 0.5 for rec in records)
@@ -203,6 +201,7 @@ def _run_suite(
             rally_outcomes.append(wave_rallies[i])
 
     base.record_shots = False
+    base.eval_feed_plan = None
     mean_power_w = power_acc / max(power_steps, 1)
     return shot_records_out[:target_trials], rally_outcomes[:target_trials], mean_power_w
 
@@ -247,6 +246,7 @@ def main():
         (0.0, 1.0, 0.0, 0.0),
         args.serve_trials,
         max_steps=900,
+        suite_seed=args.seed,
         force_preview_refresh=args.force_preview_refresh,
     )
     srv_n = max(len(srv_rec), 1)
@@ -261,6 +261,7 @@ def main():
         (0.0, 0.0, 1.0, 0.0),
         args.receive_trials,
         max_steps=1500,
+        suite_seed=args.seed + 1000003,
         receive_dist=2.50,
         fixed_arc_pair=True,
         force_preview_refresh=args.force_preview_refresh,
@@ -276,21 +277,14 @@ def main():
     rec_hi_legal = sum(rec_hi) / max(len(rec_hi), 1)
     errs = torch.tensor([r["land_err"] for r in rec_rec if r["legal_in"] > 0.5 and r["land_err"] == r["land_err"]])
     med_err = float(errs.median().item()) if errs.numel() > 0 else float("inf")
-    z_low = torch.tensor(
-        [
-            r["pred_net_z"]
-            for r in rec_rec
-            if r["legal_in"] > 0.5 and r["shot_arc"] < 0.0 and r["pred_net_z"] == r["pred_net_z"]
-        ]
-    )
-    z_hi = torch.tensor(
-        [
-            r["pred_net_z"]
-            for r in rec_rec
-            if r["legal_in"] > 0.5 and r["shot_arc"] > 0.0 and r["pred_net_z"] == r["pred_net_z"]
-        ]
-    )
-    arc_sep = float((z_hi.median() - z_low.median()).item()) if (z_low.numel() > 0 and z_hi.numel() > 0) else 0.0
+    legal_arc_heights = {"low": {}, "high": {}}
+    for rec in rec_rec:
+        if rec["legal_in"] > 0.5 and rec["pred_net_z"] == rec["pred_net_z"]:
+            key = "low" if rec["shot_arc"] < 0.0 else "high"
+            legal_arc_heights[key][rec["arc_pair_id"]] = rec["pred_net_z"]
+    low, high = legal_arc_heights["low"], legal_arc_heights["high"]
+    paired_heights = torch.tensor([high[i] - low[i] for i in sorted(low.keys() & high.keys())])
+    arc_sep = float(paired_heights.median().item()) if paired_heights.numel() else 0.0
     motion_cfg = SkillLadderCfg()
     rec_motion = summarize_shot_motion(
         rec_rec,
@@ -307,6 +301,7 @@ def main():
         (0.0, 0.0, 0.0, 1.0),
         args.rally_trials,
         max_steps=1200,
+        suite_seed=args.seed + 2000006,
         receive_dist=2.20,
         rally_shots=3,
         force_preview_refresh=args.force_preview_refresh,
@@ -342,6 +337,10 @@ def main():
             "contact_rate": rec_contact,
             "net_cross_rate": rec_net,
             "legal_rate": rec_legal,
+            "arc_low_trials": len(rec_lo),
+            "arc_high_trials": len(rec_hi),
+            "arc_pairs": min(len(rec_lo), len(rec_hi)),
+            "arc_pairs_with_legal_heights": paired_heights.numel(),
             "arc_low_legal_rate": rec_lo_legal,
             "arc_high_legal_rate": rec_hi_legal,
             "median_land_err_m": med_err,
