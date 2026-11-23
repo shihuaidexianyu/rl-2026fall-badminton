@@ -8,7 +8,23 @@ import pytest
 import torch
 from badmintonlab_game.be2e.acceptance import acceptance_metrics, acceptance_rows, evaluate_acceptance
 from badmintonlab_game.be2e.skill_ladder import PerEnvSkillLadder
-from badmintonlab_game.be2e.telemetry import collect_live_metrics
+from badmintonlab_game.be2e.telemetry import aggregate_rollout_logs, collect_live_metrics
+
+
+def test_rollout_logs_keep_late_reward_and_behavior_keys():
+    metrics = aggregate_rollout_logs(
+        [
+            {"Hit/contact_rate": torch.tensor(0.25)},
+            {"Hit/contact_rate": 0.75, "Hit/serve_legal_rate": 1.0, "Episode_Reward/contact": torch.tensor([1.0, 2.0])},
+            {"Episode_Reward/contact": 3.0},
+        ],
+        "cpu",
+    )
+    assert {key: value.item() for key, value in metrics.items()} == {
+        "Hit/contact_rate": 0.5,
+        "Hit/serve_legal_rate": 1.0,
+        "Episode_Reward/contact": 2.0,
+    }
 
 
 def _stage1_report() -> dict:
@@ -118,6 +134,8 @@ def test_live_progress_learning_and_per_env_ladder_counts():
     assert metrics["Progress/completion_fraction"] == 0.5
     assert metrics["Progress/estimated_eta_s"] == 30.0
     assert metrics["Progress/samples_per_iteration"] == 128
+    assert metrics["Throughput/learner_samples_per_s"] == pytest.approx(128 / 3)
+    assert metrics["Throughput/rollout_samples_per_s"] == 64
     assert metrics["LearningState/actor_active"] == 0.0
     assert metrics["LearningState/critic_active"] == 1.0
     assert metrics["LearningState/critic_ev"] == pytest.approx(0.81)

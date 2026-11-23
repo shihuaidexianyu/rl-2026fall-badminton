@@ -27,6 +27,12 @@ class ConsoleOnPolicyRunner(OnPolicyRunner):
         self.writer = _DiscardScalars()
 
     def log(self, locs: dict, width: int = 80, pad: int = 35) -> None:
+        if self.logger_type == "swanlab" and locs["ep_infos"]:
+            from badmintonlab_game.be2e.telemetry import aggregate_rollout_logs
+
+            # Upstream only visits keys from the first info dict. Shot and subtask metrics
+            # may first appear much later in this rollout.
+            locs = {**locs, "ep_infos": [aggregate_rollout_logs(locs["ep_infos"], self.device)]}
         super().log(locs, width=width, pad=pad)
         if getattr(self, "logger_type", None) != "swanlab":
             return

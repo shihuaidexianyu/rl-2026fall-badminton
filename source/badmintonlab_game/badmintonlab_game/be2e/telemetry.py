@@ -14,6 +14,17 @@ _MATCH_NAMES = ("baseline", "historical", "latest_self")
 _TACTICAL_NAMES = ("target_x", "target_y", "shot_arc", "home_x", "home_y", "intercept_logit")
 
 
+def aggregate_rollout_logs(ep_infos: list[dict[str, Any]], device: Any) -> dict[str, torch.Tensor]:
+    """Reduce every key observed during the rollout. Missing entries carry no sample."""
+    groups: dict[str, list[torch.Tensor]] = {}
+    for info in ep_infos:
+        for key, value in info.items():
+            tensor = torch.as_tensor(value, device=device).reshape(-1)
+            if tensor.numel():
+                groups.setdefault(key, []).append(tensor)
+    return {key: torch.cat(values).float().mean() for key, values in groups.items()}
+
+
 def _float(value: Any) -> float:
     if hasattr(value, "detach"):
         value = value.detach()
@@ -52,6 +63,9 @@ def _progress_metrics(env: Any, locs: dict[str, Any], total_time_s: float, total
     if num_steps is None:
         num_steps = locs["self"].num_steps_per_env
     num_envs = int(env.num_envs)
+    rollout_s = float(locs["collection_time"])
+    update_s = float(locs["learn_time"])
+    samples = int(num_steps) * num_envs * int(getattr(locs.get("self"), "gpu_world_size", 1))
     return {
         "Progress/iterations_completed": float(completed),
         "Progress/iterations_target": float(target),
@@ -60,12 +74,14 @@ def _progress_metrics(env: Any, locs: dict[str, Any], total_time_s: float, total
         "Progress/iterations_this_process": float(completed_this_process),
         "Progress/total_time_s": float(total_time_s),
         "Progress/estimated_eta_s": float(remaining * average_s),
-        "Progress/iteration_time_s": float(locs["collection_time"] + locs["learn_time"]),
-        "Progress/rollout_time_s": float(locs["collection_time"]),
-        "Progress/update_time_s": float(locs["learn_time"]),
+        "Progress/iteration_time_s": rollout_s + update_s,
+        "Progress/rollout_time_s": rollout_s,
+        "Progress/update_time_s": update_s,
         "Progress/samples_this_process": float(total_samples),
         "Progress/samples_per_iteration": float(num_steps * num_envs),
         "Progress/learner_envs": float(num_envs),
+        "Throughput/learner_samples_per_s": samples / max(rollout_s + update_s, 1e-9),
+        "Throughput/rollout_samples_per_s": samples / max(rollout_s, 1e-9),
     }
 
 
