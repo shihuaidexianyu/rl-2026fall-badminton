@@ -254,6 +254,7 @@ class T1Be2eEnv(DirectRLEnv):
         self.common_step_counter += 1
         self.clock += self.step_dt
         self._detect_falls()
+        fallen_command_uid = self.command_uid.clone()
         self._update_task()
         self.reward_buf = self._compute_rewards()
         external_timeout = self.episode_length_buf >= self.max_episode_length - 1
@@ -263,7 +264,11 @@ class T1Be2eEnv(DirectRLEnv):
         self.reset_buf = self.reset_terminated | self.reset_time_outs
 
         obs = self._compute_obs()
-        self.extras = {"subtask_id": self.subtask.clone()}
+        self.extras = {
+            "subtask_id": self.subtask.clone(),
+            "fallen": self.fallen.clone(),
+            "fallen_command_uid": fallen_command_uid,
+        }
         reset_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
         if len(reset_ids) > 0:
             if self.reset_time_outs.any():

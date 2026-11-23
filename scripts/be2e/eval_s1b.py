@@ -104,14 +104,14 @@ def main():
             action = actor.act_inference(obs)
             q_raw = contract.raw_joint_target(action)
             clipped = (q_raw > contract.soft_upper) | (q_raw < contract.soft_lower)
-            obs, _, dones, extras = env.step(action)
+            obs, _, _, extras = env.step(action)
             torque_sat = base.robot.data.applied_torque.abs() >= 0.98 * base.rated_torque
             live = ((base.planned_commands > 0) & (~base.command_scored)).float().unsqueeze(-1)
             sat_torque += (torque_sat.float() * live).sum()
             sat_clip += (clipped.float() * live).sum()
             sat_count += live.sum() * clipped.shape[1]
-        died = dones.bool() & (~extras["time_outs"].bool())
-        fell = torch.where(died & (uid >= 0), torch.ones_like(fell), fell)
+        fell_now = extras["fallen"] & (extras["fallen_command_uid"] == uid) & (uid >= 0)
+        fell = torch.where(fell_now, torch.ones_like(fell), fell)
         root = base.robot.data.root_pos_w[:, :2] - base.scene.env_origins[:, :2]
         dist = (root - base.stand_target).norm(dim=-1)
         active = (base.planned_commands > 0) & (base.issued_commands > 0)
