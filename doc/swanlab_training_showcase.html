@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  :root { --foreground: #172b35; --muted-foreground: #62747a; --border: #d9e2e3; --chart-1: #238c91; --chart-2: #927ac4; --chart-3: #d29647; --warning: #b35b3e; --font-sans: system-ui, "Noto Sans CJK SC", sans-serif; }
+  body { margin: 0; font: 14px/1.55 var(--font-sans); color: var(--foreground); }
+  section { padding: 12px 0 15px; border-bottom: 1px solid var(--border); }
+  section:first-child { padding-top: 9px; }
+  section:last-child { border-bottom: 0; padding-bottom: 6px; }
+  h2 { font-size: 16px; font-weight: 650; margin: 0 0 3px; }
+  p { margin: 0; }
+  .sub, figcaption { color: var(--muted-foreground); font-size: 12px; }
+  .num { font-variant-numeric: tabular-nums; }
+  figure { margin: 7px 0 0; }
+  .plot { height: 86px; display: grid; grid-template-columns: 36px 1fr; gap: 8px; }
+  .axis { display: flex; flex-direction: column; justify-content: space-between; color: var(--muted-foreground); text-align: right; line-height: 1; font-size: 11px; }
+  .mix, .hist { height: 86px; display: grid; grid-template-columns: repeat(8,minmax(0,1fr)); gap: clamp(2px,1vw,9px); background-image: linear-gradient(var(--border) 1px,transparent 1px); background-size: 100% 50%; border-bottom: 1px solid var(--border); }
+  .pair { display: flex; flex-direction: column; justify-content: end; height: 86px; position: relative; }
+  .pair b { display: block; background: var(--chart-1); }
+  .pair i { display: block; background: var(--chart-2); }
+  .ticks { margin-left: 44px; display: grid; grid-template-columns: repeat(8,minmax(0,1fr)); gap: clamp(2px,1vw,9px); text-align: center; font-size: 11px; color: var(--muted-foreground); }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; margin-top: 5px; }
+  .legend span::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--chart-1); margin-right: 5px; }
+  .legend span:last-child::before { background: var(--chart-2); }
+  .tag { color: var(--warning); font-weight: 650; }
+  table { width: 100%; border-collapse: collapse; text-align: left; margin-top: 6px; font-size: 13px; }
+  th, td { padding: 4px 5px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+  th:first-child, td:first-child { padding-left: 0; white-space: normal; }
+  th:not(:first-child), td:not(:first-child) { text-align: right; }
+  th { font-weight: 500; color: var(--muted-foreground); }
+  .bar { height: 86px; display: flex; align-items: end; justify-content: center; }
+  .bar b { width: 72%; max-width: 40px; background: var(--chart-3); text-align: center; color: var(--foreground); position: relative; }
+  .bar b span { position: absolute; top: -19px; width: 100%; left: 0; font-size: 12px; }
+</style>
+<section>
+  <h2>2B 击球 · 每轮实际在打哪一档</h2>
+  <p class="sub">Stage 2B 8 环境短跑，当前攻关档全为 L1。出场档包含 2A 回练。</p>
+  <figure aria-label="0 到 7 轮，2A 实际出场占比从 50% 降到 12.5%">
+    <div class="plot"><div class="axis"><span>100%</span><span>50%</span><span>0%</span></div><div class="mix" id="mix"></div></div>
+    <div class="ticks num"><span>0</span><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span></div>
+    <figcaption class="legend"><span>L1 攻关</span><span>2A 回练</span></figcaption>
+  </figure>
+</section>
+<section>
+  <h2>冻结验收 · 7/8 项达标</h2>
+  <p class="sub">历史 model_200 冻结评测，连续三拍差 3.28 个百分点。</p>
+  <table class="num" aria-label="冻结验收逐项结果节选">
+    <thead><tr><th>指标（节选）</th><th>实测</th><th>门槛</th><th>样本数</th></tr></thead>
+    <tbody>
+      <tr><td class="tag">连续三拍完成率</td><td class="tag">61.72%</td><td>≥ 65%</td><td>512</td></tr>
+      <tr><td>发球合法率</td><td>99.61%</td><td>≥ 96%</td><td>1,024</td></tr>
+      <tr><td>接球合法率</td><td>92.68%</td><td>≥ 80%</td><td>2,048</td></tr>
+    </tbody>
+  </table>
+</section>
+<section>
+  <h2>3 对打 · 每分拍数分布</h2>
+  <p class="sub">历史镜像赛 11∶8，每分平均 2.68 拍，19 分里有 12 分在第 1 拍结束。</p>
+  <figure aria-label="按 1 至 8 拍计数依次为 12、1、0、1、1、1、2、1 分">
+    <div class="plot"><div class="axis"><span>14 分</span><span>7</span><span>0</span></div><div class="hist" id="hist"></div></div>
+    <div class="ticks num"><span>1</span><span>2</span><span>3</span><span>4</span><span>5</span><span>6</span><span>7</span><span>8 拍</span></div>
+  </figure>
+</section>
+<script>
+  document.querySelector('#mix').innerHTML = [50,50,37.5,37.5,31.25,25,12.5,12.5].map(replay =>
+    `<div class="pair" title="L1 攻关 ${100-replay}%，2A 回练 ${replay}%"><b style="height:${100-replay}%"></b><i style="height:${replay}%"></i></div>`).join('');
+  document.querySelector('#hist').innerHTML = [12,1,0,1,1,1,2,1].map((count,i) =>
+    `<div class="bar" title="${i+1} 拍 · ${count} 分"><b style="height:${count/14*100}%"><span>${count}</span></b></div>`).join('');
+</script>
+</html>
