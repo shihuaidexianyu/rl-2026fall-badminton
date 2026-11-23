@@ -104,13 +104,13 @@ class ParsedLog:
     def is_stage2(self) -> bool:
         if self.is_stage3():
             return False
-        if any(k.startswith("Hit/") or k.startswith("HitCur/") for k in self.series):
+        if any(k.startswith(("Hit/", "HitCur/", "Hit2ABCurriculum/")) for k in self.series):
             return True
         base = os.path.basename(self.path).lower()
         return ("s2" in base) or ("hit" in base)
 
     def is_stage2c_turbo(self) -> bool:
-        if not self.is_stage2():
+        if self.is_async_hit_2ab() or not self.is_stage2():
             return False
         if "Diag/peak_speed_mps" in self.series or "Episode_Reward/chase_vel" in self.series:
             return True
@@ -124,16 +124,26 @@ class ParsedLog:
             return True
         return "polish" in os.path.basename(self.path).lower()
 
+    def is_async_loco(self) -> bool:
+        return any(key.startswith("LocoCurriculum/") for key in self.series)
+
+    def is_async_hit_2ab(self) -> bool:
+        return "Hit2ABCurriculum/active_2b_fraction" in self.series
+
     def is_sprint_probe(self) -> bool:
-        if self.is_stage2() or self.is_stage3():
+        if self.is_async_loco() or self.is_stage2() or self.is_stage3():
             return False
         if "Diag/move_speed_mps" in self.series:
             return True
         return "sprint" in os.path.basename(self.path).lower()
 
     def stage_label(self) -> str:
+        if self.is_async_loco():
+            return "阶段一 · 异步步法课程"
         if self.is_stage3():
             return "阶段三 · 战术自对弈"
+        if self.is_async_hit_2ab():
+            return "阶段二 A/B · 异步击球课程"
         if self.is_stage2c_turbo():
             return "阶段二C · 极速弹性底盘"
         if self.is_polish():
@@ -244,6 +254,10 @@ _CN_TITLES: dict[str, str] = {
     "Curriculum/ema_track": "速度跟踪 (升级EMA)",
     "Curriculum/ema_ready": "到点刹停 (升级EMA)",
     "Curriculum/ema_fall": "跌倒率 (升级EMA)",
+    "Hit2ABCurriculum/active_2b_fraction": "2B 回合占比",
+    "Hit2ABCurriculum/replay_fraction": "旧档回练占比",
+    "Hit2ABCurriculum/L0_frontier_serve_pass": "2A 发球通过率",
+    "Hit2ABCurriculum/L0_frontier_receive_pass": "2A 接发通过率",
     "Mean mean_kl loss": "策略 KL 散度",
     "Mean critic_ev loss": "价值函数拟合度 (EV)",
     "Mean actor_lr loss": "策略学习率",
@@ -302,11 +316,19 @@ _CN_TITLES: dict[str, str] = {
 
 
 def cn_title(key: str) -> str:
+    if key.startswith("LocoCurriculum/"):
+        short_key = key.removeprefix("LocoCurriculum/")
+        if short_key.startswith("active_level_fraction/"):
+            return f"{short_key.rsplit('/', 1)[-1]} 实际训练占比"
+        if short_key.endswith("_frontier_pass"):
+            return f"{short_key.split('_')[0]} 当前档单局通过率"
     return _CN_TITLES.get(key, key)
 
 
 def panel_threshold(log: ParsedLog, key: str) -> tuple[float, str, bool] | None:
     """Return ``(target_value, short_label, lower_is_better)`` for curriculum upgrade/acceptance gates."""
+    if log.is_async_loco() or log.is_async_hit_2ab():
+        return None
     if log.is_stage3():
         if key == "SP/win_vs_base":
             return (0.65, "晋级/门禁≥0.65", False)
@@ -425,6 +447,15 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "Mean reward",
             "SP/pool_size",
         ]
+    elif log.is_async_hit_2ab():
+        keys = [
+            "Hit2ABCurriculum/active_2b_fraction",
+            "Hit2ABCurriculum/replay_fraction",
+            "Hit2ABCurriculum/L0_frontier_serve_pass",
+            "Hit2ABCurriculum/L0_frontier_receive_pass",
+            "Episode_Termination/fall",
+            "Mean reward",
+        ]
     elif log.is_stage2c_turbo():
         if "Skill/mean_level" in log.series:
             keys = [
@@ -492,6 +523,10 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
             "Hit/contact_rate",
             "HitCur/receive_dist",
         ]
+    elif log.is_async_loco():
+        keys = [f"LocoCurriculum/L{i}_frontier_pass" for i in range(3)]
+        keys.extend(f"LocoCurriculum/active_level_fraction/L{i}" for i in (2, 1, 0))
+        keys.extend(("Episode_Termination/fall", "Mean reward", "Loco/track_kernel"))
     elif log.is_sprint_probe():
         keys = [
             "Diag/peak_speed_mps",
@@ -563,6 +598,10 @@ def diagnose_health(log: ParsedLog) -> list[str]:
         phase_str = "PFSP 自对弈" if in_sp else "硬编码热身"
         parts = [f"🏸 {phase_str}", f"开球违例 {srv_f:.1%} {'✅' if srv_f <= 0.05 else '⏳'}"]
         notes.append("  ·  ".join(parts + alerts))
+    elif log.is_async_hit_2ab():
+        active = log.latest("Hit2ABCurriculum/active_2b_fraction") or 0.0
+        replay = log.latest("Hit2ABCurriculum/replay_fraction") or 0.0
+        notes.append("  ·  ".join([f"实际 2B {active:.1%}", f"旧档回练 {replay:.1%}", *alerts]))
     elif log.is_stage2():
         lr = log.latest("Mean actor_lr loss")
         ev = log.latest("Mean critic_ev loss")
@@ -634,6 +673,19 @@ def diagnose_health(log: ParsedLog) -> list[str]:
                 f"跌倒 {fl:.1%}≤5% {'✅' if fl <= 0.05 else '⏳'}",
             ]
             notes.append("  ·  ".join(parts + alerts))
+    elif log.is_async_loco():
+        parts = []
+        endings = {key: points[-1][1] for key, points in log.series.items() if points and points[-1][0] == it}
+        for level in range(3):
+            prefix = f"LocoCurriculum/L{level}"
+            active = endings.get(f"LocoCurriculum/active_level_fraction/L{level}", 0.0)
+            count = endings.get(f"{prefix}_frontier_samples", 0.0)
+            passed = endings.get(f"{prefix}_frontier_pass")
+            promoted = endings.get(f"{prefix}_promoted_count", 0.0)
+            fallback = endings.get(f"{prefix}_fallback_count", 0.0)
+            pass_text = "无计分局" if passed is None else f"通过 {passed:.0%} (n={count:.0f})"
+            parts.append(f"L{level} 占 {active:.0%} · {pass_text} · 升 {promoted:.0f} / 降 {fallback:.0f}")
+        notes.append("  |  ".join(parts + alerts))
     elif log.is_sprint_probe():
         ep_len = log.latest("Mean episode length") or 0.0
         air = log.latest("Episode_Reward/feet_air_time") or 0.0

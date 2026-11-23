@@ -27,6 +27,9 @@ parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--seed", type=int, default=None)
 parser.add_argument("--max_iterations", type=int, default=None)
 parser.add_argument(
+    "--resume_next_iteration", action="store_true", help="Resume from the update after a completed pipeline checkpoint."
+)
+parser.add_argument(
     "--init_checkpoint",
     default=None,
     help="Load Actor weights (fresh Critic & optimizer) for stage transfer (e.g., Stage 1 -> Stage 2).",
@@ -62,6 +65,12 @@ parser.add_argument(
 )
 parser.add_argument("--keep_checkpoints", type=int, default=4, help="Keep only the newest N model_*.pt checkpoints.")
 parser.add_argument(
+    "--skill_ladder_mode",
+    choices=("legacy", "windowed"),
+    default=None,
+    help="Select the Stage 2C ladder. Fresh runs default to legacy, and resume inherits the checkpoint mode.",
+)
+parser.add_argument(
     "--reset_curriculum_on_resize",
     action="store_true",
     help="On resume with a different --num_envs, explicitly reinitialize per-env curriculum instead of raising.",
@@ -71,6 +80,8 @@ add_swanlab_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 raw_argv = sys.argv.copy()
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.resume_next_iteration and not args_cli.resume:
+    parser.error("--resume_next_iteration requires --resume")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -141,12 +152,32 @@ def main(env_cfg, agent_cfg):
     log_dir = os.path.abspath(args_cli.log_dir) if args_cli.log_dir else os.path.join(log_root, run_name)
     run_name = os.path.basename(log_dir)
     env_cfg.log_dir = log_dir
+    resume_checkpoint = None
+    resume_payload = {}
+    if agent_cfg.resume:
+        resume_checkpoint = args_cli.checkpoint or get_checkpoint_path(
+            log_root, agent_cfg.load_run, agent_cfg.load_checkpoint
+        )
+        resume_payload = torch.load(resume_checkpoint, map_location="cpu", weights_only=False)
+    ladder_state = resume_payload.get(SKILL_LADDER_STATE_KEY)
+    hit_curriculum = getattr(env_cfg, "hit_curriculum", None)
+    uses_ladder = hit_curriculum is not None and hit_curriculum.use_skill_ladder
+    if args_cli.skill_ladder_mode is not None and not uses_ladder:
+        raise ValueError("--skill_ladder_mode requires a task with the Stage 2C skill ladder enabled")
+    if uses_ladder:
+        if args_cli.skill_ladder_mode is not None:
+            hit_curriculum.ladder_mode = args_cli.skill_ladder_mode
+        elif ladder_state is not None:
+            hit_curriculum.ladder_mode = ladder_state.get("mode", "legacy")
+        print(f"[INFO] Stage 2C skill ladder mode: {hit_curriculum.ladder_mode}")
     print(f"[INFO] task={args_cli.task} envs={env_cfg.scene.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation}")
     print(f"[INFO] Logging experiment in: {log_dir}")
 
     env = gym.make(args_cli.task, cfg=env_cfg)
     try:
         vec_env = Be2eVecEnv(env)
+        loco_curriculum = getattr(vec_env.unwrapped, "loco_curriculum", None)
+        hit_2ab_curriculum = getattr(vec_env.unwrapped, "hit_2ab_curriculum", None)
         runner_cfg = apply_swanlab_args(
             agent_cfg.to_dict(),
             args_cli,
@@ -176,12 +207,11 @@ def main(env_cfg, agent_cfg):
             f"(mean init={sum(init_s) / len(init_s):.3f}, mean cap={sum(max_s) / len(max_s):.3f})"
         )
 
-        resume_checkpoint = None
         if agent_cfg.resume:
-            path = args_cli.checkpoint or get_checkpoint_path(log_root, agent_cfg.load_run, agent_cfg.load_checkpoint)
-            resume_checkpoint = path
-            print(f"[INFO] Resuming (weights + SplitOptimizer) from: {path}")
-            runner.load(path)
+            print(f"[INFO] Resuming (weights + SplitOptimizer) from: {resume_checkpoint}")
+            runner.load(resume_checkpoint)
+            if args_cli.resume_next_iteration:
+                runner.current_learning_iteration += 1
             apply_resume_std_override(
                 runner.alg.policy,
                 init_std=init_s,
@@ -191,10 +221,8 @@ def main(env_cfg, agent_cfg):
             )
             if args_cli.std_profile is not None:
                 print(f"[INFO] Applied explicit std_profile override after checkpoint load: {std_profile}")
-            resume_payload = torch.load(path, map_location="cpu", weights_only=False)
             env_u = vec_env.unwrapped
             ladder = getattr(env_u, "skill_ladder", None)
-            ladder_state = resume_payload.get(SKILL_LADDER_STATE_KEY)
             curriculum_payload = resume_payload.get(CURRICULUM_STATE_KEY)
             load_curriculum = getattr(env_u, "load_curriculum_state", None)
             if ladder is None and ladder_state is not None:
@@ -211,7 +239,7 @@ def main(env_cfg, agent_cfg):
             if load_curriculum is not None and curriculum_payload is not None:
                 load_curriculum(curriculum_payload, allow_resize=args_cli.reset_curriculum_on_resize)
                 print(
-                    f"[INFO] Global curriculum restore: level={env_u.curriculum_level} "
+                    f"[INFO] Curriculum restore: mode={'per-env' if loco_curriculum is not None or hit_2ab_curriculum is not None else 'fixed/global'} "
                     f"stage={getattr(env_u, 'hit_stage', '-')} "
                     f"in_2b_plus={getattr(env_u, 'in_2b_plus', '-')}"
                 )
@@ -226,9 +254,8 @@ def main(env_cfg, agent_cfg):
             print(
                 f"[INFO] Actor exploration std: {'inherited source log_std' if inherit_std else std_profile + ' init'}"
             )
-            sd = torch.load(args_cli.init_checkpoint, map_location=agent_cfg.device, weights_only=False)[
-                "model_state_dict"
-            ]
+            init_payload = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
+            sd = init_payload["model_state_dict"]
             load_actor_transfer(
                 runner.alg.policy,
                 sd,
@@ -246,6 +273,11 @@ def main(env_cfg, agent_cfg):
                         w0[:, sl].zero_()
                         zeroed += sl.stop - sl.start
                 print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
+            source_curriculum = init_payload.get(CURRICULUM_STATE_KEY)
+            if loco_curriculum is not None and source_curriculum and "in_2b_plus" not in source_curriculum:
+                vec_env.unwrapped.restore_loco_levels(source_curriculum, transfer=True)
+                vec_env.reset()
+                print("[INFO] Stage 1 transfer: inherited the training level distribution with fresh evidence windows.")
             runner.current_learning_iteration = 0
 
         # Hook checkpoint pruning into runner.save to protect persistent disk quota
@@ -282,13 +314,19 @@ def main(env_cfg, agent_cfg):
                 "std_profile_argument": args_cli.std_profile,
                 "inherit_init_log_std": args_cli.inherit_init_log_std,
                 "training_state_resume": bool(agent_cfg.resume),
+                "skill_ladder_mode": hit_curriculum.ladder_mode if uses_ladder else None,
+                "loco_per_env_curriculum": loco_curriculum is not None,
+                "hit_2ab_per_env_curriculum": hit_2ab_curriculum is not None,
             },
         )
         launch_path = write_launch_yaml(log_dir, launch_metadata)
         print(f"[INFO] Launch metadata: {launch_path}")
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
-        runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
+        runner.learn(
+            num_learning_iterations=agent_cfg.max_iterations,
+            init_at_random_ep_len=loco_curriculum is None and hit_2ab_curriculum is None,
+        )
     finally:
         env.close()
 

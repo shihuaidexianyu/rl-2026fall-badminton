@@ -17,6 +17,8 @@ from badmintonlab_game.be2e import curriculum_state
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.action_contract import Be2eActionContract, action_overshoot_mask
+from badmintonlab_game.be2e.loco_curriculum import STATE_KEY as LOCO_CURRICULUM_KEY
+from badmintonlab_game.be2e.loco_curriculum import LocoCurriculum
 from badmintonlab_game.be2e.obs_layout import ProprioHistory
 from badmintonlab_game.be2e.task_events import early_arrival_event
 from badmintonlab_game.be2e.termination import episode_end_flags
@@ -109,6 +111,15 @@ class T1Be2eEnv(DirectRLEnv):
         self.subtask_weights = torch.tensor(self.cfg.loco.subtask_weights, device=dev, dtype=torch.float)
         cur = self.cfg.curriculum
         self.curriculum_level = cur.start_level if cur.enabled else cur.max_level
+        self.loco_curriculum = (
+            LocoCurriculum(n, dev, cur.start_level, cur.max_level, cur.replay_prob) if cur.enabled else None
+        )
+        self._speed_caps = torch.tensor(cur.speed_caps, device=dev)
+        self._fall_penalties = torch.tensor(cur.fall_penalties, device=dev)
+        self._recoil_scales = torch.tensor(cur.recoil_scales, device=dev)
+        self._push_scales = torch.tensor(cur.push_scales, device=dev)
+        self._episode_recoil_scale = torch.zeros(n, device=dev)
+        self._episode_push_scale = torch.zeros(n, device=dev)
         self.ema_track = 0.0
         self.ema_ready = 0.0
         self.ema_fall = 1.0
@@ -142,6 +153,8 @@ class T1Be2eEnv(DirectRLEnv):
         self.command_racket_failed = torch.zeros(n, dtype=torch.bool, device=dev)
         self.racket_fail_event = torch.zeros(n, dtype=torch.bool, device=dev)
         self.episode_racket_fail = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.command_coverage = torch.zeros(n, dtype=torch.long, device=dev)
+        self.episode_evidence = torch.zeros_like(self.command_coverage)
 
         # Virtual upper-body swing recoil impulses (PhysX wrench, never overrides actions)
         self.recoil_env = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -204,22 +217,23 @@ class T1Be2eEnv(DirectRLEnv):
         return yaw_from_quat(self.robot.data.root_quat_w)
 
     def _level_caps(self) -> torch.Tensor:
-        lvl = min(self.curriculum_level, len(self.cfg.curriculum.speed_caps) - 1)
-        return torch.tensor(self.cfg.curriculum.speed_caps[lvl], device=self.device, dtype=torch.float)
+        return self._level_values(self._speed_caps)
 
-    def _level_fall_penalty(self) -> float:
-        lvl = min(self.curriculum_level, len(self.cfg.curriculum.fall_penalties) - 1)
-        return float(self.cfg.curriculum.fall_penalties[lvl])
+    def _level_fall_penalty(self) -> torch.Tensor:
+        return self._level_values(self._fall_penalties)
 
-    def _level_recoil_scale(self) -> float:
-        if self.cfg.loco.force_recoil_eval:
-            return 1.0
-        lvl = min(self.curriculum_level, len(self.cfg.curriculum.recoil_scales) - 1)
-        return float(self.cfg.curriculum.recoil_scales[lvl])
+    def _level_values(self, values: torch.Tensor, ids: torch.Tensor | None = None) -> torch.Tensor:
+        if self.loco_curriculum is None:
+            return values[min(self.curriculum_level, len(values) - 1)]
+        level = self.loco_curriculum.ep_level
+        if ids is not None:
+            level = level[ids]
+        return values[level.clamp_max(len(values) - 1)]
 
-    def _level_push_scale(self) -> float:
-        lvl = min(self.curriculum_level, len(self.cfg.curriculum.push_scales) - 1)
-        return float(self.cfg.curriculum.push_scales[lvl])
+    def _loco_cold_start(self, ids: torch.Tensor) -> torch.Tensor:
+        if self.loco_curriculum is None:
+            return torch.zeros_like(ids, dtype=torch.bool)
+        return self.loco_curriculum.ep_level[ids] == 0
 
     # ================================================================== step
     def step(self, action: torch.Tensor):
@@ -273,6 +287,7 @@ class T1Be2eEnv(DirectRLEnv):
         if len(reset_ids) > 0:
             if self.reset_time_outs.any():
                 self.extras["terminal_obs"] = {key: value.clone() for key, value in obs.items()}
+            self._settle_finished_episodes(reset_ids)
             self._reset_idx(reset_ids)
             sub_obs = self._compute_obs_idx(reset_ids)
             obs["policy"][reset_ids] = sub_obs["policy"]
@@ -299,8 +314,7 @@ class T1Be2eEnv(DirectRLEnv):
     # ================================================================== disturbances
     def _apply_disturbances(self):
         lcfg, dev = self.cfg.loco, self.device
-        recoil_scale = self._level_recoil_scale()
-        if recoil_scale > 0.0:
+        if lcfg.force_recoil_eval or lcfg.recoil_env_fraction > 0.0:
             # Fully vectorized GPU branchless recoil update (zero .any() / .nonzero() sync)
             n = self.num_envs
             start = self.recoil_env & (self.clock >= self.recoil_next_t)
@@ -314,7 +328,7 @@ class T1Be2eEnv(DirectRLEnv):
             self.recoil_end_t = torch.where(start, new_end, self.recoil_end_t)
             self.recoil_next_t = torch.where(start, new_end + gap, self.recoil_next_t)
 
-            f_mag = recoil_scale * (
+            f_mag = self._episode_recoil_scale * (
                 lcfg.recoil_hand_force_n[0]
                 + torch.rand(n, device=dev) * (lcfg.recoil_hand_force_n[1] - lcfg.recoil_hand_force_n[0])
             )
@@ -324,7 +338,7 @@ class T1Be2eEnv(DirectRLEnv):
             f_dir = f_dir / f_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
             hand_f = f_mag.unsqueeze(-1) * f_dir
 
-            t_mag = recoil_scale * (
+            t_mag = self._episode_recoil_scale * (
                 lcfg.recoil_trunk_torque_nm[0]
                 + torch.rand(n, device=dev) * (lcfg.recoil_trunk_torque_nm[1] - lcfg.recoil_trunk_torque_nm[0])
             )
@@ -349,13 +363,12 @@ class T1Be2eEnv(DirectRLEnv):
                 is_global=False,
             )
 
-        push_scale = self._level_push_scale()
-        if push_scale > 0.0 and self.cfg.loco.subtask_weights[SUBTASK_STAND] > 0.0:
+        if lcfg.subtask_weights[SUBTASK_STAND] > 0.0:
             due = (self.subtask == SUBTASK_STAND) & (self.clock >= self.push_next_t)
             if due.any():
                 ids = due.nonzero(as_tuple=False).squeeze(-1)
                 m = len(ids)
-                mag = push_scale * (
+                mag = self._episode_push_scale[ids] * (
                     lcfg.push_vel_mps[0] + torch.rand(m, device=dev) * (lcfg.push_vel_mps[1] - lcfg.push_vel_mps[0])
                 )
                 ang = torch.rand(m, device=dev) * (2.0 * math.pi)
@@ -383,14 +396,11 @@ class T1Be2eEnv(DirectRLEnv):
         speed = self.robot.data.root_lin_vel_w[:, :2].norm(dim=-1)
         eps = self.physics_dt * 0.1
 
-        # Mid-motion retargeting on agile subtask (inactive at L0 -> skip sync)
-        if not (self.cfg.curriculum.enabled and self.curriculum_level == 0):
-            retarget = (
-                (self.subtask == SUBTASK_AGILE) & (~self.command_scored) & (self.clock >= self.retarget_time - eps)
-            )
-            if retarget.any():
-                ids = retarget.nonzero(as_tuple=False).squeeze(-1)
-                self._issue_agile_command(ids, allow_retarget=False)
+        # Only episodes assigned retargeting at command issue can enter this path.
+        retarget = (self.subtask == SUBTASK_AGILE) & (~self.command_scored) & (self.clock >= self.retarget_time - eps)
+        if retarget.any():
+            ids = retarget.nonzero(as_tuple=False).squeeze(-1)
+            self._issue_agile_command(ids, allow_retarget=False)
 
         distance = (root[:, :2] - self.stand_target).norm(dim=-1)
         racket_down = self._racket_on_ground()
@@ -463,33 +473,24 @@ class T1Be2eEnv(DirectRLEnv):
             self._issue_agile_command(a_ids, allow_retarget=True)
 
     def _issue_agile_command(self, ids: torch.Tensor, allow_retarget: bool):
+        if self.loco_curriculum is not None:
+            cold = self._loco_cold_start(ids)
+            if cold.any():
+                self._issue_walking_command(ids[cold])
+            ids = ids[~cold]
+            if len(ids) == 0:
+                return
         lcfg, n, dev = self.cfg.loco, len(ids), self.device
         root = self._root_local()[ids, :2]
         x_lo, x_hi, y_lo, y_hi = lcfg.agile_bounds
-        if self.cfg.curriculum.enabled and self.curriculum_level == 0:
-            # L0 cold-start: forward-cone walking targets at 1.2–3.5 m, facing the direction of travel
-            # so bipedal stepping emerges rapidly before opening omnidirectional movement in L1.
-            cur_yaw = self._yaw()[ids]
-            ang = cur_yaw + (torch.rand(n, device=dev) * 2.0 - 1.0) * (math.pi / 4.0)
-            dist = 1.2 + torch.rand(n, device=dev) * 2.3
-            target = root + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
-            target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
-            target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
-            # If clamped too close (< 1.0 m), mirror toward court center (-3.5, 0.0)
-            actual_d = (target - root).norm(dim=-1)
-            to_center = torch.tensor((-3.5, 0.0), device=dev) - root
-            to_center = to_center / to_center.norm(dim=-1, keepdim=True).clamp_min(1e-6)
-            fallback = root + 2.2 * to_center
-            fallback[:, 0] = fallback[:, 0].clamp(x_lo, x_hi)
-            fallback[:, 1] = fallback[:, 1].clamp(y_lo, y_hi)
-            target = torch.where((actual_d < 1.0).unsqueeze(-1), fallback, target)
-            delta = target - root
-            target_yaw = torch.atan2(delta[:, 1], delta[:, 0])
-            self._issue_command(ids, target, target_yaw)
-            self.retarget_time[ids] = math.inf
-            return
-
         d_lo, d_hi = lcfg.agile_distance
+        if self.loco_curriculum is not None:
+            # L1 builds the stop before L2 opens the full range and mid-motion retargets.
+            short = self.loco_curriculum.ep_level[ids] == 1
+            short_lo = min(max(d_lo, 0.5), d_hi)
+            short_hi = max(min(d_hi, 2.5), d_lo)
+            d_lo = torch.where(short, short_lo, d_lo)
+            d_hi = torch.where(short, short_hi, d_hi)
         dist = d_lo + torch.rand(n, device=dev) * (d_hi - d_lo)
         ang = torch.rand(n, device=dev) * (2.0 * math.pi)
         target = root + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
@@ -507,6 +508,8 @@ class T1Be2eEnv(DirectRLEnv):
 
         if allow_retarget:
             will_rt = torch.rand(n, device=dev) < lcfg.agile_retarget_prob
+            if self.loco_curriculum is not None:
+                will_rt &= self.loco_curriculum.ep_level[ids] >= 2
             delay = lcfg.agile_retarget_delay_s[0] + torch.rand(n, device=dev) * (
                 lcfg.agile_retarget_delay_s[1] - lcfg.agile_retarget_delay_s[0]
             )
@@ -516,11 +519,33 @@ class T1Be2eEnv(DirectRLEnv):
         else:
             self.retarget_time[ids] = math.inf
 
+    def _issue_walking_command(self, ids: torch.Tensor) -> None:
+        root = self._root_local()[ids, :2]
+        x_lo, x_hi, y_lo, y_hi = self.cfg.loco.agile_bounds
+        lo = root.new_tensor((x_lo, y_lo))
+        hi = root.new_tensor((x_hi, y_hi))
+        yaw = self._yaw()[ids]
+        angle = yaw + (torch.rand_like(yaw) * 2.0 - 1.0) * (math.pi / 4.0)
+        dist = 1.2 + torch.rand_like(yaw) * 2.3
+        target = (root + dist.unsqueeze(-1) * torch.stack((angle.cos(), angle.sin()), dim=-1)).clamp(lo, hi)
+        to_center = root.new_tensor((-3.5, 0.0)) - root
+        fallback = (root + 2.2 * torch.nn.functional.normalize(to_center, dim=-1)).clamp(lo, hi)
+        target = torch.where(((target - root).norm(dim=-1) < 1.0).unsqueeze(-1), fallback, target)
+        delta = target - root
+        self._issue_command(ids, target, torch.atan2(delta[:, 1], delta[:, 0]))
+        self.command_coverage[ids] = 1 + (world_to_heading(delta, yaw)[:, 1] > 0).long()
+
     def _issue_command(self, ids: torch.Tensor, target: torch.Tensor, target_yaw: torch.Tensor):
         n, dev = len(ids), self.device
         distance = (target - self._root_local()[ids, :2]).norm(dim=-1)
         category = torch.multinomial(torch.tensor(s1b.BUDGET_CATEGORY_WEIGHTS, device=dev), n, True)
         budget = s1b.time_budget(distance, category, torch.rand(n, device=dev))
+        if self.loco_curriculum is not None:
+            # Fit the scored command into the training horizon, including the stability tail.
+            l0 = self._loco_cold_start(ids)
+            walk_budget = distance / self._speed_caps[0, 0] + 0.5
+            budget = torch.where(l0, torch.maximum(budget, walk_budget), budget).clamp_max(5.0)
+            self.command_coverage[ids] = 1 + (self.subtask[ids] == SUBTASK_S1B).long()
         self._uid_counter[ids] += 1
         self.command_uid[ids] = self._uid_counter[ids]
         self.issued_commands[ids] += 1
@@ -558,6 +583,22 @@ class T1Be2eEnv(DirectRLEnv):
         # Accumulate on GPU (flushed once per 24 steps, zero per-step .item() sync)
         self._cur_buf[4] += ready_f.sum()
         self._cur_buf[5] += float(len(real))
+        if self.loco_curriculum is not None:
+            cold = self._loco_cold_start(real)
+            track = self.track_sum[real] / self.track_count[real].clamp_min(1.0)
+            distance = self.initial_distance[real]
+            progress = distance - self.min_dist_so_far[real]
+            walking_ok = (
+                (self.track_count[real] > 0)
+                & (track >= self.cfg.curriculum.l0_promote_track)
+                & (distance >= 0.25)
+                & (progress >= self.cfg.curriculum.l0_min_progress_fraction * distance)
+            )
+            stopped = self.deadline_ready[real] & (
+                self.stable_time[real] >= s1b.STABLE_HOLD + s1b.SCORE_TAIL - self.step_dt * 0.5
+            )
+            passed = torch.where(cold, walking_ok, stopped) & (~self.command_racket_failed[real])
+            self.episode_evidence[real] = torch.where(passed, self.command_coverage[real], 0)
 
     # ================================================================== observations (216 / 240)
     def _get_observations(self) -> dict:
@@ -811,8 +852,9 @@ class T1Be2eEnv(DirectRLEnv):
         for name, val in {**scaled, **events}.items():
             self.episode_sums.setdefault(name, torch.zeros(self.num_envs, device=self.device))
             self.episode_sums[name] += val
-        self.track_sum += upright_gate * track_narrow * moving_cmd.float()
-        self.track_count += moving_cmd.float()
+        tracking = moving_cmd if self.loco_curriculum is None else active_move & (v_ref_mag > cfg.gait_cmd_speed)
+        self.track_sum += upright_gate * track_narrow * tracking.float()
+        self.track_count += tracking.float()
         spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
         self.loco_peak_speed_ep = torch.maximum(self.loco_peak_speed_ep, spd_xy)
         far_move = (dist > 0.60) & (~self.fallen)
@@ -821,17 +863,29 @@ class T1Be2eEnv(DirectRLEnv):
         return reward
 
     # ================================================================== reset
+    def _settle_finished_episodes(self, ids: torch.Tensor) -> None:
+        if self.loco_curriculum is not None:
+            self._step_log.update(
+                self.loco_curriculum.settle(
+                    ids,
+                    self.episode_evidence[ids],
+                    moving=self.planned_commands[ids] > 0,
+                    clean=~self.fallen[ids] & ~self.episode_racket_fail[ids],
+                )
+            )
+
     def _reset_idx(self, env_ids: Sequence[int] | None):
         if env_ids is None:
             env_ids = self.robot._ALL_INDICES
         env_ids = torch.as_tensor(env_ids, device=self.device, dtype=torch.long)
         self._log_episodes(env_ids)
         super()._reset_idx(env_ids)
-        if self.cfg.curriculum.enabled and self.curriculum_level == 0:
-            # L0 cold-start: 100% walking commands (no standstill / hold annuity before stepping is learned)
-            self.subtask[env_ids] = SUBTASK_AGILE
-        else:
-            self.subtask[env_ids] = torch.multinomial(self.subtask_weights, len(env_ids), replacement=True)
+        self.fallen[env_ids] = False
+        self.non_foot_support[env_ids] = False
+        if self.loco_curriculum is not None:
+            self.loco_curriculum.sample(env_ids)
+        subtask = torch.multinomial(self.subtask_weights, len(env_ids), replacement=True)
+        self.subtask[env_ids] = torch.where(self._loco_cold_start(env_ids), SUBTASK_AGILE, subtask)
         self._sample_delays(env_ids)
         self._reset_robot(env_ids)
         self._park_ball(env_ids)
@@ -845,15 +899,23 @@ class T1Be2eEnv(DirectRLEnv):
         self, env_ids: torch.Tensor, *, generator: torch.Generator | None = None, rows: torch.Tensor | None = None
     ):
         cur = self.cfg.curriculum
-        if cur.enabled and self.curriculum_level == 0:
-            lo = hi = int(round(cur.fixed_delay_s / self.physics_dt))
-        else:
-            lo, hi = (int(round(v / self.physics_dt)) for v in self.cfg.delay_s)
+        lo, hi = (int(round(v / self.physics_dt)) for v in self.cfg.delay_s)
+        ladder = self.loco_curriculum
         for idx, name in enumerate(DELAY_GROUPS):
             actuator = self.robot.actuators.get(name)
             if actuator is None:
                 continue
-            lags = torch.randint(lo, hi + 1, (len(env_ids),), device=self.device, dtype=torch.int, generator=generator)
+            if ladder is None:
+                lags = torch.randint(
+                    lo, hi + 1, (len(env_ids),), device=self.device, dtype=torch.int, generator=generator
+                )
+            else:
+                level = ladder.ep_level[env_ids]
+                fixed = round(cur.fixed_delay_s / self.physics_dt)
+                low = torch.where(level == 0, fixed, lo)
+                high = torch.where(level == 0, fixed, torch.where(level == 1, (lo + hi) // 2, hi))
+                draw = torch.rand(len(env_ids), device=self.device, generator=generator)
+                lags = (low + (draw * (high - low + 1)).floor()).int()
             if rows is not None:
                 lags = lags[rows]
             actuator.positions_delay_buffer.set_time_lag(lags, env_ids)
@@ -913,6 +975,7 @@ class T1Be2eEnv(DirectRLEnv):
             buf[env_ids] = True
         for buf in (
             self.ready_seen,
+            self.deadline_ready,
             self.recovery_command,
             self.task_done,
             self.arrived_event,
@@ -930,6 +993,7 @@ class T1Be2eEnv(DirectRLEnv):
         self.retarget_time[env_ids] = math.inf
         self.track_sum[env_ids] = 0.0
         self.track_count[env_ids] = 0.0
+        self.episode_evidence[env_ids] = 0
         self.clip_sum[env_ids] = 0.0
         self.clip_count[env_ids] = 0.0
         self.loco_peak_speed_ep[env_ids] = 0.0
@@ -938,10 +1002,15 @@ class T1Be2eEnv(DirectRLEnv):
 
         # Recoil env assignment
         lcfg = self.cfg.loco
+        self._episode_recoil_scale[env_ids] = (
+            1.0 if lcfg.force_recoil_eval else self._level_values(self._recoil_scales, env_ids)
+        )
+        self._episode_push_scale[env_ids] = self._level_values(self._push_scales, env_ids)
         if lcfg.force_recoil_eval:
             self.recoil_env[env_ids] = True
         else:
             self.recoil_env[env_ids] = torch.rand(n, device=dev) < lcfg.recoil_env_fraction
+        self.recoil_env[env_ids] &= self._episode_recoil_scale[env_ids] > 0
         r_delay = 0.5 + torch.rand(n, device=dev) * (lcfg.recoil_interval_s[1] - 0.5)
         self.recoil_next_t[env_ids] = torch.where(
             self.recoil_env[env_ids], r_delay, torch.full((n,), math.inf, device=dev)
@@ -949,14 +1018,16 @@ class T1Be2eEnv(DirectRLEnv):
         p_delay = lcfg.push_interval_s[0] + torch.rand(n, device=dev) * (
             lcfg.push_interval_s[1] - lcfg.push_interval_s[0]
         )
-        self.push_next_t[env_ids] = torch.where(sub == SUBTASK_STAND, p_delay, torch.full((n,), math.inf, device=dev))
+        pushes = (sub == SUBTASK_STAND) & (self._episode_push_scale[env_ids] > 0)
+        self.push_next_t[env_ids] = torch.where(pushes, p_delay, torch.full((n,), math.inf, device=dev))
 
         # S1b schedule
         is_s1b = sub == SUBTASK_S1B
         if is_s1b.any():
             ids = env_ids[is_s1b]
             active = torch.rand(len(ids), device=dev) >= s1b.INACTIVE_FRACTION
-            self.planned_commands[ids] = active.long() * s1b.COMMANDS_PER_EPISODE
+            commands = s1b.COMMANDS_PER_EPISODE if self.loco_curriculum is None else 1
+            self.planned_commands[ids] = active.long() * commands
             lo, hi = s1b.FIRST_COMMAND_DELAY
             first = lo + torch.rand(len(ids), device=dev) * (hi - lo)
             inf = torch.full_like(first, math.inf)
@@ -967,12 +1038,11 @@ class T1Be2eEnv(DirectRLEnv):
         is_agile = sub == SUBTASK_AGILE
         if is_agile.any():
             ids = env_ids[is_agile]
-            self.planned_commands[ids] = 2
-            if self.cfg.curriculum.enabled and self.curriculum_level == 0:
-                self.next_command_time[ids] = 0.0
-                self._issue_agile_command(ids, allow_retarget=False)
-            else:
-                self.next_command_time[ids] = 0.1 + torch.rand(len(ids), device=dev) * 0.4
+            self.planned_commands[ids] = 2 if self.loco_curriculum is None else 1
+            self.next_command_time[ids] = 0.1 + torch.rand(len(ids), device=dev) * 0.4
+            cold_ids = ids[self._loco_cold_start(ids)]
+            if len(cold_ids):
+                self._issue_walking_command(cold_ids)
 
         # Standstill schedule: hold in place for full episode
         is_stand = sub == SUBTASK_STAND
@@ -1020,7 +1090,8 @@ class T1Be2eEnv(DirectRLEnv):
         self._cur_buf[1] += fell.sum()
         self._cur_buf[2] += t_ratios.sum()
         self._cur_buf[3] += n_has
-        log["Curriculum/level"] = torch.tensor(float(self.curriculum_level))
+        if self.loco_curriculum is None:
+            log["Curriculum/level"] = torch.tensor(float(self.curriculum_level))
         log["Curriculum/ema_track"] = torch.tensor(self.ema_track)
         log["Curriculum/ema_ready"] = torch.tensor(self.ema_ready)
         log["Curriculum/ema_fall"] = torch.tensor(self.ema_fall)
@@ -1039,48 +1110,21 @@ class T1Be2eEnv(DirectRLEnv):
         if ep_cnt > 0.5:
             track = track_sum / track_cnt if track_cnt > 0.5 else self.ema_track
             fall = fall_sum / ep_cnt
-            self._advance_curriculum(track, fall, int(round(ep_cnt)))
-
-    def _advance_curriculum(self, track: float, fall: float, count: int):
-        cur = self.cfg.curriculum
-        if not cur.enabled:
-            return
-        alpha = 1.0 - (1.0 - cur.ema) ** max(count / 64.0, 1.0)
-        self.ema_track += alpha * (track - self.ema_track)
-        self.ema_fall += alpha * (fall - self.ema_fall)
-        self.level_episodes += count
-        if self.curriculum_level == 0:
-            if (
-                self.level_episodes >= cur.l0_min_episodes
-                and self.ema_track >= cur.l0_promote_track
-                and self.ema_fall <= cur.l0_promote_fall
-            ):
-                self.curriculum_level = 1
-                self.level_episodes = 0
-                print(
-                    f"[be2e_loco] curriculum -> L1 (track={self.ema_track:.3f}, fall={self.ema_fall:.3f})",
-                    flush=True,
-                )
-        elif self.curriculum_level == 1 and cur.max_level >= 2:
-            if (
-                self.level_episodes >= cur.l1_min_episodes
-                and self.ema_ready >= cur.l1_promote_ready
-                and self.ema_fall <= cur.l1_promote_fall
-            ):
-                self.curriculum_level = 2
-                self.level_episodes = 0
-                print(
-                    f"[be2e_loco] curriculum -> L2 (ready={self.ema_ready:.3f}, fall={self.ema_fall:.3f})",
-                    flush=True,
-                )
+            alpha = 1.0 - (1.0 - cur.ema) ** max(ep_cnt / 64.0, 1.0)
+            self.ema_track += alpha * (track - self.ema_track)
+            self.ema_fall += alpha * (fall - self.ema_fall)
+            self.level_episodes += int(ep_cnt)
 
     # ------------------------------------------------------------ curriculum persistence
     def curriculum_state_dict(self) -> dict[str, object]:
-        """Snapshot the global Loco curriculum so ``--resume`` continues instead of restarting it."""
-        return curriculum_state.snapshot(self, curriculum_state.LOCO_CURRICULUM_SCALARS)
+        """Save per-environment training state and compatibility fields."""
+        state = curriculum_state.snapshot(self, curriculum_state.LOCO_CURRICULUM_SCALARS)
+        if self.loco_curriculum is not None:
+            state[LOCO_CURRICULUM_KEY] = self.loco_curriculum.state_dict()
+        return state
 
     def load_curriculum_state(self, state: dict[str, object], *, allow_resize: bool = False) -> None:
-        """Restore the global Loco curriculum from a checkpoint payload (see :mod:`.curriculum_state`)."""
+        """Restore active training state and migrate old global levels when present."""
         cur = self.cfg.curriculum
         values = curriculum_state.restore(
             state,
@@ -1091,3 +1135,16 @@ class T1Be2eEnv(DirectRLEnv):
         )
         for key, value in values.items():
             setattr(self, key, value)
+        self.restore_loco_levels(state, allow_resize=allow_resize)
+
+    def restore_loco_levels(self, state: dict[str, object], *, allow_resize: bool = False, transfer: bool = False):
+        ladder = self.loco_curriculum
+        if ladder is None:
+            if LOCO_CURRICULUM_KEY in state:
+                raise ValueError("Per-environment Stage 1 checkpoint requires a Stage 1 training task")
+            return
+        if LOCO_CURRICULUM_KEY in state:
+            ladder.load_state_dict(state[LOCO_CURRICULUM_KEY], allow_resize=allow_resize, transfer=transfer)
+        elif "curriculum_level" in state:
+            level = max(0, min(ladder.max_level, int(state["curriculum_level"])))
+            ladder.seed_levels(level, level - 1)

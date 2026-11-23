@@ -2,8 +2,8 @@
 
 This module is deliberately simulator-free. It owns subprocesses, run lineage, atomic state,
 remaining-iteration arithmetic and acceptance reports; Isaac Sim stays in the existing entry points.
-A failed acceptance gate stops the chain. Only process failures are automatically retried, and a
-training retry always uses ``--resume`` with the newest checkpoint, never a silent fresh restart.
+Scheduled acceptance checks advance the chain on the first passing checkpoint. Process failures
+are retried separately, and training always resumes from a saved checkpoint after interruption.
 """
 
 from __future__ import annotations
@@ -42,6 +42,7 @@ class Stage:
     std_profile: str | None = None
     zero_stage2_obs: bool = False
     gate_key: str | None = None
+    eval_every: int | None = None
 
     @property
     def is_training(self) -> bool:
@@ -58,6 +59,7 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         num_envs=32768,
         iterations=200,
         std_profile="precision",
+        eval_every=50,
     ),
     Stage("s1_gate", "eval", inputs={"checkpoint": "s1_polish"}, gate_key="stage1_gate"),
     Stage(
@@ -77,6 +79,7 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         num_envs=32768,
         iterations=200,
         std_profile="precision",
+        eval_every=50,
     ),
     Stage(
         "s2b_gate",
@@ -103,6 +106,7 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         num_envs=32768,
         iterations=150,
         std_profile="precision",
+        eval_every=50,
     ),
     Stage(
         "s2c_gate",
@@ -119,6 +123,7 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         task="T1-Be2e-SelfPlay-v0",
         num_envs=16384,
         iterations=600,
+        eval_every=100,
     ),
     Stage(
         "s3_gate",
@@ -152,19 +157,22 @@ def latest_checkpoint(run_dir: str | Path) -> str | None:
     return max(candidates)[1] if candidates else None
 
 
-def remaining_iterations(stage: Stage, checkpoint: str | Path) -> int:
+def remaining_iterations(
+    stage: Stage, checkpoint: str | Path, *, target: int | None = None, resume_next: bool = False
+) -> int:
     """Iterations still to run so the final checkpoint is ``model_<target-1>.pt``.
 
     Low-level RSL-RL resumes at iteration N (and therefore repeats that update once). Both Stage 3
     entry points explicitly advance to N+1 after loading. A final checkpoint needs no new process.
     """
-    if stage.iterations is None:
+    target = stage.iterations if target is None else target
+    if target is None:
         raise ValueError(f"{stage.id} has no iteration target")
     index = checkpoint_iteration(checkpoint)
-    if index >= stage.iterations - 1:
+    if index >= target - 1:
         return 0
-    next_iteration = index + 1 if stage.kind in ("train3", "train3_fast") else index
-    return max(0, stage.iterations - next_iteration)
+    next_iteration = index + int(resume_next or stage.kind in ("train3", "train3_fast"))
+    return target - next_iteration
 
 
 def load_json(path: str | Path) -> dict[str, Any]:
@@ -193,6 +201,8 @@ def swanlab_metadata(run_dir: str | Path) -> dict[str, Any] | None:
 
 
 def _swanlab_args(settings: dict[str, Any], previous_run_dir: str | None = None) -> list[str]:
+    from .swanlab_metrics import saved_metric_view
+
     if settings.get("mode") == "disabled":
         return []
     args = [
@@ -204,10 +214,12 @@ def _swanlab_args(settings: dict[str, Any], previous_run_dir: str | None = None)
         "--swanlab_group",
         settings["group"],
     ]
-    if previous_run_dir:
-        metadata = swanlab_metadata(previous_run_dir)
-        if metadata and metadata.get("mode") == "online" and settings.get("mode") == "online":
-            args += ["--swanlab_run_id", str(metadata["id"]), "--swanlab_resume", "allow"]
+    metadata = swanlab_metadata(previous_run_dir) if previous_run_dir else None
+    previous_view = saved_metric_view(metadata) if metadata else None
+    view = settings.get("metric_view") or previous_view or "simple"
+    args += ["--swanlab_metrics", view]
+    if metadata and metadata.get("mode") == settings.get("mode") == "online" and view == previous_view:
+        args += ["--swanlab_run_id", str(metadata["id"]), "--swanlab_resume", "allow"]
     return args
 
 
@@ -220,6 +232,7 @@ def build_stage_command(
     swanlab: dict[str, Any],
     resume_from: str | None = None,
     previous_run_dir: str | None = None,
+    training_target: int | None = None,
 ) -> list[str]:
     """Build one auditable subprocess command from resolved upstream artifacts."""
     python = os.environ.get("PYTHON", "python")
@@ -230,7 +243,11 @@ def build_stage_command(
             "train3": "scripts/be2e/train_stage3.py",
             "train3_fast": "scripts/be2e/train_stage3_fast.py",
         }[stage.kind]
-        remaining = remaining_iterations(stage, resume_from) if resume_from else stage.iterations
+        remaining = training_target if training_target is not None else stage.iterations
+        if resume_from:
+            remaining = remaining_iterations(
+                stage, resume_from, target=remaining, resume_next=training_target is not None
+            )
         command = [
             python,
             script,
@@ -251,6 +268,8 @@ def build_stage_command(
             command += ["--num_envs", str(stage.num_envs)]
         if resume_from:
             command += ["--resume", "--checkpoint", resume_from]
+            if training_target is not None and stage.kind == "train":
+                command.append("--resume_next_iteration")
         else:
             if "checkpoint" in stage.inputs:
                 command += ["--init_checkpoint", artifacts[stage.inputs["checkpoint"]]["checkpoint"]]
@@ -391,7 +410,13 @@ class Pipeline:
                 "created_at": utc_now(),
                 "updated_at": utc_now(),
                 "plan": [
-                    {"id": stage.id, "kind": stage.kind, "task": stage.task, "iterations": stage.iterations}
+                    {
+                        "id": stage.id,
+                        "kind": stage.kind,
+                        "task": stage.task,
+                        "iterations": stage.iterations,
+                        "eval_every": stage.eval_every,
+                    }
                     for stage in self.stages
                 ],
                 "stages": {},
@@ -416,7 +441,7 @@ class Pipeline:
         if state["status"] != "running" or not state["attempts"]:
             return
         attempt = state["attempts"][-1]
-        if _pid_is_same_command(attempt.get("pid"), attempt.get("run_dir")):
+        if _pid_is_same_command(attempt.get("pid"), attempt.get("output") or attempt.get("run_dir")):
             raise PipelineError(
                 f"Previous process {attempt['pid']} for {stage.id} is still alive; refusing to start a duplicate"
             )
@@ -446,24 +471,44 @@ class Pipeline:
             if url:
                 print(f"[pipeline] SwanLab: {url}", flush=True)
 
-    def _complete_training_if_done(self, stage: Stage, state: dict[str, Any], checkpoint: str) -> bool:
-        if remaining_iterations(stage, checkpoint) != 0:
-            return False
-        state["status"] = "completed"
+    def _record_training_checkpoint(self, state: dict[str, Any], checkpoint: str, *, awaiting_eval: bool) -> None:
+        state["status"] = "awaiting_evaluation" if awaiting_eval else "completed"
         state["artifacts"] = {"checkpoint": checkpoint}
         self.save()
-        return True
 
-    def run_stage(self, stage: Stage) -> None:
+    def run_stage(
+        self,
+        stage: Stage,
+        *,
+        training_target: int | None = None,
+        evaluation_checkpoint: str | None = None,
+        iteration_budget: int | None = None,
+    ) -> None:
         state = self.stage_state(stage.id)
         if state["status"] == "completed":
             print(f"[pipeline] skip completed {stage.id}", flush=True)
             return
         if state["status"] == "gate_failed":
             raise GateFailed(f"{stage.id} previously failed its acceptance gate; not advancing")
+        if evaluation_checkpoint and state.get("evaluated_checkpoint") == evaluation_checkpoint:
+            return  # An interim verdict was already recorded before an interruption.
         self._recover_orphan_state(stage, state)
+        if stage.is_training and state["attempts"]:
+            checkpoint = latest_checkpoint(state["attempts"][-1]["run_dir"])
+            if checkpoint and remaining_iterations(stage, checkpoint, target=training_target) == 0:
+                self._record_training_checkpoint(state, checkpoint, awaiting_eval=training_target is not None)
+                return
 
-        while len(state["attempts"]) < self.max_attempts:
+        attempt_scope = {}
+        if training_target is not None:
+            attempt_scope["target_iterations"] = training_target
+        if evaluation_checkpoint is not None:
+            attempt_scope["evaluation_checkpoint"] = evaluation_checkpoint
+        used_attempts = sum(
+            all(attempt.get(key) == value for key, value in attempt_scope.items()) for attempt in state["attempts"]
+        )
+        while used_attempts < self.max_attempts:
+            used_attempts += 1
             number = len(state["attempts"]) + 1
             run_dir, log_path, output_path = self._new_attempt_paths(stage, number)
             previous = state["attempts"][-1] if state["attempts"] else None
@@ -471,13 +516,15 @@ class Pipeline:
             previous_run_dir = previous.get("run_dir") if previous else None
             if stage.is_training and previous:
                 resume_from = latest_checkpoint(previous["run_dir"])
+                if not resume_from and training_target is not None:
+                    # A failed resume may have exited before writing its first new checkpoint.
+                    prior_checkpoint = previous.get("resume_from")
+                    if prior_checkpoint and Path(prior_checkpoint).is_file():
+                        resume_from = prior_checkpoint
                 if not resume_from:
                     raise PipelineError(
                         f"{stage.id} failed before producing a checkpoint; refusing to restart training from scratch"
                     )
-                if self._complete_training_if_done(stage, state, resume_from):
-                    return
-
             command = build_stage_command(
                 stage,
                 artifacts=self.upstream_artifacts(),
@@ -486,8 +533,12 @@ class Pipeline:
                 swanlab=self.swanlab,
                 resume_from=resume_from,
                 previous_run_dir=previous_run_dir,
+                training_target=training_target,
             )
+            if stage.kind in ("eval", "pool"):
+                Path(output_path).parent.mkdir(parents=True, exist_ok=True)
             attempt = {
+                **attempt_scope,
                 "number": number,
                 "run_dir": run_dir,
                 "log": log_path,
@@ -502,7 +553,7 @@ class Pipeline:
             state["status"] = "running"
             self.state["status"] = "running"
             self.save()
-            print(f"[pipeline] START {stage.id} attempt={number}/{self.max_attempts}", flush=True)
+            print(f"[pipeline] START {stage.id} attempt={number} try={used_attempts}/{self.max_attempts}", flush=True)
             print(f"[pipeline] log={log_path}", flush=True)
             self._event(stage.id, "started", attempt=float(number), stage_index=float(self.stages.index(stage) + 1))
 
@@ -524,30 +575,42 @@ class Pipeline:
                 checkpoint = latest_checkpoint(run_dir)
                 if checkpoint:
                     attempt["checkpoint"] = checkpoint
-                done = bool(checkpoint and remaining_iterations(stage, checkpoint) == 0)
+                done = bool(checkpoint and remaining_iterations(stage, checkpoint, target=training_target) == 0)
                 if returncode == 0 and not done:
                     attempt["error"] = "process exited successfully before the target iteration"
                 elif returncode != 0 and done:
                     attempt["error"] = "nonzero exit after the final checkpoint; retained for independent evaluation"
                 if done:
-                    state["status"] = "completed"
-                    state["artifacts"] = {"checkpoint": checkpoint}
-                    self.save()
-                    self._event(stage.id, "completed", checkpoint_iteration=float(checkpoint_iteration(checkpoint)))
+                    self._record_training_checkpoint(state, checkpoint, awaiting_eval=training_target is not None)
+                    event = "checkpoint_ready" if training_target is not None else "completed"
+                    self._event(stage.id, event, checkpoint_iteration=float(checkpoint_iteration(checkpoint)))
                     return
             elif stage.kind == "eval":
                 if returncode == 0 and Path(output_path).is_file():
                     report = load_json(output_path)
                     state["artifacts"] = {"report": str(Path(output_path).resolve())}
-                    passed = bool(report.get(stage.gate_key, {}).get("passed", False))
-                    state["status"] = "completed" if passed else "gate_failed"
-                    self.state["status"] = "running" if passed else "gate_failed"
+                    verdict = report.get(stage.gate_key, {})
+                    if not isinstance(verdict, dict) or not isinstance(verdict.get("passed"), bool):
+                        raise PipelineError(f"Evaluator did not report a verdict for {stage.gate_key}: {output_path}")
+                    passed = verdict["passed"]
+                    rounds = checkpoint_iteration(evaluation_checkpoint) + 1 if evaluation_checkpoint else None
+                    needs_training = (
+                        not passed and rounds is not None and iteration_budget is not None and rounds < iteration_budget
+                    )
+                    state["evaluated_checkpoint"] = evaluation_checkpoint
+                    state["status"] = "completed" if passed else ("needs_training" if needs_training else "gate_failed")
+                    self.state["status"] = "gate_failed" if state["status"] == "gate_failed" else "running"
                     self.save()
                     if self.events is not None:
-                        self.events.report(stage.id, report, Path(output_path))
-                    self._event(stage.id, "completed" if passed else "gate_failed", passed=float(passed))
-                    if not passed:
-                        failed = [key for key, value in report[stage.gate_key].items() if value is False]
+                        if rounds is None:
+                            self.events.report(stage.id, report, Path(output_path))
+                        else:
+                            self.events.report(
+                                stage.id, report, Path(output_path), rounds=rounds, iteration_budget=iteration_budget
+                            )
+                    self._event(stage.id, "completed" if passed else state["status"], passed=float(passed))
+                    if state["status"] == "gate_failed":
+                        failed = [key for key, value in verdict.items() if value is False]
                         raise GateFailed(f"{stage.id} acceptance failed: {', '.join(failed)}; report={output_path}")
                     return
                 attempt["error"] = "evaluator failed or did not write a report"
@@ -591,8 +654,38 @@ class Pipeline:
         raise PipelineError(f"{stage.id} exhausted {self.max_attempts} attempts; checkpoint lineage is preserved")
 
     def run(self) -> None:
+        gates = {
+            stage.inputs.get("checkpoint", stage.inputs.get("high_level")): stage
+            for stage in self.stages
+            if stage.kind == "eval"
+        }
         for stage in self.stages:
-            self.run_stage(stage)
+            if stage.eval_every and stage.id in gates:
+                self._train_until_pass(stage, gates[stage.id])
+            else:
+                self.run_stage(stage)
         self.state["status"] = "completed"
         self.save()
         print(f"[pipeline] COMPLETE export={self.pipeline_dir / 'stage4'}", flush=True)
+
+    def _train_until_pass(self, stage: Stage, gate: Stage) -> None:
+        state = self.stage_state(stage.id)
+        if state["status"] == "completed":
+            return  # Existing completed training runs still use their scheduled final evaluation.
+        if not stage.eval_every or not stage.iterations:
+            raise PipelineError(f"{stage.id} needs a positive evaluation interval and training budget")
+        target = min(stage.eval_every, stage.iterations)
+        gate_state = self.stage_state(gate.id)
+        while True:
+            if state["status"] != "awaiting_evaluation":
+                last_target = state["attempts"][-1].get("target_iterations") if state["attempts"] else None
+                self.run_stage(stage, training_target=last_target or target)
+            checkpoint = state["artifacts"]["checkpoint"]
+            self.run_stage(gate, evaluation_checkpoint=checkpoint, iteration_budget=stage.iterations)
+            if gate_state["status"] == "completed":
+                self._record_training_checkpoint(state, checkpoint, awaiting_eval=False)
+                self._event(stage.id, "completed", checkpoint_iteration=float(checkpoint_iteration(checkpoint)))
+                return
+            trained = checkpoint_iteration(checkpoint) + 1
+            target = min((trained // stage.eval_every + 1) * stage.eval_every, stage.iterations)
+            self.run_stage(stage, training_target=target)

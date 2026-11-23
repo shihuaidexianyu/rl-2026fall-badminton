@@ -100,7 +100,7 @@ class TerminationCfg:
 
 @configclass
 class Be2eLocoCurriculumCfg:
-    """3-level Stage 1 curriculum: L0 cold-start -> L1 full delay + recoil -> L2 full speed + strict fall."""
+    """Stage 1 progresses from walking through controlled stops to full-speed robustness."""
 
     enabled: bool = True
     start_level: int = 0
@@ -114,13 +114,10 @@ class Be2eLocoCurriculumCfg:
     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
     fixed_delay_s: float = 0.010
+    replay_prob: float = 0.25
     ema: float = 0.02
     l0_promote_track: float = 0.50
-    l0_promote_fall: float = 0.12
-    l0_min_episodes: int = 8000
-    l1_promote_ready: float = 0.50
-    l1_promote_fall: float = 0.06
-    l1_min_episodes: int = 15000
+    l0_min_progress_fraction: float = 0.50
 
 
 @configclass

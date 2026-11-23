@@ -40,9 +40,15 @@ parser.add_argument("--max_iterations", type=int, default=600)
 parser.add_argument("--phase", choices=("auto", "warmup", "selfplay"), default="auto")
 parser.add_argument("--promote_win_rate", type=float, default=0.65, help="Baseline win rate to unlock self-play.")
 parser.add_argument("--min_warmup_rallies", type=int, default=30000)
-parser.add_argument("--archive_interval", type=int, default=25, help="Fallback max snapshot interval (iters) in self-play.")
-parser.add_argument("--archive_min_interval", type=int, default=8, help="Minimum cooldown iters between adaptive PFSP archives.")
-parser.add_argument("--archive_win_rate", type=float, default=0.65, help="Archive new PFSP snapshot once win_vs_hist >= this.")
+parser.add_argument(
+    "--archive_interval", type=int, default=25, help="Fallback max snapshot interval (iters) in self-play."
+)
+parser.add_argument(
+    "--archive_min_interval", type=int, default=8, help="Minimum cooldown iters between adaptive PFSP archives."
+)
+parser.add_argument(
+    "--archive_win_rate", type=float, default=0.65, help="Archive new PFSP snapshot once win_vs_hist >= this."
+)
 parser.add_argument("--both_sides_selfplay", action="store_true", help="Use 1.5N layout (requires --phase selfplay).")
 parser.add_argument(
     "--jitter_start_iter",
@@ -226,7 +232,10 @@ def main(env_cfg, agent_cfg):
         resume_training_state = None
         resume_checkpoint = None
         if args_cli.init_weights and not agent_cfg.resume:
-            print(f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}", flush=True)
+            print(
+                f"[Stage3] Warm-starting Actor/Critic weights (fresh optimizer & real PFSP pool): {args_cli.init_weights}",
+                flush=True,
+            )
             payload = torch.load(args_cli.init_weights, map_location=agent_cfg.device, weights_only=False)
             sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
             actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}

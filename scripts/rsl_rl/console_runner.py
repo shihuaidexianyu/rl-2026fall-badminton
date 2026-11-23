@@ -27,12 +27,26 @@ class ConsoleOnPolicyRunner(OnPolicyRunner):
         self.writer = _DiscardScalars()
 
     def log(self, locs: dict, width: int = 80, pad: int = 35) -> None:
-        if self.logger_type == "swanlab" and locs["ep_infos"]:
-            from badmintonlab_game.be2e.telemetry import aggregate_rollout_logs
+        base = getattr(self.env, "unwrapped", self.env)
+        ladder = getattr(base, "loco_curriculum", None)
+        hit_2ab = getattr(base, "hit_2ab_curriculum", None)
+        level_metrics = {}
+        if ladder is not None or hit_2ab is not None or (self.logger_type == "swanlab" and locs["ep_infos"]):
+            from badmintonlab_game.be2e.telemetry import (
+                aggregate_rollout_logs,
+                hit_2ab_level_metrics,
+                loco_level_metrics,
+            )
 
             # Upstream only visits keys from the first info dict. Shot and subtask metrics
             # may first appear much later in this rollout.
-            locs = {**locs, "ep_infos": [aggregate_rollout_logs(locs["ep_infos"], self.device)]}
+            episode_metrics = aggregate_rollout_logs(locs["ep_infos"], self.device)
+            if ladder is not None:
+                level_metrics = {key: value for key, value in loco_level_metrics(ladder).items() if "_fraction/" in key}
+            elif hit_2ab is not None:
+                level_metrics = {key: value for key, value in hit_2ab_level_metrics(base).items() if "_count/" not in key}
+            episode_metrics.update(level_metrics)
+            locs = {**locs, "ep_infos": [episode_metrics]}
         super().log(locs, width=width, pad=pad)
         if getattr(self, "logger_type", None) != "swanlab":
             return
@@ -49,7 +63,8 @@ class ConsoleOnPolicyRunner(OnPolicyRunner):
                 total_samples=self.tot_timesteps,
             )
             for tag, value in metrics.items():
-                self.writer.add_scalar(tag, value, locs["it"])
+                if tag not in level_metrics:
+                    self.writer.add_scalar(tag, value, locs["it"])
             flush = getattr(self.writer, "flush", None)
             if callable(flush):
                 flush()

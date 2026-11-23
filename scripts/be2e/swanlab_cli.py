@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from badmintonlab_game.be2e.swanlab_metrics import METRIC_VIEWS
+
 SWANLAB_PROJECT = "badmintonlab-be2e"
 
 
@@ -17,6 +19,11 @@ def add_swanlab_args(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--swanlab_name", default=None, help="Cloud experiment name (defaults to local run name).")
     group.add_argument("--swanlab_run_id", default=None, help="Existing online run id for crash-resume continuity.")
     group.add_argument("--swanlab_resume", choices=("allow", "must", "never"), default="allow")
+    group.add_argument(
+        "--swanlab_metrics",
+        choices=METRIC_VIEWS,
+        help="Use the compact dashboard (default for new runs) or the original full keys.",
+    )
 
 
 def apply_swanlab_args(
@@ -43,6 +50,7 @@ def apply_swanlab_args(
         "job_type": "train",
         "run_id": args.swanlab_run_id,
         "resume": args.swanlab_resume,
+        "metric_view": args.swanlab_metrics,
         "config": context,
     }
     return train_cfg

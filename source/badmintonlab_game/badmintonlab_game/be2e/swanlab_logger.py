@@ -14,6 +14,12 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from .swanlab_metrics import training_metrics
+
+
+def metric_view(settings: dict[str, Any]) -> str:
+    return settings.get("metric_view") or ("full" if settings.get("run_id") else "simple")
+
 
 def _json_safe(value: Any) -> Any:
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -60,6 +66,7 @@ def write_run_metadata(log_dir: str | Path, run: Any, *, settings: dict[str, Any
         "project": settings["project"],
         "group": settings.get("group"),
         "job_type": settings.get("job_type", "train"),
+        "metric_view": metric_view(settings),
         "local_dir": str(run.dir) if getattr(run, "dir", None) is not None else None,
     }
     destination = params / "swanlab.json"
@@ -95,7 +102,7 @@ def init_swanlab_run(*, log_dir: str | Path, settings: dict[str, Any], config: d
         # errors still raise immediately, rather than pretending that online logging works.
         "on_online_error": "offline",
         "log_dir": str(Path(log_dir) / "swanlab"),
-        "config": _json_safe(config),
+        "config": _json_safe({**config, "metric_view": metric_view(settings)}),
     }
     if run_id:
         if mode != "online":
@@ -113,7 +120,9 @@ class SwanLabSummaryWriter:
     def __init__(self, run: Any, log_dir: str | Path, *, settings: dict[str, Any]):
         self.run = run
         self.log_dir = str(log_dir)
-        self.settings = settings
+        self.metric_view = metric_view(settings)
+        self._raw_path = Path(log_dir) / "swanlab_metrics_raw.jsonl"
+        self._raw_write_failed = False
         self._step: int | None = None
         self._pending: dict[str, float] = {}
         self._closed = False
@@ -144,7 +153,20 @@ class SwanLabSummaryWriter:
     def flush(self) -> None:
         if self._closed or self._step is None or not self._pending:
             return
-        self.run.log(dict(self._pending), step=self._step)
+        if self.metric_view == "simple":
+            # Keep all diagnostics for post-mortems, without generating a panel for each one.
+            if not self._raw_write_failed:
+                try:
+                    with self._raw_path.open("a", encoding="utf-8") as stream:
+                        stream.write(json.dumps({"step": self._step, "metrics": self._pending}) + "\n")
+                except OSError as exc:
+                    self._raw_write_failed = True
+                    print(f"[SwanLab] Raw metric archive unavailable: {exc}", flush=True)
+            metrics = training_metrics(self._pending)
+        else:
+            metrics = dict(self._pending)
+        if metrics:
+            self.run.log(metrics, step=self._step)
         self._pending.clear()
 
     def save_file(self, path: str) -> None:

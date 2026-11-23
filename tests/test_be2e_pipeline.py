@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,6 +15,7 @@ from badmintonlab_game.be2e.pipeline import (
     Pipeline,
     PipelineError,
     Stage,
+    _swanlab_args,
     build_stage_command,
     latest_checkpoint,
     remaining_iterations,
@@ -50,7 +52,7 @@ def test_swanlab_writer_batches_iterations_and_finishes(tmp_path):
     writer = SwanLabSummaryWriter(
         run,
         tmp_path,
-        settings={"project": "unit", "group": "g", "job_type": "train"},
+        settings={"project": "unit", "group": "g", "job_type": "train", "metric_view": "full"},
     )
     writer.add_scalar("Loss/value", 2.0, 7)
     writer.add_scalar("Train/mean_reward", 1.25, 7)
@@ -77,6 +79,7 @@ def test_pipeline_logger_uploads_progress_and_frozen_acceptance(tmp_path, monkey
     args = SimpleNamespace(
         swanlab_mode="online",
         swanlab_project="unit",
+        swanlab_metrics="full",
         name="pipeline-unit",
         max_attempts=3,
     )
@@ -119,6 +122,113 @@ def test_pipeline_logger_uploads_progress_and_frozen_acceptance(tmp_path, monkey
     assert run.saved[-1] == (str(report_path), "live")
     logger.finish("aborted", "test gate stop")
     assert run.finished == ("aborted", "test gate stop")
+
+
+def test_simple_dashboard_keeps_episode_level_evidence_and_raw_diagnostics(tmp_path):
+    run = FakeRun()
+    writer = SwanLabSummaryWriter(run, tmp_path, settings={"project": "unit"})
+    raw = {
+        "Hit2ABCurriculum/current_level_fraction/L0": 0.5,
+        "Hit2ABCurriculum/active_level_fraction/L0": 0.75,
+        "Hit2ABCurriculum/L0_frontier_receive_pass": 0.75,
+        "Hit2ABCurriculum/L0_frontier_receive_samples": 8,
+        "Hit2ABCurriculum/L0_replay_receive_pass": 0.0,
+        "Hit2ABCurriculum/L0_replay_receive_samples": 0,
+        "Hit2ABCurriculum/L0_promoted_count": 4,
+        "Episode_Reward/specific_term": 2.0,
+        "Progress/estimated_eta_s": 120,
+        "Policy/std_per_joint/example": 0.25,
+    }
+    for key, value in raw.items():
+        writer.add_scalar(key, value, 17)
+    writer.finish()
+    assert run.logs == [
+        (
+            {
+                "训练/本段预计剩余 (分钟)": 2.0,
+                "课程/当前档 2A (%)": 50.0,
+                "课程/出场档 2A (%)": 75.0,
+                "攻关/2A 接发 通过率 (%)": 75.0,
+                "攻关/2A 接发 样本数": 8.0,
+                "回练/2A 接发 样本数": 0.0,
+                "课程/本轮升档数": 4.0,
+                "课程/本轮回退数": 0.0,
+            },
+            17,
+        )
+    ]
+    assert json.loads((tmp_path / "swanlab_metrics_raw.jsonl").read_text()) == {"step": 17, "metrics": raw}
+    assert json.loads((tmp_path / "params" / "swanlab.json").read_text())["metric_view"] == "simple"
+
+
+@pytest.mark.parametrize("saved_view", [None, "simple", "full"])
+def test_pipeline_resume_keeps_metric_view_and_splits_incompatible_run(tmp_path, monkeypatch, saved_view):
+    metadata = {"id": "existing", "mode": "online"}
+    if saved_view is not None:
+        metadata["metric_view"] = saved_view
+    (tmp_path / "params").mkdir()
+    (tmp_path / "params" / "swanlab.json").write_text(json.dumps(metadata))
+    settings = {"mode": "online", "project": "unit", "group": "pipeline-unit"}
+    flags = _swanlab_args(settings, str(tmp_path))
+    previous_view = saved_view or "full"
+    assert flags[flags.index("--swanlab_metrics") + 1] == previous_view
+    assert flags[flags.index("--swanlab_run_id") + 1] == "existing"
+
+    other_view = "full" if previous_view == "simple" else "simple"
+    flags = _swanlab_args({**settings, "metric_view": other_view}, str(tmp_path))
+    assert "--swanlab_run_id" not in flags
+    assert flags[flags.index("--swanlab_metrics") + 1] == other_view
+
+    calls = []
+
+    def init_run(**kwargs):
+        calls.append(kwargs["settings"])
+        return FakeRun()
+
+    monkeypatch.setattr(pipeline_cli, "init_swanlab_run", init_run)
+    args = SimpleNamespace(
+        swanlab_mode="online", swanlab_project="unit", swanlab_metrics=None, name="p", max_attempts=3
+    )
+    pipeline_cli.PipelineEventLogger(tmp_path, args)
+    assert calls[0]["run_id"] == "existing"
+    assert calls[0]["metric_view"] == previous_view
+
+
+def test_simple_pipeline_uses_frozen_verdict_and_display_units(tmp_path, monkeypatch):
+    run = FakeRun()
+    config = {}
+
+    def init_run(**kwargs):
+        config.update(kwargs["config"])
+        return run
+
+    monkeypatch.setattr(pipeline_cli, "init_swanlab_run", init_run)
+    args = SimpleNamespace(
+        swanlab_mode="offline", swanlab_project="unit", swanlab_metrics=None, name="p", max_attempts=3
+    )
+    report = {
+        "travel_speed": 0.60,
+        "arrival_rate": 0.75,
+        "deadline_stable_rate": 0.72,
+        "fall_rate": 0.02,
+        "racket_touch_rate": 0.001,
+    }
+    report["stage1_gate"] = evaluate_acceptance("stage1_gate", report)
+    report_path = tmp_path / "gate.json"
+    report_path.write_text(json.dumps(report))
+    logger = pipeline_cli.PipelineEventLogger(tmp_path, args)
+    logger.event("s1_gate", "gate_failed")
+    logger.report("s1_gate", report, report_path, rounds=50, iteration_budget=200)
+    assert run.logs[0][0]["流程/验收失败的步骤"] == 3
+    uploaded = run.logs[1][0]
+    assert uploaded["验收/1 移动 通过 (0或1)"] == 0
+    assert uploaded["验收 1 移动/跌倒率 (%)"] == 2
+    assert "已训练 50 轮，预算上限 200 轮" in uploaded["验收/结果摘要"].content
+    assert "未达标，继续训练" in uploaded["验收/结果摘要"].content
+    assert "跌倒率 (%)实测 2，要求 <= 1.5" in uploaded["验收/结果摘要"].content
+    assert all(key.count("/") == 1 for key in uploaded)
+    assert config["验收门槛"]["stage1_gate"]["跌倒率 (%)"] == {"方向": "<=", "门槛": 1.5}
+    assert run.saved == [(str(report_path), "live")]
 
 
 def test_resume_iteration_accounting_matches_runner_clocks(tmp_path):
@@ -290,6 +400,73 @@ def test_gate_failure_stops_chain_without_retry(tmp_path):
     assert len(calls) == 2
     assert "s2a_fast" not in pipeline.state["stages"]
     assert pipeline.state["status"] == "gate_failed"
+
+
+@pytest.mark.parametrize(("passing_round", "interrupt"), [(2, False), (4, False), (4, True), (None, False)])
+def test_scheduled_check_advances_first_pass_or_stops_at_budget(tmp_path, passing_round, interrupt):
+    stages = _three_stage_plan()
+    plan = (replace(stages[0], iterations=5, eval_every=2), *stages[1:])
+    trained = []
+    evaluated = []
+
+    def executor(command, *, cwd, log_path, env, on_start):
+        on_start(123)
+
+        def arg(flag):
+            return command[command.index(flag) + 1]
+
+        if command[1].endswith("eval_s1b.py"):
+            tested = Path(arg("--checkpoint"))
+            rounds = int(tested.stem.split("_")[-1]) + 1
+            evaluated.append((rounds, tested))
+            passed = rounds == passing_round
+            Path(arg("--output")).write_text(json.dumps({"stage1_gate": {"travel": passed, "passed": passed}}))
+            return 0
+
+        run_dir = Path(arg("--log_dir"))
+        run_dir.mkdir(parents=True)
+        iterations = int(arg("--max_iterations"))
+        if arg("--task") == "T1-Be2e-LocoFast-v0":
+            if trained:
+                assert "--resume_next_iteration" in command
+                assert Path(arg("--checkpoint")) == evaluated[-1][1]
+            trained.append(iterations)
+            (run_dir / f"model_{sum(trained) - 1}.pt").write_bytes(b"training")
+        else:
+            assert passing_round is not None and sum(trained) == passing_round
+            assert Path(arg("--init_checkpoint")) == evaluated[-1][1]
+            assert Path(arg("--source_eval_report")).name == f"s1_gate_attempt_{len(evaluated):03d}.json"
+            (run_dir / "model_0.pt").write_bytes(b"downstream")
+        return 0
+
+    class InterruptAfterReport:
+        def event(self, *_args, **_kwargs):
+            pass
+
+        def report(self, *_args, **_kwargs):
+            raise KeyboardInterrupt
+
+    settings = dict(
+        repo=tmp_path, pipeline_dir=tmp_path / "p", name="p", stages=plan, max_attempts=1, executor=executor
+    )
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            Pipeline(**settings, event_logger=InterruptAfterReport()).run()
+        assert trained == [2] and [rounds for rounds, _ in evaluated] == [2]
+    pipeline = Pipeline(**settings)
+    if passing_round is None:
+        with pytest.raises(GateFailed, match="travel"):
+            pipeline.run()
+        assert trained == [2, 2, 1]
+        assert pipeline.state["status"] == "gate_failed"
+        assert "s2a_fast" not in pipeline.state["stages"]
+    else:
+        pipeline.run()
+        assert trained == [2] * (passing_round // 2)
+        assert pipeline.state["stages"]["s1_fast"]["artifacts"]["checkpoint"] == str(evaluated[-1][1])
+    assert [rounds for rounds, _ in evaluated] == (
+        [2, 4, 5] if passing_round is None else list(range(2, passing_round + 1, 2))
+    )
 
 
 def test_crash_before_first_checkpoint_never_silently_restarts(tmp_path):

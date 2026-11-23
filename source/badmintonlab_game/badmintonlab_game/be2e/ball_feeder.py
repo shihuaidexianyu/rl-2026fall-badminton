@@ -135,6 +135,8 @@ def sample_incoming_feed(
     jump_smash_dist_range: tuple[float, float] = (0.15, 1.05),
     jump_smash_flight_range: tuple[float, float] = (1.05, 1.55),
     generator: torch.Generator | None = None,
+    lateral_heading: torch.Tensor | None = None,
+    lateral_side: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
     """Sample physically valid, net-clearing incoming shuttles arriving near ``robot_xy``.
 
@@ -143,6 +145,8 @@ def sample_incoming_feed(
       that exact distance bucket (eliminating court-boundary clamping collapse of far shots).
     * Otherwise, when ``dist_max_per_env (N,)`` is provided, radial distance is sampled
       uniformly in ``[dist_range[0], dist_max_per_env[i]]``.
+    * With per-env distance bounds, ``lateral_heading`` (world yaw) and ``lateral_side`` (-1, 0, +1)
+      bias the intercept toward the requested side in the robot's heading frame.
     Returns dict with ``start (N, 3)``, ``velocity (N, 3)``, ``target (N, 3)``,
     ``flight_time (N,)``, ``residual (N,)``.
     """
@@ -156,6 +160,10 @@ def sample_incoming_feed(
         return lo + (hi - lo) * torch.rand(n, device=dev, generator=generator)
 
     angle = uni(-math.pi, math.pi)
+    if lateral_heading is not None and lateral_side is not None:
+        # Nonzero sign requests a side relative to the robot heading. Zero keeps the usual draw.
+        side_angle = lateral_heading + lateral_side * (math.pi / 2.0) + angle / 6.0
+        angle = torch.where(lateral_side != 0, side_angle, angle)
     if dist_min_per_env is not None and dist_max_per_env is not None:
         lo_d = dist_min_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(0.0)
         hi_d = dist_max_per_env.to(device=dev, dtype=robot_xy.dtype).clamp_min(0.0)
@@ -173,8 +181,16 @@ def sample_incoming_feed(
         py = (robot_xy[:, 1] + dist * angle.sin()).clamp(target_bounds[2], target_bounds[3]).unsqueeze(1)
         cand_x = torch.cat((px, cx), dim=1)
         cand_y = torch.cat((py, cy), dim=1)
-        cand_d = ((cand_x - robot_xy[:, 0:1]).square() + (cand_y - robot_xy[:, 1:2]).square()).sqrt()
-        best = (cand_d - dist.unsqueeze(1)).abs().argmin(dim=1, keepdim=True)
+        dx = cand_x - robot_xy[:, 0:1]
+        dy = cand_y - robot_xy[:, 1:2]
+        cand_d = (dx.square() + dy.square()).sqrt()
+        cost = (cand_d - dist.unsqueeze(1)).abs()
+        if lateral_heading is not None and lateral_side is not None:
+            side = lateral_side.unsqueeze(1)
+            local_y = dy * lateral_heading.cos().unsqueeze(1) - dx * lateral_heading.sin().unsqueeze(1)
+            wrong_side = (side != 0) & (local_y * side < 0.12)
+            cost = cost.masked_fill(wrong_side & (~wrong_side).any(dim=1, keepdim=True), float("inf"))
+        best = cost.argmin(dim=1, keepdim=True)
         tx = cand_x.gather(1, best).squeeze(1)
         ty = cand_y.gather(1, best).squeeze(1)
     elif dist_buckets is not None and len(dist_buckets) > 0:

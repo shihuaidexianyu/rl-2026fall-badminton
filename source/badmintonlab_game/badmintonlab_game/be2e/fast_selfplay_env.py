@@ -290,12 +290,13 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             frac_self=self.sp_cfg.frac_self,
             frac_hist=self.sp_cfg.frac_hist,
             frac_base=self.sp_cfg.frac_base,
+            selfplay_ramp_rallies=0 if self.both_sides_selfplay else None,
             max_snapshots=self.sp_cfg.max_snapshots,
             pfsp_power=self.sp_cfg.pfsp_power,
             pfsp_floor=self.sp_cfg.pfsp_floor,
             actor_out_dim=self.num_actions,
         )
-        if self.both_sides_selfplay and not self.pool.in_selfplay:
+        if self.both_sides_selfplay and self.pool.selfplay_ramp_progress < 1.0:
             raise ValueError("both_sides_selfplay=True requires initial_phase='selfplay'")
 
         self.num_envs = (
@@ -1045,6 +1046,8 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
         obs_td = self._refresh_hl_obs()
         log["SP/phase_selfplay"] = torch.tensor(float(self.pool.in_selfplay), device=self.device)
+        log["SP/selfplay_ramp_progress"] = self.pool.selfplay_ramp_progress
+        log["SP/nonbaseline_court_fraction"] = (self.pool.match_type != MATCH_BASE).float().mean()
         log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
         log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
         log["SP/timeout_ema"] = torch.tensor(self.pool.ema_timeout, device=self.device)

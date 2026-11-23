@@ -130,13 +130,14 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 frac_self=float(getattr(sp, "frac_self", 0.50)),
                 frac_hist=float(getattr(sp, "frac_hist", 0.30)),
                 frac_base=float(getattr(sp, "frac_base", 0.20)),
+                selfplay_ramp_rallies=0 if self.both_sides_selfplay else None,
                 max_snapshots=int(getattr(sp, "max_snapshots", 20)),
                 pfsp_power=float(getattr(sp, "pfsp_power", 2.0)),
                 pfsp_floor=float(getattr(sp, "pfsp_floor", 0.05)),
                 actor_out_dim=self.num_actions,
             )
 
-        if self.both_sides_selfplay and not self.pool.in_selfplay:
+        if self.both_sides_selfplay and self.pool.selfplay_ramp_progress < 1.0:
             raise ValueError("both_sides_selfplay=True requires initial_phase='selfplay' (fixed 1.5N layout)")
 
         # Fixed on-policy learner batch size exposed to RSL-RL RolloutStorage
@@ -784,6 +785,8 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
 
         # Always report PFSP & cadence metrics
         log["SP/phase_selfplay"] = torch.tensor(float(self.pool.in_selfplay), device=self.device)
+        log["SP/selfplay_ramp_progress"] = self.pool.selfplay_ramp_progress
+        log["SP/nonbaseline_court_fraction"] = (self.pool.match_type != MATCH_BASE).float().mean()
         log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
         log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
         log["SP/timeout_ema"] = torch.tensor(self.pool.ema_timeout, device=self.device)

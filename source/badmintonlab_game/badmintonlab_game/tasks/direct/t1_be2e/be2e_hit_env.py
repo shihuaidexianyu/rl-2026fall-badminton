@@ -20,7 +20,10 @@ from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import curriculum_state
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
+from badmintonlab_game.be2e.hit_curriculum import STATE_KEY as HIT_2AB_CURRICULUM_KEY
+from badmintonlab_game.be2e.hit_curriculum import HitCurriculum
 from badmintonlab_game.be2e.skill_ladder import (
+    DEMOTE_FAIL_STREAK,
     NUM_SKILL_LEVELS,
     PerEnvSkillLadder,
     SkillLadderCfg,
@@ -99,10 +102,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 cfg=SkillLadderCfg(
                     replay_prob=ccfg.ladder_replay_prob,
                     l4_rally_prob=ccfg.ladder_l4_rally_prob,
+                    mode=ccfg.ladder_mode,
                 ),
                 init_level=ccfg.ladder_init_level,
             )
             if ccfg.use_skill_ladder
+            else None
+        )
+        self.hit_2ab_curriculum = (
+            HitCurriculum(n, dev, init_lvl + 1 if self.in_2b_plus else 0, len(self._dist_table), ccfg.bridge_anneal_steps)
+            if ccfg.enabled and ccfg.per_env_dist and self.hit_stage in ("2a", "2b") and self.skill_ladder is None
             else None
         )
         self._hit_cur_buf = torch.zeros(7, device=dev)  # [rec_ok, rec_n, srv_ok, srv_n, srv_hi, fall_n, hit_n]
@@ -116,6 +125,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Task assignment: 0=loco, 1=serve, 2=receive_single, 3=multi_rally
         self.hit_task = torch.zeros(n, dtype=torch.long, device=dev)
         self.hit_task_weights = torch.tensor(hcfg.task_weights, device=dev, dtype=torch.float)
+        self._promoted_task_weights = torch.tensor((0.20, 0.10, 0.38, 0.32), device=dev)
+        self._near_body_task_weights = torch.tensor((0.20, 0.20, 0.60, 0.00), device=dev)
         self._stage_eye = torch.eye(4, device=dev)
 
         # Shuttle dynamics & substep recording (zero CPU-GPU sync inside 1 ms loop; lazy quat->rot on contact only)
@@ -277,21 +288,31 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.chase_yaw_abs_cnt = torch.zeros(n, device=dev)
 
     # ================================================================== Stage 2 curriculum helpers
-    def _cur_fall_penalty(self) -> float:
-        r = self.cfg.hit_rewards
-        return float(r.fall_2b if self.in_2b_plus else r.fall_2a)
+    def _episode_is_2b(self, ids: torch.Tensor | None = None) -> bool | torch.Tensor:
+        ladder = self.hit_2ab_curriculum
+        if ladder is None:
+            return self.in_2b_plus
+        levels = ladder.ep_level if ids is None else ladder.ep_level[ids]
+        return levels > 0
 
-    def _cur_clawback_c(self) -> float:
-        r = self.cfg.hit_rewards
-        return float(r.clawback_c_2b if self.in_2b_plus else r.clawback_c_2a)
+    def _stage_value(self, near: float, full: float, ids: torch.Tensor | None = None) -> float | torch.Tensor:
+        full_court = self._episode_is_2b(ids)
+        if isinstance(full_court, bool):
+            return full if full_court else near
+        return torch.where(full_court, full, near)
 
-    def _cur_arc_weight(self) -> float:
-        return float(self.cfg.hit_rewards.arc_match if self.in_2b_plus else 0.0)
+    def _cur_fall_penalty(self) -> float | torch.Tensor:
+        r = self.cfg.hit_rewards
+        return self._stage_value(r.fall_2a, r.fall_2b)
+
+    def _cur_clawback_c(self) -> float | torch.Tensor:
+        r = self.cfg.hit_rewards
+        return self._stage_value(r.clawback_c_2a, r.clawback_c_2b)
 
     def _cur_task_weights(self) -> torch.Tensor:
         if self.in_2b_plus and self.hit_stage == "2a":
             # Auto-promoted from 2A -> 2B: shift to 2B multi-rally distribution
-            return torch.tensor((0.20, 0.10, 0.38, 0.32), device=self.device, dtype=torch.float)
+            return self._promoted_task_weights
         return self.hit_task_weights
 
     # ================================================================== 1 ms substep physics & latching
@@ -693,21 +714,44 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.target_landing_court[ids] = plan.target[ids, shot]
         self.shot_arc[ids] = plan.arc[ids, shot]
 
+    def _sample_hit_target(self, ids: torch.Tensor, full_court: bool) -> None:
+        cfg = self.cfg.hit
+        bounds = (cfg.target_x_2b, cfg.target_y_2b, cfg.arc_range_2b) if full_court else (
+            cfg.target_x_2a, cfg.target_y_2a, cfg.arc_range_2a
+        )
+        self.target_landing_court[ids], self.shot_arc[ids] = BF.sample_target_command(len(ids), self.device, *bounds)
+
     def _sample_receive_and_target(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         plan = self.eval_feed_plan
         if plan is not None:
             shot = self.rally_shots_done[ids]
             self._sample_eval_command(ids, shot)
             return plan.start[ids, shot], plan.velocity[ids, shot]
+        full_court = self._episode_is_2b(ids)
+        if isinstance(full_court, bool):
+            return self._sample_training_feed(ids, full_court)
+        start = torch.empty((len(ids), 3), device=self.device)
+        vel = torch.empty_like(start)
+        for stage, mask in ((False, ~full_court), (True, full_court)):
+            group = ids[mask]
+            if len(group):
+                start[mask], vel[mask] = self._sample_training_feed(group, stage)
+        return start, vel
+
+    def _sample_training_feed(self, ids: torch.Tensor, full_court: bool) -> tuple[torch.Tensor, torch.Tensor]:
         hcfg, dev = self.cfg.hit, self.device
         n = len(ids)
-        # Target landing & arc
-        if self.in_2b_plus:
-            tgt, arc = BF.sample_target_command(n, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
-        else:
-            tgt, arc = BF.sample_target_command(n, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
-        self.target_landing_court[ids] = tgt
-        self.shot_arc[ids] = arc
+        self._sample_hit_target(ids, full_court)
+        ladder = self.skill_ladder
+        if ladder is not None and ladder.windowed:
+            level_one = ladder.ep_level[ids] == 1
+            sign = 2 * ladder.episode_drill[ids] - 1
+            arc_lo, arc_hi = hcfg.arc_range_2b
+            min_abs = ladder.cfg.l1_min_arc_magnitude
+            max_abs = torch.where(sign > 0, arc_hi, -arc_lo)
+            arc = self.shot_arc[ids]
+            directed_arc = sign * (min_abs + (max_abs - min_abs) * torch.rand_like(arc))
+            self.shot_arc[ids] = torch.where(level_one, directed_arc, arc)
 
         # Incoming ball from 2C stratified pool (L4 only under skill ladder) or synthetic ballistic feeder
         use_pool = (
@@ -727,25 +771,37 @@ class T1Be2eHitEnv(T1Be2eEnv):
             syn_mask = ~use_pool
             syn_ids = ids[syn_mask]
             robot_xy = self._root_local()[syn_ids, :2]
-            flight_r = hcfg.receive_flight_s_2b if self.in_2b_plus else hcfg.receive_flight_s_2a
-            height_r = hcfg.receive_height_2b if self.in_2b_plus else hcfg.receive_height_2a
+            flight_r = hcfg.receive_flight_s_2b if full_court else hcfg.receive_flight_s_2a
+            height_r = hcfg.receive_height_2b if full_court else hcfg.receive_height_2a
             ccfg = self.cfg.hit_curriculum
             dist_min_env: torch.Tensor | None = None
             dist_max_env: torch.Tensor | None = None
+            lateral = {}
             if self.skill_ladder is not None:
                 dist_min_env, dist_max_env = self.skill_ladder.dist_bounds(syn_ids)
-            elif self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
+                if ladder.windowed:
+                    lateral = {
+                        "lateral_heading": self._yaw()[syn_ids],
+                        "lateral_side": torch.where(ladder.ep_level[syn_ids] == 0, 2 * ladder.episode_drill[syn_ids] - 1, 0),
+                    }
+            elif full_court and self.hit_2ab_curriculum is not None:
+                dist_max_env = self._dist_table[self.hit_2ab_curriculum.ep_level[syn_ids] - 1]
+            elif full_court and ccfg.enabled and ccfg.per_env_dist:
                 dist_max_env = self._dist_table[self.env_dist_level[syn_ids]]
             # Dedicated near-range overhead jump-smash drills: force downward smash command shot_arc in [-1.0, -0.5]
             js_mask = None
-            if self.in_2b_plus and hcfg.jump_smash_drill_prob > 0.0:
+            if full_court and hcfg.jump_smash_drill_prob > 0.0:
                 js_mask = torch.rand(len(syn_ids), device=dev) < float(hcfg.jump_smash_drill_prob)
                 if js_mask.any():
                     js_ids = syn_ids[js_mask]
                     self.shot_arc[js_ids] = -1.0 + 0.5 * torch.rand(len(js_ids), device=dev)
             feed = BF.sample_incoming_feed(
                 robot_xy=robot_xy,
-                dist_range=(0.0, self.cur_receive_dist),
+                dist_range=(
+                    0.0,
+                    self.cur_receive_dist if self.hit_2ab_curriculum is None
+                    else min(hcfg.receive_dist_start, ccfg.dist_levels[0]),
+                ),
                 flight_time_range=flight_r,
                 hit_height_range=height_r,
                 target_bounds=hcfg.receive_target_bounds,
@@ -753,12 +809,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 min_time_margin=hcfg.receive_min_time_margin,
                 dist_min_per_env=dist_min_env,
                 dist_max_per_env=dist_max_env,
-                dist_buckets=hcfg.receive_dist_buckets if (self.in_2b_plus and self.skill_ladder is None) else None,
-                high_intercept_prob=hcfg.high_intercept_prob if self.in_2b_plus else 0.0,
+                dist_buckets=(
+                    hcfg.receive_dist_buckets
+                    if full_court and self.skill_ladder is None and self.hit_2ab_curriculum is None
+                    else None
+                ),
+                high_intercept_prob=hcfg.high_intercept_prob if full_court else 0.0,
                 high_intercept_height=hcfg.high_intercept_height,
                 jump_smash_drill_mask=js_mask,
                 jump_smash_dist_range=hcfg.jump_smash_dist_range,
                 jump_smash_flight_range=hcfg.jump_smash_flight_range,
+                **lateral,
             )
             start[syn_mask] = feed["start"]
             vel[syn_mask] = feed["velocity"]
@@ -769,7 +830,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         hcfg = self.cfg.hit
 
         # Anneal 2A exploration bridges once promoted to 2B
-        if self.in_2b_plus and self.bridge_scale > 0.0:
+        if self.hit_2ab_curriculum is None and self.in_2b_plus and self.bridge_scale > 0.0:
             self.bridge_anneal_step += 1
             anneal_n = max(1, self.cfg.hit_curriculum.bridge_anneal_steps)
             self.bridge_scale = max(0.0, 1.0 - float(self.bridge_anneal_step) / float(anneal_n))
@@ -1376,7 +1437,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         # (a) Monotonic dual-kernel approach progress gated on signed racket face (serves unrestricted!).
         # Prevents wrong-face backhand contacts from farming +6/+8 approach bribes on right-side balls!
-        base_app_w = max(self.bridge_scale * hrcfg.interval_approach, hrcfg.interval_approach_active)
+        bridge = self.bridge_scale if self.hit_2ab_curriculum is None else self.hit_2ab_curriculum.ep_bridge
+        scaled_approach = bridge * hrcfg.interval_approach
+        base_app_w = (
+            scaled_approach.clamp_min(hrcfg.interval_approach_active)
+            if isinstance(scaled_approach, torch.Tensor)
+            else max(scaled_approach, hrcfg.interval_approach_active)
+        )
         if self.skill_ladder is not None and hrcfg.ladder_l0_approach > base_app_w:
             need_icebreak = ((self.skill_ladder.ep_level == 0) & (~self.is_serve_shot)) | (
                 self.is_serve_shot & (self.ema_serve < 0.90)
@@ -1423,15 +1490,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
 
         # (b) Legal contact + signed racket-face gate, wrong-face penalty & clean posture bonus
-        if self.in_2b_plus:
-            c_val = torch.where(
-                self.sweet_hit,
-                torch.full_like(self.clock, hrcfg.contact_sweet),
-                torch.full_like(self.clock, hrcfg.contact_frame_2b),
-            )
-        else:
-            c_val = torch.full_like(self.clock, hrcfg.contact_sweet)
-        contact_ev = legal_contact.float() * self.shot_face_mult * (c_val + self.bridge_scale * hrcfg.contact_bridge_2a)
+        frame_value = self._stage_value(hrcfg.contact_sweet, hrcfg.contact_frame_2b)
+        c_val = torch.where(self.sweet_hit, hrcfg.contact_sweet, frame_value)
+        contact_ev = legal_contact.float() * self.shot_face_mult * (c_val + bridge * hrcfg.contact_bridge_2a)
         new_rec_hit = legal_contact & (~self.is_serve_shot)
         desired_face = torch.where(self.shot_contact_on_right, 1.0, -1.0)
         # Penalize only a clearly opposite face; an edge-on graze (|nx| < face_min_align) is left to the
@@ -1493,15 +1554,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
             bp, bv = bstate["ball_pos"][ids], bstate["ball_vel"][ids]
             pred = BS.preview_ball_trajectory_fast(bp, bv)
             f_mult = self.shot_face_mult[ids]
-            out_w = (
-                torch.where(
-                    need_icebreak[ids],
-                    torch.full_like(f_mult, hrcfg.ladder_l0_out_progress),
-                    torch.full_like(f_mult, self.bridge_scale * hrcfg.out_progress),
-                )
-                if self.skill_ladder is not None and hrcfg.ladder_l0_out_progress > 0.0
-                else torch.full_like(f_mult, self.bridge_scale * hrcfg.out_progress)
-            )
+            out_w = (bridge[ids] if isinstance(bridge, torch.Tensor) else torch.full_like(f_mult, bridge))
+            out_w = out_w * hrcfg.out_progress
+            if self.skill_ladder is not None and hrcfg.ladder_l0_out_progress > 0.0:
+                out_w = torch.where(need_icebreak[ids], hrcfg.ladder_l0_out_progress, out_w)
             if (out_w > 0.0).any():
                 out_prog_ev[ids] = out_w * f_mult * RW.out_progress_reward(
                     self.hit_x[ids],
@@ -1522,8 +1578,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
             )
             la = torch.where(la > 0.0, la * f_mult, la)
             arc_gate = pred["net_clear"] if hrcfg.land_in <= 0.0 else pred["land_in_opp"]
-            w_arc = self._cur_arc_weight()
-            if w_arc > 0.0:
+            arc_enabled = self._episode_is_2b(ids)
+            if hrcfg.arc_match > 0.0 and (isinstance(arc_enabled, torch.Tensor) or arc_enabled):
                 if hrcfg.use_tempo_arc:
                     ar = RW.tempo_arc_match_reward(
                         pred["net_z_out"],
@@ -1533,7 +1589,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         self.shot_arc[ids],
                         pred["net_clear"],
                         arc_gate,
-                        weight=w_arc,
+                        weight=hrcfg.arc_match,
                         smash_weight=hrcfg.smash_bonus_weight,
                         sigma_z=hrcfg.arc_match_sigma,
                     )
@@ -1542,10 +1598,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         pred["net_z_out"],
                         self.shot_arc[ids],
                         arc_gate,
-                        weight=w_arc,
+                        weight=hrcfg.arc_match,
                         sigma=hrcfg.arc_match_sigma,
                     )
-                ar = ar * f_mult
+                ar = ar * f_mult * arc_enabled
             else:
                 ar = torch.zeros_like(la)
             air_clear = (
@@ -1658,7 +1714,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
         super(T1Be2eEnv, self)._reset_idx(env_ids)
 
         n = len(env_ids)
-        self.hit_task[env_ids] = torch.multinomial(self._cur_task_weights(), n, replacement=True)
+        if self.hit_2ab_curriculum is None:
+            self.hit_task[env_ids] = torch.multinomial(self._cur_task_weights(), n, replacement=True)
+        else:
+            self.hit_2ab_curriculum.sample(env_ids)
+            near = self.hit_task_weights if self.hit_stage == "2a" else self._near_body_task_weights
+            full = self.hit_task_weights if self.hit_stage == "2b" else self._promoted_task_weights
+            weights = torch.where(self._episode_is_2b(env_ids).unsqueeze(1), full, near)
+            self.hit_task[env_ids] = torch.multinomial(weights, 1).squeeze(1)
         # Keep Stage 1 subtask assigned cleanly for HIT_LOCO envs
         self.subtask[env_ids] = torch.multinomial(self.subtask_weights, n, replacement=True)
         plan = self.eval_feed_plan
@@ -1717,7 +1780,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             bx0, bx1, by0, by1 = hcfg.receive_spawn_bounds
             rx = bx0 + torch.rand(m, device=dev, generator=generator) * (bx1 - bx0)
             ry = by0 + torch.rand(m, device=dev, generator=generator) * (by1 - by0)
-            yj = hcfg.receive_yaw_jitter_2b if self.in_2b_plus else hcfg.receive_yaw_jitter_2a
+            yj = self._stage_value(hcfg.receive_yaw_jitter_2a, hcfg.receive_yaw_jitter_2b, env_ids[is_rec])
             pos_xy[is_rec] = torch.stack((rx, ry), dim=-1)
             yaw[is_rec] = (torch.rand(m, device=dev, generator=generator) * 2.0 - 1.0) * yj
 
@@ -1743,6 +1806,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         dev = self.device
         hcfg = self.cfg.hit
         ht = self.hit_task[env_ids]
+        ladder = self.skill_ladder
+        if ladder is not None and ladder.windowed:
+            # Serve and locomotion episodes must not inherit L4 noise/pushes from a previous receive.
+            ladder.ep_level[env_ids] = -1
+            ladder.episode_drill[env_ids] = -1
+            ladder.is_replay[env_ids] = False
 
         self.rally_shots_done[env_ids] = 0
         self.rally_legal_shots[env_ids] = 0
@@ -1766,16 +1835,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
         is_srv = ht == HIT_SERVE
         if is_srv.any():
             s_ids = env_ids[is_srv]
-            m = len(s_ids)
             if self.eval_feed_plan is not None:
                 self._sample_eval_command(s_ids, 0)
             else:
-                if self.in_2b_plus:
-                    tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2b, hcfg.target_y_2b, hcfg.arc_range_2b)
+                full_court = self._episode_is_2b(s_ids)
+                if isinstance(full_court, bool):
+                    self._sample_hit_target(s_ids, full_court)
                 else:
-                    tgt, arc = BF.sample_target_command(m, dev, hcfg.target_x_2a, hcfg.target_y_2a, hcfg.arc_range_2a)
-                self.target_landing_court[s_ids] = tgt
-                self.shot_arc[s_ids] = arc
+                    for stage, mask in ((False, ~full_court), (True, full_court)):
+                        self._sample_hit_target(s_ids[mask], stage)
             self.feed_time[s_ids] = hcfg.serve_release_delay_s
             self.fed[s_ids] = False
 
@@ -1786,16 +1854,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
             m = len(r_ids)
             # Under per-env skill ladder: assign each env its active frontier or anti-forgetting replay level!
             # Only graduated L4 episodes activate multi-rally (L0-L3 stay clean single-shot skill drills).
-            if self.skill_ladder is not None:
-                ep_lvl, _ = self.skill_ladder.sample_episode_levels(r_ids)
+            if ladder is not None:
+                ep_lvl, _ = ladder.sample_episode_levels(r_ids)
                 do_ral = (ep_lvl >= NUM_SKILL_LEVELS - 1) & (
-                    torch.rand(m, device=dev) < float(self.skill_ladder.cfg.l4_rally_prob)
+                    torch.rand(m, device=dev) < float(ladder.cfg.l4_rally_prob)
                 )
                 self.hit_task[r_ids] = torch.where(
                     do_ral, torch.full_like(r_ids, HIT_RALLY), torch.full_like(r_ids, HIT_RECEIVE)
                 )
             # In 2B/2C, 30% of receive/rally episodes start moving before ball launches (L2+ under skill ladder)
-            moving_p = hcfg.moving_start_prob_2b if self.in_2b_plus else 0.0
+            moving_p = self._stage_value(0.0, hcfg.moving_start_prob_2b, r_ids)
             moving = torch.rand(m, device=dev) < moving_p
             if self.skill_ladder is not None:
                 moving = moving & (self.skill_ladder.ep_level[r_ids] >= 2)
@@ -1815,6 +1883,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.rally_target_shots[ral_ids] = torch.randint(lo_s, hi_s + 1, (len(ral_ids),), device=dev)
 
     # ================================================================== Logging & Auto Curriculum
+    def _settle_finished_episodes(self, ids: torch.Tensor) -> None:
+        super()._settle_finished_episodes(ids)
+        ladder = self.hit_2ab_curriculum
+        if ladder is None:
+            return
+        ids = ids[self.hit_task[ids] != HIT_LOCO]
+        if not len(ids):
+            return
+        task = self.hit_task[ids]
+        landed = self.has_contact[ids] & self.has_landed_in[ids] & ~self.fault[ids] & ~self.high_serve_fault[ids]
+        full_rally = self.rally_legal_shots[ids] + 1 == self.rally_target_shots[ids]
+        passed = self.fed[ids] & self.task_done[ids] & landed & ((task != HIT_RALLY) | full_rally)
+        self._step_log.update(ladder.settle(ids, task, passed, self.fallen[ids], self.episode_length_buf[ids]))
+
     def _record_completed_shots(self, ids: torch.Tensor, *, finished: bool = True) -> None:
         """Append evaluation records; ``finished`` describes the whole episode, not one chained shot."""
         if not self.record_shots or len(ids) == 0:
@@ -1869,6 +1951,89 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "jump_height": float(self.shot_jump_height_m[i].item()),
                 }
             )
+
+    def _settle_skill_trials(self, rec_ids: torch.Tensor, log: dict) -> None:
+        ladder = self.skill_ladder
+        if ladder is None or len(rec_ids) == 0:
+            return
+        rec_err = torch.where(
+            self.has_landed[rec_ids] & self.has_crossed_net[rec_ids],
+            (self.landing_xy[rec_ids] - self.target_landing_court[rec_ids]).norm(dim=-1),
+            torch.full_like(self.pred40_land_err[rec_ids], float("nan")),
+        )
+        rec_clear = self.has_crossed_net[rec_ids] & (~self.has_net_fault[rec_ids])
+        ep_lvls_rec = ladder.ep_level[rec_ids].clone()
+        rally = self.hit_task[rec_ids] == HIT_RALLY
+        final_legal = self.has_landed_in[rec_ids] & ~self.fault[rec_ids]
+        rally_legal = self.rally_legal_shots[rec_ids] + final_legal.long()
+        rally_complete = ~rally | (
+            self.task_done[rec_ids] & ~self.fallen[rec_ids] & final_legal
+            & (rally_legal == self.rally_target_shots[rec_ids])
+        )
+        ready = self.fed[rec_ids]
+        legal_recovered = self.has_contact[rec_ids] & final_legal & self.task_done[rec_ids]
+        old_level = ladder.level[rec_ids]
+        old_highest = ladder.highest_passed[rec_ids] if ladder.windowed else None
+        old_streak = ladder.fail_streak[rec_ids] if ladder.windowed else None
+        passed = ladder.update(
+            rec_ids,
+            net_clear=rec_clear,
+            missed=self.missed[rec_ids] | (~ready if ladder.windowed else False),
+            fault=self.fault[rec_ids],
+            fallen=self.fallen[rec_ids],
+            land_err=rec_err,
+            peak_speed=self.chase_peak_speed_shot[rec_ids],
+            chase_initial_dist=self.chase_evidence_start_dist[rec_ids],
+            chase_progress=self.chase_evidence_progress[rec_ids],
+            actual_net_z=self.actual_net_z[rec_ids],
+            arc_command=self.shot_arc[rec_ids],
+            flight_s=self.land_time[rec_ids] - self.hit_time[rec_ids],
+            uses_tempo_arc=self.cfg.hit_rewards.use_tempo_arc,
+            rally_complete=rally_complete & legal_recovered if ladder.windowed else rally_complete,
+            rally=rally,
+            contact_y_h=self.shot_contact_y_h[rec_ids],
+            contact_yaw_abs=self.shot_contact_yaw[rec_ids].abs(),
+            contact_face_nx=self.shot_contact_face_nx[rec_ids],
+        )
+        log.update(
+            l4_sample_metrics(
+                ep_lvls_rec,
+                single_mask=self.hit_task[rec_ids] == HIT_RECEIVE,
+                rally_mask=self.hit_task[rec_ids] == HIT_RALLY,
+                passed=passed,
+                rally_legal_shots=rally_legal,
+                max_rally_shots=self.cfg.hit.rally_max_shots[1],
+            )
+        )
+        events = None
+        if ladder.windowed:
+            new_level = ladder.level[rec_ids]
+            fallback = new_level < old_level
+            streak_fallback = fallback & ~passed & (old_streak + 1 >= DEMOTE_FAIL_STREAK)
+            events = {
+                "promoted": new_level > old_level,
+                "fallback": fallback,
+                "fallback_streak": streak_fallback,
+                "fallback_low_pass_rate": fallback & ~streak_fallback,
+                "new_mastery": ladder.highest_passed[rec_ids] > old_highest,
+                "unfed": ~ready,
+                "fall": self.fallen[rec_ids],
+                "miss": self.missed[rec_ids],
+                "fault": self.fault[rec_ids],
+                "timeout": self.reset_time_outs[rec_ids],
+            }
+        log.update(
+            skill_level_sample_metrics(
+                ep_lvls_rec,
+                passed=passed,
+                is_replay=ladder.is_replay[rec_ids],
+                events=events,
+            )
+        )
+        log["Skill/mean_level"] = ladder.level.float().mean()
+        log["Skill/frac_L4"] = (ladder.level >= NUM_SKILL_LEVELS - 1).float().mean()
+        log["Skill/frontier_fail_streak"] = ladder.fail_streak.float().mean()
+        log["Skill/catastrophic_failures_total"] = ladder.catastrophic_failures.sum()
 
     def _log_hit_episodes(self, env_ids: torch.Tensor) -> None:
         ran = env_ids[self.episode_length_buf[env_ids] > 0]
@@ -1957,6 +2122,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # the ball was fed. Aggregate training diagnostics below still use only fed shots.
         shot_ids = ran[ht != HIT_LOCO]
         self._record_completed_shots(shot_ids)
+        if self.skill_ladder is not None and self.skill_ladder.windowed:
+            # All assigned receive trials count once, even if the robot never got to the first feed.
+            done = self.fallen[ran] | self.task_done[ran] | (self.episode_length_buf[ran] >= self.max_episode_length - 1)
+            self._settle_skill_trials(ran[done & ((ht == HIT_RECEIVE) | (ht == HIT_RALLY))], log)
+            serve_ids = ran[done & (ht == HIT_SERVE)]
+            if len(serve_ids):
+                legal_serve = (
+                    self.fed[serve_ids] & self.has_contact[serve_ids] & self.has_landed_in[serve_ids]
+                    & self.task_done[serve_ids] & ~self.fault[serve_ids] & ~self.fallen[serve_ids]
+                )
+                log["Skill/serve_samples"] = float(len(serve_ids))
+                log["Skill/serve_pass"] = legal_serve.float().mean()
 
         hit_mask = (ht != HIT_LOCO) & self.fed[ran]
         if hit_mask.any():
@@ -2058,60 +2235,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
                 if self.skill_ladder is not None:
-                    rec_err = torch.where(
-                        self.has_landed[rec_ids] & self.has_crossed_net[rec_ids],
-                        (self.landing_xy[rec_ids] - self.target_landing_court[rec_ids]).norm(dim=-1),
-                        torch.full_like(self.pred40_land_err[rec_ids], float("nan")),
-                    )
-                    rec_clear = self.has_crossed_net[rec_ids] & (~self.has_net_fault[rec_ids])
-                    ep_lvls_rec = self.skill_ladder.ep_level[rec_ids].clone()
-                    rally = self.hit_task[rec_ids] == HIT_RALLY
-                    final_legal = self.has_landed_in[rec_ids] & ~self.fault[rec_ids]
-                    rally_legal = self.rally_legal_shots[rec_ids] + final_legal.long()
-                    rally_complete = ~rally | (
-                        self.task_done[rec_ids] & ~self.fallen[rec_ids] & final_legal
-                        & (rally_legal == self.rally_target_shots[rec_ids])
-                    )
-                    passed = self.skill_ladder.update(
-                        rec_ids,
-                        net_clear=rec_clear,
-                        missed=self.missed[rec_ids],
-                        fault=self.fault[rec_ids],
-                        fallen=self.fallen[rec_ids],
-                        land_err=rec_err,
-                        peak_speed=self.chase_peak_speed_shot[rec_ids],
-                        chase_initial_dist=self.chase_evidence_start_dist[rec_ids],
-                        chase_progress=self.chase_evidence_progress[rec_ids],
-                        actual_net_z=self.actual_net_z[rec_ids],
-                        arc_command=self.shot_arc[rec_ids],
-                        flight_s=self.land_time[rec_ids] - self.hit_time[rec_ids],
-                        uses_tempo_arc=self.cfg.hit_rewards.use_tempo_arc,
-                        rally_complete=rally_complete,
-                        contact_y_h=self.shot_contact_y_h[rec_ids],
-                        contact_yaw_abs=self.shot_contact_yaw[rec_ids].abs(),
-                        contact_face_nx=self.shot_contact_face_nx[rec_ids],
-                    )
-                    log.update(
-                        l4_sample_metrics(
-                            ep_lvls_rec,
-                            single_mask=self.hit_task[rec_ids] == HIT_RECEIVE,
-                            rally_mask=self.hit_task[rec_ids] == HIT_RALLY,
-                            passed=passed,
-                            rally_legal_shots=rally_legal,
-                            max_rally_shots=self.cfg.hit.rally_max_shots[1],
-                        )
-                    )
-                    log.update(
-                        skill_level_sample_metrics(
-                            ep_lvls_rec,
-                            passed=passed,
-                            is_replay=self.skill_ladder.is_replay[rec_ids],
-                        )
-                    )
-                    log["Skill/mean_level"] = self.skill_ladder.level.float().mean()
-                    log["Skill/frac_L4"] = (self.skill_ladder.level >= NUM_SKILL_LEVELS - 1).float().mean()
-                    log["Skill/frontier_fail_streak"] = self.skill_ladder.fail_streak.float().mean()
-                    log["Skill/catastrophic_failures_total"] = self.skill_ladder.catastrophic_failures.sum()
+                    if not self.skill_ladder.windowed:
+                        self._settle_skill_trials(rec_ids, log)
                 else:
                     self._update_per_env_dist(
                         rec_ids, legal_in[rec_m] & (~self.fallen[rec_ids]), peak_speed=chase_peak_speed_snap[rec_ids]
@@ -2130,15 +2255,16 @@ class T1Be2eHitEnv(T1Be2eEnv):
             real_d = self.shot_max_dist_ep[ran][has_d]
             log["HitCur/receive_dist"] = real_d.mean()
             log["HitCur/receive_dist_p90"] = torch.quantile(real_d, 0.90)
-        elif self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
+        elif self.hit_2ab_curriculum is None and self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist:
             env_d = self._dist_table[self.env_dist_level]
             log["HitCur/receive_dist"] = env_d.mean()
             log["HitCur/receive_dist_p90"] = torch.quantile(env_d, 0.90)
-        else:
+        elif self.hit_2ab_curriculum is None:
             log["HitCur/receive_dist"] = torch.tensor(self.cur_receive_dist)
         self.shot_max_dist_ep[env_ids] = 0.0
-        log["HitCur/in_2b_plus"] = torch.tensor(float(self.in_2b_plus))
-        log["HitCur/bridge_scale"] = torch.tensor(self.bridge_scale)
+        if self.hit_2ab_curriculum is None:
+            log["HitCur/in_2b_plus"] = torch.tensor(float(self.in_2b_plus))
+            log["HitCur/bridge_scale"] = torch.tensor(self.bridge_scale)
         log["HitCur/ema_return"] = torch.tensor(self.ema_return)
         log["HitCur/ema_serve"] = torch.tensor(self.ema_serve)
         log["HitCur/ema_hit_fall"] = torch.tensor(self.ema_hit_fall)
@@ -2148,7 +2274,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
     ) -> None:
         """Per-environment adaptive receive-distance level up (+1 on clean legal return) / down (-1 on error)."""
         ccfg = self.cfg.hit_curriculum
-        if not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist) or len(env_ids) == 0:
+        if self.hit_2ab_curriculum is not None or not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist) or len(env_ids) == 0:
             return
         max_lvl = len(self._dist_table) - 1
         cur_lvl = self.env_dist_level[env_ids]
@@ -2196,6 +2322,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.ema_hit_fall += alpha * (hit_fall - self.ema_hit_fall)
         self.cur_stage_shots += count
         self.cur_expand_shots += count
+        if self.hit_2ab_curriculum is not None:
+            return
 
         # Auto-promote 2A -> 2B
         if not self.in_2b_plus:
@@ -2241,6 +2369,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         """Extend the Loco snapshot with the stage/expansion/distance curriculum state."""
         state = super().curriculum_state_dict()
         state.update(curriculum_state.snapshot(self, curriculum_state.HIT_CURRICULUM_SCALARS, stage_attrs=True))
+        if self.hit_2ab_curriculum is not None:
+            state[HIT_2AB_CURRICULUM_KEY] = self.hit_2ab_curriculum.state_dict()
         return state
 
     def load_curriculum_state(self, state: dict[str, object], *, allow_resize: bool = False) -> None:
@@ -2257,3 +2387,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
         for key, value in values.items():
             setattr(self, key, value)
+        ladder = self.hit_2ab_curriculum
+        if ladder is not None:
+            if HIT_2AB_CURRICULUM_KEY in state:
+                ladder.load_state_dict(state[HIT_2AB_CURRICULUM_KEY], allow_resize=allow_resize)
+            else:
+                levels = self.env_dist_level + 1 if self.in_2b_plus else 0
+                bridge_steps = round((1.0 - self.bridge_scale) * ladder.bridge_steps) if self.in_2b_plus else 0
+                ladder.seed(levels, levels - 1, bridge_steps)

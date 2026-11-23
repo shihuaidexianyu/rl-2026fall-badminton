@@ -18,10 +18,10 @@ def gauss(err_sq: torch.Tensor, sigma: float | torch.Tensor) -> torch.Tensor:
 
 
 def directional_cap(direction_h: torch.Tensor, caps: torch.Tensor) -> torch.Tensor:
-    """Elliptical speed cap along heading-frame directions ``(N, 2)`` from ``(fwd, lat, back)`` caps."""
+    """Elliptical speed cap from shared or per-environment ``(fwd, lat, back)`` limits."""
     u = direction_h / direction_h.norm(dim=-1, keepdim=True).clamp_min(1e-9)
-    cx = torch.where(u[:, 0] >= 0.0, caps[0], caps[2])
-    return 1.0 / ((u[:, 0] / cx).square() + (u[:, 1] / caps[1]).square()).sqrt().clamp_min(1e-9)
+    cx = torch.where(u[:, 0] >= 0.0, caps[..., 0], caps[..., 2])
+    return 1.0 / ((u[:, 0] / cx).square() + (u[:, 1] / caps[..., 1]).square()).sqrt().clamp_min(1e-9)
 
 
 def racket_failure(

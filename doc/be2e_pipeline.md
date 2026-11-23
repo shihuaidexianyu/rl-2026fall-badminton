@@ -70,10 +70,14 @@ python scripts/be2e/pipeline.py --name full_v1 --swanlab_mode offline
 
 The pipeline runs `s1_fast -> s1_polish -> s1_gate -> s2a_fast -> s2b_polish -> s2b_gate ->
 s2c_pool -> s2c_fast -> s2c_polish -> s2c_gate -> s3_fast -> s3_physx -> s3_gate -> s4_export`.
-State, attempt-specific console logs, reports and checkpoints live under `logs/pipelines/<name>/`.
-A crashed training process is resumed only from its newest checkpoint. A failed frozen acceptance gate
-stops the chain instead of being hidden by a retry. Stage transfer uses a fresh critic/optimizer; crash
-resume restores the optimizer, curriculum/skill ladder and PFSP pool.
+State, console logs, reports and checkpoints live under `logs/pipelines/<name>/`.
+The pipeline runs frozen evaluation every 50 PPO iterations in `s1_polish`, `s2b_polish` and `s2c_polish`,
+and every 100 in `s3_physx`. It hands the first passing checkpoint to the next stage. An interim failure
+resumes training from that checkpoint. If the budget runs out, the pipeline stops with the final report.
+Fast preparation stages use their configured training schedules. Each evaluation runs after the training
+process exits, so the evaluator and training do not compete for GPU memory.
+Stage transfer uses a fresh critic and optimizer. Within a stage, resume restores the optimizer,
+curriculum or skill ladder, and PFSP pool as applicable.
 
 ### Individual stages
 
@@ -98,6 +102,75 @@ bash scripts/be2e/launch_stage3_tmux.sh s3_physx --low_level_checkpoint <s2c_pol
 python scripts/be2e/plot_curve.py --watch 10
 python scripts/be2e/record_hit.py --checkpoint <ckpt> --task T1-Be2e-Hit2C-v0 --suite fullcourt --output outputs/videos/demo.mp4
 ```
+
+### Stage 1 per-environment curriculum
+
+`s1_fast` and `s1_polish` use the same shared PPO policy across environments. Each environment locks
+its task difficulty, speed caps, actuator delay and disturbance scales at reset. L0 uses forward-cone
+walking and a fixed 10 ms delay. L1 adds omnidirectional movement and controlled stops with shorter
+agile targets and milder delay and disturbances. L2 opens the full target and delay ranges and adds
+in-motion retargeting.
+
+Each environment advances after at least six passes in its last eight scored movement episodes, with
+passes in both coverage categories (left/right at L0, agile/S1b at L1 and L2). A pass requires real
+progress and speed tracking at L0, or stopping by the deadline and holding through the scoring tail
+at L1/L2. Falls, racket-ground contact and unscored movement attempts count as failures. Four failures
+in a row, or at most two passes in a full window, drop the environment one level. Eligible environments
+have a 25% chance of sampling a previously passed lower level at reset. Replay and idle outcomes have
+their own metrics and carry no weight in the movement window.
+
+`--resume` restores the per-env levels and evidence windows for the same environment count. Stage 1
+fast-to-polish transfer with `--init_checkpoint` carries the level distribution and collects fresh
+evidence at the new physics step size. The fixed S1b acceptance suite runs independently of the
+training curriculum.
+
+### Stage 2A and 2B per-environment curriculum
+
+The 2A and 2B training tasks lock feed settings, task mix and phase-dependent reward weights at
+reset. Each environment starts at its configured stage. From 2A, promotion requires four legal
+serves in the last four serve episodes and at least six passes in the last eight receive episodes,
+with no falls in that receive window. The 2A reward bridge fades with completed 2B frontier
+experience. Its coefficient updates at reset.
+
+2B widens the receive-distance cap one level at a time after six passes in eight finished receive or
+rally episodes, including a passed single return and a passed full rally. A pass requires legal
+physical landings and completed recovery for the assigned trial. Falls before feed, partial rallies,
+and timeout-only predicted landings count as failures. Four consecutive receive/rally failures
+or at most two passes in a full window lower the cap by one level. Falling below the first 2B level
+returns the environment to near-body 2A training. A reset has a 25% chance of replaying a previously
+passed lower level when one exists. Replay outcomes have their own metrics and preserve frontier
+evidence. `--resume` restores levels, bridge progress and evidence windows at the same environment
+count. The 2B Polish task runs the 1 ms configuration with a fixed 2.8 m receive cap.
+
+### Stage 2C per-environment curriculum trial
+
+Set `--skill_ladder_mode windowed` on `train.py` or `launch_tmux.sh` for the new ladder. Fresh runs
+default to `legacy`. For a paired run, use the same `--init_checkpoint`, seed, pool, environment count,
+and iteration budget for `legacy` and `windowed`. Evaluate both checkpoints with `eval_stage2.py
+--task T1-Be2e-Hit2C-v0` and the same suite seed and trial counts.
+
+Each environment needs six passes in its last eight frontier trials. L0 needs both forehand and
+backhand, L1 needs both arc bands, and L4 mastery needs at least two completed multi-shot trials
+in the window. Four consecutive failures or at most two passes in eight trials move it down one
+level. Each level change starts a fresh evidence window. Falls before the feed and unfinished
+timeouts count as attempts. Replay takes 25% of eligible receive/rally episodes and contributes
+to PPO and retention metrics. Frontier trials determine level changes.
+
+`EnvState/current_level_*`, `EnvState/mastered_level_*`, and `EnvState/active_episode_level_*` report
+the training level, highest passed level, and actual live receive/rally level. `Skill/L*_frontier_*`
+and `Skill/L*_replay_*` include sample counts, and `Skill/L*_*_count` reports falls, timeouts and
+level transitions by the sampled level. Resume inherits the saved mode and evidence window. An
+explicit `--skill_ladder_mode windowed` can migrate a legacy checkpoint using its saved level and
+an empty window.
+
+### Stage 3 opponent transition
+
+In `--phase auto`, the global warmup gate starts a linear transition lasting four completed rallies
+per court, counted across all courts. Only resetting courts pick up the expanded self-play and
+historical quotas. The default final mix is 50% latest self-play, 30% historical PFSP and 20% rule
+baseline. Check `SP/selfplay_ramp_progress` for the schedule and `SP/nonbaseline_court_fraction`
+for the mix in play. Checkpoints preserve the transition progress. An explicit fresh
+`--phase selfplay` starts at the final quotas, including the fixed two-sided learner layout.
 
 ---
 
@@ -128,73 +201,33 @@ The full per-stage reward registry — weights, gates, numeric zero points and c
 
 ---
 
-## 6. SwanLab decision dashboard
+## 6. SwanLab 看板
 
-All pipeline training children use `--swanlab` automatically. The default project is
-`badmintonlab-be2e`; runs are private and grouped by pipeline name. The `...-orchestrator` run shows
-stage-level progress, while each training run shows **per-PPO-iteration** live state. The local binding
-is saved in `<run_dir>/params/swanlab.json` (run id, URL and mode only — never an API key). On an online
-crash resume, the newest attempt reuses that run id so the same chart continues.
+新建的训练和流水线默认使用 `simple`，图表只有 `分组/指标` 两层。比率用百分比，预计剩余时间用分钟。
+流水线会为各阶段自动启用 SwanLab。单独训练时加 `--swanlab`，也可在离线环境加
+`--swanlab_mode offline`。`params/swanlab.json` 会保存实际模式、看板格式和 run ID。
 
-For an individual Stage 1/2 run, append `--swanlab`; Stage 3 and its fast surrogate accept the same flag.
-Use `--swanlab_mode offline` for an explicitly offline run. A transient online failure can fall back to
-offline without killing training, so check `params/swanlab.json: mode` before treating a run as cloud-visible.
-
-### Recommended panels
-
-| Panel | Actual metrics | Target / interpretation |
+| 想看什么 | 打开哪个分组 | 常用指标 |
 |---|---|---|
-| Iteration progress | `Progress/iterations_completed`, `Progress/iterations_remaining`, `Progress/completion_fraction` | `Progress/iterations_target`; ETA is `Progress/estimated_eta_s`, throughput is `Perf/total_fps`. |
-| Throughput | `Throughput/learner_samples_per_s`, `Throughput/rollout_samples_per_s` | The first includes rollout and PPO update time. The second measures rollout only. Stage 3 samples are tactical decisions. |
-| Stage 1 and 2 behavior | `Loco/*`, `Diag/*`, `Episode_Termination/*`, `Hit/*`, `Jump/*`, `Skill/*` | Compare tracking, falls, movement speed, serve legality, contact, return placement and multi-shot quality. Metrics appear when the rollout observes the relevant sample. |
-| Stage 2 level evidence | `Skill/L0..L4_{pass,samples}`, `Skill/L0..L4_{frontier,replay}_{pass,samples}` | Pass rates are weighted by completed attempts across the rollout. Frontier drives promotion; replay measures retention and must not be mistaken for new mastery. Zero-sample levels have no pass-rate point. |
-| Stage 1 and 2 rewards | `Episode_Reward/<term>` | Signed reward contribution for finished episodes, divided by the configured episode horizon in seconds. |
-| Stage 3 rewards | `Reward_Transition/<term>`, `Reward_Per_Second/<term>` | Signed learner-only contributions before PPO discounting. Includes action smoothness, saturation, net cross, self-fall and rally outcome. Per-second values use elapsed learner simulation time. |
-| Stage 3 rally evidence | `SP/*_rate`, `SP/mean_rally_hits`, `SP/rally_samples`, `SP/learner_serve_attempts` | Rally rates and means are weighted by completed rallies, not by the number of macro-steps. Learner serve faults use learner serve attempts as their denominator. |
-| Actor / Critic | `LearningState/actor_frozen`, `critic_frozen`, `actor_active`, `critic_active`, actor/critic LR, update batch counts, warmup remaining | `LearningState/critic_ev` versus `Target/PPO/critic_unfreeze_ev`; `Loss/mean_kl` versus `Target/PPO/desired_kl` and `max_kl`. |
-| Optimization health | `LearningState/*grad_norm_mean`, `*grad_norm_max`, `LearningState/kl_early_stop`, `Policy/action_std_*` | `Policy/std_per_joint/<name>` exposes each low-level joint or each of the six tactical actions. |
-| Hierarchical freeze scope | `LearningState/low_level_actor_frozen`, `high_level_training_scope` | In Stage 3 the low-level executor is frozen while the tactical Actor/Critic trains. |
-| Environment levels | `EnvState/mastered_level_count/L0..L4` and matching fractions | Current per-env frontier/highest unlocked level, read directly from the ladder tensors. |
-| Actual episode levels | `EnvState/active_episode_level_count/L0..L4`, `EnvState/replay_fraction` | The episodes being simulated now, including the 25% retention replay; do not confuse these with mastered level. |
-| Ladder evidence | `EnvState/frontier_fail_streak_*`, `catastrophic_failures_total`, `l0_side_passed/*`, `l1_arc_passed/*` | `Target/Skill/...` contains the distance, landing error, speed, side, yaw, face and arc requirements. |
-| Task mix | `EnvState/subtask_*`, `EnvState/hit_task_*`, `EnvState/receive_distance_level_*` | Current environment assignments, not episode-end averages. |
-| Loco / Stage 2 curriculum | `Curriculum/*`, `HitCurriculum/*` | Compare with `Target/Curriculum/*`, `Target/HitCurriculum/*`; individual condition bits are under `TrainingReadiness/`. |
-| PFSP | `PFSP/warmup_rallies`, `win_vs_*`, serve/fall/rally EMAs, `PFSP/courts_count/*`, all 8 `PFSP/baseline_style_*` series | `Target/PFSP/*` and `TrainingReadiness/PFSP/promotion/*`; `phase_selfplay=0/1` is warmup/self-play. Style counts/fractions include only courts actually playing a baseline. |
-| Historical opponents | `PFSP/snapshot/<stable_tag>/{win_rate,games,iteration,retired,current_slot,assigned_courts}` | The stable tag prevents a retired slot from re-labeling another opponent's history. `current_slot` may change; the tag is the time-series identity. |
-| Tactical behavior | `Tactical/action_mean/*`, `action_std/*`, `action_saturation/*` | `Tactical/decision_hz_last`, `macro_steps_min/max` show the actual schedule, not just its configured default. |
-| Whole pipeline | `Pipeline/stages_completed`, `Pipeline/stages_remaining`, `Pipeline/completion_fraction` | `Pipeline/stages_total`; this orchestrator channel is event-based, whereas child training channels update every iteration. |
+| 跑到哪了 | 训练 | 已完成轮数、本段预计剩余时间、每秒采样步数、平均回合奖励 |
+| 策略表现如何 | 表现 | Stage 1 看移动速度、跟踪得分和跌倒率。Stage 2 看触球、落点误差，再到攻关页看发球、接发和多拍。Stage 3 看基线胜率、每分平均拍数和本方违例率 |
+| 难度是否在提高 | 课程 | 当前档和出场档各占多少、这一轮升退了多少、正在回练的比例 |
+| 晋级证据是否足够，旧技能有没有退化 | 攻关 / 回练 | 分等级的通过率及样本数。Stage 2A 和 2B 按发球、单拍或多拍分别展示有样本的指标 |
+| Stage 3 对手切换到哪了 | 对手 | 自对弈切换进度、各类对手的实际场地占比 |
+| 策略是否在更新 | 优化 | 策略更新开关、学习率、价值预测解释方差、策略更新幅度和探索噪声 |
+| 流水线和冻结验收到哪了 | 流程 / 验收 | 当前步骤、完成进度、各阶段的实测曲线和文字摘要 |
 
-### Fast surrogate versus PhysX freeze metrics
+**当前档**是每个环境的攻关等级。**出场档**是正在进行的回合实际采样的等级，包含回练。
+**攻关**使用当前等级的样本，**回练**使用已通过的旧等级样本。通过率沿用训练的聚合口径，按已结算样本数加权。
+某档没有样本时只显示已有的样本计数。Stage 2A 在课程和证据图里标为 `2A`，Stage 2B 按 `L1` 起的档位显示。
 
-The fast surrogate has no low-level Actor module, so `LearningState/low_level_actor_frozen` is intentionally
-absent there. Its trainable tactical Actor/Critic remain visible under `LearningState/actor_*`, `critic_*`.
-The PhysX Stage 3 run owns a real frozen low-level executor and additionally reports
-`LearningState/low_level_actor_frozen=1` and `LearningState/high_level_training_scope=1`.
+简洁看板将每轮完整指标按原字段保存到训练目录的 `swanlab_metrics_raw.jsonl`，包括奖励分项、
+各关节噪声和梯度、对手快照以及课程内部状态。需要在 SwanLab 查看全套原始曲线时，使用
+`--swanlab_metrics full`。流水线自动续训沿用已有 run 的格式，显式切换格式会创建新的看板 run。
+手动指定 `--swanlab_run_id` 时，给简洁看板续训需同时传 `--swanlab_metrics simple`。
 
-### Observability smoke verification (not a trained acceptance result)
+`acceptance.py` 定义了冻结验收的阈值。流程 run 的配置页在 **验收门槛** 显示方向和阈值，单位与实测图一致。
+每次评测的 `验收/结果摘要` 显示用掉的训练轮数、是否晋级以及未达标项的实测值和门槛。完整报告随流程 run 保存。
 
-On 2026-11-23, an independent **CPU-only** fast-surrogate smoke ran 128 courts for two PPO iterations and
-uploaded [SwanLab run `cl5p7bjc`](https://swanlab.cn/@shihuaidexianyu/badmintonlab-be2e/runs/cl5p7bjc).
-Cloud readback confirmed two actual points for all 24 sampled applicable keys, including every
-`Reward_Transition` component, `Reward_Per_Second`, rally/serve sample counts, tactical action statistics,
-Actor/Critic active state, and all eight baseline styles. At the last iteration the eight style counts summed
-to exactly 128 active baseline courts. This validates collection and upload only; it is not a policy-quality
-or frozen-gate result. Stage 2's full level/denominator key contract and the orchestrator's Eval/Pipeline
-payloads are covered by simulator-free tests; a future real Stage 2 run and PhysX Stage 3 run still need
-their own cloud and numerical verification.
-
-### Frozen acceptance: target versus actual
-
-`acceptance.py` is the single threshold source used by the three evaluators and by the SwanLab reporter.
-After each stage gate, the orchestrator uploads:
-
-- `Eval/<stage>/actual/<criterion>` — measured frozen-evaluation value;
-- `Eval/<stage>/target/<criterion>` — required threshold;
-- `Eval/<stage>/margin/<criterion>` — signed distance to the threshold, **positive means passing**;
-- `Eval/<stage>/passed/<criterion>` — `0` or `1`;
-- `Eval/<stage>/criteria_passed`, `criteria_total`, `criteria_pass_fraction`, `gate_passed` — summary.
-
-The full threshold map, comparison direction and report path are also stored in SwanLab config under
-`acceptance_targets`. `TrainingReadiness/*` is only an in-training curriculum/PFSP signal; it is **not**
-a substitute for these frozen `Eval/*` gates. Likewise, an L4 ladder count means those envs unlocked the
-L4 frontier, not that the final Stage 2/3 acceptance gates passed.
+2026-11-23 的旧版全量采集验证使用 CPU 快速代理完成了两轮 PPO，并在
+[SwanLab run `cl5p7bjc`](https://swanlab.cn/@shihuaidexianyu/badmintonlab-be2e/runs/cl5p7bjc) 核验了采集结果。

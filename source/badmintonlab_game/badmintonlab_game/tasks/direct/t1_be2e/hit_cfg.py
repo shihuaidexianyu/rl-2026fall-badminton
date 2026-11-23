@@ -178,6 +178,7 @@ class Be2eHitCurriculumCfg:
     ladder_init_level: int = 0
     ladder_replay_prob: float = 0.25
     ladder_l4_rally_prob: float = 0.70
+    ladder_mode: str = "legacy"
 
 
 @configclass

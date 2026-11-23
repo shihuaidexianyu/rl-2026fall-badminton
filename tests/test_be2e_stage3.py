@@ -298,7 +298,9 @@ def test_pfsp_pool_warmup_promotion_and_priority():
     # match_type must NOT change retroactively for courts that haven't reset yet: every court is still
     # mid-rally against its warmup-phase opponent at the instant promotion happens.
     assert (pool.match_type == MATCH_BASE).all()
-    # Once a court actually resets, it picks up the new in_selfplay=True phase (and a valid hist_slot).
+    # Completed rallies unlock the final mix, which each court picks up on its next reset.
+    while pool.selfplay_ramp_progress < 1.0:
+        pool.record_outcomes(ids, pool.learner_side.clone())
     pool.assign_on_reset(ids)
     assert (pool.match_type[: pool.n_self] == MATCH_SELF).all()
     assert (pool.match_type[pool.n_self : pool.n_self + pool.n_hist] == MATCH_HIST).all()
@@ -447,6 +449,48 @@ def test_pfsp_pool_promotion_does_not_disturb_live_courts():
 
 def _mlp():
     return TAC.build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64))
+
+
+def test_pfsp_auto_ramp_unlocks_only_reset_courts_and_survives_resume():
+    ids = torch.arange(20)
+    pool = PFSPOpponentPool(len(ids), "cpu", min_warmup_rallies=len(ids))
+    assert pool.record_outcomes(ids, pool.learner_side.clone(), actor_for_promotion=_mlp(), mean_rally_hits=2.0)
+    assert pool.in_selfplay and pool.selfplay_ramp_progress == 0.0
+    pool.assign_on_reset(ids)
+    assert (pool.match_type == MATCH_BASE).all()
+
+    for _ in range(2):
+        pool.record_outcomes(ids, pool.learner_side.clone())
+    assert pool.selfplay_ramp_progress == 0.5
+    reset = torch.tensor([0, 5, 10, 13, 19])
+    pool.assign_on_reset(reset)
+    assert pool.match_type[reset].tolist() == [MATCH_SELF, MATCH_BASE, MATCH_HIST, MATCH_BASE, MATCH_BASE]
+    assert (pool.match_type[torch.tensor([1, 11])] == MATCH_BASE).all()
+
+    state = pool.state_dict()
+    resumed = PFSPOpponentPool(len(ids), "cpu")
+    resumed.load_state_dict(state)
+    assert resumed.selfplay_ramp_progress == 0.5
+    assert (resumed.match_type == MATCH_SELF).sum() == 5
+    assert (resumed.match_type == MATCH_HIST).sum() == 3
+    for _ in range(2):
+        resumed.record_outcomes(ids, resumed.learner_side.clone())
+    assert resumed.selfplay_ramp_progress == 1.0
+    assert (resumed.match_type == MATCH_SELF).sum() == 5
+    resumed.assign_on_reset(ids)
+    assert (resumed.match_type == MATCH_SELF).sum() == 10
+    assert (resumed.match_type == MATCH_HIST).sum() == 6
+
+    fixed = PFSPOpponentPool(len(ids), "cpu", initial_phase="selfplay", selfplay_ramp_rallies=0)
+    fixed.load_state_dict(state)
+    assert fixed.selfplay_ramp_progress == 1.0
+    assert (fixed.match_type == MATCH_SELF).sum() == 10
+
+    state.pop("selfplay_ramp_start")
+    state.pop("selfplay_ramp_rallies")
+    resumed.load_state_dict(state)
+    assert resumed.selfplay_ramp_progress == 1.0
+    assert (resumed.match_type == MATCH_SELF).sum() == 10
 
 
 def test_pfsp_pool_eviction_never_retargets_live_courts_but_stops_sampling_them():
@@ -839,8 +883,12 @@ def test_physx_wrapper_promotion_resume_and_async_historical_routing():
         mean_rally_hits=4.0,
     )
     vec._reset_wrapper_buffers(ids)
+    assert (vec.pool.match_type == MATCH_BASE).all()
+    for _ in range(3):
+        vec.pool.record_outcomes(ids, vec.pool.learner_side.clone())
+    vec._reset_wrapper_buffers(ids)
     hist_ids = (vec.pool.match_type == MATCH_HIST).nonzero(as_tuple=False).squeeze(-1)
-    assert len(hist_ids) == vec.pool.n_hist and (vec.pool.hist_slot[hist_ids] >= 0).all()
+    assert len(hist_ids) == 2 and (vec.pool.hist_slot[hist_ids] >= 0).all()
 
     calls = _spy_historical_actions(vec.pool)
     vec.step(torch.zeros((n, OL.HL_ACT_DIM)))
@@ -893,8 +941,12 @@ def test_fast_wrapper_promotion_resume_and_async_historical_routing():
         mean_rally_hits=4.0,
     )
     vec._reset_courts(ids)
+    assert (vec.pool.match_type == MATCH_BASE).all()
+    for _ in range(3):
+        vec.pool.record_outcomes(ids, vec.pool.learner_side.clone())
+    vec._reset_courts(ids)
     hist_ids = (vec.pool.match_type == MATCH_HIST).nonzero(as_tuple=False).squeeze(-1)
-    assert len(hist_ids) == vec.pool.n_hist and (vec.pool.hist_slot[hist_ids] >= 0).all()
+    assert len(hist_ids) == 2 and (vec.pool.hist_slot[hist_ids] >= 0).all()
 
     calls = _spy_historical_actions(vec.pool)
     vec.step(torch.zeros((n, OL.HL_ACT_DIM)))

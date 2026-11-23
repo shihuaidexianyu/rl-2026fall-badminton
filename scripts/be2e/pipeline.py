@@ -9,8 +9,8 @@ Examples (from the repository root, after ``source /personal_fast_storage/badmin
     python scripts/be2e/pipeline.py --name full_v1 --swanlab_mode offline
 
 Re-running the same command resumes crashed training from its newest checkpoint. A completed stage is
-skipped. A failed evaluation gate is a deliberate stop, not a retryable crash: improve or extend the
-previous policy explicitly instead of letting automation hide a failed milestone.
+skipped. Scheduled checks promote the first passing frozen evaluation checkpoint. Exhausting the
+training budget without a pass stops the pipeline.
 """
 
 from __future__ import annotations
@@ -27,10 +27,27 @@ from badmintonlab_game.be2e.pipeline import (
     DEFAULT_STAGES,
     GateFailed,
     Pipeline,
+    atomic_json,
     load_json,
     swanlab_metadata,
 )
 from badmintonlab_game.be2e.swanlab_logger import init_swanlab_run, write_run_metadata
+from badmintonlab_game.be2e.swanlab_metrics import (
+    METRIC_VIEWS,
+    gate_metrics,
+    gate_summary,
+    gate_targets,
+    saved_metric_view,
+)
+
+_EVENT_NAMES = {
+    "started": "开始",
+    "completed": "完成",
+    "checkpoint_ready": "已保存待验收",
+    "needs_training": "需要续训",
+    "gate_failed": "验收失败",
+    "failed": "运行失败",
+}
 
 
 def numeric_metrics(value: Any, prefix: str = "") -> dict[str, float]:
@@ -52,9 +69,12 @@ class PipelineEventLogger:
         self.pipeline_dir = pipeline_dir
         self.run = None
         self.step = 0
+        self.step_path = pipeline_dir / "params" / "swanlab_event_step.json"
         if args.swanlab_mode == "disabled":
             return
         previous = swanlab_metadata(pipeline_dir)
+        previous_view = saved_metric_view(previous) if previous else None
+        self.metric_view = args.swanlab_metrics or previous_view or "simple"
         settings = {
             "project": args.swanlab_project,
             "mode": args.swanlab_mode,
@@ -62,8 +82,15 @@ class PipelineEventLogger:
             "name": f"{args.name}-orchestrator",
             "tags": ["be2e", "pipeline"],
             "job_type": "pipeline",
-            "run_id": previous.get("id") if previous and previous.get("mode") == "online" else None,
+            "run_id": (
+                previous["id"]
+                if previous
+                and previous.get("mode") == args.swanlab_mode == "online"
+                and self.metric_view == previous_view
+                else None
+            ),
             "resume": "allow",
+            "metric_view": self.metric_view,
         }
         config = {
             "pipeline": args.name,
@@ -72,7 +99,13 @@ class PipelineEventLogger:
             "acceptance_targets": acceptance_config(),
             "acceptance_source": "frozen eval_s1b/eval_stage2/eval_stage3 gates; export numeric checks",
         }
+        if self.metric_view == "simple":
+            config["验收门槛"] = gate_targets()
         self.run = init_swanlab_run(log_dir=pipeline_dir, settings=settings, config=config)
+        if self.step_path.is_file():
+            previous_step = load_json(self.step_path)
+            if previous_step.get("run_id") == str(self.run.id):
+                self.step = int(previous_step["step"])
         metadata_path = write_run_metadata(pipeline_dir, self.run, settings=settings)
         print(f"[pipeline] SwanLab metadata: {metadata_path}", flush=True)
         if self.run.mode == "online":
@@ -81,32 +114,59 @@ class PipelineEventLogger:
     def event(self, stage: str, status: str, **metrics: float) -> None:
         if self.run is None:
             return
-        self.step += 1
-        safe_status = status.replace("/", "_")
         stage_index = next(index for index, item in enumerate(DEFAULT_STAGES, 1) if item.id == stage)
         state_path = self.pipeline_dir / "state.json"
         state = load_json(state_path) if state_path.is_file() else {"stages": {}}
         completed = sum(item.get("status") == "completed" for item in state["stages"].values())
         total = len(DEFAULT_STAGES)
-        data = {
-            f"Pipeline/{safe_status}": float(stage_index),
-            "Pipeline/current_stage_index": float(stage_index),
-            "Pipeline/stages_completed": float(completed),
-            "Pipeline/stages_total": float(total),
-            "Pipeline/stages_remaining": float(total - completed),
-            "Pipeline/completion_fraction": float(completed / total),
-        }
-        data.update({f"Pipeline/{stage}/{key}": float(value) for key, value in metrics.items()})
+        if self.metric_view == "simple":
+            data = {
+                "流程/当前步骤": float(stage_index),
+                "流程/已完成步骤数": float(completed),
+                "流程/完成进度 (%)": 100 * completed / total,
+                f"流程/{_EVENT_NAMES[status]}的步骤": float(stage_index),
+            }
+        else:
+            safe_status = status.replace("/", "_")
+            data = {
+                f"Pipeline/{safe_status}": float(stage_index),
+                "Pipeline/current_stage_index": float(stage_index),
+                "Pipeline/stages_completed": float(completed),
+                "Pipeline/stages_total": float(total),
+                "Pipeline/stages_remaining": float(total - completed),
+                "Pipeline/completion_fraction": float(completed / total),
+            }
+            data.update({f"Pipeline/{stage}/{key}": float(value) for key, value in metrics.items()})
+        self._log(data)
+
+    def _log(self, data: dict[str, Any]) -> None:
+        self.step += 1
+        atomic_json(self.step_path, {"run_id": str(self.run.id), "step": self.step})
         self.run.log(data, step=self.step)
 
-    def report(self, stage: str, report: dict[str, Any], path: Path) -> None:
+    def report(
+        self,
+        stage: str,
+        report: dict[str, Any],
+        path: Path,
+        *,
+        rounds: int | None = None,
+        iteration_budget: int | None = None,
+    ) -> None:
         if self.run is None:
             return
-        self.step += 1
-        metrics = {f"Gate/{stage}/{key}": value for key, value in numeric_metrics(report).items()}
-        metrics.update(acceptance_metrics(stage, report))
+        if self.metric_view == "simple":
+            metrics = gate_metrics(stage, report)
+        else:
+            metrics = {f"Gate/{stage}/{key}": value for key, value in numeric_metrics(report).items()}
+            metrics.update(acceptance_metrics(stage, report))
         metrics = {key: value for key, value in metrics.items() if math.isfinite(value)}
-        self.run.log(metrics, step=self.step)
+        if self.metric_view == "simple" and metrics:
+            import swanlab
+
+            summary = gate_summary(stage, report, rounds=rounds, iteration_budget=iteration_budget)
+            metrics["验收/结果摘要"] = swanlab.Text(summary)
+        self._log(metrics)
         self.run.save(path, policy="live")
 
     def artifact(self, _stage: str, path: Path) -> None:
@@ -139,8 +199,9 @@ def print_status(pipeline_dir: Path) -> None:
 def print_plan() -> None:
     for index, stage in enumerate(DEFAULT_STAGES, 1):
         inputs = ", ".join(f"{key}={value}" for key, value in stage.inputs.items()) or "from scratch"
-        iterations = f", iterations={stage.iterations}" if stage.iterations is not None else ""
-        print(f"{index:2d}. {stage.id:12s} {stage.kind:13s} {inputs}{iterations}")
+        iterations = f", max_iterations={stage.iterations}" if stage.iterations is not None else ""
+        checks = f", evaluate_every={stage.eval_every}" if stage.eval_every is not None else ""
+        print(f"{index:2d}. {stage.id:12s} {stage.kind:13s} {inputs}{iterations}{checks}")
 
 
 def main() -> int:
@@ -150,6 +211,7 @@ def main() -> int:
     parser.add_argument("--max_attempts", type=int, default=3, help="Total attempts per stage, including the first.")
     parser.add_argument("--swanlab_mode", choices=("online", "offline", "local", "disabled"), default="online")
     parser.add_argument("--swanlab_project", default="badmintonlab-be2e")
+    parser.add_argument("--swanlab_metrics", choices=METRIC_VIEWS, help="Select the dashboard format.")
     parser.add_argument("--status", action="store_true", help="Print persisted state without starting anything.")
     parser.add_argument("--plan", action="store_true", help="Print the DAG without creating processes or state.")
     args = parser.parse_args()
@@ -182,7 +244,12 @@ def main() -> int:
             pipeline_dir=pipeline_dir,
             name=args.name,
             max_attempts=args.max_attempts,
-            swanlab={"mode": args.swanlab_mode, "project": args.swanlab_project, "group": args.name},
+            swanlab={
+                "mode": args.swanlab_mode,
+                "project": args.swanlab_project,
+                "group": args.name,
+                "metric_view": args.swanlab_metrics,
+            },
             event_logger=logger,
         )
         pipeline.run()

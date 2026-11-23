@@ -5,7 +5,8 @@ Stage A (``warmup``):
     ``ema_win_vs_baseline >= promote_win_rate`` across at least ``min_warmup_rallies`` rallies.
 
 Stage B (``selfplay``):
-    Splits courts into three disjoint partitions (all strictly On-Policy):
+    After auto-promotion, completed rallies gradually unlock the target partitions. A court
+    picks up its new assignment at its next reset. The final partitions are:
       * ``frac_self`` (default 50%): latest policy vs latest policy ("左脚踩右脚" main engine)
       * ``frac_hist`` (default 30%): latest policy vs PFSP-sampled historical policy snapshots
       * ``frac_base`` (default 20%): latest policy vs multi-style hardcoded anchor baseline
@@ -63,6 +64,7 @@ class PFSPOpponentPool:
         frac_self: float = 0.50,
         frac_hist: float = 0.30,
         frac_base: float = 0.20,
+        selfplay_ramp_rallies: int | None = None,
         max_snapshots: int = 20,
         pfsp_power: float = 2.0,
         pfsp_floor: float = 0.05,
@@ -79,6 +81,8 @@ class PFSPOpponentPool:
             raise ValueError(f"frac_self + frac_hist + frac_base must sum to 1.0, got {total_f}")
         if int(max_snapshots) < 1:
             raise ValueError(f"max_snapshots must be >= 1, got {max_snapshots}")
+        if selfplay_ramp_rallies is not None and selfplay_ramp_rallies < 0:
+            raise ValueError("selfplay_ramp_rallies must be non-negative")
 
         self.num_courts = int(num_courts)
         self.device = torch.device(device)
@@ -132,7 +136,18 @@ class PFSPOpponentPool:
         self.ema_rally_hits: float = 0.0
         self.ema_timeout: float = 0.0
         self.completed_rallies: int = 0
+        self.selfplay_ramp_rallies = 4 * self.num_courts if selfplay_ramp_rallies is None else selfplay_ramp_rallies
+        self.selfplay_ramp_start: int | None = None
         self._refresh_match_types()
+
+    @property
+    def selfplay_ramp_progress(self) -> float:
+        if not self.in_selfplay:
+            return 0.0
+        if self.selfplay_ramp_start is None or self.selfplay_ramp_rallies == 0:
+            return 1.0
+        elapsed = self.completed_rallies - self.selfplay_ramp_start
+        return min(1.0, max(0.0, elapsed / self.selfplay_ramp_rallies))
 
     def _refresh_match_types(self, court_ids: torch.Tensor | None = None) -> None:
         """Assign ``match_type`` for ``court_ids`` (default: all courts) from the active phase/archive state.
@@ -146,18 +161,15 @@ class PFSPOpponentPool:
         ids = torch.arange(self.num_courts, device=self.device) if court_ids is None else court_ids
         if len(ids) == 0:
             return
-        if not self.in_selfplay:
-            self.match_type[ids] = MATCH_BASE
+        self.match_type[ids] = MATCH_BASE
+        progress = self.selfplay_ramp_progress
+        if progress == 0.0:
             return
-        is_self = ids < self.n_self
-        is_hist = (ids >= self.n_self) & (ids < self.n_self + self.n_hist)
+        is_self = ids < int(self.n_self * progress)
         self.match_type[ids[is_self]] = MATCH_SELF
         if self.num_active_snapshots > 0:
+            is_hist = (ids >= self.n_self) & (ids < self.n_self + int(self.n_hist * progress))
             self.match_type[ids[is_hist]] = MATCH_HIST
-        else:
-            # Before first historical snapshot exists, use baseline anchor (never idle courts)
-            self.match_type[ids[is_hist]] = MATCH_BASE
-        self.match_type[ids[~is_self & ~is_hist]] = MATCH_BASE
 
     @property
     def num_active_snapshots(self) -> int:
@@ -385,17 +397,18 @@ class PFSPOpponentPool:
             and quality_ok
         ):
             self.in_selfplay = True
+            self.selfplay_ramp_start = self.completed_rallies
             if actor_for_promotion is not None:
                 self.add_snapshot(actor_for_promotion, iteration=iteration, tag=f"warmup_grad_{iteration}")
             # NOTE: intentionally do NOT touch match_type/hist_slot here. Every court is still mid-rally
             # against its warmup-phase opponent; switching match_type now would swap opponent identity out
-            # from under a live rally. assign_on_reset() picks up the new in_selfplay=True phase (and a
-            # valid hist_slot) for each court independently, the next time that specific court resets.
+            # from under a live rally. Each resetting court uses the current unlocked quota.
             print(
                 f"[PFSP] Auto-promoted warmup -> selfplay! "
                 f"(win_vs_base={self.ema_win_base:.3f} >= {self.promote_win_rate:.2f}, "
                 f"hits={self.ema_rally_hits:.2f}, srv_flt={self.ema_serve_fault:.3f}, "
-                f"fall={self.ema_self_fall:.3f} over {self.warmup_rallies} rallies, snapshots={len(self.snapshots)})",
+                f"fall={self.ema_self_fall:.3f} over {self.warmup_rallies} rallies, snapshots={len(self.snapshots)}, "
+                f"ramp_rallies={self.selfplay_ramp_rallies})",
                 flush=True,
             )
             return True
@@ -418,6 +431,8 @@ class PFSPOpponentPool:
             "in_selfplay": self.in_selfplay,
             "warmup_rallies": self.warmup_rallies,
             "completed_rallies": self.completed_rallies,
+            "selfplay_ramp_start": self.selfplay_ramp_start,
+            "selfplay_ramp_rallies": self.selfplay_ramp_rallies,
             "ema_timeout": self.ema_timeout,
             "last_archive_iter": self.last_archive_iter,
             "ema_win_base": self.ema_win_base,
@@ -443,6 +458,10 @@ class PFSPOpponentPool:
         self.in_selfplay = bool(state.get("in_selfplay", self.in_selfplay))
         self.warmup_rallies = int(state.get("warmup_rallies", 0))
         self.completed_rallies = int(state.get("completed_rallies", 0))
+        ramp_start = state.get("selfplay_ramp_start")
+        self.selfplay_ramp_start = None if ramp_start is None else int(ramp_start)
+        if self.selfplay_ramp_rallies > 0:
+            self.selfplay_ramp_rallies = max(0, int(state.get("selfplay_ramp_rallies", self.selfplay_ramp_rallies)))
         self.ema_timeout = float(state.get("ema_timeout", 0.0))
         self.ema_win_base = float(state.get("ema_win_base", 0.0))
         # The old denominator cannot be reconstructed; require fresh baseline evidence for pending promotion.
