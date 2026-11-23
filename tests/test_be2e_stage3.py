@@ -720,6 +720,8 @@ def test_selfplay_hierarchical_vecenv_macro_latch_and_ppo_step():
     assert done_stats["learner_fall"].tolist() == [False, False]
     assert math.isclose(extras["log"]["SP/serve_fault_rate"].item(), 0.5, abs_tol=1e-6)
     assert math.isclose(extras["log"]["SP/serve_contact_rate"].item(), 0.5, abs_tol=1e-6)
+    assert extras["log"]["Reward_Transition/rally_outcome"].item() == pytest.approx(1 / n)
+    _assert_reward_breakdown(rew, extras)
 
     # Zero reward coefficient must disable only the penalty, never fall-event collection.
     zero_fall_cfg = SimpleNamespace(**(vars(sp_cfg) | {"self_fall_penalty": 0.0}))
@@ -1209,6 +1211,7 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     for _ in range(25):
         obs, rew, dones, extras = env.step(torch.zeros((64, OL.HL_ACT_DIM)))
         assert torch.isfinite(obs["policy"]).all() and torch.isfinite(rew).all()
+        _assert_reward_breakdown(rew, extras)
         if dones.any():
             rallies += int(dones.sum().item())
             hits_seen += float(extras["log"].get("SP/mean_rally_hits", 0.0)) * int(dones.sum().item())
@@ -1228,11 +1231,21 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     for _ in range(4):
         act = ppo.act(cur)
         cur, r, d, ex = env.step(act)
+        _assert_reward_breakdown(r, ex)
         ppo.process_env_step(cur, r, d, ex)
     ppo.compute_returns(cur)
     stats = ppo.update()
     assert all(math.isfinite(v) for v in stats.values())
 
+
+def _assert_reward_breakdown(reward, extras):
+    log = extras["log"]
+    prefix = "Reward_Transition/"
+    parts = ("action_smooth", "action_saturation", "net_cross", "self_fall", "rally_outcome")
+    torch.testing.assert_close(sum(log[prefix + name] for name in parts), reward.mean(), atol=1e-6, rtol=0)
+    torch.testing.assert_close(log[prefix + "total"], reward.mean())
+    duration = extras["stage3_transition_steps"].float().mean() * extras["stage3_step_seconds"]
+    torch.testing.assert_close(log[prefix + "duration_s"], duration)
 
 
 def test_pfsp_includes_timeout_attempts_in_win_rates_and_resume():

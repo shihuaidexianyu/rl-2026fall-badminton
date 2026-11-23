@@ -22,7 +22,15 @@ def aggregate_rollout_logs(ep_infos: list[dict[str, Any]], device: Any) -> dict[
             tensor = torch.as_tensor(value, device=device).reshape(-1)
             if tensor.numel():
                 groups.setdefault(key, []).append(tensor)
-    return {key: torch.cat(values).float().mean() for key, values in groups.items()}
+    metrics = {key: torch.cat(values).float().mean() for key, values in groups.items()}
+    duration = metrics.get("Reward_Transition/duration_s")
+    if duration is not None:
+        metrics.update({
+            key.replace("Reward_Transition/", "Reward_Per_Second/"): value / duration
+            for key, value in metrics.items()
+            if key.startswith("Reward_Transition/") and key != "Reward_Transition/duration_s"
+        })
+    return metrics
 
 
 def _float(value: Any) -> float:

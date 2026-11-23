@@ -145,6 +145,10 @@ offline without killing training, so check `params/swanlab.json: mode` before tr
 | Panel | Actual metrics | Target / interpretation |
 |---|---|---|
 | Iteration progress | `Progress/iterations_completed`, `Progress/iterations_remaining`, `Progress/completion_fraction` | `Progress/iterations_target`; ETA is `Progress/estimated_eta_s`, throughput is `Perf/total_fps`. |
+| Throughput | `Throughput/learner_samples_per_s`, `Throughput/rollout_samples_per_s` | The first includes rollout and PPO update time. The second measures rollout only. Stage 3 samples are tactical decisions. |
+| Stage 1 and 2 behavior | `Loco/*`, `Diag/*`, `Episode_Termination/*`, `Hit/*`, `Jump/*`, `Skill/*` | Compare tracking, falls, movement speed, serve legality, contact, return placement and multi-shot quality. Metrics appear when the rollout observes the relevant sample. |
+| Stage 1 and 2 rewards | `Episode_Reward/<term>` | Signed reward contribution for finished episodes, divided by the configured episode horizon in seconds. |
+| Stage 3 rewards | `Reward_Transition/<term>`, `Reward_Per_Second/<term>` | Signed learner-only contributions before PPO discounting. Includes action smoothness, saturation, net cross, self-fall and rally outcome. Per-second values use elapsed learner simulation time. |
 | Actor / Critic | `LearningState/actor_frozen`, `critic_frozen`, `actor_active`, `critic_active`, actor/critic LR, update batch counts, warmup remaining | `LearningState/critic_ev` versus `Target/PPO/critic_unfreeze_ev`; `Loss/mean_kl` versus `Target/PPO/desired_kl` and `max_kl`. |
 | Optimization health | `LearningState/*grad_norm_mean`, `*grad_norm_max`, `LearningState/kl_early_stop`, `Policy/action_std_*` | `Policy/std_per_joint/<name>` exposes each low-level joint or each of the six tactical actions. |
 | Hierarchical freeze scope | `LearningState/low_level_actor_frozen`, `high_level_training_scope` | In Stage 3 the low-level executor is frozen while the tactical Actor/Critic trains. |

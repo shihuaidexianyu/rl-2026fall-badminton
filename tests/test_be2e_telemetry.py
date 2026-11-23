@@ -27,6 +27,18 @@ def test_rollout_logs_keep_late_reward_and_behavior_keys():
     }
 
 
+def test_stage3_reward_rates_use_total_elapsed_time():
+    metrics = aggregate_rollout_logs(
+        [
+            {"Reward_Transition/duration_s": 0.05, "Reward_Transition/rally_outcome": 1.0},
+            {"Reward_Transition/duration_s": 0.15, "Reward_Transition/rally_outcome": 0.0},
+        ],
+        "cpu",
+    )
+    assert metrics["Reward_Transition/rally_outcome"] == 0.5
+    assert metrics["Reward_Per_Second/rally_outcome"] == 5.0
+
+
 def _stage1_report() -> dict:
     return {
         "travel_speed": 0.60,

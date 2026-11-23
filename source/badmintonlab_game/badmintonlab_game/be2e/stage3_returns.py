@@ -2,10 +2,38 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 
 REFERENCE_SECONDS = 0.20
 RETURN_CLOCK_VERSION = 1
+
+
+def tactical_reward_log(
+    select_learner: Callable[[torch.Tensor], torch.Tensor],
+    rewards: torch.Tensor,
+    transition_steps: torch.Tensor,
+    learner_steps: torch.Tensor,
+    step_seconds: float,
+    action_smooth: torch.Tensor,
+    action_saturation: torch.Tensor,
+    net_cross: torch.Tensor,
+    self_fall: torch.Tensor,
+    winner: torch.Tensor,
+    win_reward: float,
+) -> dict[str, torch.Tensor]:
+    """Report undiscounted contributions per learner transition, prior to rally reset."""
+    steps = transition_steps.unsqueeze(-1)
+    won = winner.unsqueeze(-1) == torch.arange(2, device=winner.device)
+    outcome = (won.float() - won.flip((-1,)).float()) * win_reward
+    components = torch.stack((steps * action_smooth, steps * action_saturation, net_cross, self_fall, outcome), dim=-1)
+    means = select_learner(components).mean(dim=0)
+    names = ("action_smooth", "action_saturation", "net_cross", "self_fall", "rally_outcome")
+    result = {f"Reward_Transition/{name}": value for name, value in zip(names, means, strict=True)}
+    result["Reward_Transition/total"] = rewards.mean()
+    result["Reward_Transition/duration_s"] = learner_steps.float().mean() * step_seconds
+    return result
 
 
 def discount_macro_rewards(
