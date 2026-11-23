@@ -15,12 +15,26 @@ def _attempt(ladder, env_id=0, *, success=True, second=False, rally=False, falle
     ladder.episode_drill[ids] = int(second)
     sign = 1.0 if second else -1.0
     data = dict(
-        net_clear=True, missed=not success, fault=False, fallen=fallen, land_err=0.5,
-        peak_speed=2.40, contact_y_h=0.30 * sign, contact_yaw_abs=0.30, contact_face_nx=-0.85 * sign,
-        arc_command=0.8 * sign, actual_net_z=2.60 + 0.84 * sign, flight_s=0.90 + 0.36 * sign,
-        chase_initial_dist=3.4, chase_progress=1.5, rally_complete=True, rally=rally,
+        net_clear=True,
+        missed=not success,
+        fault=False,
+        fallen=fallen,
+        land_err=0.5,
+        peak_speed=2.40,
+        contact_y_h=0.30 * sign,
+        contact_yaw_abs=0.30,
+        contact_face_nx=-0.85 * sign,
+        arc_command=0.8 * sign,
+        actual_net_z=2.60 + 0.84 * sign,
+        flight_s=0.90 + 0.36 * sign,
+        chase_initial_dist=3.4,
+        chase_progress=1.5,
+        rally_complete=True,
+        rally=rally,
     )
-    return bool(ladder.update(ids, uses_tempo_arc=True, **{key: torch.tensor([value]) for key, value in data.items()})[0])
+    return bool(
+        ladder.update(ids, uses_tempo_arc=True, **{key: torch.tensor([value]) for key, value in data.items()})[0]
+    )
 
 
 def test_promotion_requires_recent_coverage_and_only_advances_the_settling_environment():
@@ -38,7 +52,9 @@ def test_promotion_requires_recent_coverage_and_only_advances_the_settling_envir
     assert ladder.level.tolist() == [2, 0]
 
 
-@pytest.mark.parametrize("results, next_level", [([False, True] * 3 + [True, True], 2), ([False, True] * 2 + [True] * 4, 3)])
+@pytest.mark.parametrize(
+    "results, next_level", [([False, True] * 3 + [True, True], 2), ([False, True] * 2 + [True] * 4, 3)]
+)
 def test_promotion_threshold_uses_the_full_window(results, next_level):
     ladder = PerEnvSkillLadder(1, "cpu", SkillLadderCfg(mode="windowed", replay_prob=0.0), init_level=2)
     for success in results[:-1]:
@@ -97,15 +113,22 @@ def test_lateral_feeder_and_transition_count_aggregation():
     side = torch.tensor([-1, 1]).repeat(16)
     heading = torch.linspace(-0.18, 0.18, 32)
     feed = sample_incoming_feed(
-        robot_xy, (0.25, 1.30), (0.90, 1.95), (0.55, 1.72),
-        dist_min_per_env=torch.full((32,), 0.25), dist_max_per_env=torch.full((32,), 1.30),
-        lateral_heading=heading, lateral_side=side, generator=torch.Generator().manual_seed(17),
+        robot_xy,
+        (0.25, 1.30),
+        (0.90, 1.95),
+        (0.55, 1.72),
+        dist_min_per_env=torch.full((32,), 0.25),
+        dist_max_per_env=torch.full((32,), 1.30),
+        lateral_heading=heading,
+        lateral_side=side,
+        generator=torch.Generator().manual_seed(17),
     )
     dx, dy = (feed["target"][:, :2] - robot_xy).T
     assert ((dy * heading.cos() - dx * heading.sin()) * side >= 0.12).all()
 
     metrics = skill_level_sample_metrics(
-        torch.tensor([0, 1, 1]), passed=torch.tensor([False, False, True]),
+        torch.tensor([0, 1, 1]),
+        passed=torch.tensor([False, False, True]),
         is_replay=torch.tensor([False, False, True]),
         events={"fallback": torch.tensor([False, True, False])},
     )

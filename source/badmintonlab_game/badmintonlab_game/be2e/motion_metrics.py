@@ -74,6 +74,7 @@ def summarize_shot_motion(
     """
     contacts = [record for record in records if record.get("contact", 0.0) > 0.5]
     side = [record for record in contacts if _finite(record, "contact_y_h")]
+
     def intent(record: Mapping[str, float]) -> float:
         # Some historical files wrote actual side to prefer_forehand and intent to intended_forehand.
         for key in ("intended_forehand", "prefer_forehand"):

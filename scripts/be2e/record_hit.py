@@ -26,7 +26,9 @@ parser.add_argument(
     default=None,
     help="Explicit low-level PD target overshoot override; otherwise read checkpoint metadata or its params/env.yaml.",
 )
-parser.add_argument("--task", default="T1-Be2e-Hit2BFast-v0", help="Env task (e.g. T1-Be2e-Hit2BFast-v0 or T1-Be2e-Hit2B-v0).")
+parser.add_argument(
+    "--task", default="T1-Be2e-Hit2BFast-v0", help="Env task (e.g. T1-Be2e-Hit2BFast-v0 or T1-Be2e-Hit2B-v0)."
+)
 parser.add_argument("--output", default="outputs/videos/be2e_s2_hit_demo.mp4", help="Output MP4 path.")
 parser.add_argument("--tag", default="be2e_s2b", help="Short label shown in the HUD.")
 parser.add_argument("--seed", type=int, default=42)
@@ -222,9 +224,27 @@ SCENARIOS = [
         "robot_xy": (-3.50, 0.0),
         "robot_yaw": 0.0,
         "shots": [
-            {"ball_start": (3.4, 0.3, 1.8), "ball_hit": (-3.25, -0.20, 1.02), "flight_s": 1.25, "target_xy": (4.2, -0.5), "arc": 0.2},
-            {"ball_start": (3.6, -0.7, 1.9), "ball_hit": (-3.30, 0.15, 0.90), "flight_s": 1.25, "target_xy": (4.0, 0.8), "arc": 0.3},
-            {"ball_start": (3.2, 0.6, 1.8), "ball_hit": (-3.45, -0.30, 1.15), "flight_s": 1.20, "target_xy": (4.5, 0.0), "arc": 0.0},
+            {
+                "ball_start": (3.4, 0.3, 1.8),
+                "ball_hit": (-3.25, -0.20, 1.02),
+                "flight_s": 1.25,
+                "target_xy": (4.2, -0.5),
+                "arc": 0.2,
+            },
+            {
+                "ball_start": (3.6, -0.7, 1.9),
+                "ball_hit": (-3.30, 0.15, 0.90),
+                "flight_s": 1.25,
+                "target_xy": (4.0, 0.8),
+                "arc": 0.3,
+            },
+            {
+                "ball_start": (3.2, 0.6, 1.8),
+                "ball_hit": (-3.45, -0.30, 1.15),
+                "flight_s": 1.20,
+                "target_xy": (4.5, 0.0),
+                "arc": 0.0,
+            },
         ],
         "max_s": 9.8,
     },
@@ -294,9 +314,27 @@ FULLCOURT_SCENARIOS = [
         "robot_xy": (-3.40, 0.0),
         "robot_yaw": 0.0,
         "shots": [
-            {"ball_start": (3.5, 0.6, 1.9), "ball_hit": (-4.20, -0.85, 1.05), "flight_s": 1.35, "target_xy": (4.6, -1.0), "arc": 0.35},
-            {"ball_start": (3.4, -0.8, 1.8), "ball_hit": (-2.30, 0.55, 0.88), "flight_s": 1.40, "target_xy": (4.8, 1.2), "arc": 0.45},
-            {"ball_start": (3.6, 0.5, 1.9), "ball_hit": (-4.10, 0.65, 1.18), "flight_s": 1.35, "target_xy": (3.4, -1.4), "arc": -0.15},
+            {
+                "ball_start": (3.5, 0.6, 1.9),
+                "ball_hit": (-4.20, -0.85, 1.05),
+                "flight_s": 1.35,
+                "target_xy": (4.6, -1.0),
+                "arc": 0.35,
+            },
+            {
+                "ball_start": (3.4, -0.8, 1.8),
+                "ball_hit": (-2.30, 0.55, 0.88),
+                "flight_s": 1.40,
+                "target_xy": (4.8, 1.2),
+                "arc": 0.45,
+            },
+            {
+                "ball_start": (3.6, 0.5, 1.9),
+                "ball_hit": (-4.10, 0.65, 1.18),
+                "flight_s": 1.35,
+                "target_xy": (3.4, -1.4),
+                "arc": -0.15,
+            },
         ],
         "max_s": 11.2,
     },

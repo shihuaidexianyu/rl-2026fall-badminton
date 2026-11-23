@@ -6,10 +6,16 @@ from badmintonlab_game.be2e.stage2_feed_plan import Stage2FeedPlan
 
 def test_arc_pairs_share_feeds_targets_and_recovery_across_random_history():
     cfg = SimpleNamespace(
-        target_x_2b=(0.8, 6.2), target_y_2b=2.3, arc_range_2b=(-1.0, 1.0),
-        receive_flight_s_2b=(1.2, 1.55), receive_height_2b=(0.6, 1.5),
-        receive_target_bounds=(-6.2, -0.6, -2.35, 2.35), receive_max_req_speed=2.6,
-        receive_min_time_margin=0.35, high_intercept_prob=0.0, high_intercept_height=(1.65, 1.95),
+        target_x_2b=(0.8, 6.2),
+        target_y_2b=2.3,
+        arc_range_2b=(-1.0, 1.0),
+        receive_flight_s_2b=(1.2, 1.55),
+        receive_height_2b=(0.6, 1.5),
+        receive_target_bounds=(-6.2, -0.6, -2.35, 2.35),
+        receive_max_req_speed=2.6,
+        receive_min_time_margin=0.35,
+        high_intercept_prob=0.0,
+        high_intercept_height=(1.65, 1.95),
         rally_recover_s=(0.4, 1.0),
     )
 

@@ -120,9 +120,7 @@ class PFSPOpponentPool:
             0, NUM_BASELINE_STYLES, (self.num_courts,), dtype=torch.long, device=self.device
         )
         self.hist_slot = torch.full((self.num_courts,), -1, dtype=torch.long, device=self.device)
-        self.tie_sign = torch.where(
-            torch.rand(self.num_courts, device=self.device) < 0.5, 1.0, -1.0
-        )
+        self.tie_sign = torch.where(torch.rand(self.num_courts, device=self.device) < 0.5, 1.0, -1.0)
 
         # Historical snapshot archive & telemetry EMAs
         self.snapshots: list[ArchivedOpponent] = []
@@ -372,7 +370,9 @@ class PFSPOpponentPool:
                     r_i = float(wins_h[sm].mean().item())
                     snap = self.snapshots[idx]
                     a_i = 1.0 - (1.0 - self.ema_alpha) ** max(cnt / 16.0, 1.0)
-                    snap.ema_learner_win = r_i if snap.games == 0 else snap.ema_learner_win + a_i * (r_i - snap.ema_learner_win)
+                    snap.ema_learner_win = (
+                        r_i if snap.games == 0 else snap.ema_learner_win + a_i * (r_i - snap.ema_learner_win)
+                    )
                     snap.games += cnt
 
         # 3. Self-vs-Self sanity tracking (approximately half the decisively finished fraction)

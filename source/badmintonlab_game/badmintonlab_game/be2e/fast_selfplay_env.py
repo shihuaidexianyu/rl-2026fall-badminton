@@ -441,11 +441,19 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         p1 = torch.cat((self.player_xy[:, 1], self._z_height), dim=-1)
         v1 = torch.cat((self.player_vel[:, 1], self._z_zero), dim=-1)
         g0 = torch.stack(
-            (torch.sin(self.player_tilt[:, 0]), torch.zeros_like(self.player_tilt[:, 0]), -torch.cos(self.player_tilt[:, 0])),
+            (
+                torch.sin(self.player_tilt[:, 0]),
+                torch.zeros_like(self.player_tilt[:, 0]),
+                -torch.cos(self.player_tilt[:, 0]),
+            ),
             dim=-1,
         )
         g1 = torch.stack(
-            (torch.sin(self.player_tilt[:, 1]), torch.zeros_like(self.player_tilt[:, 1]), -torch.cos(self.player_tilt[:, 1])),
+            (
+                torch.sin(self.player_tilt[:, 1]),
+                torch.zeros_like(self.player_tilt[:, 1]),
+                -torch.cos(self.player_tilt[:, 1]),
+            ),
             dim=-1,
         )
         f_r0_s0 = pack_agent_frame_7d(p0, v0, wrap_to_pi(self.player_yaw[:, 0]), g0)
@@ -549,9 +557,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
     def _refresh_hl_obs(self) -> TensorDict:
         self._hl_obs_sides[0], self._hl_obs_sides[1] = self._compute_hl_obs_both()
-        obs_learner = self._extract_learner_tensor(
-            torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1)
-        )
+        obs_learner = self._extract_learner_tensor(torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1))
         td = TensorDict({"policy": obs_learner, "critic": obs_learner}, batch_size=[self.num_envs])
         self._cached_learner_obs = td
         return td
@@ -671,7 +677,13 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         )
         if intercept_gate is not None:
             rec_trig = rec_trig & intercept_gate
-        cand = still_active & (~self.rally_resolved) & (self.next_hitter == side) & (~self.shot_attempted[:, side]) & (srv_trig | rec_trig)
+        cand = (
+            still_active
+            & (~self.rally_resolved)
+            & (self.next_hitter == side)
+            & (~self.shot_attempted[:, side])
+            & (srv_trig | rec_trig)
+        )
         if not cand.any():
             return torch.empty(0, dtype=torch.long, device=self.device)
 
@@ -698,10 +710,14 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
 
         # 2. Lunge miss & fall chance (zero miss on comfortable serve; rises on stretched lunges)
         stretch = ((d_c - ch.comfort_reach_m) / max(ch.max_reach_m - ch.comfort_reach_m, 1e-3)).clamp(0.0, 1.0)
-        p_miss = torch.where(srv_c, torch.zeros_like(stretch), ch.base_miss_prob + ch.stretch_miss_prob * stretch.square())
+        p_miss = torch.where(
+            srv_c, torch.zeros_like(stretch), ch.base_miss_prob + ch.stretch_miss_prob * stretch.square()
+        )
         missed = (~srv_hi_flt) & (torch.rand(m, device=dev) < p_miss)
 
-        p_fall = torch.where(srv_c, torch.zeros_like(stretch), ch.base_fall_prob + ch.stretch_fall_prob * stretch.square())
+        p_fall = torch.where(
+            srv_c, torch.zeros_like(stretch), ch.base_fall_prob + ch.stretch_fall_prob * stretch.square()
+        )
         fell = (~srv_hi_flt) & (~self._fall_penalized[c_ids, side]) & (torch.rand(m, device=dev) < p_fall)
         if fell.any():
             fl_ids = c_ids[fell]
@@ -738,7 +754,9 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             ch.base_land_err_std_m + ch.stress_land_err_std_m * (stress * 0.5),
         )
         # Heavy-tail off-center racket mishits (reproduces real 1 ms out-of-bounds risk near sidelines)
-        mishit = (torch.rand(mh, device=dev) < (torch.where(srv_h, 0.04 + 0.10 * srv_stress, ch.mishit_prob + 0.10 * stress)).clamp(max=0.45))
+        mishit = torch.rand(mh, device=dev) < (
+            torch.where(srv_h, 0.04 + 0.10 * srv_stress, ch.mishit_prob + 0.10 * stress)
+        ).clamp(max=0.45)
         sig_xy = torch.where(mishit, sig_xy * ch.mishit_err_mult, sig_xy)
         land_xy = tgt_h + torch.randn((mh, 2), device=dev) * sig_xy.unsqueeze(-1)
         land_xy[:, 0] = land_xy[:, 0].clamp(0.25, 7.60)
@@ -855,18 +873,44 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             # During own opening serve, hold smooth hitting stance offset near (-2.80, -0.50)
             srv_g0 = torch.tensor((-2.80, -0.50), device=self.device).expand_as(home_w0)
             srv_g1 = -srv_g0
-            g0 = torch.where(chase0.unsqueeze(-1), self.anchor_xy[:, 0], torch.where((is_srv & (self.next_hitter == 0)).unsqueeze(-1), srv_g0, home_w0))
-            g1 = torch.where(chase1.unsqueeze(-1), self.anchor_xy[:, 1], torch.where((is_srv & (self.next_hitter == 1)).unsqueeze(-1), srv_g1, home_w1))
+            g0 = torch.where(
+                chase0.unsqueeze(-1),
+                self.anchor_xy[:, 0],
+                torch.where((is_srv & (self.next_hitter == 0)).unsqueeze(-1), srv_g0, home_w0),
+            )
+            g1 = torch.where(
+                chase1.unsqueeze(-1),
+                self.anchor_xy[:, 1],
+                torch.where((is_srv & (self.next_hitter == 1)).unsqueeze(-1), srv_g1, home_w1),
+            )
 
             np0, nv0, nr0, nt0 = _step_chassis_2d(
-                self.player_xy[:, 0], self.player_vel[:, 0], g0, self.player_rec[:, 0],
-                self.player_vmax[:, 0], self.player_amax[:, 0], -1.0, self.dt,
-                ch.kp_pos, ch.kd_vel, ch.recover_accel_scale, ch.recover_vmax_scale,
+                self.player_xy[:, 0],
+                self.player_vel[:, 0],
+                g0,
+                self.player_rec[:, 0],
+                self.player_vmax[:, 0],
+                self.player_amax[:, 0],
+                -1.0,
+                self.dt,
+                ch.kp_pos,
+                ch.kd_vel,
+                ch.recover_accel_scale,
+                ch.recover_vmax_scale,
             )
             np1, nv1, nr1, nt1 = _step_chassis_2d(
-                self.player_xy[:, 1], self.player_vel[:, 1], g1, self.player_rec[:, 1],
-                self.player_vmax[:, 1], self.player_amax[:, 1], 1.0, self.dt,
-                ch.kp_pos, ch.kd_vel, ch.recover_accel_scale, ch.recover_vmax_scale,
+                self.player_xy[:, 1],
+                self.player_vel[:, 1],
+                g1,
+                self.player_rec[:, 1],
+                self.player_vmax[:, 1],
+                self.player_amax[:, 1],
+                1.0,
+                self.dt,
+                ch.kp_pos,
+                ch.kd_vel,
+                ch.recover_accel_scale,
+                ch.recover_vmax_scale,
             )
             m2 = still_active.unsqueeze(-1)
             self.player_xy[:, 0] = torch.where(m2, np0, self.player_xy[:, 0])
@@ -1031,7 +1075,9 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             if learner_serves.any():
                 learner_serve_fault_rate = float((~srv_legal[learner_serves]).float().mean())
                 log["SP/learner_serve_fault_rate"] = learner_serve_fault_rate
-            actor_promo = self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
+            actor_promo = (
+                self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
+            )
             self.pool.record_outcomes(
                 done_ids,
                 macro_winner[done_ids],

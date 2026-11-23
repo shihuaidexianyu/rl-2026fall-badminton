@@ -191,7 +191,9 @@ class Stage4HierarchicalPolicy(nn.Module):
             opp_is_serve=flags[2],
             ball_outgoing=flags[3],
         )
-        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(self.high_level_actor(hl_obs.to(inference_device)).cpu())
+        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(
+            self.high_level_actor(hl_obs.to(inference_device)).cpu()
+        )
         effective_incoming = (flags[0] & intercept_gate) | flags[1]
 
         # Reset states are initialized before constructing the current low-level observation.

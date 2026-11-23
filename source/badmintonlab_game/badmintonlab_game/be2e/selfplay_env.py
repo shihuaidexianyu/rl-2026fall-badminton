@@ -271,7 +271,9 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
     def _env_origins(self) -> torch.Tensor:
         return self.unwrapped.scene.env_origins
 
-    def _canonical_frames_both(self) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    def _canonical_frames_both(
+        self,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         """Compute canonical 20 ms frames for both sides in one pass (no duplicate yaw/trig work)."""
         origins = self._env_origins()
         r0 = self._robots[0].data
@@ -401,9 +403,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         for side in (0, 1):
             _, _, _, _, hl_obs = self._compute_side_ball_and_hl(side)
             self._hl_obs_sides[side] = hl_obs
-        obs_learner = self._extract_learner_tensor(
-            torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1)
-        )
+        obs_learner = self._extract_learner_tensor(torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1))
         td = TensorDict({"policy": obs_learner, "critic": obs_learner}, batch_size=[self.num_envs])
         self._cached_learner_obs = td
         return td
@@ -758,7 +758,9 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             if learner_serves.any():
                 learner_serve_fault_rate = float((~srv_legal[learner_serves]).float().mean())
                 log["SP/learner_serve_fault_rate"] = learner_serve_fault_rate
-            actor_promo = self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
+            actor_promo = (
+                self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
+            )
             self.pool.record_outcomes(
                 done_ids,
                 macro_winner[done_ids],

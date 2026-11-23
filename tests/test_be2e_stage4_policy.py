@@ -263,7 +263,11 @@ def test_export_loads_without_training_modules_or_custom_ops(tmp_path):
     path = tmp_path / "stage4.pt"
     torch.jit.script(_policy().eval()).save(str(path))
     subprocess.run(
-        [sys.executable, "-I", "-c", """
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            """
 import sys
 import torch
 
@@ -279,7 +283,9 @@ for device in ['cpu'] + (['cuda'] if torch.cuda.is_available() else []):
             assert action.shape == (n, 23) and action.device == frame.device
             assert torch.isfinite(action).all()
 assert not any(name == 'badmintonlab_game' or name.startswith('badmintonlab_game.') for name in sys.modules)
-""", str(path)],
+""",
+            str(path),
+        ],
         check=True,
         timeout=45,
     )

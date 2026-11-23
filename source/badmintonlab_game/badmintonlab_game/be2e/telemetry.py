@@ -71,7 +71,9 @@ def aggregate_rollout_logs(ep_infos: list[dict[str, Any]], device: Any) -> dict[
                 groups.setdefault(key, []).append(tensor)
     metrics = {key: torch.cat(values).float().mean() for key, values in groups.items()}
     for key, values in groups.items():
-        if (key.startswith(("Skill/", "LocoCurriculum/", "Hit2ABCurriculum/")) and key.endswith(("_samples", "_count"))) or key in (
+        if (
+            key.startswith(("Skill/", "LocoCurriculum/", "Hit2ABCurriculum/")) and key.endswith(("_samples", "_count"))
+        ) or key in (
             "SP/rally_samples",
             "SP/learner_serve_attempts",
         ):

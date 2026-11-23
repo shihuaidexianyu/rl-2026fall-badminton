@@ -27,7 +27,9 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--low_level_checkpoint", required=True, help="Frozen Stage 2 1 ms low-level model_*.pt.")
 parser.add_argument("--high_level_checkpoint", required=True, help="Stage 3 high-level tactical model_*.pt.")
 parser.add_argument("--target_points", type=int, default=11, help="Points required to win the match.")
-parser.add_argument("--macro_steps", type=int, default=10, help="Low-level 50 Hz steps per tactical decision (10=5Hz, 1=50Hz).")
+parser.add_argument(
+    "--macro_steps", type=int, default=10, help="Low-level 50 Hz steps per tactical decision (10=5Hz, 1=50Hz)."
+)
 parser.add_argument(
     "--ll_overshoot_scale",
     type=float,
@@ -36,7 +38,9 @@ parser.add_argument(
 )
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--tag", default="Stage3 Iter50 · 1ms PhysX 镜像自对弈")
-parser.add_argument("--cam_eye", type=float, nargs=3, default=(0.0, -12.0, 5.2), help="Courtside elevated camera eye (x y z).")
+parser.add_argument(
+    "--cam_eye", type=float, nargs=3, default=(0.0, -12.0, 5.2), help="Courtside elevated camera eye (x y z)."
+)
 parser.add_argument("--cam_target", type=float, nargs=3, default=(0.0, 0.2, 1.35), help="Camera lookat point (x y z).")
 parser.add_argument("--output", default="outputs/videos/be2e_s3_iter50_mirror_11pt.mp4")
 AppLauncher.add_app_launcher_args(parser)
@@ -120,7 +124,9 @@ def _draw_hud(
     box_w, box_h = 840, 56
     bx0 = (w - box_w) // 2
     by0 = 12
-    draw.rounded_rectangle((bx0, by0, bx0 + box_w, by0 + box_h), 14, fill=(10, 14, 24, 195), outline=(95, 115, 145, 220), width=2)
+    draw.rounded_rectangle(
+        (bx0, by0, bx0 + box_w, by0 + box_h), 14, fill=(10, 14, 24, 195), outline=(95, 115, 145, 220), width=2
+    )
 
     # Left P0 badge (cyan-blue) & Right P1 badge (coral-red)
     p0_srv = "● " if server == 0 else "  "
@@ -149,7 +155,9 @@ def _draw_hud(
         th = 74
         cx0 = (w - tw) // 2
         cy0 = int(h * 0.16)
-        draw.rounded_rectangle((cx0, cy0, cx0 + tw, cy0 + th), 16, fill=(8, 12, 22, 220), outline=b_col + (255,), width=3)
+        draw.rounded_rectangle(
+            (cx0, cy0, cx0 + tw, cy0 + th), 16, fill=(8, 12, 22, 220), outline=b_col + (255,), width=3
+        )
         draw.text((cx0 + 32, cy0 + 14), b_txt, font=F_BANNER, fill=b_col)
 
     return np.asarray(Image.alpha_composite(img, layer).convert("RGB"))
@@ -498,7 +506,13 @@ def main() -> None:
                 score[winner] += 1
                 server = winner  # Official badminton rule: winner of point serves next
                 rally_log.append(
-                    {"rally": rally_idx, "winner": f"P{winner}", "hits": hits, "reason": reason, "score": f"{score[0]}:{score[1]}"}
+                    {
+                        "rally": rally_idx,
+                        "winner": f"P{winner}",
+                        "hits": hits,
+                        "reason": reason,
+                        "score": f"{score[0]}:{score[1]}",
+                    }
                 )
                 print(
                     f"[Match] Rally #{rally_idx:2d} | P{winner} won ({reason}) | hits={hits:2d} | Score {score[0]}:{score[1]}",
@@ -548,8 +562,8 @@ def main() -> None:
                 ensure_ascii=False,
             )
         print(
-            f"[Match] Saved {args.output} ({os.path.getsize(args.output)/1e6:.2f} MB) | "
-            f"Final P0 {score[0]} : {score[1]} P1 | mean_hits={sum(r['hits'] for r in rally_log)/max(len(rally_log),1):.2f}",
+            f"[Match] Saved {args.output} ({os.path.getsize(args.output) / 1e6:.2f} MB) | "
+            f"Final P0 {score[0]} : {score[1]} P1 | mean_hits={sum(r['hits'] for r in rally_log) / max(len(rally_log), 1):.2f}",
             flush=True,
         )
     finally:

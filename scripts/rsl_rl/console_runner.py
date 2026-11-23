@@ -44,7 +44,9 @@ class ConsoleOnPolicyRunner(OnPolicyRunner):
             if ladder is not None:
                 level_metrics = {key: value for key, value in loco_level_metrics(ladder).items() if "_fraction/" in key}
             elif hit_2ab is not None:
-                level_metrics = {key: value for key, value in hit_2ab_level_metrics(base).items() if "_count/" not in key}
+                level_metrics = {
+                    key: value for key, value in hit_2ab_level_metrics(base).items() if "_count/" not in key
+                }
             episode_metrics.update(level_metrics)
             locs = {**locs, "ep_infos": [episode_metrics]}
         super().log(locs, width=width, pad=pad)

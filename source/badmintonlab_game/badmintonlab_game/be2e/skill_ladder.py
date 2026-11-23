@@ -161,7 +161,9 @@ class PerEnvSkillLadder:
         forehand = contact_y_h <= 0.0
         desired = torch.where(forehand, 1.0, -1.0)
         face_ok = (desired * contact_face_nx) >= self.cfg.min_face_align
-        matched_side = torch.where(forehand, contact_y_h <= -self.cfg.l0_min_side_y, contact_y_h >= self.cfg.l0_bh_min_y)
+        matched_side = torch.where(
+            forehand, contact_y_h <= -self.cfg.l0_min_side_y, contact_y_h >= self.cfg.l0_bh_min_y
+        )
         side_ok = (ep_lvl != 0) | (matched_side & (contact_yaw_abs <= self.cfg.l0_max_yaw_rad))
 
         z_target = (2.60 + 1.05 * arc_command) if uses_tempo_arc else (2.65 + arc_command)
@@ -252,7 +254,9 @@ class PerEnvSkillLadder:
         self.catastrophic_failures[env_ids] += fallen.long()
         return passed
 
-    def _update_window(self, env_ids: torch.Tensor, *, passed: torch.Tensor, fallen: torch.Tensor, rally: torch.Tensor) -> None:
+    def _update_window(
+        self, env_ids: torch.Tensor, *, passed: torch.Tensor, fallen: torch.Tensor, rally: torch.Tensor
+    ) -> None:
         self.catastrophic_failures[env_ids] += fallen.long()
         frontier = ~self.is_replay[env_ids]
         ids = env_ids[frontier]
@@ -276,9 +280,7 @@ class PerEnvSkillLadder:
         full = self.window_size[ids] == WINDOW_SIZE
         passes = self.window_pass[ids].sum(dim=-1)
         promote = passed & full & (passes >= PROMOTE_PASSES) & coverage
-        demote = (level > 0) & (
-            (self.fail_streak[ids] >= DEMOTE_FAIL_STREAK) | (full & (passes <= DEMOTE_MAX_PASSES))
-        )
+        demote = (level > 0) & ((self.fail_streak[ids] >= DEMOTE_FAIL_STREAK) | (full & (passes <= DEMOTE_MAX_PASSES)))
         highest = self.highest_passed[ids]
         self.highest_passed[ids] = torch.where(promote, torch.maximum(highest, level), highest)
         next_level = (level + promote.long() - demote.long()).clamp(max=NUM_SKILL_LEVELS - 1)
@@ -339,7 +341,9 @@ class PerEnvSkillLadder:
             return False
 
         level = torch.as_tensor(state["level"], device=self.device, dtype=torch.long)
-        streak = torch.as_tensor(state.get("fail_streak", torch.zeros_like(level)), device=self.device, dtype=torch.long)
+        streak = torch.as_tensor(
+            state.get("fail_streak", torch.zeros_like(level)), device=self.device, dtype=torch.long
+        )
         catastrophic = torch.as_tensor(
             state.get("catastrophic_failures", torch.zeros_like(level)), device=self.device, dtype=torch.long
         )
@@ -360,8 +364,11 @@ class PerEnvSkillLadder:
         window = {}
         if version == 3:
             limits = {
-                "highest_passed": (-1, NUM_SKILL_LEVELS - 1), "window_pass": (0, 1), "window_drill": (0, 2),
-                "window_size": (0, WINDOW_SIZE), "window_cursor": (0, WINDOW_SIZE - 1),
+                "highest_passed": (-1, NUM_SKILL_LEVELS - 1),
+                "window_pass": (0, 1),
+                "window_drill": (0, 2),
+                "window_size": (0, WINDOW_SIZE),
+                "window_cursor": (0, WINDOW_SIZE - 1),
             }
             for name, (lo, hi) in limits.items():
                 if name not in state:

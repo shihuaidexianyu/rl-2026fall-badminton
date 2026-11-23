@@ -106,25 +106,45 @@ class RuleTacticalBaseline(nn.Module):
 
         # --- Style 0: corners (standard four-corner rally anchor) ---
         opp_front = opp_x < 3.40
-        tx0 = torch.where(opp_front, torch.full((n,), 5.45, device=dev, dtype=dtype), torch.full((n,), 1.65, device=dev, dtype=dtype))
+        tx0 = torch.where(
+            opp_front, torch.full((n,), 5.45, device=dev, dtype=dtype), torch.full((n,), 1.65, device=dev, dtype=dtype)
+        )
         ty0 = open_side * 1.95
-        arc0 = torch.where(opp_front, torch.full((n,), 0.65, device=dev, dtype=dtype), torch.full((n,), -0.55, device=dev, dtype=dtype))
+        arc0 = torch.where(
+            opp_front, torch.full((n,), 0.65, device=dev, dtype=dtype), torch.full((n,), -0.55, device=dev, dtype=dtype)
+        )
         hx0 = torch.full((n,), -3.45, device=dev, dtype=dtype)
         hy0 = (0.22 * ball_y).clamp(-0.65, 0.65)
 
         # --- Style 1: aggressive_drive (low-arc fast drives & tight net attacks) ---
         opp_very_deep = opp_x > 4.20
-        tx1 = torch.where(opp_very_deep, torch.full((n,), 1.35, device=dev, dtype=dtype), torch.full((n,), 4.65, device=dev, dtype=dtype))
+        tx1 = torch.where(
+            opp_very_deep,
+            torch.full((n,), 1.35, device=dev, dtype=dtype),
+            torch.full((n,), 4.65, device=dev, dtype=dtype),
+        )
         ty1 = open_side * 1.85
-        arc1 = torch.where(opp_very_deep, torch.full((n,), -0.75, device=dev, dtype=dtype), torch.full((n,), -0.45, device=dev, dtype=dtype))
+        arc1 = torch.where(
+            opp_very_deep,
+            torch.full((n,), -0.75, device=dev, dtype=dtype),
+            torch.full((n,), -0.45, device=dev, dtype=dtype),
+        )
         hx1 = torch.full((n,), -2.85, device=dev, dtype=dtype)
         hy1 = (0.28 * ball_y).clamp(-0.80, 0.80)
 
         # --- Style 2: deep_lob_grind (high-clearance deep baseline corner pressure) ---
         opp_back_wall = opp_x > 4.90
-        tx2 = torch.where(opp_back_wall, torch.full((n,), 1.85, device=dev, dtype=dtype), torch.full((n,), 5.70, device=dev, dtype=dtype))
+        tx2 = torch.where(
+            opp_back_wall,
+            torch.full((n,), 1.85, device=dev, dtype=dtype),
+            torch.full((n,), 5.70, device=dev, dtype=dtype),
+        )
         ty2 = open_side * 2.05
-        arc2 = torch.where(opp_back_wall, torch.full((n,), -0.35, device=dev, dtype=dtype), torch.full((n,), 0.78, device=dev, dtype=dtype))
+        arc2 = torch.where(
+            opp_back_wall,
+            torch.full((n,), -0.35, device=dev, dtype=dtype),
+            torch.full((n,), 0.78, device=dev, dtype=dtype),
+        )
         hx2 = torch.full((n,), -3.85, device=dev, dtype=dtype)
         hy2 = (0.18 * ball_y).clamp(-0.55, 0.55)
 
@@ -134,28 +154,54 @@ class RuleTacticalBaseline(nn.Module):
         pred_opp_y = (opp_y + 0.45 * opp_vy).clamp(-2.4, 2.4)
         fast_lat = opp_vy.abs() > 0.55
         # Hit behind lateral momentum when moving fast; otherwise target open side of predicted y
-        wf_side = torch.where(fast_lat, -torch.sign(opp_vy), torch.where(pred_opp_y.abs() > 0.25, -torch.sign(pred_opp_y), tie_sign))
+        wf_side = torch.where(
+            fast_lat, -torch.sign(opp_vy), torch.where(pred_opp_y.abs() > 0.25, -torch.sign(pred_opp_y), tie_sign)
+        )
         pred_front = pred_opp_x < 3.55
-        tx3 = torch.where(pred_front, torch.full((n,), 5.35, device=dev, dtype=dtype), torch.full((n,), 1.55, device=dev, dtype=dtype))
+        tx3 = torch.where(
+            pred_front, torch.full((n,), 5.35, device=dev, dtype=dtype), torch.full((n,), 1.55, device=dev, dtype=dtype)
+        )
         ty3 = wf_side * 1.90
-        arc3 = torch.where(pred_front, torch.full((n,), 0.35, device=dev, dtype=dtype), torch.full((n,), -0.60, device=dev, dtype=dtype))
+        arc3 = torch.where(
+            pred_front,
+            torch.full((n,), 0.35, device=dev, dtype=dtype),
+            torch.full((n,), -0.60, device=dev, dtype=dtype),
+        )
         hx3 = torch.full((n,), -3.30, device=dev, dtype=dtype)
         hy3 = (0.25 * ball_y).clamp(-0.70, 0.70)
 
         # --- Style 4: net_rush_drop (tight net drops + flat punch clears over rushing opponent) ---
         opp_at_net = opp_x < 2.65
-        tx4 = torch.where(opp_at_net, torch.full((n,), 5.55, device=dev, dtype=dtype), torch.full((n,), 1.25, device=dev, dtype=dtype))
+        tx4 = torch.where(
+            opp_at_net, torch.full((n,), 5.55, device=dev, dtype=dtype), torch.full((n,), 1.25, device=dev, dtype=dtype)
+        )
         ty4 = open_side * 1.75
-        arc4 = torch.where(opp_at_net, torch.full((n,), 0.25, device=dev, dtype=dtype), torch.full((n,), -0.65, device=dev, dtype=dtype))
+        arc4 = torch.where(
+            opp_at_net,
+            torch.full((n,), 0.25, device=dev, dtype=dtype),
+            torch.full((n,), -0.65, device=dev, dtype=dtype),
+        )
         hx4 = torch.full((n,), -2.45, device=dev, dtype=dtype)
         hy4 = (0.30 * ball_y).clamp(-0.85, 0.85)
 
         # --- Style 5: backhand_pressure (relentless +y flank pin for right-handed opponent, switch on over-shift) ---
         over_shifted_bh = opp_y > 1.15
         opp_deep_bh = opp_x > 4.10
-        tx5 = torch.where(opp_deep_bh, torch.full((n,), 1.95, device=dev, dtype=dtype), torch.full((n,), 5.35, device=dev, dtype=dtype))
-        ty5 = torch.where(over_shifted_bh, torch.full((n,), -1.95, device=dev, dtype=dtype), torch.full((n,), 1.95, device=dev, dtype=dtype))
-        arc5 = torch.where(opp_deep_bh, torch.full((n,), -0.45, device=dev, dtype=dtype), torch.full((n,), 0.45, device=dev, dtype=dtype))
+        tx5 = torch.where(
+            opp_deep_bh,
+            torch.full((n,), 1.95, device=dev, dtype=dtype),
+            torch.full((n,), 5.35, device=dev, dtype=dtype),
+        )
+        ty5 = torch.where(
+            over_shifted_bh,
+            torch.full((n,), -1.95, device=dev, dtype=dtype),
+            torch.full((n,), 1.95, device=dev, dtype=dtype),
+        )
+        arc5 = torch.where(
+            opp_deep_bh,
+            torch.full((n,), -0.45, device=dev, dtype=dtype),
+            torch.full((n,), 0.45, device=dev, dtype=dtype),
+        )
         hx5 = torch.full((n,), -3.20, device=dev, dtype=dtype)
         hy5 = torch.full((n,), 0.30, device=dev, dtype=dtype)
 
@@ -163,16 +209,24 @@ class RuleTacticalBaseline(nn.Module):
         opp_centered = opp_y.abs() < 0.90
         tx6 = torch.where(opp_centered, (opp_x + 0.35).clamp(2.0, 5.2), torch.full((n,), 5.20, device=dev, dtype=dtype))
         ty6 = torch.where(opp_centered, (opp_y - 0.30).clamp(-2.0, 2.0), open_side * 1.90)
-        arc6 = torch.where(opp_centered, torch.full((n,), -0.75, device=dev, dtype=dtype), torch.full((n,), -0.25, device=dev, dtype=dtype))
+        arc6 = torch.where(
+            opp_centered,
+            torch.full((n,), -0.75, device=dev, dtype=dtype),
+            torch.full((n,), -0.25, device=dev, dtype=dtype),
+        )
         hx6 = torch.full((n,), -3.00, device=dev, dtype=dtype)
         hy6 = (0.20 * ball_y).clamp(-0.65, 0.65)
 
         # --- Style 7: tempo_deception (extreme high-lob vs sharp-drop alternation + varied serves) ---
         ball_x = ball[:, 0] * 6.7
         go_high = ((ball_x + opp_y) >= 0.0) ^ (opp_x > 3.90)
-        tx7 = torch.where(go_high, torch.full((n,), 5.75, device=dev, dtype=dtype), torch.full((n,), 1.35, device=dev, dtype=dtype))
+        tx7 = torch.where(
+            go_high, torch.full((n,), 5.75, device=dev, dtype=dtype), torch.full((n,), 1.35, device=dev, dtype=dtype)
+        )
         ty7 = open_side * 1.90
-        arc7 = torch.where(go_high, torch.full((n,), 0.88, device=dev, dtype=dtype), torch.full((n,), -0.78, device=dev, dtype=dtype))
+        arc7 = torch.where(
+            go_high, torch.full((n,), 0.88, device=dev, dtype=dtype), torch.full((n,), -0.78, device=dev, dtype=dtype)
+        )
         hx7 = torch.full((n,), -3.50, device=dev, dtype=dtype)
         hy7 = (-0.15 * opp_y).clamp(-0.70, 0.70)
 
@@ -193,7 +247,11 @@ class RuleTacticalBaseline(nn.Module):
             torch.where(
                 flick_srv,
                 torch.full((n,), 5.45, device=dev, dtype=dtype),
-                torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 4.30, device=dev, dtype=dtype), torch.full((n,), 5.00, device=dev, dtype=dtype)),
+                torch.where(
+                    sid == STYLE_AGGRESSIVE_DRIVE,
+                    torch.full((n,), 4.30, device=dev, dtype=dtype),
+                    torch.full((n,), 5.00, device=dev, dtype=dtype),
+                ),
             ),
         )
         srv_ty = torch.where(
@@ -202,7 +260,12 @@ class RuleTacticalBaseline(nn.Module):
             torch.where(
                 sid == STYLE_BODY_JAM,
                 torch.full((n,), 0.25, device=dev, dtype=dtype) * tie_sign,
-                tie_sign * torch.where(flick_srv, torch.full((n,), 1.45, device=dev, dtype=dtype), torch.full((n,), 1.05, device=dev, dtype=dtype)),
+                tie_sign
+                * torch.where(
+                    flick_srv,
+                    torch.full((n,), 1.45, device=dev, dtype=dtype),
+                    torch.full((n,), 1.05, device=dev, dtype=dtype),
+                ),
             ),
         )
         srv_arc = torch.where(
@@ -211,7 +274,11 @@ class RuleTacticalBaseline(nn.Module):
             torch.where(
                 flick_srv,
                 torch.full((n,), 0.65, device=dev, dtype=dtype),
-                torch.where(sid == STYLE_AGGRESSIVE_DRIVE, torch.full((n,), 0.15, device=dev, dtype=dtype), torch.full((n,), 0.50, device=dev, dtype=dtype)),
+                torch.where(
+                    sid == STYLE_AGGRESSIVE_DRIVE,
+                    torch.full((n,), 0.15, device=dev, dtype=dtype),
+                    torch.full((n,), 0.50, device=dev, dtype=dtype),
+                ),
             ),
         )
 

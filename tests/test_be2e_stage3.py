@@ -324,12 +324,18 @@ def test_pfsp_pool_warmup_promotion_and_priority():
     # 5. Adaptive win-rate archiving respects cooldown and triggers on win_vs_hist >= thresh or fallback
     pool2.last_archive_iter = 100
     pool2.ema_win_hist = 0.72
-    entry, _ = pool2.maybe_archive_snapshot(dummy_actor, iteration=105, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    entry, _ = pool2.maybe_archive_snapshot(
+        dummy_actor, iteration=105, min_interval=8, max_interval=25, win_rate_thresh=0.65
+    )
     assert entry is None  # inside 8-iter cooldown
-    entry, reason = pool2.maybe_archive_snapshot(dummy_actor, iteration=108, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    entry, reason = pool2.maybe_archive_snapshot(
+        dummy_actor, iteration=108, min_interval=8, max_interval=25, win_rate_thresh=0.65
+    )
     assert entry is not None and "win_hist" in reason and pool2.last_archive_iter == 108
     assert math.isclose(pool2.ema_win_hist, 0.5, rel_tol=1e-6)
-    entry2, reason2 = pool2.maybe_archive_snapshot(dummy_actor, iteration=133, min_interval=8, max_interval=25, win_rate_thresh=0.65)
+    entry2, reason2 = pool2.maybe_archive_snapshot(
+        dummy_actor, iteration=133, min_interval=8, max_interval=25, win_rate_thresh=0.65
+    )
     assert entry2 is not None and "periodic" in reason2 and pool2.last_archive_iter == 133
 
 
@@ -1083,7 +1089,10 @@ def _timeout_latch_run(macro_steps: int, timeout_substep: int | None, n: int = 4
             return {}, torch.zeros(self.num_envs), torch.zeros(self.num_envs, dtype=torch.bool), truncated, {}
 
     cfg = SimpleNamespace(
-        **(vars(_EVAL_SP_CFG) | {"macro_steps": macro_steps, "macro_steps_min": macro_steps, "macro_steps_max": macro_steps})
+        **(
+            vars(_EVAL_SP_CFG)
+            | {"macro_steps": macro_steps, "macro_steps_min": macro_steps, "macro_steps_max": macro_steps}
+        )
     )
     torch.manual_seed(0)
     ll_actor = TAC.build_ln_mlp(OL.ACTOR_DIM, NUM_JOINTS, (16, 16))

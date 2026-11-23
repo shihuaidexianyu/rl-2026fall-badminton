@@ -567,9 +567,7 @@ def default_panels(log: ParsedLog) -> list[tuple[str, str]]:
                 "Mean episode length",
             ]
     max_panels = (
-        8
-        if (log.is_stage2c_turbo() and ("Hit/forehand_rate" in log.series or "Jump/rate_smash" in log.series))
-        else 6
+        8 if (log.is_stage2c_turbo() and ("Hit/forehand_rate" in log.series or "Jump/rate_smash" in log.series)) else 6
     )
     panels = [(k, cn_title(k)) for k in keys if k in log.series]
     return panels[:max_panels] if panels else [(k, cn_title(k)) for k in list(log.series)[:6]]
@@ -843,10 +841,7 @@ def render_braille_box(
             f"{delta_str} {_paint(tag, tag_col, color)}"
         )
     else:
-        header = (
-            f" {dot} {_paint(title, _WHITE, color)} "
-            f"{_paint(_fmt(cur_v), _BOLD + line_color, color)} {delta_str}"
-        )
+        header = f" {dot} {_paint(title, _WHITE, color)} {_paint(_fmt(cur_v), _BOLD + line_color, color)} {delta_str}"
 
     y_hi = _paint(f"{_fmt(y_max):>8} ┐", _DIM, color)
     y_mid = _paint(f"{_fmt(0.5 * (y_min + y_max)):>8} │", _DIM, color)
@@ -1007,7 +1002,9 @@ def _sample_gpu_stats() -> list[dict[str, float]]:
     return gpus
 
 
-def _sample_hw_telemetry() -> tuple[list[dict[str, float]], tuple[float, float, float] | None, tuple[float, float] | None]:
+def _sample_hw_telemetry() -> tuple[
+    list[dict[str, float]], tuple[float, float, float] | None, tuple[float, float] | None
+]:
     """Collect GPU, real-time CPU (overlapped with nvidia-smi latency), and RAM metrics."""
     global _HW_CPU_PREV
     now0 = time.monotonic()

@@ -117,7 +117,8 @@ def resolve_low_level_contract(
         curriculum = payload.get("curriculum_state")
         if (
             task in ("T1-Be2e-Hit2A-v0", "T1-Be2e-Hit2AFast-v0")
-            and isinstance(curriculum, dict) and curriculum.get("in_2b_plus") is True
+            and isinstance(curriculum, dict)
+            and curriculum.get("in_2b_plus") is True
         ):
             effective_task = "T1-Be2e-Hit2B-v0"
         if effective_task not in (None, "legacy_unknown", stage2_eval_task):
