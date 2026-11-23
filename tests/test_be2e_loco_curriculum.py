@@ -20,7 +20,7 @@ def settle(ladder, ids, evidence, *, moving=None, clean=None):
 
 def test_promotion_uses_a_full_local_window_and_both_categories():
     ladder = LocoCurriculum(3, "cpu", 0, 2, replay_prob=0.0)
-    for goal_evidence in (1, 2, 1, 2, 1, 2, 0):
+    for goal_evidence in (1, 2, 1, 2, 1, 0, 0):
         settle(ladder, [0, 1], [goal_evidence, 1])
     assert ladder.level.tolist() == [0, 0, 0]
 
@@ -36,31 +36,39 @@ def test_promotion_uses_a_full_local_window_and_both_categories():
     assert (ladder.window[1] == 1).all()
 
 
-def test_fallback_ignores_replay_and_idle_but_counts_failed_movement():
+def test_fallback_never_drops_l1_to_l0_and_drops_l2_to_l1_only_on_frontier():
     ladder = LocoCurriculum(3, "cpu", 0, 2, replay_prob=1.0)
-    ladder.seed_levels(torch.tensor([1, 1, 2]), torch.tensor([-1, 0, 1]))
+    ladder.seed_levels(torch.tensor([2, 1, 2]), torch.tensor([-1, 0, 1]))
     ladder.sample(torch.tensor([0, 1]))
     assert ladder.is_replay.tolist() == [False, True, False]
     for _ in range(4):
         metrics = settle(ladder, [0, 1, 2], [1, 1, 0], moving=[True, True, False], clean=[False] * 3)
-    assert ladder.level.tolist() == [0, 1, 2]
-    assert ladder.ep_level.tolist() == [1, 0, 2]
-    assert metrics["LocoCurriculum/L1_fallback_count"] == 1
-    assert metrics["LocoCurriculum/L1_frontier_pass"] == 0
+    assert ladder.level.tolist() == [1, 1, 2]
+    assert ladder.ep_level.tolist() == [2, 0, 2]
+    assert metrics["LocoCurriculum/L2_fallback_count"] == 1
+    assert metrics["LocoCurriculum/L2_frontier_pass"] == 0
     assert metrics["LocoCurriculum/L0_replay_samples"] == 1
     assert metrics["LocoCurriculum/L0_replay_pass"] == 0
     assert metrics["LocoCurriculum/L2_idle_samples"] == 1
     assert metrics["LocoCurriculum/L2_idle_pass"] == 0
-    assert (ladder.window[1:] == -1).all()
+    assert (ladder.window == -1).all()
 
 
-def test_fallback_on_low_pass_rate_without_four_consecutive_failures():
+def test_l1_never_falls_back_to_l0_even_after_repeated_frontier_failures():
     ladder = LocoCurriculum(1, "cpu", 1, 2, replay_prob=0.0)
+    for _ in range(10):
+        metrics = settle(ladder, [0], [0])
+    assert ladder.level.item() == 1
+    assert metrics["LocoCurriculum/L1_fallback_count"] == 0
+
+
+def test_fallback_on_low_pass_rate_from_l2_without_four_consecutive_failures():
+    ladder = LocoCurriculum(1, "cpu", 2, 2, replay_prob=0.0)
     for evidence in (0, 0, 1, 0, 0, 2, 0):
         settle(ladder, [0], [evidence])
-    assert ladder.level.item() == 1
+    assert ladder.level.item() == 2
     settle(ladder, [0], [0])
-    assert ladder.level.item() == 0
+    assert ladder.level.item() == 1
 
 
 def test_resume_preserves_evidence_and_transfer_resamples_the_level_mix():

@@ -16,21 +16,21 @@ TRAIN_ACTION_SCALE: float = 0.5
 """Uniform physical radian increment per action unit during training."""
 
 # Per-joint-group exploration stds in training action units (multiply by 0.5 for rad).
-# Matched to the working Booster T1 physical exploration envelope (~0.25-0.45 rad on hips/knees):
-# Hip / Knee / Waist:    0.55 (= 0.275 rad ~ 16 deg), cap 0.90 (= 0.45 rad ~ 26 deg).
-# Ankles:                0.35 (= 0.175 rad ~ 10 deg), cap 0.65 (= 0.325 rad ~ 19 deg).
-# Shoulders / Elbows:    0.35 (= 0.175 rad ~ 10 deg), cap 0.80 (= 0.40 rad ~ 23 deg).
-# Head:                  0.12 (= 0.06 rad ~ 3.4 deg), cap 0.25 (= 0.125 rad ~ 7 deg).
+# Matched to the working Booster T1 physical exploration envelope while capping runaway noise:
+# Hip / Knee / Waist:    0.55 (= 0.275 rad ~ 16 deg), cap 0.65 (= 0.325 rad ~ 19 deg).
+# Ankles:                0.35 (= 0.175 rad ~ 10 deg), cap 0.45 (= 0.225 rad ~ 13 deg).
+# Shoulders / Elbows:    0.35 (= 0.175 rad ~ 10 deg), cap 0.60 (= 0.300 rad ~ 17 deg).
+# Head:                  0.12 (= 0.06 rad ~ 3.4 deg), cap 0.20 (= 0.100 rad ~ 5.7 deg).
 STD_MIN: float = 0.03
 
 # Named per-joint exploration profiles: (hip_knee_waist, ankle, arm, head) -> (init_std, max_std).
 # Single source of truth used by train.py (--std_profile) and all eval/record scripts.
 STD_PROFILES: dict[str, dict[str, tuple[float, float]]] = {
     "default": {
-        "leg": (0.55, 0.90),
-        "ankle": (0.35, 0.65),
-        "arm": (0.35, 0.80),
-        "head": (0.12, 0.25),
+        "leg": (0.55, 0.65),
+        "ankle": (0.35, 0.45),
+        "arm": (0.35, 0.60),
+        "head": (0.12, 0.20),
     },
     "finetune": {
         "leg": (0.28, 0.55),
@@ -133,7 +133,9 @@ class Be2eActionContract:
         else:
             self.overshoot_mask = torch.as_tensor(overshoot_mask, device=soft_lower.device, dtype=torch.bool)
             if self.overshoot_mask.shape != soft_lower.shape:
-                raise ValueError(f"overshoot_mask shape {tuple(self.overshoot_mask.shape)} != {tuple(soft_lower.shape)}")
+                raise ValueError(
+                    f"overshoot_mask shape {tuple(self.overshoot_mask.shape)} != {tuple(soft_lower.shape)}"
+                )
         margin = self.target_overshoot_scale * self.official_scale * self.overshoot_mask.to(dtype=soft_lower.dtype)
         self.target_lower = self.soft_lower - margin
         self.target_upper = self.soft_upper + margin

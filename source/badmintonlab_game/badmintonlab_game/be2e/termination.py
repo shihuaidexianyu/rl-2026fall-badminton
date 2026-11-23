@@ -9,13 +9,24 @@ def episode_end_flags(
     fallen: torch.Tensor,
     task_done: torch.Tensor,
     external_timeout: torch.Tensor,
+    *,
+    task_done_is_terminal: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return ``(terminated, time_outs)`` with task completion excluded from timeout bootstrapping.
+    """Return ``(terminated, time_outs)`` with configurable task-completion bootstrap semantics.
 
-    A fall or a completed task is a true terminal transition. Only the external episode-length limit
-    is a truncation whose terminal observation may be bootstrapped by the critic. If several conditions
-    coincide, terminal task completion/falling takes precedence over the external timeout.
+    A fall is always a true terminal transition. When ``task_done_is_terminal=True`` (the
+    default, used for finite-horizon Stage 2 shot/rally episodes), ``task_done`` terminates
+    without bootstrapping. When ``task_done_is_terminal=False`` (used for continuing Stage 1
+    locomotion episodes ended by an unobservable random hold window), ``task_done`` is treated
+    as a horizon truncation whose terminal observation bootstraps unless the robot fell.
     """
-    terminated = fallen.bool() | task_done.bool()
-    time_outs = external_timeout.bool() & (~terminated)
+    fell = fallen.bool()
+    done = task_done.bool()
+    ext = external_timeout.bool()
+    if task_done_is_terminal:
+        terminated = fell | done
+        time_outs = ext & (~terminated)
+    else:
+        terminated = fell
+        time_outs = (ext | done) & (~terminated)
     return terminated, time_outs

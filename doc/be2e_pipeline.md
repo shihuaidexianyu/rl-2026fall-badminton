@@ -132,13 +132,15 @@ walking and a fixed 10 ms delay. L1 adds omnidirectional movement and controlled
 agile targets and milder delay and disturbances. L2 opens the full target and delay ranges and adds
 in-motion retargeting.
 
-Each environment advances after at least six passes in its last eight scored movement episodes, with
+Each environment advances after at least five passes in its last eight scored movement episodes, with
 passes in both coverage categories (left/right at L0, agile/S1b at L1 and L2). A pass requires real
-progress and speed tracking at L0, or stopping by the deadline and holding through the scoring tail
-at L1/L2. Falls, racket-ground contact and unscored movement attempts count as failures. Four failures
-in a row, or at most two passes in a full window, drop the environment one level. Eligible environments
-have a 25% chance of sampling a previously passed lower level at reset. Replay and idle outcomes have
-their own metrics and carry no weight in the movement window.
+progress and speed tracking at L0, or arriving and holding the S1b stability criteria for 0.30 s
+before the deadline at L1/L2 (while finishing the episode without falling or racket-ground contact).
+Falls, racket-ground contact and unscored movement attempts count as failures. At L2, four failures
+in a row, or at most two passes in a full window, drop the environment back to L1 (L1 never falls
+back to cold-start L0). Eligible environments have a 15% chance of sampling a previously passed
+lower level at reset. Replay and idle outcomes have their own metrics and carry no weight in the
+movement window.
 
 `--resume` restores the per-env levels and evidence windows for the same environment count. Stage 1
 fast-to-polish transfer with `--init_checkpoint` carries the level distribution and collects fresh

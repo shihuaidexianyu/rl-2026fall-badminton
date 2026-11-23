@@ -272,7 +272,7 @@ class T1Be2eEnv(DirectRLEnv):
         self._update_task()
         self.reward_buf = self._compute_rewards()
         external_timeout = self.episode_length_buf >= self.max_episode_length - 1
-        terminated, time_outs = episode_end_flags(self.fallen, self.task_done, external_timeout)
+        terminated, time_outs = self._episode_end_flags(external_timeout)
         self.reset_terminated.copy_(terminated)
         self.reset_time_outs.copy_(time_outs)
         self.reset_buf = self.reset_terminated | self.reset_time_outs
@@ -310,6 +310,10 @@ class T1Be2eEnv(DirectRLEnv):
 
     def _after_substeps(self) -> None:
         pass
+
+    def _episode_end_flags(self, external_timeout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage 1 window_end task_done is an unobservable random-horizon truncation; bootstrap it."""
+        return episode_end_flags(self.fallen, self.task_done, external_timeout, task_done_is_terminal=False)
 
     # ================================================================== disturbances
     def _apply_disturbances(self):
@@ -594,10 +598,8 @@ class T1Be2eEnv(DirectRLEnv):
                 & (distance >= 0.25)
                 & (progress >= self.cfg.curriculum.l0_min_progress_fraction * distance)
             )
-            stopped = self.deadline_ready[real] & (
-                self.stable_time[real] >= s1b.STABLE_HOLD + s1b.SCORE_TAIL - self.step_dt * 0.5
-            )
-            passed = torch.where(cold, walking_ok, stopped) & (~self.command_racket_failed[real])
+            arrived = self.ready_seen[real]
+            passed = torch.where(cold, walking_ok, arrived) & (~self.command_racket_failed[real])
             self.episode_evidence[real] = torch.where(passed, self.command_coverage[real], 0)
 
     # ================================================================== observations (216 / 240)

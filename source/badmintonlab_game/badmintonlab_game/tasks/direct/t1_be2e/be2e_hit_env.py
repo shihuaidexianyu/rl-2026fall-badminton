@@ -32,6 +32,7 @@ from badmintonlab_game.be2e.skill_ladder import (
 )
 from badmintonlab_game.be2e.stage2_feed_plan import Stage2FeedPlan
 from badmintonlab_game.be2e.task_events import update_chase_peak_speed
+from badmintonlab_game.be2e.termination import episode_end_flags
 from badmintonlab_game.skill import s1b
 from badmintonlab_game.skill.contract import (
     SOLE_OFFSET,
@@ -110,7 +111,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             else None
         )
         self.hit_2ab_curriculum = (
-            HitCurriculum(n, dev, init_lvl + 1 if self.in_2b_plus else 0, len(self._dist_table), ccfg.bridge_anneal_steps)
+            HitCurriculum(
+                n, dev, init_lvl + 1 if self.in_2b_plus else 0, len(self._dist_table), ccfg.bridge_anneal_steps
+            )
             if ccfg.enabled and ccfg.per_env_dist and self.hit_stage in ("2a", "2b") and self.skill_ladder is None
             else None
         )
@@ -391,9 +394,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         valid = steps < self.fall_substep.unsqueeze(0)
         ground = valid & (nxt[..., 2] <= BS.LANDING_Z)
         first_ground = torch.where(ground, steps, d).amin(dim=0)
-        active_touch = (
-            touching.flip(1).T & valid & (steps <= first_ground) & (self.ball_active & ~self.has_landed)
-        )
+        active_touch = touching.flip(1).T & valid & (steps <= first_ground) & (self.ball_active & ~self.has_landed)
         new = active_touch.any(dim=0) & (~self.has_contact)
         self.contact_new = new
 
@@ -489,7 +490,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.missed |= miss_now
 
         self.fault |= (
-            self.high_serve_fault | self.double_hit_fault | self.has_net_fault
+            self.high_serve_fault
+            | self.double_hit_fault
+            | self.has_net_fault
             | (self.has_contact & self.has_landed & ~self.has_crossed_net)
         )
 
@@ -645,9 +648,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 | ((pc["t105"] > 0.0) & (pc["t105"] <= dt))
                 | ((pc["t075"] > 0.0) & (pc["t075"] <= dt))
             )
-            need = active_fly & (
-                self._prev_dirty | post_hit_fresh | cross_soon | (self._prev_age >= 10) | noisy
-            )
+            need = active_fly & (self._prev_dirty | post_hit_fresh | cross_soon | (self._prev_age >= 10) | noisy)
             cached = active_fly & (~need)
             if cached.any():
                 for tk in ("t14", "t105", "t075", "t_land"):
@@ -682,9 +683,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # past -6.30 m, anchor on the early 1.40 m high point p14 so the robot arrives early to jump-intercept!
         if self.cfg.hit_rewards.use_tempo_arc:
             use_hi = (
-                (preview["t14"] > 1e-4)
-                & ((self.shot_arc < -0.25) | (preview["land_p"][:, 0] < -6.30))
-                & (~is_serve)
+                (preview["t14"] > 1e-4) & ((self.shot_arc < -0.25) | (preview["land_p"][:, 0] < -6.30)) & (~is_serve)
             )
             hi_xy = torch.stack(
                 (preview["p14"][:, 0].clamp(-7.40, -0.40), preview["p14"][:, 1].clamp(-3.20, 3.20)), dim=-1
@@ -716,8 +715,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
     def _sample_hit_target(self, ids: torch.Tensor, full_court: bool) -> None:
         cfg = self.cfg.hit
-        bounds = (cfg.target_x_2b, cfg.target_y_2b, cfg.arc_range_2b) if full_court else (
-            cfg.target_x_2a, cfg.target_y_2a, cfg.arc_range_2a
+        bounds = (
+            (cfg.target_x_2b, cfg.target_y_2b, cfg.arc_range_2b)
+            if full_court
+            else (cfg.target_x_2a, cfg.target_y_2a, cfg.arc_range_2a)
         )
         self.target_landing_court[ids], self.shot_arc[ids] = BF.sample_target_command(len(ids), self.device, *bounds)
 
@@ -782,7 +783,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 if ladder.windowed:
                     lateral = {
                         "lateral_heading": self._yaw()[syn_ids],
-                        "lateral_side": torch.where(ladder.ep_level[syn_ids] == 0, 2 * ladder.episode_drill[syn_ids] - 1, 0),
+                        "lateral_side": torch.where(
+                            ladder.ep_level[syn_ids] == 0, 2 * ladder.episode_drill[syn_ids] - 1, 0
+                        ),
                     }
             elif full_court and self.hit_2ab_curriculum is not None:
                 dist_max_env = self._dist_table[self.hit_2ab_curriculum.ep_level[syn_ids] - 1]
@@ -799,7 +802,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 robot_xy=robot_xy,
                 dist_range=(
                     0.0,
-                    self.cur_receive_dist if self.hit_2ab_curriculum is None
+                    self.cur_receive_dist
+                    if self.hit_2ab_curriculum is None
                     else min(hcfg.receive_dist_start, ccfg.dist_levels[0]),
                 ),
                 flight_time_range=flight_r,
@@ -945,7 +949,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.rally_next_feed_t[c_ids] = torch.maximum(self.clock[c_ids] + 0.10, self.hit_time[c_ids] + rec_d)
 
         # Launch chained next shot in multi-rally (preserving robot momentum & delay buffers!)
-        chain_due = (self.hit_task == HIT_RALLY) & (~self.fallen) & (~self.fault) & (self.clock >= self.rally_next_feed_t - eps)
+        chain_due = (
+            (self.hit_task == HIT_RALLY) & (~self.fallen) & (~self.fault) & (self.clock >= self.rally_next_feed_t - eps)
+        )
         if chain_due.any():
             ids = chain_due.nonzero(as_tuple=False).squeeze(-1)
             self._record_completed_shots(ids, finished=False)
@@ -959,6 +965,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self._ball_cache = None
 
         self.task_done |= (~is_loco) & (self.clock >= self.shot_end_time - eps)
+
+    def _episode_end_flags(self, external_timeout: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Stage 2 shot/rally task_done is terminal; HIT_LOCO window_end remains a truncation."""
+        shot_done = self.task_done & (self.hit_task != HIT_LOCO)
+        loco_done = self.task_done & (self.hit_task == HIT_LOCO)
+        return episode_end_flags(self.fallen, shot_done, external_timeout | loco_done)
 
     # ================================================================== Observations (frozen 216 / 240)
     def _compute_obs(self) -> dict:
@@ -1358,9 +1370,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         slip = (foot_vel[..., :2].norm(dim=-1) / cfg.foot_slip_scale).square()
         terms["foot_slip"] = cfg.foot_slip * (slip * loaded).sum(-1) / loaded.sum(-1).clamp_min(1)
         if hrcfg.foot_impact_soft != 0.0:
-            fi_cost = RW.foot_impact_soft_cost(
-                normal_force, self.robot_weight, bw_thresh=hrcfg.foot_impact_bw_thresh
-            )
+            fi_cost = RW.foot_impact_soft_cost(normal_force, self.robot_weight, bw_thresh=hrcfg.foot_impact_bw_thresh)
             terms["foot_impact_soft"] = (
                 RW.positive_elastic_reward(fi_cost, hrcfg.foot_impact_soft, scale=15.0)
                 if hrcfg.foot_impact_soft > 0.0
@@ -1393,9 +1403,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
         self.chase_peak_speed_ep = torch.maximum(self.chase_peak_speed_ep, self.chase_peak_speed_shot)
         self.shot_chase_distance = torch.where(first_chase, anchor_dist, self.shot_chase_distance)
-        self.shot_chase_available_time = torch.where(
-            first_chase, t_pred_hit, self.shot_chase_available_time
-        )
+        self.shot_chase_available_time = torch.where(first_chase, t_pred_hit, self.shot_chase_available_time)
         far_chase = chase_active & (chase_dist > hrcfg.chase_vel_radius)
         self.chase_speed_sum += spd_xy * far_chase.float()
         self.chase_speed_cnt += far_chase.float()
@@ -1554,19 +1562,23 @@ class T1Be2eHitEnv(T1Be2eEnv):
             bp, bv = bstate["ball_pos"][ids], bstate["ball_vel"][ids]
             pred = BS.preview_ball_trajectory_fast(bp, bv)
             f_mult = self.shot_face_mult[ids]
-            out_w = (bridge[ids] if isinstance(bridge, torch.Tensor) else torch.full_like(f_mult, bridge))
+            out_w = bridge[ids] if isinstance(bridge, torch.Tensor) else torch.full_like(f_mult, bridge)
             out_w = out_w * hrcfg.out_progress
             if self.skill_ladder is not None and hrcfg.ladder_l0_out_progress > 0.0:
                 out_w = torch.where(need_icebreak[ids], hrcfg.ladder_l0_out_progress, out_w)
             if (out_w > 0.0).any():
-                out_prog_ev[ids] = out_w * f_mult * RW.out_progress_reward(
-                    self.hit_x[ids],
-                    pred["land_p"][:, 0],
-                    pred["net_y_out"],
-                    pred["net_z_out"],
-                    bv[:, 0],
-                    pred["crossed_out"],
-                    weight=1.0,
+                out_prog_ev[ids] = (
+                    out_w
+                    * f_mult
+                    * RW.out_progress_reward(
+                        self.hit_x[ids],
+                        pred["land_p"][:, 0],
+                        pred["net_y_out"],
+                        pred["net_z_out"],
+                        bv[:, 0],
+                        pred["crossed_out"],
+                        weight=1.0,
+                    )
                 )
             la = RW.landing_accuracy_reward(
                 pred["land_p"][:, :2],
@@ -1643,7 +1655,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # (f) Miss penalty, full shot settlement, and recovery after a fall
         miss_ev = hrcfg.miss * self.miss_event.float()
         self.shot_paid += serve_warn_ev
-        fault_ev, self.shot_paid = RW.settle_shot_fault(self.fault & ~self.fault_paid, self.shot_paid, hrcfg.fault_penalty)
+        fault_ev, self.shot_paid = RW.settle_shot_fault(
+            self.fault & ~self.fault_paid, self.shot_paid, hrcfg.fault_penalty
+        )
         self.fault_paid |= self.fault
 
         fall_pen = self._cur_fall_penalty() * self.fallen.float()
@@ -1733,8 +1747,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._reset_hit_robot(env_ids)
         if planning_reset:
             plan.build(
-                self.cfg.hit, shots=self.cfg.hit.rally_max_shots[1],
-                receive=bool((self.hit_task[env_ids] != HIT_SERVE).all()), receive_dist=self.cur_receive_dist,
+                self.cfg.hit,
+                shots=self.cfg.hit.rally_max_shots[1],
+                receive=bool((self.hit_task[env_ids] != HIT_SERVE).all()),
+                receive_dist=self.cur_receive_dist,
             )
         self._park_ball(env_ids)
         self._reset_task_state(env_ids)
@@ -1967,7 +1983,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         final_legal = self.has_landed_in[rec_ids] & ~self.fault[rec_ids]
         rally_legal = self.rally_legal_shots[rec_ids] + final_legal.long()
         rally_complete = ~rally | (
-            self.task_done[rec_ids] & ~self.fallen[rec_ids] & final_legal
+            self.task_done[rec_ids]
+            & ~self.fallen[rec_ids]
+            & final_legal
             & (rally_legal == self.rally_target_shots[rec_ids])
         )
         ready = self.fed[rec_ids]
@@ -2074,9 +2092,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.peak_speed_ep[ran][sprint_ep].mean() if sprint_ep.any() else self.peak_speed_ep[ran].mean()
         )
         log["Diag/chase_peak_speed_mps"] = (
-            self.chase_peak_speed_ep[ran][sprint_ep].mean()
-            if sprint_ep.any()
-            else self.chase_peak_speed_ep[ran].mean()
+            self.chase_peak_speed_ep[ran][sprint_ep].mean() if sprint_ep.any() else self.chase_peak_speed_ep[ran].mean()
         )
         log["Diag/head_vel_rms"] = (self.head_vel_sq_sum[ran] / p_counts).sqrt().mean()
         log["Diag/foot_impact_peak_bw"] = self.foot_impact_peak_ep[ran].mean()
@@ -2124,13 +2140,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._record_completed_shots(shot_ids)
         if self.skill_ladder is not None and self.skill_ladder.windowed:
             # All assigned receive trials count once, even if the robot never got to the first feed.
-            done = self.fallen[ran] | self.task_done[ran] | (self.episode_length_buf[ran] >= self.max_episode_length - 1)
+            done = (
+                self.fallen[ran] | self.task_done[ran] | (self.episode_length_buf[ran] >= self.max_episode_length - 1)
+            )
             self._settle_skill_trials(ran[done & ((ht == HIT_RECEIVE) | (ht == HIT_RALLY))], log)
             serve_ids = ran[done & (ht == HIT_SERVE)]
             if len(serve_ids):
                 legal_serve = (
-                    self.fed[serve_ids] & self.has_contact[serve_ids] & self.has_landed_in[serve_ids]
-                    & self.task_done[serve_ids] & ~self.fault[serve_ids] & ~self.fallen[serve_ids]
+                    self.fed[serve_ids]
+                    & self.has_contact[serve_ids]
+                    & self.has_landed_in[serve_ids]
+                    & self.task_done[serve_ids]
+                    & ~self.fault[serve_ids]
+                    & ~self.fallen[serve_ids]
                 )
                 log["Skill/serve_samples"] = float(len(serve_ids))
                 log["Skill/serve_pass"] = legal_serve.float().mean()
@@ -2230,7 +2252,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     fh_ok_net = rec_clear_all[rec_right] & (rec_fnx[rec_right] >= self.cfg.hit_rewards.face_min_align)
                     log["Hit/fh_net_cross_rate"] = fh_ok_net.float().mean()
                 if (~rec_right).any():
-                    bh_ok_net = rec_clear_all[~rec_right] & (rec_fnx[~rec_right] <= -self.cfg.hit_rewards.face_min_align)
+                    bh_ok_net = rec_clear_all[~rec_right] & (
+                        rec_fnx[~rec_right] <= -self.cfg.hit_rewards.face_min_align
+                    )
                     log["Hit/bh_net_cross_rate"] = bh_ok_net.float().mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
@@ -2274,7 +2298,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
     ) -> None:
         """Per-environment adaptive receive-distance level up (+1 on clean legal return) / down (-1 on error)."""
         ccfg = self.cfg.hit_curriculum
-        if self.hit_2ab_curriculum is not None or not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist) or len(env_ids) == 0:
+        if (
+            self.hit_2ab_curriculum is not None
+            or not (self.in_2b_plus and ccfg.enabled and ccfg.per_env_dist)
+            or len(env_ids) == 0
+        ):
             return
         max_lvl = len(self._dist_table) - 1
         cur_lvl = self.env_dist_level[env_ids]
@@ -2284,7 +2312,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             spd = peak_speed if peak_speed is not None else self.chase_peak_speed_ep[env_ids]
             fast_enough = (cur_lvl < 2) | (spd >= 1.75)
             up = success & fast_enough
-            delta = torch.where(up, torch.ones_like(env_ids), torch.where(success, torch.zeros_like(env_ids), -torch.ones_like(env_ids)))
+            delta = torch.where(
+                up, torch.ones_like(env_ids), torch.where(success, torch.zeros_like(env_ids), -torch.ones_like(env_ids))
+            )
         else:
             delta = torch.where(success, torch.ones_like(env_ids), -torch.ones_like(env_ids))
         self.env_dist_level[env_ids] = (cur_lvl + delta).clamp(0, max_lvl)

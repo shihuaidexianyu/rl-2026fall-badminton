@@ -22,9 +22,9 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     value_loss_coef: float = 1.0
     use_clipped_value_loss: bool = True
     clip_param: float = 0.2
-    entropy_coef: float = 0.003
+    entropy_coef: float = 0.001
     num_learning_epochs: int = 4
-    num_mini_batches: int = 8
+    num_mini_batches: int = 16
     learning_rate: float = 1.0e-4
     critic_learning_rate: float = 3.0e-4
     schedule: str = "adaptive"
@@ -33,7 +33,7 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     desired_kl: float = 0.01
     max_kl: float = 0.03
     min_actor_lr: float = 1.0e-5
-    max_actor_lr: float = 5.0e-4
+    max_actor_lr: float = 2.0e-4
     max_grad_norm: float = 1.0
     critic_unfreeze_ev: float = 0.85
     critic_warmup_max_iterations: int = 0

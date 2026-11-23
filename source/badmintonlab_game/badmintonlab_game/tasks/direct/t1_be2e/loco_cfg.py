@@ -115,7 +115,7 @@ class Be2eLocoCurriculumCfg:
     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
     fixed_delay_s: float = 0.010
-    replay_prob: float = 0.25
+    replay_prob: float = 0.15
     ema: float = 0.02
     l0_promote_track: float = 0.50
     l0_min_progress_fraction: float = 0.50
@@ -146,11 +146,11 @@ class Be2eLocoTaskCfg:
 class Be2eLocoRewardCfg:
     """Stage 1 pure-additive reward weights (plan_ac.md §4.2)."""
 
-    a_brake: float = 3.8
-    r_dead: float = 0.05
-    vel_track_narrow: float = 4.5
+    a_brake: float = 2.8
+    r_dead: float = 0.07
+    vel_track_narrow: float = 3.5
     vel_track_wide: float = 1.5
-    vel_track_lin: float = 2.0
+    vel_track_lin: float = 1.2
     subtract_zero_baseline: bool = False
     fwd_gate_speed: float = 0.35
     air_time_floor: float = 0.40
@@ -161,17 +161,17 @@ class Be2eLocoRewardCfg:
     progress_best: float = 2.5
     yaw_track_narrow: float = 1.0
     yaw_track_wide: float = 0.3
-    feet_air_time: float = 1.5
-    air_time_target: tuple[float, float] = (0.20, 0.35)
+    feet_air_time: float = 1.2
+    air_time_target: tuple[float, float] = (0.24, 0.35)
     air_time_min: float = 0.05
     foot_clearance: float = -0.4
-    clearance_band: tuple[float, float] = (0.06, 0.18)
-    both_feet_air: float = -0.05
+    clearance_band: tuple[float, float] = (0.06, 0.14)
+    both_feet_air: float = -0.25
     gait_cmd_speed: float = 0.1
     gait_cmd_yaw: float = 0.2
     goto_pos: float = 1.5
     goto_pos_sigma: float = 0.35
-    stop_radius: float = 0.19
+    stop_radius: float = 0.24
     stop_speed: float = 2.0
     stop_speed_sigma: float = 0.18
     stop_ang_vel: float = 1.5
@@ -182,17 +182,17 @@ class Be2eLocoRewardCfg:
     stop_heading_sigma: float = 0.25
     arrive_hold_s: float = 0.30
     arrive_base: float = 2.0
-    arrive_speed_bonus: float = 6.0
+    arrive_speed_bonus: float = 4.0
     arm_ready: float = 0.2
     arm_ready_sigma: float = 0.30
     action_oob: float = -2.0
     racket_fail: float = -2.0
     gravity_xy: float = -2.0
-    root_height: float = -0.5
+    root_height: float = -0.8
     root_height_nominal: float = 0.63
     torque: float = -0.02
     action_rate_legs: float = -0.01
-    action_rate_legs_scale: float = 8.5
+    action_rate_legs_scale: float = 6.5
     action_rate_arms: float = -0.002
     action_rate_arms_scale: float = 15.0
     foot_slip: float = -0.05

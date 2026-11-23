@@ -316,6 +316,11 @@ def test_task_completion_is_terminal_but_external_timeout_bootstraps():
     assert terminated.tolist() == [True, False, True, True, True]
     assert time_outs.tolist() == [False, True, False, False, False]
 
+    # Stage 1 continuing-locomotion semantics: random hold window_end truncates and bootstraps; only falls terminate.
+    loco_term, loco_tout = episode_end_flags(fallen, task_done, external, task_done_is_terminal=False)
+    assert loco_term.tolist() == [False, False, False, True, True]
+    assert loco_tout.tolist() == [True, True, True, False, False]
+
     # Scalar PPO path: the task-completion reward is unchanged, while the external-timeout reward
     # receives exactly gamma * V(terminal_obs). This guards the semantics consumed by Be2eVecEnv.
     obs = TensorDict({"policy": torch.randn(2, 216), "critic": torch.randn(2, 240)}, batch_size=[2])
@@ -910,7 +915,10 @@ def test_stage2c_clean_precision_contract():
         i_s, lo_s, hi_s = AC.per_joint_std_bounds(sample_joints, profile=prof)
         assert all(lo < i <= hi for i, lo, hi in zip(i_s, lo_s, hi_s))
         assert i_s[0] >= i_s[1] > i_s[3] and i_s[2] > i_s[3]
-    assert AC.per_joint_std_bounds(sample_joints, "precision")[2][0] < AC.per_joint_std_bounds(sample_joints, "default")[2][0]
+    assert (
+        AC.per_joint_std_bounds(sample_joints, "precision")[2][0]
+        < AC.per_joint_std_bounds(sample_joints, "default")[2][0]
+    )
 
     try:
         from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eHit2CPPOAlgorithmCfg
@@ -940,15 +948,30 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     def attempt(**overrides):
         ladder.sample_episode_levels(ids)
         values = dict(
-            net_clear=True, missed=False, fault=False, fallen=False, land_err=0.5,
-            peak_speed=2.15, contact_y_h=-0.30, contact_yaw_abs=0.30, contact_face_nx=0.85,
-            arc_command=-0.8, actual_net_z=1.76, flight_s=0.54, uses_tempo_arc=True,
-            chase_initial_dist=2.4, chase_progress=1.2, rally_complete=True,
+            net_clear=True,
+            missed=False,
+            fault=False,
+            fallen=False,
+            land_err=0.5,
+            peak_speed=2.15,
+            contact_y_h=-0.30,
+            contact_yaw_abs=0.30,
+            contact_face_nx=0.85,
+            arc_command=-0.8,
+            actual_net_z=1.76,
+            flight_s=0.54,
+            uses_tempo_arc=True,
+            chase_initial_dist=2.4,
+            chase_progress=1.2,
+            rally_complete=True,
         )
         values.update(overrides)
-        return bool(ladder.update(ids, **{
-            key: value if key == "uses_tempo_arc" else torch.tensor([value]) for key, value in values.items()
-        })[0])
+        return bool(
+            ladder.update(
+                ids,
+                **{key: value if key == "uses_tempo_arc" else torch.tensor([value]) for key, value in values.items()},
+            )[0]
+        )
 
     assert not attempt(contact_face_nx=-0.80)
     assert attempt() and ladder.level.item() == 0
@@ -992,10 +1015,6 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     assert fd[:32].mean().item() < 1.25 and fd[32:].mean().item() > 3.00
 
 
-
-
-
-
 def test_fault_settles_signed_shot_ledger_once():
     from badmintonlab_game.be2e import rewards as rw
 
@@ -1024,20 +1043,34 @@ def test_stage3_ppo_uses_elapsed_time_and_substep_reward_order():
     terminal_value = float(policy.evaluate(terminal)[1, 0])
     with torch.no_grad():
         ppo.act(obs)
-        first = torch.tensor([[0., 1., 0., 0., 0.], [0., 2., 99., 99., 99.], [3., 0., 0., 0., 0.]])
-        ppo.process_env_step(obs, first.sum(1), torch.tensor([0, 1, 1]), {
-            "stage3_substep_rewards": first, "stage3_transition_steps": torch.tensor([5, 2, 1]),
-            "stage3_step_seconds": 0.02, "time_outs": torch.tensor([False, True, False]), "terminal_obs": terminal,
-        })
+        first = torch.tensor([[0.0, 1.0, 0.0, 0.0, 0.0], [0.0, 2.0, 99.0, 99.0, 99.0], [3.0, 0.0, 0.0, 0.0, 0.0]])
+        ppo.process_env_step(
+            obs,
+            first.sum(1),
+            torch.tensor([0, 1, 1]),
+            {
+                "stage3_substep_rewards": first,
+                "stage3_transition_steps": torch.tensor([5, 2, 1]),
+                "stage3_step_seconds": 0.02,
+                "time_outs": torch.tensor([False, True, False]),
+                "terminal_obs": terminal,
+            },
+        )
         next_obs = obs.clone()
         next_obs["critic"] *= 1.7
         ppo.act(next_obs)
         second = torch.zeros((3, 10))
         second[:, 9] = 1.0
-        ppo.process_env_step(next_obs, second.sum(1), torch.zeros(3, dtype=torch.long), {
-            "stage3_substep_rewards": second, "stage3_transition_steps": torch.full((3,), 10),
-            "stage3_step_seconds": 0.02,
-        })
+        ppo.process_env_step(
+            next_obs,
+            second.sum(1),
+            torch.zeros(3, dtype=torch.long),
+            {
+                "stage3_substep_rewards": second,
+                "stage3_transition_steps": torch.full((3,), 10),
+                "stage3_step_seconds": 0.02,
+            },
+        )
         last = policy.evaluate(terminal)
         ppo._compute_rollout_returns(last, normalize_advantage=False)
     v1 = ppo.storage.values[1, :, 0]

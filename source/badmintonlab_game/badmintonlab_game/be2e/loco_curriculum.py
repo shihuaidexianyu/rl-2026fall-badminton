@@ -6,9 +6,10 @@ import torch
 
 STATE_KEY = "loco_per_env"
 WINDOW_SIZE = 8
-PROMOTE_PASSES = 6
+PROMOTE_PASSES = 5
 FALLBACK_PASSES = 2
 FALLBACK_STREAK = 4
+MIN_FALLBACK_LEVEL = 2
 
 
 class LocoCurriculum:
@@ -58,7 +59,7 @@ class LocoCurriculum:
         passes = (window > 0).sum(dim=-1)
         coverage = (window == 1).any(dim=-1) & (window == 2).any(dim=-1)
         passed_level = full & (passes >= PROMOTE_PASSES) & coverage
-        fallback = (level > 0) & ((streak >= FALLBACK_STREAK) | (full & (passes <= FALLBACK_PASSES)))
+        fallback = (level >= MIN_FALLBACK_LEVEL) & ((streak >= FALLBACK_STREAK) | (full & (passes <= FALLBACK_PASSES)))
         highest = self.highest_passed[front_ids]
         self.highest_passed[front_ids] = torch.where(passed_level, torch.maximum(highest, level), highest)
         next_level = (level + passed_level.long() - fallback.long()).clamp_max(self.max_level)
