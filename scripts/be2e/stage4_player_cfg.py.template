@@ -1,8 +1,7 @@
 """Official eval-play observations for the 116-D Stage 4 hierarchical policy.
 
 Positions and velocities are unmirrored court-local quantities; ``side`` tells the TorchScript model to
-perform the canonical 180-degree transform itself. The training package must be importable so its
-registered preview operator resolves when the official entry point loads the model.
+perform the canonical 180-degree transform itself. The model includes its own ball preview.
 """
 
 from __future__ import annotations
@@ -27,17 +26,9 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 
 from badmintonlab_game.assets.court import BadmintonCourtCfg
-from badmintonlab_game.be2e import ball_preview_op as _ball_preview_op  # noqa: F401
 
 if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
-
-
-# Official play imports this configuration before torch.jit.load. PyTorch 2.7's profiling TensorExpr
-# compiler stalls on the second CUDA call of this stateful graph; inference uses the non-profiling executor.
-torch._C._jit_set_profiling_executor(False)
-torch._C._jit_set_profiling_mode(False)
-torch._C._jit_set_texpr_fuser_enabled(False)
 
 
 SIDE = __SIDE__

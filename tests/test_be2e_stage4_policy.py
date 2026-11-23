@@ -2,6 +2,8 @@
 
 import copy
 import math
+import subprocess
+import sys
 
 import torch
 from badmintonlab_game.be2e import ball_preview_op as BPO
@@ -255,6 +257,32 @@ def test_torchscript_save_load_matches_eager_over_steps_and_resets(tmp_path):
             actual = loaded(frame)
         torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
         assert torch.isfinite(actual).all() and actual.shape == (1, 23)
+
+
+def test_export_loads_without_training_modules_or_custom_ops(tmp_path):
+    path = tmp_path / "stage4.pt"
+    torch.jit.script(_policy().eval()).save(str(path))
+    subprocess.run(
+        [sys.executable, "-I", "-c", """
+import sys
+import torch
+
+for device in ['cpu'] + (['cuda'] if torch.cuda.is_available() else []):
+    policy = torch.jit.load(sys.argv[1], map_location=device).eval()
+    with torch.inference_mode():
+        for n in (1, 1, 1, 3, 1):
+            frame = torch.zeros(n, 116, device=device)
+            frame[:, 7] = frame[:, 102] = 1
+            frame[:, 111] = 2.2
+            frame[0, 115] = 1
+            action = policy(frame)
+            assert action.shape == (n, 23) and action.device == frame.device
+            assert torch.isfinite(action).all()
+assert not any(name == 'badmintonlab_game' or name.startswith('badmintonlab_game.') for name in sys.modules)
+""", str(path)],
+        check=True,
+        timeout=45,
+    )
 
 
 def test_mid_episode_reset_restores_same_action_as_a_fresh_policy():

@@ -33,6 +33,7 @@ Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codeba
 ### CLI Scripts (`scripts/be2e/`)
 - **Training**: `train.py` (Stage 1 & 2, `--std_profile {default,finetune,precision,athletic}`), `train_stage3_fast.py`, `train_stage3.py`, and tmux launchers (`launch_tmux.sh`, `launch_stage3_fast_tmux.sh`, `launch_stage3_tmux.sh`).
 - **Evaluation & Diagnostics**: `eval_s1b.py`, `eval_stage2.py`, `eval_stage3.py`, `collect_pool_2c.py`, `profile_stage0.py`.
+- **Stage 4 export**: `export_stage4.py` writes `stage4.pt` and `player_cfg.py` for submission, plus side-specific configurations for local official play. The model uses standard TorchScript operators. It computes observation features and the RK4 ball preview on CPU, then runs both actors on the input device.
 - **Visualization**: `plot_curve.py` (live Braille terminal dashboard, PNG & offline HTML), `record_loco.py`, `record_hit.py`, `record_stage3_match.py`.
 
 ---

@@ -1,9 +1,7 @@
-"""Registered ball-preview operator for the official stateful TorchScript policy.
+"""Compatibility operator for Stage 4 v1 exports.
 
-``stage4_policy`` imports this module while exporting. The generated official ``player_cfg`` imports it
-before ``torch.jit.load`` so the serialized ``badmintonlab_be2e::preview_ball_trajectory`` call resolves.
-CUDA float32 inputs use the repository's numerically validated fused Triton kernel; other inputs use the
-scriptable export implementation. The operator remains inside the model's forward graph.
+Import this module before loading a v1 checkpoint to register the serialized preview operator.
+V2 embeds its RK4 preview as standard TorchScript and uses only the official player configuration.
 """
 
 from __future__ import annotations

@@ -214,19 +214,16 @@ def main() -> None:
     (output_dir / "player_cfg.py").write_text(template.replace("__SIDE__", "0"), encoding="utf-8")
 
     metadata = {
-        "format": "be2e_stage4_hierarchical_v1",
+        "format": "be2e_stage4_hierarchical_v2",
         "raw_obs_dim": RAW_OBS_DIM,
         "raw_fields": [{"name": name, "width": width} for name, width in RAW_FIELDS.items()],
         "action_dim": NUM_JOINTS,
         "policy_dt_s": 0.02,
         "high_level_inference_hz": 50,
-        "torchscript_preview_operator": "badmintonlab_be2e::preview_ball_trajectory (registered by player config before load)",
-        "torchscript_executor": {
-            "configured_by": "player0_cfg.py/player1_cfg.py before official torch.jit.load",
-            "profiling_executor": False,
-            "profiling_mode": False,
-            "texpr_fuser": False,
-            "reason": "Avoid PyTorch 2.7 second-CUDA-call TensorExpr compilation stall in the stateful export graph",
+        "torchscript_runtime": {
+            "ball_preview": "built-in TorchScript RK4",
+            "feature_device": "cpu",
+            "actor_device": "input device",
         },
         "low_level_checkpoint": str(low_path),
         "low_level_checkpoint_sha256": _sha256(low_path),

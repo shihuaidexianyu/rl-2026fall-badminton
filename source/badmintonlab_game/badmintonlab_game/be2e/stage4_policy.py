@@ -18,7 +18,6 @@ from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi, yaw_f
 
 from . import ball_state as BS
 from . import obs_layout as OL
-from .ball_preview_op import preview_ball_trajectory_op
 from .tactical import decode_tactical_action, pack_agent_frame_7d, pack_ball_frame_6d
 
 RAW_FIELDS: OrderedDict[str, int] = OrderedDict(
@@ -119,6 +118,11 @@ class Stage4HierarchicalPolicy(nn.Module):
     def forward(self, raw: torch.Tensor) -> torch.Tensor:
         if raw.ndim != 2 or raw.shape[1] != 116:
             raise ValueError("Expected official Stage 4 raw observations with shape (N, 116)")
+        # Tiny court batches take less time on the host than launching the RK4 tensor ops one by one on
+        # CUDA. Keeping feature construction on the host also avoids CUDA TensorExpr compilation at play
+        # time. Both actors and the final PD target conversion stay on the caller's inference device.
+        inference_device = raw.device
+        raw = raw.cpu()
         n = raw.shape[0]
         fresh_allocation = n != self.batch_size
         if fresh_allocation:
@@ -176,7 +180,7 @@ class Stage4HierarchicalPolicy(nn.Module):
         self.ball_hist = torch.where(reset_self, ball_f.unsqueeze(1).expand(-1, 5, -1), shifted_ball)
 
         flags = BS.compute_ball_flags(ball_pos, ball_vel)
-        preview = preview_ball_trajectory_op(ball_pos, ball_vel)
+        preview = BS.preview_ball_trajectory_export(ball_pos, ball_vel)
         hl_obs = OL.build_hl_obs(
             self_hist=self.self_hist.reshape(n, -1),
             opp_hist=self.opp_hist.reshape(n, -1),
@@ -187,7 +191,7 @@ class Stage4HierarchicalPolicy(nn.Module):
             opp_is_serve=flags[2],
             ball_outgoing=flags[3],
         )
-        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(self.high_level_actor(hl_obs))
+        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(self.high_level_actor(hl_obs.to(inference_device)).cpu())
         effective_incoming = (flags[0] & intercept_gate) | flags[1]
 
         # Reset states are initialized before constructing the current low-level observation.
@@ -227,7 +231,7 @@ class Stage4HierarchicalPolicy(nn.Module):
             ball_incoming=effective_incoming,
             is_serve=flags[1],
         )
-        a_raw = self.low_level_actor(ll_obs)
+        a_raw = self.low_level_actor(ll_obs.to(inference_device))
         q_target = torch.maximum(torch.minimum(self.default_q + 0.5 * a_raw, self.target_upper), self.target_lower)
         a_sent = (q_target - self.default_q) / self.official_scale
 
