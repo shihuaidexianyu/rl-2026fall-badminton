@@ -5,8 +5,8 @@ Eliminates PhysX overhead during initial tactical AlphaGo pretraining while pres
 
 * Exact same 76-dim stateless tactical observation (20 ms ``TacticalHistory`` + Triton RK4
   ballistic preview + ``compute_ball_flags``).
-* Exact same 5D smooth-``tanh`` tactical action contract (``target_x, target_y, shot_arc,
-  home_x, home_y``), ``RuleTacticalBaseline`` (all 4 styles), and ``PFSPOpponentPool``.
+* Exact same 6D smooth-``tanh`` tactical action contract (``target_x, target_y, shot_arc,
+  home_x, home_y, intercept_logit``), ``RuleTacticalBaseline`` (all 8 styles), and ``PFSPOpponentPool``.
 * Exact official shuttle aerodynamics (RK4 drag + gravity) and exact official ``assets/court.py``
   net-clearance & out-of-bounds geometry (zero fake fault rules).
 * Second-order constrained 2D humanoid chassis kinematics & stress-dependent landing/arc error
@@ -1012,6 +1012,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
                 "fall": fall_any,
                 "learner_fall": learner_fall,
             }
+            log["SP/rally_samples"] = float(len(done_ids))
             log["SP/mean_rally_hits"] = total_hits.mean()
             log["SP/serve_fault_rate"] = (~srv_legal).float().mean()
             log["SP/serve_height_fault_rate"] = srv_flt.float().mean()

@@ -738,6 +738,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                 "fall": fall_any,
                 "learner_fall": learner_fall,
             }
+            log["SP/rally_samples"] = float(len(done_ids))
             log["SP/mean_rally_hits"] = total_hits.mean()
             log["SP/serve_fault_rate"] = (~srv_legal).float().mean()
             log["SP/serve_height_fault_rate"] = srv_flt.float().mean()

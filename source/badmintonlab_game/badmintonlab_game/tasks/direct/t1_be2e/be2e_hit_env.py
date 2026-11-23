@@ -25,6 +25,7 @@ from badmintonlab_game.be2e.skill_ladder import (
     PerEnvSkillLadder,
     SkillLadderCfg,
     l4_sample_metrics,
+    skill_level_sample_metrics,
 )
 from badmintonlab_game.be2e.stage2_feed_plan import Stage2FeedPlan
 from badmintonlab_game.be2e.task_events import update_chase_peak_speed
@@ -2100,10 +2101,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             max_rally_shots=self.cfg.hit.rally_max_shots[1],
                         )
                     )
-                    for lv in range(NUM_SKILL_LEVELS):
-                        lm = ep_lvls_rec == lv
-                        if lm.any():
-                            log[f"Skill/L{lv}_pass"] = passed[lm].float().mean()
+                    log.update(
+                        skill_level_sample_metrics(
+                            ep_lvls_rec,
+                            passed=passed,
+                            is_replay=self.skill_ladder.is_replay[rec_ids],
+                        )
+                    )
                     log["Skill/mean_level"] = self.skill_ladder.level.float().mean()
                     log["Skill/frac_L4"] = (self.skill_ladder.level >= NUM_SKILL_LEVELS - 1).float().mean()
                     log["Skill/frontier_fail_streak"] = self.skill_ladder.fail_streak.float().mean()

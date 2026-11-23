@@ -3,7 +3,26 @@
 from __future__ import annotations
 
 import torch
-from badmintonlab_game.be2e.skill_ladder import l4_sample_metrics
+from badmintonlab_game.be2e.skill_ladder import l4_sample_metrics, skill_level_sample_metrics
+
+
+def test_skill_levels_expose_frontier_replay_rates_and_sample_counts():
+    metrics = skill_level_sample_metrics(
+        ep_level=torch.tensor([0, 0, 1, 1, 2]),
+        passed=torch.tensor([True, False, True, False, True]),
+        is_replay=torch.tensor([False, True, False, True, False]),
+    )
+    assert metrics["Skill/L0_samples"] == 2
+    assert metrics["Skill/L0_pass"] == 0.5
+    assert metrics["Skill/L0_frontier_samples"] == 1
+    assert metrics["Skill/L0_frontier_pass"] == 1.0
+    assert metrics["Skill/L0_replay_samples"] == 1
+    assert metrics["Skill/L0_replay_pass"] == 0.0
+    assert metrics["Skill/L1_frontier_pass"] == 1.0
+    assert metrics["Skill/L1_replay_pass"] == 0.0
+    assert metrics["Skill/L2_samples"] == 1
+    assert metrics["Skill/L3_samples"] == 0
+    assert "Skill/L3_pass" not in metrics
 
 
 def test_l4_metrics_separate_single_and_rally_samples_and_legal_lengths():

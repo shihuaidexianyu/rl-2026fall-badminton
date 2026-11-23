@@ -147,8 +147,10 @@ offline without killing training, so check `params/swanlab.json: mode` before tr
 | Iteration progress | `Progress/iterations_completed`, `Progress/iterations_remaining`, `Progress/completion_fraction` | `Progress/iterations_target`; ETA is `Progress/estimated_eta_s`, throughput is `Perf/total_fps`. |
 | Throughput | `Throughput/learner_samples_per_s`, `Throughput/rollout_samples_per_s` | The first includes rollout and PPO update time. The second measures rollout only. Stage 3 samples are tactical decisions. |
 | Stage 1 and 2 behavior | `Loco/*`, `Diag/*`, `Episode_Termination/*`, `Hit/*`, `Jump/*`, `Skill/*` | Compare tracking, falls, movement speed, serve legality, contact, return placement and multi-shot quality. Metrics appear when the rollout observes the relevant sample. |
+| Stage 2 level evidence | `Skill/L0..L4_{pass,samples}`, `Skill/L0..L4_{frontier,replay}_{pass,samples}` | Pass rates are weighted by completed attempts across the rollout. Frontier drives promotion; replay measures retention and must not be mistaken for new mastery. Zero-sample levels have no pass-rate point. |
 | Stage 1 and 2 rewards | `Episode_Reward/<term>` | Signed reward contribution for finished episodes, divided by the configured episode horizon in seconds. |
 | Stage 3 rewards | `Reward_Transition/<term>`, `Reward_Per_Second/<term>` | Signed learner-only contributions before PPO discounting. Includes action smoothness, saturation, net cross, self-fall and rally outcome. Per-second values use elapsed learner simulation time. |
+| Stage 3 rally evidence | `SP/*_rate`, `SP/mean_rally_hits`, `SP/rally_samples`, `SP/learner_serve_attempts` | Rally rates and means are weighted by completed rallies, not by the number of macro-steps. Learner serve faults use learner serve attempts as their denominator. |
 | Actor / Critic | `LearningState/actor_frozen`, `critic_frozen`, `actor_active`, `critic_active`, actor/critic LR, update batch counts, warmup remaining | `LearningState/critic_ev` versus `Target/PPO/critic_unfreeze_ev`; `Loss/mean_kl` versus `Target/PPO/desired_kl` and `max_kl`. |
 | Optimization health | `LearningState/*grad_norm_mean`, `*grad_norm_max`, `LearningState/kl_early_stop`, `Policy/action_std_*` | `Policy/std_per_joint/<name>` exposes each low-level joint or each of the six tactical actions. |
 | Hierarchical freeze scope | `LearningState/low_level_actor_frozen`, `high_level_training_scope` | In Stage 3 the low-level executor is frozen while the tactical Actor/Critic trains. |
@@ -157,9 +159,29 @@ offline without killing training, so check `params/swanlab.json: mode` before tr
 | Ladder evidence | `EnvState/frontier_fail_streak_*`, `catastrophic_failures_total`, `l0_side_passed/*`, `l1_arc_passed/*` | `Target/Skill/...` contains the distance, landing error, speed, side, yaw, face and arc requirements. |
 | Task mix | `EnvState/subtask_*`, `EnvState/hit_task_*`, `EnvState/receive_distance_level_*` | Current environment assignments, not episode-end averages. |
 | Loco / Stage 2 curriculum | `Curriculum/*`, `HitCurriculum/*` | Compare with `Target/Curriculum/*`, `Target/HitCurriculum/*`; individual condition bits are under `TrainingReadiness/`. |
-| PFSP | `PFSP/warmup_rallies`, `win_vs_*`, serve/fall/rally EMAs, `PFSP/courts_count/*`, snapshot stats | `Target/PFSP/*` and `TrainingReadiness/PFSP/promotion/*`; `phase_selfplay=0/1` is warmup/self-play. |
+| PFSP | `PFSP/warmup_rallies`, `win_vs_*`, serve/fall/rally EMAs, `PFSP/courts_count/*`, all 8 `PFSP/baseline_style_*` series | `Target/PFSP/*` and `TrainingReadiness/PFSP/promotion/*`; `phase_selfplay=0/1` is warmup/self-play. Style counts/fractions include only courts actually playing a baseline. |
+| Historical opponents | `PFSP/snapshot/<stable_tag>/{win_rate,games,iteration,retired,current_slot,assigned_courts}` | The stable tag prevents a retired slot from re-labeling another opponent's history. `current_slot` may change; the tag is the time-series identity. |
 | Tactical behavior | `Tactical/action_mean/*`, `action_std/*`, `action_saturation/*` | `Tactical/decision_hz_last`, `macro_steps_min/max` show the actual schedule, not just its configured default. |
 | Whole pipeline | `Pipeline/stages_completed`, `Pipeline/stages_remaining`, `Pipeline/completion_fraction` | `Pipeline/stages_total`; this orchestrator channel is event-based, whereas child training channels update every iteration. |
+
+### Fast surrogate versus PhysX freeze metrics
+
+The fast surrogate has no low-level Actor module, so `LearningState/low_level_actor_frozen` is intentionally
+absent there. Its trainable tactical Actor/Critic remain visible under `LearningState/actor_*`, `critic_*`.
+The PhysX Stage 3 run owns a real frozen low-level executor and additionally reports
+`LearningState/low_level_actor_frozen=1` and `LearningState/high_level_training_scope=1`.
+
+### Observability smoke verification (not a trained acceptance result)
+
+On 2026-11-23, an independent **CPU-only** fast-surrogate smoke ran 128 courts for two PPO iterations and
+uploaded [SwanLab run `cl5p7bjc`](https://swanlab.cn/@shihuaidexianyu/badmintonlab-be2e/runs/cl5p7bjc).
+Cloud readback confirmed two actual points for all 24 sampled applicable keys, including every
+`Reward_Transition` component, `Reward_Per_Second`, rally/serve sample counts, tactical action statistics,
+Actor/Critic active state, and all eight baseline styles. At the last iteration the eight style counts summed
+to exactly 128 active baseline courts. This validates collection and upload only; it is not a policy-quality
+or frozen-gate result. Stage 2's full level/denominator key contract and the orchestrator's Eval/Pipeline
+payloads are covered by simulator-free tests; a future real Stage 2 run and PhysX Stage 3 run still need
+their own cloud and numerical verification.
 
 ### Frozen acceptance: target versus actual
 

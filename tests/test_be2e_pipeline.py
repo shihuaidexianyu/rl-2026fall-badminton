@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+from badmintonlab_game.be2e.acceptance import evaluate_acceptance
 from badmintonlab_game.be2e.pipeline import (
     DEFAULT_STAGES,
     GateFailed,
@@ -17,6 +19,8 @@ from badmintonlab_game.be2e.pipeline import (
     remaining_iterations,
 )
 from badmintonlab_game.be2e.swanlab_logger import SwanLabSummaryWriter
+
+import scripts.be2e.pipeline as pipeline_cli
 
 
 class FakeRun:
@@ -65,6 +69,56 @@ def test_swanlab_writer_batches_iterations_and_finishes(tmp_path):
     metadata = json.loads((tmp_path / "params" / "swanlab.json").read_text())
     assert metadata["id"] == "run123" and metadata["url"] == run.url
     assert "api_key" not in metadata
+
+
+def test_pipeline_logger_uploads_progress_and_frozen_acceptance(tmp_path, monkeypatch):
+    run = FakeRun()
+    monkeypatch.setattr(pipeline_cli, "init_swanlab_run", lambda **_kwargs: run)
+    args = SimpleNamespace(
+        swanlab_mode="online",
+        swanlab_project="unit",
+        name="pipeline-unit",
+        max_attempts=3,
+    )
+    (tmp_path / "state.json").write_text(
+        json.dumps({"stages": {"s1_fast": {"status": "completed"}, "s1_polish": {"status": "running"}}})
+    )
+    logger = pipeline_cli.PipelineEventLogger(tmp_path, args)
+    logger.event("s1_polish", "started", attempt=1.0)
+    progress, progress_step = run.logs[-1]
+    assert progress_step == 1
+    assert progress["Pipeline/current_stage_index"] == 2
+    assert progress["Pipeline/stages_completed"] == 1
+    assert progress["Pipeline/stages_total"] == len(DEFAULT_STAGES)
+    assert progress["Pipeline/stages_remaining"] == len(DEFAULT_STAGES) - 1
+    assert progress["Pipeline/completion_fraction"] == pytest.approx(1 / len(DEFAULT_STAGES))
+    assert progress["Pipeline/s1_polish/attempt"] == 1
+
+    report = {
+        "travel_speed": 0.60,
+        "arrival_rate": 0.75,
+        "deadline_stable_rate": 0.72,
+        "fall_rate": 0.02,
+        "racket_touch_rate": 0.001,
+        "nonfinite_diagnostic": float("nan"),
+    }
+    report["stage1_gate"] = evaluate_acceptance("stage1_gate", report)
+    report_path = tmp_path / "s1_gate.json"
+    report_path.write_text(json.dumps(report))
+    logger.report("s1_gate", report, report_path)
+    uploaded, report_step = run.logs[-1]
+    assert report_step == 2
+    assert uploaded["Eval/s1_gate/actual/travel_speed_058"] == 0.60
+    assert uploaded["Eval/s1_gate/target/travel_speed_058"] == 0.58
+    assert uploaded["Eval/s1_gate/passed/travel_speed_058"] == 1
+    assert uploaded["Eval/s1_gate/passed/fall_1p5"] == 0
+    assert uploaded["Eval/s1_gate/margin/fall_1p5"] == pytest.approx(-0.005)
+    assert uploaded["Eval/s1_gate/criteria_total"] == 5
+    assert uploaded["Eval/s1_gate/gate_passed"] == 0
+    assert not any("nonfinite" in key for key in uploaded)
+    assert run.saved[-1] == (str(report_path), "live")
+    logger.finish("aborted", "test gate stop")
+    assert run.finished == ("aborted", "test gate stop")
 
 
 def test_resume_iteration_accounting_matches_runner_clocks(tmp_path):

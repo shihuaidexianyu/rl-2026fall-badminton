@@ -6,7 +6,9 @@ from typing import Any
 
 import torch
 
+from .pfsp_pool import MATCH_BASE, MATCH_HIST
 from .skill_ladder import LEVEL_DIST_HI, LEVEL_DIST_LO, LEVEL_ERR_CAP, LEVEL_MIN_SPEED, NUM_SKILL_LEVELS
+from .tactical_baseline import STYLE_NAMES
 
 _SUBTASK_NAMES = ("agile", "s1b", "stand")
 _HIT_TASK_NAMES = ("loco", "serve", "receive", "rally")
@@ -14,8 +16,42 @@ _MATCH_NAMES = ("baseline", "historical", "latest_self")
 _TACTICAL_NAMES = ("target_x", "target_y", "shot_arc", "home_x", "home_y", "intercept_logit")
 
 
+def _sample_count_key(key: str) -> str | None:
+    """Return the explicit denominator paired with a rate/mean, when one is logged."""
+    if key.startswith("Skill/"):
+        if key.endswith("_pass"):
+            return key.removesuffix("_pass") + "_samples"
+        if key == "Skill/L4_rally_legal_shots" or key.startswith("Skill/L4_rally_len_"):
+            return "Skill/L4_rally_samples"
+    if key == "SP/learner_serve_fault_rate":
+        return "SP/learner_serve_attempts"
+    if key.startswith("SP/") and (key.endswith("_rate") or key == "SP/mean_rally_hits"):
+        return "SP/rally_samples"
+    return None
+
+
+def _weighted_rollout_mean(
+    ep_infos: list[dict[str, Any]], key: str, sample_key: str, device: Any
+) -> torch.Tensor | None:
+    weighted_sum: torch.Tensor | None = None
+    samples: torch.Tensor | None = None
+    for info in ep_infos:
+        if key not in info:
+            continue
+        if sample_key not in info:
+            # Never silently discard an older/unpaired observation; retain the ordinary mean instead.
+            return None
+        value = torch.as_tensor(info[key], device=device).float()
+        count = torch.as_tensor(info[sample_key], device=device).float()
+        weighted_sum = (value * count).sum() if weighted_sum is None else weighted_sum + (value * count).sum()
+        samples = count.sum() if samples is None else samples + count.sum()
+    if weighted_sum is None or samples is None:
+        return None
+    return weighted_sum / samples.clamp_min(1e-12)
+
+
 def aggregate_rollout_logs(ep_infos: list[dict[str, Any]], device: Any) -> dict[str, torch.Tensor]:
-    """Reduce every key observed during the rollout. Missing entries carry no sample."""
+    """Reduce every observed key, using explicit sample counts for rates with unequal denominators."""
     groups: dict[str, list[torch.Tensor]] = {}
     for info in ep_infos:
         for key, value in info.items():
@@ -23,13 +59,27 @@ def aggregate_rollout_logs(ep_infos: list[dict[str, Any]], device: Any) -> dict[
             if tensor.numel():
                 groups.setdefault(key, []).append(tensor)
     metrics = {key: torch.cat(values).float().mean() for key, values in groups.items()}
+    for key, values in groups.items():
+        if (key.startswith("Skill/") and key.endswith("_samples")) or key in (
+            "SP/rally_samples",
+            "SP/learner_serve_attempts",
+        ):
+            metrics[key] = torch.cat(values).float().sum()
+            continue
+        sample_key = _sample_count_key(key)
+        if sample_key is not None and sample_key in groups:
+            weighted = _weighted_rollout_mean(ep_infos, key, sample_key, device)
+            if weighted is not None:
+                metrics[key] = weighted
     duration = metrics.get("Reward_Transition/duration_s")
     if duration is not None:
-        metrics.update({
-            key.replace("Reward_Transition/", "Reward_Per_Second/"): value / duration
-            for key, value in metrics.items()
-            if key.startswith("Reward_Transition/") and key != "Reward_Transition/duration_s"
-        })
+        metrics.update(
+            {
+                key.replace("Reward_Transition/", "Reward_Per_Second/"): value / duration
+                for key, value in metrics.items()
+                if key.startswith("Reward_Transition/") and key != "Reward_Transition/duration_s"
+            }
+        )
     return metrics
 
 
@@ -271,6 +321,12 @@ def _environment_metrics(env: Any) -> dict[str, float]:
     return metrics
 
 
+def _metric_component(value: Any) -> str:
+    """Keep opponent identity stable without allowing arbitrary text to create nested metric groups."""
+    cleaned = "".join(char if char.isalnum() or char in ("-", "_", ".") else "_" for char in str(value))
+    return cleaned.strip("_.") or "untagged"
+
+
 def _pfsp_metrics(env: Any) -> dict[str, float]:
     pool = getattr(env, "pool", None)
     if pool is None:
@@ -294,6 +350,9 @@ def _pfsp_metrics(env: Any) -> dict[str, float]:
         "Target/PFSP/max_fall_rate": float(pool.promote_max_fall_rate),
         "Target/PFSP/min_rally_hits": float(pool.promote_min_rally_hits),
         "Target/PFSP/max_snapshots": float(pool.max_snapshots),
+        "Target/PFSP/court_fraction/baseline": float(getattr(pool, "frac_base", 0.0)),
+        "Target/PFSP/court_fraction/historical": float(getattr(pool, "frac_hist", 0.0)),
+        "Target/PFSP/court_fraction/latest_self": float(getattr(pool, "frac_self", 0.0)),
     }
     metrics["PFSP/warmup_rally_fraction"] = float(min(1.0, pool.warmup_rallies / max(pool.min_warmup_rallies, 1)))
     has_evidence = pool.completed_rallies > 0
@@ -310,13 +369,24 @@ def _pfsp_metrics(env: Any) -> dict[str, float]:
     metrics["TrainingReadiness/PFSP/promotion/all"] = float(all(promotion_checks.values()))
     _counts(metrics, "PFSP/courts", pool.match_type, _MATCH_NAMES)
     _counts(metrics, "PFSP/learner_side", pool.learner_side, ("player0", "player1"))
+    metrics["PFSP/archived_snapshots"] = float(len(pool.snapshots))
+    metrics["PFSP/retired_snapshots"] = float(sum(snapshot.retired for snapshot in pool.snapshots))
     if hasattr(pool, "baseline_style"):
-        _counts(metrics, "PFSP/baseline_style", pool.baseline_style, ("corners", "clear", "drop", "smash"))
+        baseline_courts = pool.match_type == MATCH_BASE
+        metrics["PFSP/baseline_style_active_courts"] = _float(baseline_courts.sum())
+        # Styles on historical/self-play courts are dormant random values, not the active opponent.
+        _counts(metrics, "PFSP/baseline_style", pool.baseline_style[baseline_courts], STYLE_NAMES)
+    historical_slots = getattr(pool, "hist_slot", None)
     for index, snapshot in enumerate(pool.snapshots):
-        metrics[f"PFSP/snapshot_{index}/win_rate"] = float(snapshot.ema_learner_win)
-        metrics[f"PFSP/snapshot_{index}/games"] = float(snapshot.games)
-        metrics[f"PFSP/snapshot_{index}/iteration"] = float(snapshot.iteration)
-        metrics[f"PFSP/snapshot_{index}/retired"] = float(snapshot.retired)
+        prefix = f"PFSP/snapshot/{_metric_component(snapshot.tag)}"
+        metrics[f"{prefix}/win_rate"] = float(snapshot.ema_learner_win)
+        metrics[f"{prefix}/games"] = float(snapshot.games)
+        metrics[f"{prefix}/iteration"] = float(snapshot.iteration)
+        metrics[f"{prefix}/retired"] = float(snapshot.retired)
+        metrics[f"{prefix}/current_slot"] = float(index)
+        if torch.is_tensor(historical_slots) and historical_slots.numel() > 0:
+            assigned = (pool.match_type == MATCH_HIST) & (historical_slots == index)
+            metrics[f"{prefix}/assigned_courts"] = _float(assigned.sum())
     return metrics
 
 

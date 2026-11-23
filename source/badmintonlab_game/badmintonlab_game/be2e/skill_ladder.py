@@ -278,6 +278,34 @@ class PerEnvSkillLadder:
         return True
 
 
+def skill_level_sample_metrics(
+    ep_level: torch.Tensor, *, passed: torch.Tensor, is_replay: torch.Tensor
+) -> dict[str, float]:
+    """Report per-level pass rates with their frontier/replay denominators.
+
+    The returned ``*_samples`` pairs let rollout aggregation weight each reset batch by its actual
+    number of completed attempts. A high pass rate from one attempt must not look as strong as the
+    same rate over a large batch, and retention replay must not be confused with frontier progress.
+    """
+    levels = torch.arange(NUM_SKILL_LEVELS, device=ep_level.device).unsqueeze(-1)
+    selected = ep_level.unsqueeze(0) == levels
+    success = passed.bool().unsqueeze(0)
+    replay = is_replay.bool().unsqueeze(0)
+    masks = (selected, selected & ~replay, selected & replay)
+    # One host transfer instead of separate GPU synchronizations for every level and subset.
+    counts = torch.stack([torch.stack((mask.sum(dim=1), (mask & success).sum(dim=1))) for mask in masks])
+    values = counts.detach().cpu().tolist()
+    metrics: dict[str, float] = {}
+    for level in range(NUM_SKILL_LEVELS):
+        for subset, name in enumerate(("", "frontier_", "replay_")):
+            samples, passes = values[subset][0][level], values[subset][1][level]
+            prefix = f"Skill/L{level}_{name}"
+            metrics[prefix + "samples"] = float(samples)
+            if samples:
+                metrics[prefix + "pass"] = float(passes / samples)
+    return metrics
+
+
 def l4_sample_metrics(
     ep_level: torch.Tensor,
     *,
