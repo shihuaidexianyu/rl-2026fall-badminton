@@ -37,7 +37,9 @@ class TerminalBootstrapPPO(PPO):
             rewards, gamma, lam = discount_macro_rewards(
                 extras["stage3_substep_rewards"].to(self.device),
                 extras["stage3_transition_steps"].to(self.device),
-                extras["stage3_step_seconds"], self.gamma, self.lam,
+                extras["stage3_step_seconds"],
+                self.gamma,
+                self.lam,
             )
             discounts, traces = self._duration_factors
             discounts[self.storage.step, :, 0] = gamma
@@ -52,7 +54,9 @@ class TerminalBootstrapPPO(PPO):
                 term = TensorDict({key: value[ids] for key, value in terminal.items()}, batch_size=[len(ids)])
                 value = self.policy.evaluate(term).squeeze(-1)
                 rewards = rewards.clone()
-                gamma_at_timeout = bootstrap_gamma[ids] if isinstance(bootstrap_gamma, torch.Tensor) else bootstrap_gamma
+                gamma_at_timeout = (
+                    bootstrap_gamma[ids] if isinstance(bootstrap_gamma, torch.Tensor) else bootstrap_gamma
+                )
                 rewards[ids] += gamma_at_timeout * value
             extras = {key: value for key, value in extras.items() if key not in ("time_outs", "terminal_obs")}
         super().process_env_step(obs, rewards, dones, extras)
@@ -64,9 +68,7 @@ class TerminalBootstrapPPO(PPO):
             return
         discounts, traces = self._duration_factors
         storage.returns.copy_(
-            variable_duration_returns(
-                storage.rewards, storage.values, storage.dones, last_values, discounts, traces
-            )
+            variable_duration_returns(storage.rewards, storage.values, storage.dones, last_values, discounts, traces)
         )
         storage.advantages = storage.returns - storage.values
         if normalize_advantage:
@@ -446,9 +448,7 @@ class Be2ePPO(TerminalBootstrapPPO):
             ),
             "critic_warmup_iterations": float(meta["warmup_iters"]),
             "critic_warmup_remaining": float(
-                max(0, self.critic_warmup_max_iterations - int(meta["warmup_iters"]))
-                if not actor_active
-                else 0
+                max(0, self.critic_warmup_max_iterations - int(meta["warmup_iters"])) if not actor_active else 0
             ),
             "critic_ev": float(self.last_critic_ev),
             "critic_ev_streak": float(meta["ev_streak"]),

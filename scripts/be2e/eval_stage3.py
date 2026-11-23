@@ -102,7 +102,7 @@ def main():
         )
         styles_res[name] = res
         print(
-            f"[Stage3] vs {name:19s} ({args.macro_steps*20}ms): "
+            f"[Stage3] vs {name:19s} ({args.macro_steps * 20}ms): "
             f"win={res['win_rate']:.2%} (n={res['rallies']}, decided={res['decided']}, "
             f"timeout={res['timeouts']}, unfinished={res['unfinished']}) hits={res['mean_rally_hits']:.2f} "
             f"srv_ok={res['serve_legal_rate']:.2%} (contact={res['serve_contact_rate']:.2%})",
