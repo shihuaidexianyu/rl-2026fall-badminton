@@ -934,121 +934,46 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
     from badmintonlab_game.be2e import ball_feeder as BF
     from badmintonlab_game.be2e.skill_ladder import PerEnvSkillLadder, SkillLadderCfg
 
-    n = 8
-    ladder = PerEnvSkillLadder(n, "cpu", cfg=SkillLadderCfg(replay_prob=0.0), init_level=0)
-    ids = torch.arange(n)
+    ladder = PerEnvSkillLadder(1, "cpu", cfg=SkillLadderCfg(replay_prob=0.0))
+    ids = torch.tensor([0])
 
-    # L0 gate: requires net_clear, err <= 1.25, |y_h| >= 0.12 (un-jammed side), |yaw| <= 1.65
-    ladder.sample_episode_levels(ids)
-    passed = ladder.update(
-        ids,
-        net_clear=torch.tensor([True, True, True, False, True, True, True, True]),
-        missed=torch.tensor([False, False, False, True, False, False, False, False]),
-        fault=torch.zeros(n, dtype=torch.bool),
-        fallen=torch.tensor([False, False, False, False, True, False, False, False]),
-        land_err=torch.tensor([0.8, 0.8, 1.5, float("nan"), 0.5, 0.8, 0.8, 0.8]),
-        peak_speed=torch.full((n,), 1.5),
-        contact_y_h=torch.tensor([-0.45, 0.02, -0.45, float("nan"), -0.45, 0.35, -0.45, -0.45]),
-        contact_yaw_abs=torch.tensor([0.4, 0.2, 0.4, float("nan"), 0.4, 0.5, 2.2, 0.3]),
-    )
-    # Env 0 (forehand), 5 (backhand), 7 (forehand) pass -> L1; env 1 jammed chest, 2 err>1.25, 3 miss, 4 fall, 6 backward -> stay L0
-    assert passed.tolist() == [True, False, False, False, False, True, False, True]
-    assert ladder.level.tolist() == [1, 0, 0, 0, 0, 1, 0, 1]
+    def attempt(**overrides):
+        ladder.sample_episode_levels(ids)
+        values = dict(
+            net_clear=True, missed=False, fault=False, fallen=False, land_err=0.5,
+            peak_speed=2.15, contact_y_h=-0.30, contact_yaw_abs=0.30, contact_face_nx=0.85,
+            arc_command=-0.8, actual_net_z=1.76, flight_s=0.54, uses_tempo_arc=True,
+            chase_initial_dist=2.4, chase_progress=1.2, rally_complete=True,
+        )
+        values.update(overrides)
+        return bool(ladder.update(ids, **{
+            key: value if key == "uses_tempo_arc" else torch.tensor([value]) for key, value in values.items()
+        })[0])
 
-    # L1 -> L2 requires err <= 0.75; failures and falls repeat L1 without lowering highest mastery.
-    ladder.sample_episode_levels(ids)
-    ladder.update(
-        torch.tensor([0, 5, 7]),
-        net_clear=torch.tensor([True, True, True]),
-        missed=torch.tensor([False, False, False]),
-        fault=torch.tensor([False, False, False]),
-        fallen=torch.tensor([False, True, False]),
-        land_err=torch.tensor([0.50, 0.40, 0.90]),  # 0 passes -> L2; 5 falls/stays L1; 7 streak=1/stays L1
-        peak_speed=torch.tensor([1.6, 1.6, 1.6]),
-        contact_y_h=torch.tensor([-0.4, -0.4, -0.4]),
-        contact_yaw_abs=torch.tensor([0.3, 0.3, 0.3]),
-    )
-    assert ladder.level[[0, 5, 7]].tolist() == [2, 1, 1]
-    assert ladder.fail_streak[7].item() == 1
-    assert ladder.catastrophic_failures[5].item() == 1
-    # A second consecutive non-pass is counted but still cannot demote L1 -> L0.
-    ladder.update(
-        torch.tensor([7]),
-        net_clear=torch.tensor([True]),
-        missed=torch.tensor([False]),
-        fault=torch.tensor([False]),
-        fallen=torch.tensor([False]),
-        land_err=torch.tensor([0.90]),
-        peak_speed=torch.tensor([1.6]),
-        contact_y_h=torch.tensor([-0.4]),
-        contact_yaw_abs=torch.tensor([0.3]),
-    )
-    assert ladder.level[7].item() == 1
-    assert ladder.fail_streak[7].item() == 2
+    assert not attempt(contact_face_nx=-0.80)
+    assert attempt() and ladder.level.item() == 0
+    assert attempt() and ladder.level.item() == 0
+    saved = ladder.state_dict()
+    ladder.load_state_dict(saved)
+    assert attempt(contact_y_h=0.35, contact_face_nx=-0.85) and ladder.level.item() == 1
+    assert not attempt(actual_net_z=3.44)
+    assert not attempt(flight_s=1.26)
+    assert attempt() and ladder.level.item() == 1
+    assert attempt(arc_command=0.8, actual_net_z=3.44, flight_s=1.26) and ladder.level.item() == 2
+    assert not attempt(chase_progress=0.10)
+    assert not attempt(peak_speed=1.70)
+    assert attempt() and ladder.level.item() == 3
+    assert attempt(chase_initial_dist=3.4, chase_progress=1.5, peak_speed=2.4) and ladder.level.item() == 4
+    assert not attempt(rally_complete=False)
+    assert not attempt(fallen=True)
+    assert ladder.catastrophic_failures.item() == 1 and ladder.level.item() == 4
 
-    # L2 -> L3 speed gate (>= 1.95 m/s)
-    ladder.sample_episode_levels(torch.tensor([0]))
-    p_slow = ladder.update(
-        torch.tensor([0]),
-        net_clear=torch.tensor([True]),
-        missed=torch.tensor([False]),
-        fault=torch.tensor([False]),
-        fallen=torch.tensor([False]),
-        land_err=torch.tensor([0.50]),
-        peak_speed=torch.tensor([1.70]),  # too slow for L2!
-        contact_y_h=torch.tensor([-0.4]),
-        contact_yaw_abs=torch.tensor([0.3]),
-    )
-    assert not p_slow[0].item() and ladder.level[0].item() == 2
-    p_fast = ladder.update(
-        torch.tensor([0]),
-        net_clear=torch.tensor([True]),
-        missed=torch.tensor([False]),
-        fault=torch.tensor([False]),
-        fallen=torch.tensor([False]),
-        land_err=torch.tensor([0.50]),
-        peak_speed=torch.tensor([2.15]),  # fast enough -> promotes to L3!
-        contact_y_h=torch.tensor([-0.4]),
-        contact_yaw_abs=torch.tensor([0.3]),
-    )
-    assert p_fast[0].item() and ladder.level[0].item() == 3
-
-    # Anti-forgetting replay: samples strictly < frontier; full pass gates are measured without demotion.
-    r_lad = PerEnvSkillLadder(64, "cpu", cfg=SkillLadderCfg(replay_prob=1.0), init_level=3)
-    ep_l, is_rep = r_lad.sample_episode_levels(torch.arange(64), generator=torch.Generator().manual_seed(5))
-    assert is_rep.all() and (ep_l >= 0).all() and (ep_l < 3).all()
-    replay_passed = r_lad.update(
-        torch.tensor([0, 1, 2]),
-        net_clear=torch.tensor([True, False, True]),
-        missed=torch.tensor([False, True, False]),
-        fault=torch.tensor([False, False, False]),
-        fallen=torch.tensor([False, False, False]),
-        land_err=torch.tensor([0.4, float("nan"), 0.4]),
-        peak_speed=torch.tensor([2.5, 1.2, 2.5]),
-        contact_y_h=torch.tensor([-0.4, float("nan"), -0.4]),
-        contact_yaw_abs=torch.tensor([0.2, float("nan"), 0.3]),
-        contact_face_nx=torch.tensor([0.85, float("nan"), -0.80]),  # env 2 relapsed to -X backhand on right ball!
-    )
-    assert replay_passed.tolist() == [True, False, False]
-    assert r_lad.level[:3].tolist() == [3, 3, 3]  # replay pass/miss/wrong-face never rewrite highest mastery
-
-    # Signed racket-face gate on L0: right ball with -X backhand face MUST fail even if y_h < -0.10!
-    f_lad = PerEnvSkillLadder(4, "cpu", cfg=SkillLadderCfg(replay_prob=0.0), init_level=0)
-    f_lad.sample_episode_levels(torch.arange(4))
-    p_face = f_lad.update(
-        torch.arange(4),
-        net_clear=torch.tensor([True, True, True, True]),
-        missed=torch.tensor([False, False, False, False]),
-        fault=torch.tensor([False, False, False, False]),
-        fallen=torch.tensor([False, False, False, False]),
-        land_err=torch.tensor([0.5, 0.5, 0.5, 0.5]),
-        peak_speed=torch.tensor([1.5, 1.5, 1.5, 1.5]),
-        contact_y_h=torch.tensor([-0.45, -0.45, 0.35, 0.35]),
-        contact_yaw_abs=torch.tensor([0.3, 0.3, 0.4, 0.4]),
-        contact_face_nx=torch.tensor([0.85, -0.80, -0.85, 0.80]),  # 0=true FH, 1=fake right BH, 2=true BH, 3=wrong left FH
-    )
-    assert p_face.tolist() == [True, False, True, False]
-    assert f_lad.level.tolist() == [1, 0, 1, 0]
+    # Replay updates telemetry but leaves evidence, streak and mastery unchanged.
+    ladder.cfg = SkillLadderCfg(replay_prob=1.0)
+    previous_streak = ladder.fail_streak.clone()
+    assert not attempt(missed=True)
+    assert ladder.is_replay.item() and ladder.level.item() == 4
+    assert torch.equal(ladder.fail_streak, previous_streak)
 
     # Ball feeder respects per-env [dist_min_per_env, dist_max_per_env] strictly
     rxy = torch.tensor([[-3.5, 0.0]]).repeat(64, 1)

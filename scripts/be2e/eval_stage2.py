@@ -279,9 +279,9 @@ def main():
     med_err = float(errs.median().item()) if errs.numel() > 0 else float("inf")
     legal_arc_heights = {"low": {}, "high": {}}
     for rec in rec_rec:
-        if rec["legal_in"] > 0.5 and rec["pred_net_z"] == rec["pred_net_z"]:
+        if rec["legal_in"] > 0.5 and rec["actual_net_z"] == rec["actual_net_z"]:
             key = "low" if rec["shot_arc"] < 0.0 else "high"
-            legal_arc_heights[key][rec["arc_pair_id"]] = rec["pred_net_z"]
+            legal_arc_heights[key][rec["arc_pair_id"]] = rec["actual_net_z"]
     low, high = legal_arc_heights["low"], legal_arc_heights["high"]
     paired_heights = torch.tensor([high[i] - low[i] for i in sorted(low.keys() & high.keys())])
     arc_sep = float(paired_heights.median().item()) if paired_heights.numel() else 0.0

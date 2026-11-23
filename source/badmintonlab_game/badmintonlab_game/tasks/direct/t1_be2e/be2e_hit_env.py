@@ -156,6 +156,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.high_serve_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.double_hit_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.has_crossed_net = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.actual_net_z = torch.full((n,), float("nan"), device=dev)
         self.has_net_fault = torch.zeros(n, dtype=torch.bool, device=dev)
         self.has_landed = torch.zeros(n, dtype=torch.bool, device=dev)
         self.has_landed_in = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -235,6 +236,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.peak_speed_ep = torch.zeros(n, device=dev)
         self.chase_peak_speed_ep = torch.zeros(n, device=dev)
         self.chase_peak_speed_shot = torch.zeros(n, device=dev)
+        self.chase_evidence_target = torch.zeros((n, 2), device=dev)
+        self.chase_evidence_start_dist = torch.zeros(n, device=dev)
+        self.chase_evidence_progress = torch.zeros(n, device=dev)
         self.shot_chase_distance = torch.full((n,), float("nan"), device=dev)
         self.shot_chase_available_time = torch.full((n,), float("nan"), device=dev)
         self.shot_max_dist_ep = torch.zeros(n, device=dev)
@@ -417,7 +421,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             )
             # Note: episode_length_buf will be incremented by +1 right after _after_substeps()
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
-            self.hit_time[ids] = self.clock[ids] + self.step_dt
+            self.hit_time[ids] = self.clock[ids] + k * self.physics_dt
             self.has_contact[ids] = True
             self._prev_dirty[ids] = True
             self.high_serve_fault[ids] = serve_height_fault(self.contact_z_w[ids], self.is_serve_shot[ids])
@@ -438,7 +442,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         first_over = torch.where(over, steps, d).amin(dim=0)
         first_into = torch.where(into_net, steps, d).amin(dim=0)
-        self.has_crossed_net |= first_over < first_into
+        clear_now = first_over < first_into
+        self.actual_net_z = torch.where(clear_now, z_c[first_over.clamp(max=d - 1), arange_n], self.actual_net_z)
+        self.has_crossed_net |= clear_now
         self.has_net_fault |= first_into < first_over
 
         first = (first_ground < d) & (~self.has_landed) & self.ball_active
@@ -447,7 +453,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             k_g = first_ground.clamp(max=d - 1)
             xy = nxt[k_g, arange_n, :2]
             self.landing_xy = torch.where(first.unsqueeze(-1), xy, self.landing_xy)
-            self.land_time = torch.where(first, self.clock + self.step_dt, self.land_time)
+            self.land_time = torch.where(first, self.clock + (k_g + 1) * self.physics_dt, self.land_time)
             inside = (
                 (xy[:, 0] > court.net_x)
                 & (xy[:, 0] <= court.half_length)
@@ -505,6 +511,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.best_approach_kern[env_ids] = 0.0
         self.chase_min_dist[env_ids] = 10.0
         self.chase_peak_speed_shot[env_ids] = 0.0
+        self.chase_evidence_start_dist[env_ids] = 0.0
+        self.chase_evidence_progress[env_ids] = 0.0
+        self.actual_net_z[env_ids] = float("nan")
         self.shot_chase_distance[env_ids] = float("nan")
         self.shot_chase_available_time[env_ids] = float("nan")
         self.pred40_land_err[env_ids] = float("nan")
@@ -1309,9 +1318,18 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Live biomechanics telemetry accumulators & monotonic chase distance progress
         spd_xy = data.root_lin_vel_w[:, :2].norm(dim=-1)
         self.peak_speed_ep = torch.maximum(self.peak_speed_ep, spd_xy)
-        self.chase_peak_speed_shot = update_chase_peak_speed(self.chase_peak_speed_shot, spd_xy, chase_active)
-        self.chase_peak_speed_ep = torch.maximum(self.chase_peak_speed_ep, self.chase_peak_speed_shot)
         first_chase = chase_active & (self.chase_min_dist > 9.0)
+        self.chase_evidence_target = torch.where(first_chase.unsqueeze(-1), chase_target_xy, self.chase_evidence_target)
+        delta = self.chase_evidence_target - root[:, :2]
+        evidence_dist = delta.norm(dim=-1)
+        self.chase_evidence_start_dist = torch.where(first_chase, evidence_dist, self.chase_evidence_start_dist)
+        progress = self.chase_evidence_start_dist - evidence_dist
+        self.chase_evidence_progress = update_chase_peak_speed(self.chase_evidence_progress, progress, chase_active)
+        toward_speed = (data.root_lin_vel_w[:, :2] * delta).sum(-1) / evidence_dist.clamp_min(1e-6)
+        self.chase_peak_speed_shot = update_chase_peak_speed(
+            self.chase_peak_speed_shot, toward_speed, chase_active & (evidence_dist > hrcfg.chase_vel_radius)
+        )
+        self.chase_peak_speed_ep = torch.maximum(self.chase_peak_speed_ep, self.chase_peak_speed_shot)
         self.shot_chase_distance = torch.where(first_chase, anchor_dist, self.shot_chase_distance)
         self.shot_chase_available_time = torch.where(
             first_chase, t_pred_hit, self.shot_chase_available_time
@@ -1834,6 +1852,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "chase_distance": float(self.shot_chase_distance[i].item()),
                     "chase_available_time": float(self.shot_chase_available_time[i].item()),
                     "pred_net_z": float(self.pred40_net_z[i].item()),
+                    "actual_net_z": float(self.actual_net_z[i].item()),
                     "contact_y_h": float(self.shot_contact_y_h[i].item()),
                     "contact_yaw_abs": float(self.shot_contact_yaw[i].abs().item()),
                     "contact_on_right": float(self.shot_contact_on_right[i].item()),
@@ -2041,10 +2060,17 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     rec_err = torch.where(
                         self.has_landed[rec_ids] & self.has_crossed_net[rec_ids],
                         (self.landing_xy[rec_ids] - self.target_landing_court[rec_ids]).norm(dim=-1),
-                        self.pred40_land_err[rec_ids],
+                        torch.full_like(self.pred40_land_err[rec_ids], float("nan")),
                     )
                     rec_clear = self.has_crossed_net[rec_ids] & (~self.has_net_fault[rec_ids])
                     ep_lvls_rec = self.skill_ladder.ep_level[rec_ids].clone()
+                    rally = self.hit_task[rec_ids] == HIT_RALLY
+                    final_legal = self.has_landed_in[rec_ids] & ~self.fault[rec_ids]
+                    rally_legal = self.rally_legal_shots[rec_ids] + final_legal.long()
+                    rally_complete = ~rally | (
+                        self.task_done[rec_ids] & ~self.fallen[rec_ids] & final_legal
+                        & (rally_legal == self.rally_target_shots[rec_ids])
+                    )
                     passed = self.skill_ladder.update(
                         rec_ids,
                         net_clear=rec_clear,
@@ -2052,7 +2078,14 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         fault=self.fault[rec_ids],
                         fallen=self.fallen[rec_ids],
                         land_err=rec_err,
-                        peak_speed=chase_peak_speed_snap[rec_ids],
+                        peak_speed=self.chase_peak_speed_shot[rec_ids],
+                        chase_initial_dist=self.chase_evidence_start_dist[rec_ids],
+                        chase_progress=self.chase_evidence_progress[rec_ids],
+                        actual_net_z=self.actual_net_z[rec_ids],
+                        arc_command=self.shot_arc[rec_ids],
+                        flight_s=self.land_time[rec_ids] - self.hit_time[rec_ids],
+                        uses_tempo_arc=self.cfg.hit_rewards.use_tempo_arc,
+                        rally_complete=rally_complete,
                         contact_y_h=self.shot_contact_y_h[rec_ids],
                         contact_yaw_abs=self.shot_contact_yaw[rec_ids].abs(),
                         contact_face_nx=self.shot_contact_face_nx[rec_ids],
@@ -2063,7 +2096,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             single_mask=self.hit_task[rec_ids] == HIT_RECEIVE,
                             rally_mask=self.hit_task[rec_ids] == HIT_RALLY,
                             passed=passed,
-                            rally_legal_shots=self.rally_legal_shots[rec_ids] + rec_legal_t.long(),
+                            rally_legal_shots=rally_legal,
                             max_rally_shots=self.cfg.hit.rally_max_shots[1],
                         )
                     )

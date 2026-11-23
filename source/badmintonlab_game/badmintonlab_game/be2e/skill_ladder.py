@@ -38,6 +38,10 @@ class SkillLadderCfg:
     l0_max_yaw_rad: float = 1.45  # ~83 deg
     min_face_align: float = 0.25
     l4_rally_prob: float = 0.70
+    l1_max_net_height_error: float = 0.65
+    l1_max_flight_time_error: float = 0.35
+    l1_min_arc_magnitude: float = 0.35
+    min_chase_progress_fraction: float = 0.40
 
 
 class PerEnvSkillLadder:
@@ -60,6 +64,9 @@ class PerEnvSkillLadder:
         self.is_replay = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.fail_streak = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
         self.catastrophic_failures = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+
+        self.l0_side_pass = torch.zeros((self.num_envs, 2), dtype=torch.bool, device=self.device)
+        self.l1_arc_pass = torch.zeros_like(self.l0_side_pass)
 
         self._d_lo = torch.tensor(LEVEL_DIST_LO, dtype=torch.float32, device=self.device)
         self._d_hi = torch.tensor(LEVEL_DIST_HI, dtype=torch.float32, device=self.device)
@@ -102,40 +109,38 @@ class PerEnvSkillLadder:
         peak_speed: torch.Tensor,
         contact_y_h: torch.Tensor,
         contact_yaw_abs: torch.Tensor,
-        contact_face_nx: torch.Tensor | None = None,
+        contact_face_nx: torch.Tensor,
+        arc_command: torch.Tensor,
+        actual_net_z: torch.Tensor,
+        flight_s: torch.Tensor,
+        uses_tempo_arc: bool,
+        chase_initial_dist: torch.Tensor,
+        chase_progress: torch.Tensor,
+        rally_complete: torch.Tensor,
     ) -> torch.Tensor:
         """Evaluate whether each shot satisfied the promotion/retention gate of its active ``ep_lvl``."""
         clean_hit = net_clear & (~fault) & (~fallen)
         err_ok = torch.isfinite(land_err) & (land_err <= self._err_cap[ep_lvl])
-        spd_ok = peak_speed >= self._min_spd[ep_lvl]
-
-        # Fixed grip (no wrist joint): the side the ball arrives on alone fixes the correct face.
-        # Ball on the right (contact_y_h <= 0) -> +X forehand face; ball on the left -> -X backhand face.
-        forehand = contact_y_h <= 0.0
-        if contact_face_nx is not None:
-            desired = torch.where(forehand, 1.0, -1.0)
-            min_f = torch.where(ep_lvl <= 1, float(self.cfg.min_face_align), float(self.cfg.min_face_align) * 0.6)
-            face_ok = torch.isfinite(contact_face_nx) & ((desired * contact_face_nx) >= min_f)
-        else:
-            face_ok = torch.ones_like(clean_hit)
-
-        # L0 additionally checks un-jammed matching body side & face-net posture
-        is_l0 = ep_lvl == 0
-        if contact_face_nx is not None:
-            matched_side = torch.where(
-                forehand,
-                contact_y_h <= -float(self.cfg.l0_min_side_y),
-                contact_y_h >= float(self.cfg.l0_bh_min_y),
-            )
-        else:
-            matched_side = contact_y_h.abs() >= float(self.cfg.l0_min_side_y)
-        side_ok = (~is_l0) | (
-            torch.isfinite(contact_y_h)
-            & matched_side
-            & torch.isfinite(contact_yaw_abs)
-            & (contact_yaw_abs <= float(self.cfg.l0_max_yaw_rad))
+        far_level = (ep_lvl == 2) | (ep_lvl == 3)
+        spd_ok = (~far_level) | (
+            (peak_speed >= self._min_spd[ep_lvl])
+            & (chase_initial_dist >= self._d_lo[ep_lvl] - 0.25)
+            & (chase_progress >= chase_initial_dist * self.cfg.min_chase_progress_fraction)
         )
-        return clean_hit & err_ok & spd_ok & face_ok & side_ok
+
+        # Match the fixed-grip reward threshold and the side observed at contact.
+        forehand = contact_y_h <= 0.0
+        desired = torch.where(forehand, 1.0, -1.0)
+        face_ok = (desired * contact_face_nx) >= self.cfg.min_face_align
+        matched_side = torch.where(forehand, contact_y_h <= -self.cfg.l0_min_side_y, contact_y_h >= self.cfg.l0_bh_min_y)
+        side_ok = (ep_lvl != 0) | (matched_side & (contact_yaw_abs <= self.cfg.l0_max_yaw_rad))
+
+        z_target = (2.60 + 1.05 * arc_command) if uses_tempo_arc else (2.65 + arc_command)
+        arc_ok = (actual_net_z - z_target).abs() <= self.cfg.l1_max_net_height_error
+        if uses_tempo_arc:
+            t_target = 0.90 + 0.45 * arc_command
+            arc_ok &= (flight_s - t_target).abs() <= self.cfg.l1_max_flight_time_error
+        return clean_hit & err_ok & spd_ok & face_ok & side_ok & ((ep_lvl != 1) | arc_ok) & rally_complete
 
     def update(
         self,
@@ -149,7 +154,14 @@ class PerEnvSkillLadder:
         peak_speed: torch.Tensor,
         contact_y_h: torch.Tensor,
         contact_yaw_abs: torch.Tensor,
-        contact_face_nx: torch.Tensor | None = None,
+        contact_face_nx: torch.Tensor,
+        arc_command: torch.Tensor,
+        actual_net_z: torch.Tensor,
+        flight_s: torch.Tensor,
+        uses_tempo_arc: bool,
+        chase_initial_dist: torch.Tensor,
+        chase_progress: torch.Tensor,
+        rally_complete: torch.Tensor,
     ) -> torch.Tensor:
         """Update per-env mastery ``level`` and ``fail_streak`` after completed receive/rally shots.
 
@@ -163,7 +175,7 @@ class PerEnvSkillLadder:
         was_replay = self.is_replay[env_ids]
         streak = self.fail_streak[env_ids]
 
-        passed = self.evaluate_pass(
+        passed = ~missed & self.evaluate_pass(
             ep_lvl,
             net_clear=net_clear,
             fault=fault,
@@ -173,12 +185,28 @@ class PerEnvSkillLadder:
             contact_y_h=contact_y_h,
             contact_yaw_abs=contact_yaw_abs,
             contact_face_nx=contact_face_nx,
+            arc_command=arc_command,
+            actual_net_z=actual_net_z,
+            flight_s=flight_s,
+            uses_tempo_arc=uses_tempo_arc,
+            chase_initial_dist=chase_initial_dist,
+            chase_progress=chase_progress,
+            rally_complete=rally_complete,
         )
 
         # Highest mastered level is monotone: a frontier pass advances exactly one level, while every
         # failure repeats the current level. Replay evaluates ep_lvl for telemetry only and never demotes.
         frontier = ~was_replay
-        promote = frontier & passed
+        front_pass = frontier & passed
+        l0 = front_pass & (ep_lvl == 0)
+        self.l0_side_pass[env_ids[l0], (contact_y_h[l0] > 0.0).long()] = True
+        l1 = front_pass & (ep_lvl == 1) & (arc_command.abs() >= self.cfg.l1_min_arc_magnitude)
+        self.l1_arc_pass[env_ids[l1], (arc_command[l1] > 0.0).long()] = True
+        promote = (
+            front_pass
+            & ((ep_lvl != 0) | self.l0_side_pass[env_ids].all(dim=-1))
+            & ((ep_lvl != 1) | self.l1_arc_pass[env_ids].all(dim=-1))
+        )
         self.level[env_ids] = torch.where(promote, cur_lvl + 1, cur_lvl).clamp(max=NUM_SKILL_LEVELS - 1)
         frontier_streak = torch.where(passed, torch.zeros_like(streak), streak + 1)
         self.fail_streak[env_ids] = torch.where(frontier, frontier_streak, streak)
@@ -188,7 +216,9 @@ class PerEnvSkillLadder:
     def state_dict(self) -> dict[str, int | torch.Tensor]:
         """Persist mastery and counters; active episode assignments are deliberately resampled on resume."""
         return {
-            "version": 1,
+            "version": 2,
+            "l0_side_pass": self.l0_side_pass.detach().cpu(),
+            "l1_arc_pass": self.l1_arc_pass.detach().cpu(),
             "num_envs": self.num_envs,
             "level": self.level.detach().cpu(),
             "fail_streak": self.fail_streak.detach().cpu(),
@@ -210,6 +240,8 @@ class PerEnvSkillLadder:
                     "use --reset_curriculum_on_resize to explicitly reinitialize curriculum state"
                 )
             initial = max(0, min(NUM_SKILL_LEVELS - 1, int(resize_init_level)))
+            self.l0_side_pass.zero_()
+            self.l1_arc_pass.zero_()
             self.level.fill_(initial)
             self.fail_streak.zero_()
             self.catastrophic_failures.zero_()
@@ -230,6 +262,14 @@ class PerEnvSkillLadder:
             or bool((catastrophic < 0).any())
         ):
             raise ValueError("Invalid per-env skill ladder checkpoint values")
+        evidence = {}
+        for name in ("l0_side_pass", "l1_arc_pass"):
+            value = torch.as_tensor(state.get(name, torch.zeros_like(self.l0_side_pass)), device=self.device)
+            if value.shape != self.l0_side_pass.shape or bool(((value != 0) & (value != 1)).any()):
+                raise ValueError(f"Invalid per-env skill ladder checkpoint evidence: {name}")
+            evidence[name] = value
+        self.l0_side_pass.copy_(evidence["l0_side_pass"])
+        self.l1_arc_pass.copy_(evidence["l1_arc_pass"])
         self.level.copy_(level)
         self.fail_streak.copy_(streak)
         self.catastrophic_failures.copy_(catastrophic)
