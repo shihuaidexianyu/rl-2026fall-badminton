@@ -1069,3 +1069,14 @@ def test_per_env_skill_ladder_and_anti_forgetting_replay():
 
 
 
+
+
+def test_fault_settles_signed_shot_ledger_once():
+    from badmintonlab_game.be2e import rewards as rw
+
+    paid = torch.tensor([10.0, -2.0, 4.0])
+    event, remaining = rw.settle_shot_fault(torch.tensor([True, True, False]), paid, -5.0)
+    torch.testing.assert_close(paid + event, torch.tensor([-5.0, -5.0, 4.0]))
+    torch.testing.assert_close(remaining, torch.tensor([0.0, 0.0, 4.0]))
+    next_event, _ = rw.settle_shot_fault(torch.zeros(3, dtype=torch.bool), remaining, -5.0)
+    assert not next_event.any()

@@ -44,10 +44,9 @@
 - **稠密项**乘 `step_dt`（所有阶段 `step_dt = decimation * sim_dt`；Stage 1/2B′/2C-polish 为 `20 ms`，Fast 任务同为 `20 ms`：`5 ms×4` 或 `2 ms×10`）。
 - **一次性事件**不乘 `step_dt`，直接相加。
 - `reward = sum(terms) + sum(events)`，没有隐式缩放。
-- 所有击球相关的一次性项累加进 `shot_paid`，供三条结算规则使用：
-  1. `fault`：`fault_ev = fault_penalty - shot_paid`，所以一次网前/双触犯规的**整拍净值精确等于 `fault_penalty`**，与之前赚了多少无关。
-  2. `pred_mismatch`：40 ms 弹道预测给的落点/弧线奖励，只要出现擦网或"落地但没过网"，**全额退回**（`-pred40_paid`）。
-  3. `smooth_fall_clawback`：跌倒按时间窗平滑追回本拍已付收益（`clawback_cap` 封顶），防止"打在分上再摔"。
+- `shot_paid` 记录触球、接近球拍、拍面与发球高度惩罚、预测与实际击球结果的有符号事件。移动过程与稠密奖励独立计算。
+  1. `fault`：网下穿越、触球后未过网即落地、双触或发球过高均按 `fault_penalty - shot_paid` 一次结算。已付预测奖励包含在这次冲销中。过网出界仍按过网与落点规则计分。
+  2. `smooth_fall_clawback`：跌倒按时间窗平滑追回本拍已付正收益（`clawback_cap` 封顶）。同拍已因犯规冲销的收益只回收一次。
 
 **三条反作弊约定**（来自日志 §2.1/§3.3/§5.3）：
 

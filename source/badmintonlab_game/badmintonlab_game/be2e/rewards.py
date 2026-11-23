@@ -419,6 +419,12 @@ def serve_height_warning_penalty(
     return -max_pen * frac * in_band.float()
 
 
+def settle_shot_fault(new_fault: torch.Tensor, paid: torch.Tensor, penalty: float) -> tuple[torch.Tensor, torch.Tensor]:
+    """Settle the signed shot ledger exactly once, before any fall clawback."""
+    zero = torch.zeros_like(paid)
+    return torch.where(new_fault, penalty - paid, zero), torch.where(new_fault, zero, paid)
+
+
 def smooth_fall_clawback(
     fell: torch.Tensor,
     has_contact: torch.Tensor,

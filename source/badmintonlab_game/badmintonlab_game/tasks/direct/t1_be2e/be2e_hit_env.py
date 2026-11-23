@@ -170,8 +170,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.best_approach_kern = torch.zeros(n, device=dev)
         self.approach_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         self.pred40_done = torch.zeros(n, dtype=torch.bool, device=dev)
-        self.pred40_paid = torch.zeros(n, device=dev)
-        self.pred40_clawed = torch.zeros(n, dtype=torch.bool, device=dev)
         self.pred40_land_err = torch.full((n,), float("nan"), device=dev)
         self.pred40_net_z = torch.full((n,), float("nan"), device=dev)
         self.net_paid = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -360,14 +358,22 @@ class T1Be2eHitEnv(T1Be2eEnv):
         earliest_h = torch.where(touching, h_idx, -1).amax(dim=1)
         substep = (d - 1 - earliest_h).clamp(0, d - 1)
 
-        any_touch = touching.any(dim=1)
-        new = any_touch & (~self.has_contact) & self.ball_active & (substep < self.fall_substep)
+        steps = torch.arange(d, device=dev).unsqueeze(-1)
+        pos = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)
+        old, nxt = pos[:-1], pos[1:]
+        valid = steps < self.fall_substep.unsqueeze(0)
+        ground = valid & (nxt[..., 2] <= BS.LANDING_Z)
+        first_ground = torch.where(ground, steps, d).amin(dim=0)
+        active_touch = (
+            touching.flip(1).T & valid & (steps <= first_ground) & (self.ball_active & ~self.has_landed)
+        )
+        new = active_touch.any(dim=0) & (~self.has_contact)
         self.contact_new = new
 
-        # Control-step edge detection for separate racket contacts (official double-hit rule)
-        started = any_touch & (~self.contact_open) & self.ball_active & (substep < self.fall_substep)
-        self.contact_count += started.long()
-        self.contact_open = touching[:, 0]
+        # Separate contacts can start within one control tick. History is newest-first.
+        prior_touch = torch.cat((self.contact_open.unsqueeze(0), active_touch[:-1]), dim=0)
+        self.contact_count += (active_touch & ~prior_touch).sum(dim=0)
+        self.contact_open = active_touch[-1].clone()
         self.double_hit_fault |= self.contact_count >= 2
 
         if new.any():
@@ -417,12 +423,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         # 1 ms substep net crossing, net fault, and landing adjudication
         court = self.cfg.court
-        pos = self._rec["ball_pos"] - self.scene.env_origins.unsqueeze(0)
-        old, nxt = pos[:-1], pos[1:]
-        steps = torch.arange(d, device=dev).unsqueeze(-1)
-        valid = steps < self.fall_substep.unsqueeze(0)
-
-        cross = valid & (old[..., 0] < court.net_x) & (nxt[..., 0] >= court.net_x)
+        after_contact = self.has_contact & ~self.has_landed & ~self.has_crossed_net & ~self.has_net_fault
+        outgoing = valid & (steps <= first_ground) & (~new | (steps >= substep)) & after_contact
+        cross = outgoing & (old[..., 0] < court.net_x) & (nxt[..., 0] >= court.net_x)
         dx = (nxt[..., 0] - old[..., 0]).clamp_min(1e-9)
         frac = ((court.net_x - old[..., 0]) / dx).clamp(0.0, 1.0)
         y_c = old[..., 1] + frac * (nxt[..., 1] - old[..., 1])
@@ -432,14 +435,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
         over = cross & in_net_w & (z_c >= h_net)
         into_net = cross & in_net_w & (z_c < h_net)
 
-        self.has_crossed_net |= over.any(dim=0) & self.has_contact & (~self.has_landed)
-        self.has_net_fault |= into_net.any(dim=0) & self.has_contact & (~self.has_crossed_net) & (~self.has_landed)
+        first_over = torch.where(over, steps, d).amin(dim=0)
+        first_into = torch.where(into_net, steps, d).amin(dim=0)
+        self.has_crossed_net |= first_over < first_into
+        self.has_net_fault |= first_into < first_over
 
-        ground = valid & (nxt[..., 2] <= BS.LANDING_Z)
-        first = ground.any(dim=0) & (~self.has_landed) & self.ball_active
+        first = (first_ground < d) & (~self.has_landed) & self.ball_active
         self.miss_event.zero_()
         if first.any():
-            k_g = torch.where(ground, steps, d).amin(dim=0).clamp(max=d - 1)
+            k_g = first_ground.clamp(max=d - 1)
             xy = nxt[k_g, arange_n, :2]
             self.landing_xy = torch.where(first.unsqueeze(-1), xy, self.landing_xy)
             self.land_time = torch.where(first, self.clock + self.step_dt, self.land_time)
@@ -454,6 +458,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
             miss_now = first & (~self.has_contact) & (xy[:, 0] <= court.net_x)
             self.miss_event = miss_now
             self.missed |= miss_now
+
+        self.fault |= (
+            self.high_serve_fault | self.double_hit_fault | self.has_net_fault
+            | (self.has_contact & self.has_landed & ~self.has_crossed_net)
+        )
 
     # ================================================================== Ball launch & shot lifecycle
     def _clear_shot(self, env_ids: torch.Tensor) -> None:
@@ -475,7 +484,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.missed,
             self.approach_paid,
             self.pred40_done,
-            self.pred40_clawed,
             self.net_paid,
             self.land_paid,
             self.landed_in_final,
@@ -498,7 +506,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.chase_peak_speed_shot[env_ids] = 0.0
         self.shot_chase_distance[env_ids] = float("nan")
         self.shot_chase_available_time[env_ids] = float("nan")
-        self.pred40_paid[env_ids] = 0.0
         self.pred40_land_err[env_ids] = float("nan")
         self.pred40_net_z[env_ids] = float("nan")
         self.shot_paid[env_ids] = 0.0
@@ -816,7 +823,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # 5. Update per-shot completion / anti-suicide minimum window / multi-rally chaining
         # Mark shot end time on miss or fault
         bad_shot = (~is_loco) & (self.miss_event | (self.fault & torch.isinf(self.shot_end_time)))
-        self.shot_end_time = torch.where(bad_shot, self.clock + hcfg.post_land_tail_s, self.shot_end_time)
+        fault_end = torch.maximum(self.clock + hcfg.post_land_tail_s, self.hit_time + hcfg.post_hit_recover_s)
+        bad_end = torch.where(self.fault, fault_end, self.clock + hcfg.post_land_tail_s)
+        self.shot_end_time = torch.where(bad_shot, bad_end, self.shot_end_time)
 
         # After landing following contact: enforce max(t_land + 0.3 s, t_hit + 1.8 s)
         landed_hit = (~is_loco) & self.has_contact & self.has_landed & torch.isinf(self.shot_end_time)
@@ -848,7 +857,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.rally_next_feed_t[c_ids] = torch.maximum(self.clock[c_ids] + 0.10, self.hit_time[c_ids] + rec_d)
 
         # Launch chained next shot in multi-rally (preserving robot momentum & delay buffers!)
-        chain_due = (self.hit_task == HIT_RALLY) & (~self.fallen) & (self.clock >= self.rally_next_feed_t - eps)
+        chain_due = (self.hit_task == HIT_RALLY) & (~self.fallen) & (~self.fault) & (self.clock >= self.rally_next_feed_t - eps)
         if chain_due.any():
             ids = chain_due.nonzero(as_tuple=False).squeeze(-1)
             self._record_completed_shots(ids, finished=False)
@@ -1327,7 +1336,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
     ) -> dict[str, torch.Tensor]:
         """Pure physical shot outcomes: approach bridge, contact, 40 ms RK4 placement/arc, net, faults & clawback."""
         hrcfg = self.cfg.hit_rewards
-        legal_contact = self.contact_new & (~self.high_serve_fault) & (~self.fallen)
+        legal_contact = self.contact_new & (~self.fault) & (~self.fallen)
 
         # (a) Monotonic dual-kernel approach progress gated on signed racket face (serves unrestricted!).
         # Prevents wrong-face backhand contacts from farming +6/+8 approach bribes on right-side balls!
@@ -1366,7 +1375,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             step_face_gate = None
             contact_face_gate = None
         app_ev, self.best_approach_kern = RW.interval_approach_progress(
-            active=self.step_in_approach_win,
+            active=self.step_in_approach_win & ~self.fault,
             dist=self.step_min_rb_dist,
             best_kern=self.best_approach_kern,
             contact_now=legal_contact & (~is_loco),
@@ -1410,7 +1419,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 face_min_align=hrcfg.face_min_align,
                 weight=hrcfg.clean_stroke_bonus,
             )
-        self.shot_paid += contact_ev
+        self.shot_paid += contact_ev + app_ev + wrong_face_ev
 
         # (b2) Strictly contact-coupled airborne high-point bonus (25% at contact + 75% at 40 ms net_clear)
         airborne_contact_ev = torch.zeros_like(self.clock)
@@ -1511,7 +1520,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
             airborne_contact_ev[ids] += air_clear
             land_acc_ev[ids] = la
             arc_ev[ids] = ar
-            self.pred40_paid[ids] = la + ar + air_clear
             self.pred40_land_err[ids] = (pred["land_p"][:, :2] - self.target_landing_court[ids]).norm(dim=-1)
             self.pred40_net_z[ids] = pred["net_z_out"]
             self.pred40_done[ids] = True
@@ -1530,7 +1538,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.land_paid,
             self.fault,
             self.fallen,
-            bstate["preview"]["land_in_opp"],
+            bstate["preview"]["land_in_opp"] & ~self.has_landed,
         )
         land_now = (self.has_landed_in | timeout_pred_in) & (~self.land_paid) & (~self.fault) & (~self.fallen)
         # Gated by the same signed-face multiplier as contact / net cross / placement, so "wrong racket face
@@ -1540,23 +1548,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.landed_in_final |= land_now
         self.shot_paid += land_ev
 
-        # (f) Miss penalty, rule faults, 40 ms net-mismatch clawback & anti-suicide fall clawback
+        # (f) Miss penalty, full shot settlement, and recovery after a fall
         miss_ev = hrcfg.miss * self.miss_event.float()
-        new_fault = (self.high_serve_fault | self.double_hit_fault) & (~self.fault_paid)
-        fault_ev = torch.where(new_fault, hrcfg.fault_penalty - self.shot_paid, torch.zeros_like(self.clock))
-        self.shot_paid = torch.where(new_fault, torch.zeros_like(self.shot_paid), self.shot_paid)
-        self.fault |= new_fault
-        self.fault_paid |= new_fault
-
-        pred_mismatch = (
-            (self.pred40_paid > 0.0)
-            & (~self.pred40_clawed)
-            & (~self.fault)
-            & (self.has_net_fault | (self.has_landed & (~self.has_crossed_net)))
-        )
-        mismatch_ev = torch.where(pred_mismatch, -self.pred40_paid, torch.zeros_like(self.clock))
-        self.shot_paid = torch.where(pred_mismatch, (self.shot_paid - self.pred40_paid).clamp_min(0.0), self.shot_paid)
-        self.pred40_clawed |= pred_mismatch
+        self.shot_paid += serve_warn_ev
+        fault_ev, self.shot_paid = RW.settle_shot_fault(self.fault & ~self.fault_paid, self.shot_paid, hrcfg.fault_penalty)
+        self.fault_paid |= self.fault
 
         fall_pen = self._cur_fall_penalty() * self.fallen.float()
         fall_claw = RW.smooth_fall_clawback(
@@ -1581,7 +1577,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
             "miss": miss_ev,
             "serve_warn": serve_warn_ev,
             "fault": fault_ev,
-            "pred_mismatch": mismatch_ev,
             "fall": fall_pen,
             "fall_clawback": fall_claw,
         }
