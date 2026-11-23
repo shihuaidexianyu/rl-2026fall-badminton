@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from types import SimpleNamespace
 
+import pytest
 import torch
 from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import obs_layout as OL
@@ -1230,3 +1231,20 @@ def test_fast_surrogate_selfplay_env_rules_symmetry_and_ppo():
     stats = ppo.update()
     assert all(math.isfinite(v) for v in stats.values())
 
+
+
+def test_pfsp_includes_timeout_attempts_in_win_rates_and_resume():
+    from badmintonlab_game.be2e.pfsp_pool import PFSPOpponentPool
+
+    pool = PFSPOpponentPool(10, "cpu", min_warmup_rallies=1, promote_win_rate=0.65, initial_phase="auto")
+    ids = torch.arange(10)
+    winners = torch.full((10,), -1, dtype=torch.long)
+    winners[0] = pool.learner_side[0]
+    assert not pool.record_outcomes(ids, winners, serve_fault_rate=0.0, self_fall_rate=0.0, mean_rally_hits=4.0)
+    assert pool.warmup_rallies == 10
+    assert pool.ema_win_base == pytest.approx(0.10)
+    assert pool.ema_timeout == pytest.approx(0.90)
+    saved = pool.state_dict()
+    pool.load_state_dict(saved)
+    assert pool.completed_rallies == 10
+    assert pool.ema_timeout == pytest.approx(0.90)

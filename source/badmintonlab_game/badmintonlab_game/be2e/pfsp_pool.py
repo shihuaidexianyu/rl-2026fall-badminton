@@ -130,6 +130,8 @@ class PFSPOpponentPool:
         self.ema_serve_fault: float = 0.0
         self.ema_self_fall: float = 0.0
         self.ema_rally_hits: float = 0.0
+        self.ema_timeout: float = 0.0
+        self.completed_rallies: int = 0
         self._refresh_match_types()
 
     def _refresh_match_types(self, court_ids: torch.Tensor | None = None) -> None:
@@ -291,19 +293,24 @@ class PFSPOpponentPool:
         serve_fault_rate: float | None = None,
         self_fall_rate: float | None = None,
         mean_rally_hits: float | None = None,
+        timed_out: torch.Tensor | None = None,
     ) -> bool:
         """Update per-partition and per-snapshot win-rate EMAs; returns True if warmup just promoted."""
-        valid = winner_side >= 0
-        if not valid.any():
+        if court_ids.numel() == 0:
             return False
-        c_ids = court_ids[valid]
-        w_side = winner_side[valid]
+        c_ids = court_ids
         mtype = self.match_type[c_ids]
-        learner_won = (w_side == self.learner_side[c_ids]).float()
+        learner_won = (winner_side == self.learner_side[c_ids]).float()
 
-        # Quality guard EMAs (prevent promoting on serve-cheese or kamikaze-fall exploits)
+        # Every completed attempt contributes to the denominator, including no-winner outcomes.
         n_v = len(c_ids)
         a_q = 1.0 - (1.0 - self.ema_alpha) ** max(n_v / 32.0, 1.0)
+        timeout_rate = float((winner_side < 0 if timed_out is None else timed_out).float().mean())
+        if self.completed_rallies == 0:
+            self.ema_timeout = timeout_rate
+        else:
+            self.ema_timeout += a_q * (timeout_rate - self.ema_timeout)
+        self.completed_rallies += n_v
         first_batch = self.warmup_rallies == 0 and not self.in_selfplay
         if serve_fault_rate is not None:
             self.ema_serve_fault = (
@@ -356,7 +363,7 @@ class PFSPOpponentPool:
                     snap.ema_learner_win = r_i if snap.games == 0 else snap.ema_learner_win + a_i * (r_i - snap.ema_learner_win)
                     snap.games += cnt
 
-        # 3. Self-vs-Self sanity tracking (should stay close to 0.50)
+        # 3. Self-vs-Self sanity tracking (approximately half the decisively finished fraction)
         self_m = mtype == MATCH_SELF
         if self_m.any():
             n_s = int(self_m.sum().item())
@@ -410,6 +417,8 @@ class PFSPOpponentPool:
         return {
             "in_selfplay": self.in_selfplay,
             "warmup_rallies": self.warmup_rallies,
+            "completed_rallies": self.completed_rallies,
+            "ema_timeout": self.ema_timeout,
             "last_archive_iter": self.last_archive_iter,
             "ema_win_base": self.ema_win_base,
             "ema_win_hist": self.ema_win_hist,
@@ -433,7 +442,13 @@ class PFSPOpponentPool:
     def load_state_dict(self, state: dict[str, Any]) -> None:
         self.in_selfplay = bool(state.get("in_selfplay", self.in_selfplay))
         self.warmup_rallies = int(state.get("warmup_rallies", 0))
+        self.completed_rallies = int(state.get("completed_rallies", 0))
+        self.ema_timeout = float(state.get("ema_timeout", 0.0))
         self.ema_win_base = float(state.get("ema_win_base", 0.0))
+        # The old denominator cannot be reconstructed; require fresh baseline evidence for pending promotion.
+        if "completed_rallies" not in state and not self.in_selfplay:
+            self.warmup_rallies = 0
+            self.ema_win_base = 0.0
         self.ema_win_hist = float(state.get("ema_win_hist", 0.5))
         self.ema_win_self = float(state.get("ema_win_self", 0.5))
         self.ema_serve_fault = float(state.get("ema_serve_fault", 0.0))

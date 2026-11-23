@@ -990,14 +990,21 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             log["SP/self_fall_rate"] = fall_sides.float().mean()
             log["SP/learner_self_fall_rate"] = learner_fall.float().mean()
 
+            learner_serves = server == learner_sides
+            log["SP/learner_serve_attempts"] = learner_serves.sum()
+            learner_serve_fault_rate = None
+            if learner_serves.any():
+                learner_serve_fault_rate = float((~srv_legal[learner_serves]).float().mean())
+                log["SP/learner_serve_fault_rate"] = learner_serve_fault_rate
             actor_promo = self.live_policy.actor if self.live_policy is not None and hasattr(self.live_policy, "actor") else None
             self.pool.record_outcomes(
                 done_ids,
                 macro_winner[done_ids],
                 actor_for_promotion=actor_promo,
                 iteration=self.current_iteration,
-                serve_fault_rate=float(log["SP/serve_fault_rate"].item()),
-                self_fall_rate=float(log["SP/self_fall_rate"].item()),
+                serve_fault_rate=learner_serve_fault_rate,
+                self_fall_rate=float(log["SP/learner_self_fall_rate"].item()),
+                timed_out=macro_timeout[done_ids],
                 mean_rally_hits=float(log["SP/mean_rally_hits"].item()),
             )
             self._reset_courts(done_ids)
@@ -1006,6 +1013,7 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         log["SP/phase_selfplay"] = torch.tensor(float(self.pool.in_selfplay), device=self.device)
         log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
         log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
+        log["SP/timeout_ema"] = torch.tensor(self.pool.ema_timeout, device=self.device)
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
         log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(self._last_macro_steps), device=self.device)
