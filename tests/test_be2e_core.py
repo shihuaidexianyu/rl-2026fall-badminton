@@ -1005,3 +1005,44 @@ def test_fault_settles_signed_shot_ledger_once():
     torch.testing.assert_close(remaining, torch.tensor([0.0, 0.0, 4.0]))
     next_event, _ = rw.settle_shot_fault(torch.zeros(3, dtype=torch.bool), remaining, -5.0)
     assert not next_event.any()
+
+
+def test_stage3_ppo_uses_elapsed_time_and_substep_reward_order():
+    obs = TensorDict({"policy": torch.randn(3, 8), "critic": torch.randn(3, 8)}, batch_size=[3])
+    policy = Be2eActorCritic(
+        obs=obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=2,
+        actor_hidden_dims=(16,),
+        critic_hidden_dims=(16,),
+    )
+    gamma, lam = 0.985, 0.95
+    ppo = Be2ePPO(policy=policy, gamma=gamma, lam=lam, num_mini_batches=1, device="cpu")
+    ppo.init_storage("rl", 3, 2, obs, (2,))
+    terminal = obs.clone()
+    terminal["critic"] += 0.4
+    terminal_value = float(policy.evaluate(terminal)[1, 0])
+    with torch.no_grad():
+        ppo.act(obs)
+        first = torch.tensor([[0., 1., 0., 0., 0.], [0., 2., 99., 99., 99.], [3., 0., 0., 0., 0.]])
+        ppo.process_env_step(obs, first.sum(1), torch.tensor([0, 1, 1]), {
+            "stage3_substep_rewards": first, "stage3_transition_steps": torch.tensor([5, 2, 1]),
+            "stage3_step_seconds": 0.02, "time_outs": torch.tensor([False, True, False]), "terminal_obs": terminal,
+        })
+        next_obs = obs.clone()
+        next_obs["critic"] *= 1.7
+        ppo.act(next_obs)
+        second = torch.zeros((3, 10))
+        second[:, 9] = 1.0
+        ppo.process_env_step(next_obs, second.sum(1), torch.zeros(3, dtype=torch.long), {
+            "stage3_substep_rewards": second, "stage3_transition_steps": torch.full((3,), 10),
+            "stage3_step_seconds": 0.02,
+        })
+        last = policy.evaluate(terminal)
+        ppo._compute_rollout_returns(last, normalize_advantage=False)
+    v1 = ppo.storage.values[1, :, 0]
+    r1 = gamma**0.9 + gamma * last[:, 0]
+    r0_continue = gamma**0.1 + gamma**0.5 * (v1[0] + lam**0.5 * (r1[0] - v1[0]))
+    expected = torch.stack((r0_continue, torch.tensor(2 * gamma**0.1 + gamma**0.2 * terminal_value), torch.tensor(3.0)))
+    torch.testing.assert_close(ppo.storage.returns[0, :, 0], expected)
+    torch.testing.assert_close(ppo.storage.returns[1, :, 0], r1)

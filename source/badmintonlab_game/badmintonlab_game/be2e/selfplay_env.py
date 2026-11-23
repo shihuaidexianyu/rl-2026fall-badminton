@@ -29,6 +29,7 @@ from . import ball_state as BS
 from . import obs_layout as OL
 from .action_contract import TRAIN_ACTION_SCALE, Be2eActionContract, action_overshoot_mask
 from .pfsp_pool import MATCH_BASE, MATCH_HIST, MATCH_SELF, PFSPOpponentPool
+from .stage3_returns import REFERENCE_SECONDS
 from .tactical import (
     TacticalHistory,
     build_stage3_hl_obs,
@@ -527,14 +528,13 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         u_now = torch.stack((u0, u1), dim=1)  # (N, 2, 6)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
-        # High-level action smoothness & saturation guard (applied once per macro-step)
-        rew_sides = torch.zeros((self.court_count, 2), device=self.device)
+        action_cost = torch.zeros((self.court_count, 2), device=self.device)
         if self.action_smooth_coef != 0.0:
             diff_sq = (u_now - self._prev_u_hl).square().sum(dim=-1)
-            rew_sides += self.action_smooth_coef * diff_sq * self._has_prev_hl.float().unsqueeze(-1)
+            action_cost += self.action_smooth_coef * diff_sq * self._has_prev_hl.float().unsqueeze(-1)
         if self.action_sat_coef != 0.0:
             excess = (raw_now.abs() - self.action_sat_margin).clamp_min(0.0).square().sum(dim=-1)
-            rew_sides += self.action_sat_coef * excess
+            action_cost += self.action_sat_coef * excess
         self._prev_u_hl.copy_(u_now)
         self._has_prev_hl.fill_(True)
 
@@ -545,8 +545,12 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             n_sub = int(torch.randint(self.macro_steps_min, self.macro_steps_max + 1, (1,)).item())
         self._last_macro_steps = n_sub
 
+        # Action regularization coefficients are specified per 200 ms of holding the command.
+        step_seconds = float(getattr(base, "step_dt", getattr(base, "dt", 0.02)))
+        action_cost *= step_seconds / REFERENCE_SECONDS
+        substep_rewards = torch.zeros((n_sub, self.court_count, 2), device=self.device)
+        transition_steps = torch.full((self.court_count,), n_sub, dtype=torch.long, device=self.device)
         macro_done = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
-        macro_terminated = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         macro_timeout = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         macro_winner = torch.full((self.court_count,), -1, dtype=torch.long, device=self.device)
         cross_bonus = self._current_cross_bonus()
@@ -555,8 +559,10 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         opp_inc_steps = torch.zeros(1, device=self.device)
         leave_steps = torch.zeros(1, device=self.device)
 
-        for _ in range(n_sub):
+        for tick in range(n_sub):
             still_active = ~macro_done
+            rew_sides = substep_rewards[tick]
+            rew_sides.copy_(action_cost * still_active.unsqueeze(-1))
             origins = self._env_origins()
             prev_ball_x = self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]
 
@@ -651,15 +657,16 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
                         lost = valid_res & (loser == side)
                         rew_sides[:, side] += self.win_reward * (won.float() - lost.float())
 
-            macro_terminated |= newly_term
             macro_timeout |= newly_tout
+            transition_steps.masked_fill_(newly_done, tick + 1)
             macro_done |= newly_done
 
         self._rally_step_count += 1
         self.episode_length_buf += 1
 
         # Extract strictly on-policy learner rewards, dones, and timeouts BEFORE reset re-randomizes learner_side!
-        learner_rew = self._extract_learner_tensor(rew_sides)
+        learner_substep_rewards = self._extract_learner_tensor(substep_rewards.permute(1, 2, 0))
+        learner_rew = learner_substep_rewards.sum(dim=-1)
         done_2 = macro_done.unsqueeze(-1).expand(-1, 2)
         tout_2 = macro_timeout.unsqueeze(-1).expand(-1, 2)
         learner_done = self._extract_learner_tensor(done_2).long()
@@ -667,7 +674,12 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         self.episode_length_buf[learner_done.bool()] = 0
 
         # Synchronous macro-step boundary reset & telemetry logging
-        extras: dict[str, Any] = {"time_outs": learner_tout}
+        extras: dict[str, Any] = {
+            "time_outs": learner_tout,
+            "stage3_substep_rewards": learner_substep_rewards,
+            "stage3_transition_steps": self._extract_learner_tensor(transition_steps[:, None].expand(-1, 2)),
+            "stage3_step_seconds": step_seconds,
+        }
         log: dict[str, Any] = {}
         done_ids = macro_done.nonzero(as_tuple=False).squeeze(-1)
         self.last_done_stats: dict[str, torch.Tensor] = {}

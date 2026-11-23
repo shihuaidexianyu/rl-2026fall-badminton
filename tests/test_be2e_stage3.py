@@ -601,6 +601,8 @@ class _MockRobot:
 
 
 class _MockDualEnv:
+    step_dt = 0.02
+
     def __init__(self, n: int = 8):
         self.num_envs = n
         self.device = torch.device("cpu")

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from .stage3_returns import RETURN_CLOCK_VERSION
+
 
 class Stage3UpdateClock:
     """Track the update index independently of RSL-RL's externally updated iteration field.
@@ -41,6 +43,7 @@ def capture_training_state(vec_env: Any, completed_iteration: int) -> dict[str, 
     """Capture runtime state for the rollout immediately following a completed model update."""
     return {
         "completed_iteration": int(completed_iteration),
+        "return_clock_version": RETURN_CLOCK_VERSION,
         "macro_steps_min": int(vec_env.macro_steps_min),
         "macro_steps_max": int(vec_env.macro_steps_max),
     }
@@ -82,6 +85,11 @@ def prepare_first_rollout(
                 f"Stage 3 runtime state is for completed iteration {completed}, expected {next_iteration - 1}"
             )
         macro_range = (int(training_state["macro_steps_min"]), int(training_state["macro_steps_max"]))
+    return_clock = (training_state or {}).get("return_clock_version")
+    if return_clock is not None and return_clock != RETURN_CLOCK_VERSION:
+        raise ValueError(f"Unsupported Stage 3 return clock version: {return_clock}")
+    if next_iteration > 0 and return_clock is None:
+        print("[Stage3] Resuming legacy weights with discount and GAE calibrated in physical time.", flush=True)
     vec_env.current_iteration = next_iteration
     vec_env.set_macro_steps_range(*macro_range)
     vec_env._refresh_hl_obs()

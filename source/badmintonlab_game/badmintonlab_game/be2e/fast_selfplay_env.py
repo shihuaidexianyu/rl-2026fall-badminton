@@ -29,6 +29,7 @@ from . import ball_feeder as BF
 from . import ball_state as BS
 from . import obs_layout as OL
 from .pfsp_pool import MATCH_BASE, MATCH_HIST, MATCH_SELF, PFSPOpponentPool
+from .stage3_returns import REFERENCE_SECONDS
 from .tactical import (
     TacticalHistory,
     build_stage3_hl_obs,
@@ -791,13 +792,13 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         u_now = torch.stack((u0, u1), dim=1)
         raw_now = torch.stack((raw_p0, raw_p1), dim=1)
 
-        rew_sides = torch.zeros((self.court_count, 2), device=self.device)
+        action_cost = torch.zeros((self.court_count, 2), device=self.device)
         if self.action_smooth_coef != 0.0:
             diff_sq = (u_now - self._prev_u_hl).square().sum(dim=-1)
-            rew_sides += self.action_smooth_coef * diff_sq * self._has_prev_hl.float().unsqueeze(-1)
+            action_cost += self.action_smooth_coef * diff_sq * self._has_prev_hl.float().unsqueeze(-1)
         if self.action_sat_coef != 0.0:
             excess = (raw_now.abs() - self.action_sat_margin).clamp_min(0.0).square().sum(dim=-1)
-            rew_sides += self.action_sat_coef * excess
+            action_cost += self.action_sat_coef * excess
         self._prev_u_hl.copy_(u_now)
         self._has_prev_hl.fill_(True)
 
@@ -807,6 +808,11 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
             n_sub = int(torch.randint(self.macro_steps_min, self.macro_steps_max + 1, (1,)).item())
         self._last_macro_steps = n_sub
 
+        # Action regularization coefficients are specified per 200 ms of holding the command.
+        step_seconds = self.dt
+        action_cost *= step_seconds / REFERENCE_SECONDS
+        substep_rewards = torch.zeros((n_sub, self.court_count, 2), device=self.device)
+        transition_steps = torch.full((self.court_count,), n_sub, dtype=torch.long, device=self.device)
         macro_done = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         macro_timeout = torch.zeros(self.court_count, dtype=torch.bool, device=self.device)
         macro_winner = torch.full((self.court_count,), -1, dtype=torch.long, device=self.device)
@@ -819,8 +825,10 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
         opp_inc_steps = torch.zeros(1, device=self.device)
         leave_steps = torch.zeros(1, device=self.device)
 
-        for _ in range(n_sub):
+        for tick in range(n_sub):
             still_active = ~macro_done
+            rew_sides = substep_rewards[tick]
+            rew_sides.copy_(action_cost * still_active.unsqueeze(-1))
             prev_p = self.ball_pos.clone()
 
             # 1. Advance shuttlecock 20 ms via exact RK4 (only on active courts)
@@ -933,19 +941,27 @@ class FastTacticalSelfPlayVecEnv(VecEnv):
                         lost = valid & (self.rally_loser == side)
                         rew_sides[:, side] += self.win_reward * (won.float() - lost.float())
             macro_timeout |= newly_tout
-            macro_done |= newly_term | newly_tout
+            newly_done = newly_term | newly_tout
+            transition_steps.masked_fill_(newly_done, tick + 1)
+            macro_done |= newly_done
 
         self.episode_length_buf += 1
 
         # Extract strictly on-policy learner rewards/dones BEFORE reset re-randomizes learner_side!
-        learner_rew = self._extract_learner_tensor(rew_sides)
+        learner_substep_rewards = self._extract_learner_tensor(substep_rewards.permute(1, 2, 0))
+        learner_rew = learner_substep_rewards.sum(dim=-1)
         done_2 = macro_done.unsqueeze(-1).expand(-1, 2)
         tout_2 = macro_timeout.unsqueeze(-1).expand(-1, 2)
         learner_done = self._extract_learner_tensor(done_2).long()
         learner_tout = self._extract_learner_tensor(tout_2)
         self.episode_length_buf[learner_done.bool()] = 0
 
-        extras: dict[str, Any] = {"time_outs": learner_tout}
+        extras: dict[str, Any] = {
+            "time_outs": learner_tout,
+            "stage3_substep_rewards": learner_substep_rewards,
+            "stage3_transition_steps": self._extract_learner_tensor(transition_steps[:, None].expand(-1, 2)),
+            "stage3_step_seconds": step_seconds,
+        }
         log: dict[str, Any] = {}
         done_ids = macro_done.nonzero(as_tuple=False).squeeze(-1)
         self.last_done_stats = {}

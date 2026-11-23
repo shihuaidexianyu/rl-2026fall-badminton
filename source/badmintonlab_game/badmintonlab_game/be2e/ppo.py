@@ -13,12 +13,36 @@ from rsl_rl.env import VecEnv
 from tensordict import TensorDict
 
 from .network import Be2eActorCritic
+from .stage3_returns import discount_macro_rewards, variable_duration_returns
 
 
 class TerminalBootstrapPPO(PPO):
     """PPO whose truncation bootstrap uses the critic value of the pre-reset terminal observation."""
 
+    _duration_factors: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def init_storage(self, training_type, num_envs, num_transitions_per_env, obs, actions_shape) -> None:
+        super().init_storage(training_type, num_envs, num_transitions_per_env, obs, actions_shape)
+        self._duration_factors = None
+
     def process_env_step(self, obs: TensorDict, rewards: torch.Tensor, dones: torch.Tensor, extras: dict) -> None:
+        bootstrap_gamma = self.gamma
+        if "stage3_substep_rewards" in extras:
+            if self._duration_factors is None:
+                factors_shape = self.storage.rewards.shape
+                self._duration_factors = (
+                    torch.full(factors_shape, self.gamma, device=self.device),
+                    torch.full(factors_shape, self.lam, device=self.device),
+                )
+            rewards, gamma, lam = discount_macro_rewards(
+                extras["stage3_substep_rewards"].to(self.device),
+                extras["stage3_transition_steps"].to(self.device),
+                extras["stage3_step_seconds"], self.gamma, self.lam,
+            )
+            discounts, traces = self._duration_factors
+            discounts[self.storage.step, :, 0] = gamma
+            traces[self.storage.step, :, 0] = lam
+            bootstrap_gamma = gamma
         terminal = extras.get("terminal_obs")
         time_outs = extras.get("time_outs")
         if terminal is not None and time_outs is not None:
@@ -28,9 +52,31 @@ class TerminalBootstrapPPO(PPO):
                 term = TensorDict({key: value[ids] for key, value in terminal.items()}, batch_size=[len(ids)])
                 value = self.policy.evaluate(term).squeeze(-1)
                 rewards = rewards.clone()
-                rewards[ids] += self.gamma * value
+                gamma_at_timeout = bootstrap_gamma[ids] if isinstance(bootstrap_gamma, torch.Tensor) else bootstrap_gamma
+                rewards[ids] += gamma_at_timeout * value
             extras = {key: value for key, value in extras.items() if key not in ("time_outs", "terminal_obs")}
         super().process_env_step(obs, rewards, dones, extras)
+
+    def _compute_rollout_returns(self, last_values: torch.Tensor, *, normalize_advantage: bool) -> None:
+        storage = self.storage
+        if self._duration_factors is None:
+            storage.compute_returns(last_values, self.gamma, self.lam, normalize_advantage=normalize_advantage)
+            return
+        discounts, traces = self._duration_factors
+        storage.returns.copy_(
+            variable_duration_returns(
+                storage.rewards, storage.values, storage.dones, last_values, discounts, traces
+            )
+        )
+        storage.advantages = storage.returns - storage.values
+        if normalize_advantage:
+            advantages = storage.advantages
+            storage.advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+    def compute_returns(self, obs: TensorDict) -> None:
+        self._compute_rollout_returns(
+            self.policy.evaluate(obs).detach(), normalize_advantage=not self.normalize_advantage_per_mini_batch
+        )
 
 
 class Be2eVecEnv(VecEnv):
@@ -227,7 +273,7 @@ class Be2ePPO(TerminalBootstrapPPO):
     def compute_returns(self, obs: TensorDict) -> None:
         last_values = self.policy.evaluate(obs).detach()
         # Strict global advantage normalization (never per-task normalization).
-        self.storage.compute_returns(last_values, self.gamma, self.lam, normalize_advantage=True)
+        self._compute_rollout_returns(last_values, normalize_advantage=True)
         with torch.no_grad():
             y_true = self.storage.returns.reshape(-1)
             y_pred = self.storage.values.reshape(-1)
