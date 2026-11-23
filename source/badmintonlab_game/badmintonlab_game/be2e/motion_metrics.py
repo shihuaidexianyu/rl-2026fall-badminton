@@ -69,14 +69,21 @@ def summarize_shot_motion(
     """Report contact-side, racket-face, posture, swing, and airborne evidence separately.
 
     A ``combined`` forehand/backhand requires the latched preferred side, matching contact side and
-    signed racket face, face-net torso yaw, and forward control-step racket velocity. This conservative
+    signed racket face, face-net torso yaw, and forward racket velocity at contact. This conservative
     diagnostic is not an acceptance gate and does not infer labels for records with missing telemetry.
     """
     contacts = [record for record in records if record.get("contact", 0.0) > 0.5]
     side = [record for record in contacts if _finite(record, "contact_y_h")]
-    preferred_side = [record for record in side if "prefer_forehand" in record]
+    def intent(record: Mapping[str, float]) -> float:
+        # Some historical files wrote actual side to prefer_forehand and intent to intended_forehand.
+        for key in ("intended_forehand", "prefer_forehand"):
+            if _finite(record, key):
+                return float(record[key])
+        return float("nan")
+
+    preferred_side = [record for record in side if math.isfinite(intent(record))]
     face = [record for record in contacts if _finite(record, "contact_face_nx")]
-    preferred_face = [record for record in face if "prefer_forehand" in record]
+    preferred_face = [record for record in face if math.isfinite(intent(record))]
     velocity = [record for record in contacts if _finite(record, "contact_racket_vx_h")]
     complete = [
         record
@@ -87,12 +94,12 @@ def summarize_shot_motion(
     ]
 
     def side_matches(record: Mapping[str, float], forehand: bool) -> bool:
-        return bool(record["prefer_forehand"] > 0.5) == forehand and (
+        return (intent(record) > 0.5) == forehand and (
             float(record["contact_y_h"]) <= forehand_y if forehand else float(record["contact_y_h"]) >= backhand_y
         )
 
     def face_matches(record: Mapping[str, float], forehand: bool) -> bool:
-        return bool(record["prefer_forehand"] > 0.5) == forehand and (
+        return (intent(record) > 0.5) == forehand and (
             float(record["contact_face_nx"]) >= min_face_align
             if forehand
             else float(record["contact_face_nx"]) <= -min_face_align

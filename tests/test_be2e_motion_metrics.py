@@ -138,3 +138,9 @@ def test_backward_control_step_velocity_is_not_a_combined_stroke():
     assert result["combined_strokes"]["samples"] == 1
     assert result["combined_strokes"]["preferred_forehand"] == 0
     assert result["combined_strokes"]["unclassified"] == 1
+
+
+def test_stroke_summary_prefers_intent_over_legacy_actual_side():
+    result = summarize_shot_motion([_shot(intended_forehand=0.0, prefer_forehand=1.0)])
+    assert result["contact_side"]["preferred_side_matches"] == 0
+    assert result["combined_strokes"]["unclassified"] == 1

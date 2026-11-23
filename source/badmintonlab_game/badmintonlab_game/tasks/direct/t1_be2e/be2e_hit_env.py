@@ -125,6 +125,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             "center": torch.zeros((d1, n, 3), device=dev),
             "racket_quat": torch.zeros((d1, n, 4), device=dev),
             "ball_pos": torch.zeros((d1, n, 3), device=dev),
+            "root_pos": torch.zeros((d1, n, 3), device=dev),
+            "root_quat": torch.zeros((d1, n, 4), device=dev),
+            "racket_vel": torch.zeros((d1, n, 3), device=dev),
         }
         self._rec["racket_quat"][..., 0] = 1.0
         self.fall_substep = torch.full((n,), self.cfg.decimation, dtype=torch.long, device=dev)
@@ -260,7 +263,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Fixed grip (no wrist joint): the ball side at contact alone fixes the correct racket face.
         self.shot_contact_on_right = torch.ones(n, dtype=torch.bool, device=dev)
         self.shot_contact_y_h = torch.full((n,), float("nan"), device=dev)
-        self.shot_contact_yaw_abs = torch.full((n,), float("nan"), device=dev)
+        self.shot_contact_yaw = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_racket_vel_h = torch.full((n, 3), float("nan"), device=dev)
         self.shot_eval_face_nx = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_face_nx = torch.full((n,), float("nan"), device=dev)
@@ -322,14 +325,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
         rec = self._rec
         rec["ball_pos"][k] = self.shuttle.data.root_pos_w
         if 0 < k < self.cfg.decimation:
-            # Only the racket pose and sweet spot are used between control ticks.
+            # Read only the root and racket slices between control ticks.
             # ArticulationData otherwise clones and reorders the poses of every link.
             SimulationManager.get_physics_sim_view().update_articulations_kinematic()
             poses = self.robot.root_physx_view.get_link_transforms()
+            rec["root_pos"][k] = poses[:, 0, :3]
+            rec["root_quat"][k] = convert_quat(poses[:, 0, 3:7], to="wxyz")
+            rec["racket_vel"][k] = self.robot.root_physx_view.get_link_velocities()[:, self.sweet_id, :3]
             rec["center"][k] = poses[:, self.sweet_id, :3]
             rec["racket_quat"][k] = convert_quat(poses[:, self.racket_id, 3:7], to="wxyz")
         else:
             data = self.robot.data
+            rec["root_pos"][k] = data.root_pos_w
+            rec["root_quat"][k] = data.root_quat_w
+            rec["racket_vel"][k] = data.body_com_lin_vel_w[:, self.sweet_id]
             rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
             rec["racket_quat"][k] = data.body_link_quat_w[:, self.racket_id]
 
@@ -363,7 +372,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
 
         if new.any():
             ids = new.nonzero(as_tuple=False).squeeze(-1)
-            k = substep[ids]
+            # Contact sensor history samples the state after each physics step.
+            k = substep[ids] + 1
             centre = self._rec["center"][k, ids]
             rot = matrix_from_quat(self._rec["racket_quat"][k, ids])
             normal = rot[:, :, 0]
@@ -381,12 +391,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.collider_hit[ids] = (loc_y.abs() <= hr.collider_half_y) & (loc_z.abs() <= hr.collider_half_z)
             self.contact_z_w[ids] = ball_p[:, 2] - self.scene.env_origins[ids, 2]
             self.hit_x[ids] = ball_p[:, 0] - self.scene.env_origins[ids, 0]
-            # Velocity is sampled at the end of this 20 ms control step (not at contact substep k).
-            contact_yaw = yaw_from_quat(self.robot.data.root_quat_w[ids])
-            self.shot_contact_racket_vel_h[ids] = world_to_heading(
-                self.robot.data.body_com_lin_vel_w[ids, self.sweet_id], contact_yaw
-            )
-            on_right = world_to_heading(ball_p - self.robot.data.root_pos_w[ids], contact_yaw)[:, 1] <= 0.0
+            contact_yaw = yaw_from_quat(self._rec["root_quat"][k, ids])
+            self.shot_contact_yaw[ids] = contact_yaw
+            self.shot_contact_racket_vel_h[ids] = world_to_heading(self._rec["racket_vel"][k, ids], contact_yaw)
+            contact_y = world_to_heading(ball_p - self._rec["root_pos"][k, ids], contact_yaw)[:, 1]
+            self.shot_contact_y_h[ids] = contact_y
+            on_right = contact_y <= 0.0
             self.shot_contact_on_right[ids] = on_right
             self.shot_eval_face_nx[ids] = normal[:, 0]
             self.shot_contact_face_nx[ids] = normal[:, 0]
@@ -506,7 +516,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_latch_yaw[env_ids] = 0.0
         self.shot_contact_on_right[env_ids] = True
         self.shot_contact_y_h[env_ids] = float("nan")
-        self.shot_contact_yaw_abs[env_ids] = float("nan")
+        self.shot_contact_yaw[env_ids] = float("nan")
         self.shot_contact_racket_vel_h[env_ids] = float("nan")
         self.shot_eval_face_nx[env_ids] = float("nan")
         self.shot_contact_face_nx[env_ids] = float("nan")
@@ -1311,7 +1321,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
     def _compute_shot_outcome_events(
         self,
         root: torch.Tensor,
-        yaw: torch.Tensor,
         bstate: dict,
         both_air: torch.Tensor,
         is_loco: torch.Tensor,
@@ -1392,13 +1401,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
             if hrcfg.wrong_face_penalty != 0.0
             else torch.zeros_like(self.clock)
         )
-        ball_rel_h = world_to_heading(bstate["ball_pos"] - root, yaw)
-        self.shot_contact_y_h = torch.where(new_rec_hit, ball_rel_h[:, 1], self.shot_contact_y_h)
-        self.shot_contact_yaw_abs = torch.where(new_rec_hit, yaw.abs(), self.shot_contact_yaw_abs)
         if hrcfg.clean_stroke_bonus > 0.0:
             contact_ev = contact_ev + RW.clean_stroke_posture_bonus(
-                ball_rel_h[:, 1],
-                yaw,
+                self.shot_contact_y_h,
+                self.shot_contact_yaw,
                 new_rec_hit,
                 contact_face_nx=self.shot_contact_face_nx,
                 face_min_align=hrcfg.face_min_align,
@@ -1596,7 +1602,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         chase_terms, chase_events, both_air = self._compute_chase_and_balance_terms(
             root, yaw, v_h, bstate, support, foot_vel, ctx["dist"]
         )
-        shot_events = self._compute_shot_outcome_events(root, yaw, bstate, both_air, ctx["is_loco"])
+        shot_events = self._compute_shot_outcome_events(root, bstate, both_air, ctx["is_loco"])
 
         terms = {**loco_terms, **chase_terms}
         events = {**loco_events, **chase_events, **shot_events}
@@ -1793,8 +1799,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "chase_available_time": float(self.shot_chase_available_time[i].item()),
                     "pred_net_z": float(self.pred40_net_z[i].item()),
                     "contact_y_h": float(self.shot_contact_y_h[i].item()),
-                    "contact_yaw_abs": float(self.shot_contact_yaw_abs[i].item()),
-                    "prefer_forehand": float(self.shot_contact_on_right[i].item()),
+                    "contact_yaw_abs": float(self.shot_contact_yaw[i].abs().item()),
+                    "contact_on_right": float(self.shot_contact_on_right[i].item()),
                     "intended_forehand": float(self.shot_prefer_forehand[i].item()),
                     "contact_face_nx": float(self.shot_eval_face_nx[i].item()),
                     "contact_racket_vx_h": float(self.shot_contact_racket_vel_h[i, 0].item()),
@@ -2012,7 +2018,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         land_err=rec_err,
                         peak_speed=chase_peak_speed_snap[rec_ids],
                         contact_y_h=self.shot_contact_y_h[rec_ids],
-                        contact_yaw_abs=self.shot_contact_yaw_abs[rec_ids],
+                        contact_yaw_abs=self.shot_contact_yaw[rec_ids].abs(),
                         contact_face_nx=self.shot_contact_face_nx[rec_ids],
                     )
                     log.update(
