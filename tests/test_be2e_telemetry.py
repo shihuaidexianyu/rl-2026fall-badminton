@@ -92,7 +92,7 @@ def test_acceptance_target_actual_margin_and_override():
     assert not gates["fall_1p5"] and not gates["passed"]
     rows = {row["gate"]: row for row in acceptance_rows("stage1_gate", report)}
     assert rows["travel_speed_058"]["actual"] == 0.60
-    assert rows["travel_speed_058"]["target"] == 0.58
+    assert rows["travel_speed_058"]["target"] == 0.49
     assert rows["travel_speed_058"]["margin"] > 0
     assert rows["fall_1p5"]["margin"] < 0
 

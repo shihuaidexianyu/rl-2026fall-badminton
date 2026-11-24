@@ -112,7 +112,7 @@ def test_pipeline_logger_uploads_progress_and_frozen_acceptance(tmp_path, monkey
     uploaded, report_step = run.logs[-1]
     assert report_step == 2
     assert uploaded["Eval/s1_gate/actual/travel_speed_058"] == 0.60
-    assert uploaded["Eval/s1_gate/target/travel_speed_058"] == 0.58
+    assert uploaded["Eval/s1_gate/target/travel_speed_058"] == 0.49
     assert uploaded["Eval/s1_gate/passed/travel_speed_058"] == 1
     assert uploaded["Eval/s1_gate/passed/fall_1p5"] == 0
     assert uploaded["Eval/s1_gate/margin/fall_1p5"] == pytest.approx(-0.005)
