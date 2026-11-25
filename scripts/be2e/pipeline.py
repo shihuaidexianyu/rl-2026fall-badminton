@@ -30,6 +30,7 @@ from badmintonlab_game.be2e.pipeline import (
     GateFailed,
     Pipeline,
     atomic_json,
+    interrupt_on_termination,
     load_json,
     swanlab_metadata,
 )
@@ -245,6 +246,8 @@ def main() -> int:
     if args.notify == "on" and not os.environ.get(SENDKEY_ENV):
         parser.error(f"--notify on requires {SENDKEY_ENV}")
 
+    # kill / a closed tmux pane -> KeyboardInterrupt: the trainer and both SwanLab runs close as "aborted".
+    interrupt_on_termination()
     pipeline_dir.mkdir(parents=True, exist_ok=True)
     lock_stream = (pipeline_dir / ".lock").open("w")
     try:

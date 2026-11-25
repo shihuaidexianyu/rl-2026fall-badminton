@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,6 +20,8 @@ from badmintonlab_game.be2e.pipeline import (
     Stage,
     _swanlab_args,
     build_stage_command,
+    default_executor,
+    interrupt_on_termination,
     latest_checkpoint,
     remaining_iterations,
 )
@@ -593,3 +598,50 @@ def test_stage_entry_notification_fires_once_per_stage_not_on_retry(tmp_path):
     assert len(pipeline.state["stages"]["s1_fast"]["attempts"]) == 2
     assert notices == [("s1_fast", 1, 3), ("s1_gate", 2, 3), ("s2a_fast", 3, 3)]
     assert pipeline.state["status"] == "completed"
+
+
+def test_sigterm_becomes_keyboard_interrupt_once():
+    saved = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        interrupt_on_termination()
+        with pytest.raises(KeyboardInterrupt, match="SIGTERM"):
+            os.kill(os.getpid(), signal.SIGTERM)
+        # The first signal restores the default action: a second kill would end the process at once.
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        assert signal.getsignal(signal.SIGHUP) == signal.SIG_DFL
+    finally:
+        for number, handler in saved.items():
+            signal.signal(number, handler)
+
+
+def test_interrupted_executor_stops_the_trainer_like_ctrl_c(tmp_path):
+    """A killed orchestrator sends the trainer one SIGINT and waits, so the trainer closes its SwanLab run."""
+    marker = tmp_path / "child.txt"
+    child = (
+        "import pathlib, sys, time\n"
+        "marker = pathlib.Path(sys.argv[1])\n"
+        "marker.write_text('started')\n"
+        "try:\n"
+        "    time.sleep(30)\n"
+        "except KeyboardInterrupt:\n"
+        "    marker.write_text('finished')\n"
+    )
+
+    def interrupt(_signum, _frame):
+        raise KeyboardInterrupt("SIGTERM")
+
+    previous = signal.signal(signal.SIGALRM, interrupt)
+    signal.setitimer(signal.ITIMER_REAL, 1.5)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            default_executor(
+                [sys.executable, "-c", child, str(marker)],
+                cwd=tmp_path,
+                log_path=tmp_path / "stage.log",
+                env=dict(os.environ),
+                on_start=lambda _pid: None,
+            )
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    assert marker.read_text() == "finished"

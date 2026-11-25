@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import tempfile
 import time
@@ -369,6 +370,27 @@ def build_stage_command(
     raise ValueError(f"Unknown stage kind: {stage.kind}")
 
 
+# How long an interrupted pipeline waits for the trainer to close its SwanLab run before killing it.
+CHILD_SHUTDOWN_S = 300.0
+
+
+def interrupt_on_termination(signums: tuple[int, ...] = (signal.SIGTERM, signal.SIGHUP)) -> None:
+    """Turn the first SIGTERM / SIGHUP into ``KeyboardInterrupt`` so shutdown code runs.
+
+    ``kill`` and a closed tmux pane otherwise end Python on the spot: the SwanLab run never hears that it
+    finished and the dashboard shows it running forever. The handler then restores the default action,
+    so a second signal still kills immediately.
+    """
+
+    def handler(signum: int, _frame: Any) -> None:
+        for number in signums:
+            signal.signal(number, signal.SIG_DFL)
+        raise KeyboardInterrupt(signal.Signals(signum).name)
+
+    for number in signums:
+        signal.signal(number, handler)
+
+
 def default_executor(
     command: list[str],
     *,
@@ -381,9 +403,23 @@ def default_executor(
     with log_path.open("a", encoding="utf-8") as stream:
         stream.write(f"\n$ {shlex.join(command)}\n")
         stream.flush()
-        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT)
+        # Own session: a closed tmux pane or Ctrl-C reaches only the orchestrator, which stops the trainer
+        # exactly once below (a second SIGINT would cut the trainer's SwanLab finish short).
+        process = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True
+        )
         on_start(process.pid)
-        return process.wait()
+        try:
+            return process.wait()
+        except KeyboardInterrupt:
+            # Stop the trainer the way Ctrl-C does, so it saves nothing new but closes its SwanLab run.
+            process.send_signal(signal.SIGINT)
+            try:
+                process.wait(timeout=CHILD_SHUTDOWN_S)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            raise
 
 
 def _pid_is_same_command(pid: int | None, run_dir: str | None) -> bool:

@@ -100,6 +100,7 @@ from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
 from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import make_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
+from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
@@ -323,6 +324,8 @@ def main(env_cfg, agent_cfg):
         print(f"[INFO] Launch metadata: {launch_path}")
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+        # kill / a closed tmux pane -> KeyboardInterrupt, so the runner closes the SwanLab run as "aborted".
+        interrupt_on_termination()
         runner.learn(
             num_learning_iterations=agent_cfg.max_iterations,
             init_at_random_ep_len=loco_curriculum is None and hit_2ab_curriculum is None,
