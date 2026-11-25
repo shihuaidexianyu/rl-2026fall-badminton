@@ -280,6 +280,13 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_latch_yaw = torch.zeros(n, device=dev)
         # Fixed grip (no wrist joint): the ball side at contact alone fixes the correct racket face.
         self.shot_contact_on_right = torch.ones(n, dtype=torch.bool, device=dev)
+        # Stroke the shot requires, latched with the side: -1 forehand (ball right), +1 backhand, 0 either
+        # (dead zone). With `face_from_latched_side` the face gates read this instead of the contact side.
+        self.shot_required_side = torch.zeros(n, dtype=torch.int8, device=dev)
+        # Side the face gates use: the latched requirement, or the contact side inside the dead zone.
+        self.shot_face_on_right = torch.ones(n, dtype=torch.bool, device=dev)
+        # Any clearly wrong-face receive contact this episode; such an episode never counts as a curriculum pass.
+        self.ep_wrong_face = torch.zeros(n, dtype=torch.bool, device=dev)
         self.shot_contact_y_h = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_yaw = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_racket_vel_h = torch.full((n, 3), float("nan"), device=dev)
@@ -287,6 +294,15 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_contact_face_nx = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_face_nz = torch.full((n,), float("nan"), device=dev)
         self.shot_face_mult = torch.ones(n, device=dev)
+        # Struck-face binding (hit_rewards.face_binding == "struck_face"): +1 forehand / -1 backhand face that
+        # touched the shuttle, the stroke the shot required, the struck face's aim angle and the resulting
+        # contact score (match x aim). Outcome rewards use shot_face_mult (match only).
+        self.shot_struck_face = torch.zeros(n, dtype=torch.int8, device=dev)
+        self.shot_required_stroke = torch.zeros(n, dtype=torch.int8, device=dev)
+        self.shot_face_aim_off_deg = torch.full((n,), float("nan"), device=dev)
+        self.shot_face_elev_deg = torch.full((n,), float("nan"), device=dev)
+        self.shot_face_score = torch.ones(n, device=dev)
+        self.shot_face_match = torch.ones(n, dtype=torch.bool, device=dev)
         self.chase_yaw_abs_sum = torch.zeros(n, device=dev)
         self.chase_yaw_abs_cnt = torch.zeros(n, device=dev)
 
@@ -432,16 +448,49 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.shot_contact_y_h[ids] = contact_y
             on_right = contact_y <= 0.0
             self.shot_contact_on_right[ids] = on_right
+            face_on_right = on_right
+            if hr.face_from_latched_side:
+                required = self.shot_required_side[ids]
+                face_on_right = torch.where(required != 0, required < 0, on_right)
+            self.shot_face_on_right[ids] = face_on_right
             self.shot_eval_face_nx[ids] = normal[:, 0]
             self.shot_contact_face_nx[ids] = normal[:, 0]
             self.shot_contact_face_nz[ids] = normal[:, 2]
-            self.shot_face_mult[ids] = RW.racket_face_match_multiplier(
-                normal[:, 0],
-                on_right,
-                self.is_serve_shot[ids],
-                min_align=hr.face_min_align,
-                wrong_face_scale=hr.wrong_face_reward_scale,
+            # Struck face from the substep BEFORE contact: the side of the racket plane the shuttle approached
+            # from, so a shuttle that sinks into the thin collider during the contact substep cannot flip it.
+            pre = k - 1
+            pre_normal = matrix_from_quat(self._rec["racket_quat"][pre, ids])[:, :, 0]
+            struck = RW.struck_racket_face(self._rec["ball_pos"][pre, ids] - self._rec["center"][pre, ids], pre_normal)
+            required = torch.where(face_on_right, RW.FOREHAND, RW.BACKHAND).to(torch.int8)
+            aim_off, elev = RW.face_court_aim(
+                ball_p - self.scene.env_origins[ids], normal, struck, max_up_deg=hr.face_aim_max_up_deg
             )
+            self.shot_struck_face[ids] = struck
+            self.shot_required_stroke[ids] = required
+            self.shot_face_aim_off_deg[ids] = aim_off
+            self.shot_face_elev_deg[ids] = elev
+            if hr.face_binding == "struck_face":
+                serve = self.is_serve_shot[ids]
+                match, score = RW.stroke_face_score(
+                    struck,
+                    required,
+                    aim_off,
+                    serve,
+                    ramp_deg=hr.face_aim_ramp_deg,
+                )
+                self.shot_face_match[ids] = match
+                self.shot_face_score[ids] = score
+                mult = hr.wrong_face_reward_scale + (1.0 - hr.wrong_face_reward_scale) * match.float()
+                self.shot_face_mult[ids] = torch.where(serve, torch.ones_like(mult), mult)
+            else:
+                self.shot_face_mult[ids] = RW.racket_face_match_multiplier(
+                    normal[:, 0],
+                    face_on_right,
+                    self.is_serve_shot[ids],
+                    min_align=hr.face_min_align,
+                    wrong_face_scale=hr.wrong_face_reward_scale,
+                )
+                self.shot_face_score[ids] = self.shot_face_mult[ids]
             # Note: episode_length_buf will be incremented by +1 right after _after_substeps()
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
             self.hit_time[ids] = self.clock[ids] + k * self.physics_dt
@@ -557,6 +606,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_prefer_forehand[env_ids] = True
         self.shot_latch_yaw[env_ids] = 0.0
         self.shot_contact_on_right[env_ids] = True
+        self.shot_required_side[env_ids] = 0
+        self.shot_face_on_right[env_ids] = True
         self.shot_contact_y_h[env_ids] = float("nan")
         self.shot_contact_yaw[env_ids] = float("nan")
         self.shot_contact_racket_vel_h[env_ids] = float("nan")
@@ -564,6 +615,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_contact_face_nx[env_ids] = float("nan")
         self.shot_contact_face_nz[env_ids] = float("nan")
         self.shot_face_mult[env_ids] = 1.0
+        self.shot_struck_face[env_ids] = 0
+        self.shot_required_stroke[env_ids] = 0
+        self.shot_face_aim_off_deg[env_ids] = float("nan")
+        self.shot_face_elev_deg[env_ids] = float("nan")
+        self.shot_face_score[env_ids] = 1.0
+        self.shot_face_match[env_ids] = True
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -787,6 +844,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             ladder.ep_level[syn_ids] == 0, 2 * ladder.episode_drill[syn_ids] - 1, 0
                         ),
                     }
+            elif not full_court and hcfg.lateral_drill_2a:
+                # Balanced forehand / backhand drill: every near-body feed goes to a random side of the body.
+                side = torch.randint(0, 2, (len(syn_ids),), device=dev) * 2 - 1
+                lateral = {"lateral_heading": self._yaw()[syn_ids], "lateral_side": side}
             elif full_court and self.hit_2ab_curriculum is not None:
                 dist_max_env = self._dist_table[self.hit_2ab_curriculum.ep_level[syn_ids] - 1]
             elif full_court and ccfg.enabled and ccfg.per_env_dist:
@@ -798,14 +859,19 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 if js_mask.any():
                     js_ids = syn_ids[js_mask]
                     self.shot_arc[js_ids] = -1.0 + 0.5 * torch.rand(len(js_ids), device=dev)
+            near_max = (
+                self.cur_receive_dist
+                if self.hit_2ab_curriculum is None
+                else min(hcfg.receive_dist_start, ccfg.dist_levels[0])
+            )
+            near_min = (
+                min(hcfg.lateral_drill_min_dist, near_max)
+                if lateral and self.skill_ladder is None and not full_court
+                else 0.0
+            )
             feed = BF.sample_incoming_feed(
                 robot_xy=robot_xy,
-                dist_range=(
-                    0.0,
-                    self.cur_receive_dist
-                    if self.hit_2ab_curriculum is None
-                    else min(hcfg.receive_dist_start, ccfg.dist_levels[0]),
-                ),
+                dist_range=(near_min, near_max),
                 flight_time_range=flight_r,
                 hit_height_range=height_r,
                 target_bounds=hcfg.receive_target_bounds,
@@ -1243,6 +1309,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.shot_prefer_forehand = torch.where(
                 latch_now, dy_ball <= hrcfg.forehand_y_bias, self.shot_prefer_forehand
             )
+            required = torch.where(dy_ball <= hrcfg.forehand_y_bias, -1, 1)
+            required = torch.where(dy_ball.abs() < hrcfg.side_dead_zone_m, 0, required).to(torch.int8)
+            self.shot_required_side = torch.where(latch_now, required, self.shot_required_side)
             self.shot_latch_yaw = torch.where(latch_now, yaw, self.shot_latch_yaw)
             self.shot_side_latched |= latch_now
         if hrcfg.use_stance_anchor:
@@ -1468,20 +1537,30 @@ class T1Be2eHitEnv(T1Be2eEnv):
             r_norm_w = quat_apply(
                 self.robot.data.body_link_quat_w[:, self.racket_id], self._unit[0].expand(self.num_envs, 3)
             )
-            step_face_gate = RW.racket_face_match_multiplier(
-                r_norm_w[:, 0],
-                self.shot_prefer_forehand,
-                self.is_serve_shot,
-                min_align=hrcfg.face_min_align,
-                wrong_face_scale=0.0,
-            )
-            contact_face_gate = RW.racket_face_match_multiplier(
-                self.shot_contact_face_nx,
-                self.shot_contact_on_right,
-                self.is_serve_shot,
-                min_align=hrcfg.face_min_align,
-                wrong_face_scale=0.0,
-            )
+            if hrcfg.face_binding == "struck_face":
+                # Approach progress counts only while the required stroke's face points into the opponent's
+                # court from where the racket is now (same aim test as at contact).
+                want = torch.where(self.shot_prefer_forehand, RW.FOREHAND, RW.BACKHAND)
+                racket_c = self.robot.data.body_link_pos_w[:, self.sweet_id] - self.scene.env_origins
+                step_off, _ = RW.face_court_aim(racket_c, r_norm_w, want, max_up_deg=hrcfg.face_aim_max_up_deg)
+                step_aim = RW.face_aim_score(step_off, hrcfg.face_aim_ramp_deg)
+                step_face_gate = torch.where(self.is_serve_shot, torch.ones_like(step_aim), step_aim)
+                contact_face_gate = self.shot_face_score
+            else:
+                step_face_gate = RW.racket_face_match_multiplier(
+                    r_norm_w[:, 0],
+                    self.shot_prefer_forehand,
+                    self.is_serve_shot,
+                    min_align=hrcfg.face_min_align,
+                    wrong_face_scale=0.0,
+                )
+                contact_face_gate = RW.racket_face_match_multiplier(
+                    self.shot_contact_face_nx,
+                    self.shot_face_on_right,
+                    self.is_serve_shot,
+                    min_align=hrcfg.face_min_align,
+                    wrong_face_scale=0.0,
+                )
         else:
             step_face_gate = None
             contact_face_gate = None
@@ -1500,16 +1579,22 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # (b) Legal contact + signed racket-face gate, wrong-face penalty & clean posture bonus
         frame_value = self._stage_value(hrcfg.contact_sweet, hrcfg.contact_frame_2b)
         c_val = torch.where(self.sweet_hit, hrcfg.contact_sweet, frame_value)
-        contact_ev = legal_contact.float() * self.shot_face_mult * (c_val + bridge * hrcfg.contact_bridge_2a)
+        struck_binding = hrcfg.face_binding == "struck_face"
+        contact_mult = self.shot_face_score if struck_binding else self.shot_face_mult
+        contact_ev = legal_contact.float() * contact_mult * (c_val + bridge * hrcfg.contact_bridge_2a)
         new_rec_hit = legal_contact & (~self.is_serve_shot)
-        desired_face = torch.where(self.shot_contact_on_right, 1.0, -1.0)
-        # Penalize only a clearly opposite face; an edge-on graze (|nx| < face_min_align) is left to the
-        # smooth multiplier so the same threshold means "this is the wrong face" everywhere.
-        wrong_face_hit = (
-            new_rec_hit
-            & torch.isfinite(self.shot_contact_face_nx)
-            & ((desired_face * self.shot_contact_face_nx) <= -hrcfg.face_min_align)
-        )
+        if struck_binding:
+            # The face that touched the shuttle is not the face the shot required.
+            wrong_face_hit = new_rec_hit & (~self.shot_face_match)
+        else:
+            desired_face = torch.where(self.shot_face_on_right, 1.0, -1.0)
+            # Penalize only a clearly opposite face; an edge-on graze (|nx| < face_min_align) is left to the
+            # smooth multiplier so the same threshold means "this is the wrong face" everywhere.
+            wrong_face_hit = (
+                new_rec_hit
+                & torch.isfinite(self.shot_contact_face_nx)
+                & ((desired_face * self.shot_contact_face_nx) <= -hrcfg.face_min_align)
+            )
         wrong_face_ev = (
             hrcfg.wrong_face_penalty * wrong_face_hit.float()
             if hrcfg.wrong_face_penalty != 0.0
@@ -1523,7 +1608,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 contact_face_nx=self.shot_contact_face_nx,
                 face_min_align=hrcfg.face_min_align,
                 weight=hrcfg.clean_stroke_bonus,
+                forehand=self.shot_face_on_right if hrcfg.face_from_latched_side else None,
+                face_score=self.shot_face_score if struck_binding else None,
             )
+        self.ep_wrong_face |= wrong_face_hit
         self.shot_paid += contact_ev + app_ev + wrong_face_ev
 
         # (b2) Strictly contact-coupled airborne high-point bonus (25% at contact + 75% at 40 ms net_clear)
@@ -1725,6 +1813,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         # Log finished episodes & shots BEFORE resetting, under the episode_id they actually ran with.
         self._log_hit_episodes(env_ids)
         self.episode_id[env_ids] += 1
+        self.ep_wrong_face[env_ids] = False
         super(T1Be2eEnv, self)._reset_idx(env_ids)
 
         n = len(env_ids)
@@ -1911,6 +2000,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         landed = self.has_contact[ids] & self.has_landed_in[ids] & ~self.fault[ids] & ~self.high_serve_fault[ids]
         full_rally = self.rally_legal_shots[ids] + 1 == self.rally_target_shots[ids]
         passed = self.fed[ids] & self.task_done[ids] & landed & ((task != HIT_RALLY) | full_rally)
+        if self.cfg.hit_rewards.face_from_latched_side:
+            # A return struck with the wrong face for the side it was fed on is not a pass.
+            passed &= ~self.ep_wrong_face[ids]
         self._step_log.update(ladder.settle(ids, task, passed, self.fallen[ids], self.episode_length_buf[ids]))
 
     def _record_completed_shots(self, ids: torch.Tensor, *, finished: bool = True) -> None:
@@ -1957,6 +2049,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "contact_on_right": float(self.shot_contact_on_right[i].item()),
                     "intended_forehand": float(self.shot_prefer_forehand[i].item()),
                     "contact_face_nx": float(self.shot_eval_face_nx[i].item()),
+                    "struck_face": float(self.shot_struck_face[i].item()),
+                    "required_stroke": float(self.shot_required_stroke[i].item()),
+                    "face_aim_off_deg": float(self.shot_face_aim_off_deg[i].item()),
+                    "face_elev_deg": float(self.shot_face_elev_deg[i].item()),
+                    "face_score": float(self.shot_face_score[i].item()),
                     "contact_racket_vx_h": float(self.shot_contact_racket_vel_h[i, 0].item()),
                     "contact_racket_vy_h": float(self.shot_contact_racket_vel_h[i, 1].item()),
                     "contact_racket_vz_h": float(self.shot_contact_racket_vel_h[i, 2].item()),
@@ -2256,6 +2353,39 @@ class T1Be2eHitEnv(T1Be2eEnv):
                         rec_fnx[~rec_right] <= -self.cfg.hit_rewards.face_min_align
                     )
                     log["Hit/bh_net_cross_rate"] = bh_ok_net.float().mean()
+                # Per required stroke (latched at the feed): legal AND no wrong-face contact. Unlike the
+                # contact-side rates above, a ball stepped onto the other side counts against its stroke.
+                req_side = self.shot_required_side[rec_ids]
+                face_ok_legal = rec_legal_t.bool() & ~self.ep_wrong_face[rec_ids]
+                log["Hit/wrong_face_rate"] = self.ep_wrong_face[rec_ids].float().mean()
+                log["Hit/required_fh_frac"] = (req_side < 0).float().mean()
+                for name, mask in (("fh", req_side < 0), ("bh", req_side > 0)):
+                    if mask.any():
+                        log[f"Hit/required_{name}_legal_rate"] = face_ok_legal[mask].float().mean()
+                # Struck-face binding telemetry: which physical face touched the shuttle, how far its normal
+                # points outside the opponent's court (aim_off_deg, 0 = into the court), its elevation
+                # (negative = downward) and the outcome per struck face.
+                struck = self.shot_struck_face[rec_ids]
+                touched = self.has_contact[rec_ids] & (struck != 0)
+                if touched.any():
+                    s_face = struck[touched]
+                    s_req = self.shot_required_stroke[rec_ids][touched]
+                    s_aim = self.shot_face_aim_off_deg[rec_ids][touched]
+                    s_elev = self.shot_face_elev_deg[rec_ids][touched]
+                    s_clear = rec_clear_all[touched]
+                    s_score = self.shot_face_score[rec_ids][touched]
+                    log["Stroke/struck_fh_frac"] = (s_face == RW.FOREHAND).float().mean()
+                    log["Stroke/face_match_rate"] = (s_face == s_req).float().mean()
+                    for name, sign in (("fh", RW.FOREHAND), ("bh", RW.BACKHAND)):
+                        m = s_face == sign
+                        if m.any():
+                            log[f"Stroke/{name}_aim_off_deg"] = s_aim[m].mean()
+                            log[f"Stroke/{name}_aim_ok_rate"] = (s_aim[m] <= 0.0).float().mean()
+                            log[f"Stroke/{name}_elev_deg"] = s_elev[m].mean()
+                            log[f"Stroke/{name}_net_cross_rate"] = s_clear[m].float().mean()
+                        r = s_req == sign
+                        if r.any():
+                            log[f"Stroke/required_{name}_face_score"] = s_score[r].mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())
                 if self.skill_ladder is not None:

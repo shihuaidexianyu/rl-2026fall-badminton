@@ -120,3 +120,25 @@ def test_racket_failure_and_directional_cap_helpers():
     )
     assert ev.tolist() == [True, False, False]
     assert failed.tolist() == [True, False, False]
+
+
+def test_stage2a_lateral_drill_holds_without_per_env_distance_bounds():
+    # 2A near-body feeds take the plain distance branch (no per-env bounds); the side request must still hold,
+    # at least lateral_drill_min_dist * cos(30 deg) to the requested side, so the stroke latch is unambiguous.
+    n = 64
+    robot_xy = torch.tensor([[-3.5, 0.4]]).repeat(n, 1)
+    side = torch.tensor([-1, 1]).repeat(n // 2)
+    heading = torch.linspace(-0.6, 0.6, n)
+    feed = BF.sample_incoming_feed(
+        robot_xy,
+        (0.15, 0.45),
+        (1.10, 1.60),
+        (0.85, 1.25),
+        lateral_heading=heading,
+        lateral_side=side,
+        generator=torch.Generator().manual_seed(5),
+    )
+    dx, dy = (feed["target"][:, :2] - robot_xy).T
+    local_y = dy * heading.cos() - dx * heading.sin()
+    assert (local_y * side >= 0.15 * 0.866 - 1e-5).all()
+    assert (local_y * side <= 0.45 + 1e-5).all()

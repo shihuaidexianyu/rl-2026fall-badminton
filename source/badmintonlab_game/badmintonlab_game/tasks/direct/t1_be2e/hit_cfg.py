@@ -24,6 +24,10 @@ class Be2eHitTaskCfg:
     receive_max_req_speed: float = 2.6
     receive_min_time_margin: float = 0.35
     receive_dist_buckets: tuple[tuple[float, float, float], ...] | None = None
+    # Near-body 2A feeds alternate the robot's left / right at random (50/50), at least this far to the side.
+    # Without it full_v4_p100 learned to step every ball onto its left and played 100% backhand by iter 500.
+    lateral_drill_2a: bool = True
+    lateral_drill_min_dist: float = 0.15
     receive_target_bounds: tuple[float, float, float, float] = (-6.2, -0.6, -2.35, 2.35)
     receive_height_2a: tuple[float, float] = (0.85, 1.25)
     receive_height_2b: tuple[float, float] = (0.55, 1.65)
@@ -125,6 +129,29 @@ class Be2eHitRewardCfg:
     forehand_y_bias: float = 0.0  # right side (ball_y <= root_y) -> forehand (+X); left side -> backhand (-X)
     forehand_y_offset: float = 0.50
     backhand_y_offset: float = 0.35
+    # The required racket face comes from the side latched when the ball is fed, not from where the robot
+    # lets it arrive. Judging by the contact side let the policy step every ball onto its left and play
+    # backhand only. Inside the dead zone (|y_h| < side_dead_zone_m at the latch) the contact side decides;
+    # 0 = strict sign, every receive shot gets exactly one required stroke.
+    face_from_latched_side: bool = True
+    side_dead_zone_m: float = 0.0
+    # Forehand/backhand binding, one definition for every face-dependent reward, penalty and metric:
+    #   required stroke = side of the robot (heading frame) the fed ball's intercept lies on, latched once
+    #                     at the feed before the robot can move: right -> forehand, left -> backhand.
+    #   struck face     = the physical racket face that touched the shuttle (+X forehand, -X backhand),
+    #                     from the shuttle's side of the racket plane at the contact substep.
+    #   face aim        = the struck face's outward normal must point into the opponent's court: its ray
+    #                     from the contact point passes over the net top between the posts and is not
+    #                     steeper than face_aim_max_up_deg. No preferred shot: a contact below the net
+    #                     needs an upward face, a high contact may point down (smash) while the ray still
+    #                     clears the net. Score 1 inside, falling to 0 face_aim_ramp_deg outside.
+    # struck face != required stroke -> wrong_face_penalty, no shot reward, episode cannot pass the curriculum.
+    # struck face == required stroke -> outcome rewards in full; contact / clean-stroke pay x aim score.
+    # "legacy_nx" restores the old test (sign of the +X normal's court-x component >= face_min_align),
+    # which full_nov20_p3200 met with a forehand face pointing ~60 deg at the floor.
+    face_binding: str = "struck_face"
+    face_aim_max_up_deg: float = 60.0
+    face_aim_ramp_deg: float = 20.0
     stance_x_back_offset: float = 0.30
     face_net_chase_weight: float = -1.0
     face_net_free_yaw_rad: float = 1.25
@@ -192,6 +219,9 @@ class T1Be2eHitEnvCfg(T1Be2eLocoEnvCfg):
 
     def __post_init__(self):
         super().__post_init__()
+        # Stage 1 trains with the 1.5x PD target overshoot (official eval-play sends unclipped targets);
+        # keep it through 2A/2B so the warm-started gait is not clipped before 2C restores it.
+        self.action_target_overshoot_scale = 1.5
         self.curriculum.enabled = False
         self.curriculum.start_level = self.curriculum.max_level
         self.loco.subtask_weights = (0.65, 0.35, 0.0)

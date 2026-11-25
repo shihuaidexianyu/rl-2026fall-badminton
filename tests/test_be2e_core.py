@@ -956,6 +956,114 @@ def test_stage2c_clean_precision_contract():
     assert hr.net_cross >= 5.0 and hr.land_acc_exp >= 16.0 and hr.clawback_cap >= 20.0
 
 
+def test_required_stroke_side_overrides_the_contact_side_in_the_clean_stroke_bonus():
+    # Ball 0 was fed on the right (forehand required) but the robot let it arrive on its left and struck it
+    # with the -X backhand face. Judged by the contact side that earned the full bonus (the full_v4_p100
+    # backhand-only exploit); judged by the required stroke it earns nothing.
+    y = torch.tensor([0.45, -0.50, 0.45])
+    yaw = torch.tensor([0.50, -0.50, 0.50])
+    nx = torch.tensor([-0.85, 0.85, -0.85])
+    eligible = torch.ones(3, dtype=torch.bool)
+    by_contact = RW.clean_stroke_posture_bonus(y, yaw, eligible, contact_face_nx=nx)
+    by_required = RW.clean_stroke_posture_bonus(
+        y, yaw, eligible, contact_face_nx=nx, forehand=torch.tensor([True, True, False])
+    )
+    assert math.isclose(by_contact[0].item(), 2.0, abs_tol=1e-5)
+    assert by_required[0].item() == 0.0
+    assert math.isclose(by_required[1].item(), 2.0, abs_tol=1e-5)  # required forehand, struck forehand
+    assert math.isclose(by_required[2].item(), 2.0, abs_tol=1e-5)  # required backhand, struck backhand
+
+    try:
+        from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2AFastEnvCfg
+    except ModuleNotFoundError:
+        return
+    cfg = T1Be2eHit2AFastEnvCfg()
+    assert cfg.hit_rewards.face_from_latched_side and cfg.hit_rewards.side_dead_zone_m <= 0.15
+    assert cfg.hit.lateral_drill_2a and 0.0 < cfg.hit.lateral_drill_min_dist < cfg.hit.receive_dist_start
+
+
+def test_struck_face_is_the_side_of_the_racket_plane_the_shuttle_touches():
+    normal = torch.tensor([[0.5, 0.0, -0.86], [0.5, 0.0, -0.86], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
+    offset = torch.tensor([[0.02, 0.0, -0.03], [-0.02, 0.0, 0.03], [0.3, 0.04, 0.1], [0.3, -0.04, 0.1]])
+    assert RW.struck_racket_face(offset, normal).tolist() == [RW.FOREHAND, RW.BACKHAND, RW.FOREHAND, RW.BACKHAND]
+
+
+def _unit_dir(elev_deg: float, heading_deg: float = 0.0) -> list[float]:
+    e, h = math.radians(elev_deg), math.radians(heading_deg)
+    return [math.cos(e) * math.cos(h), math.cos(e) * math.sin(h), math.sin(e)]
+
+
+def test_face_aim_needs_the_normal_into_the_opponent_court_with_no_preferred_shot():
+    contact = torch.tensor(
+        [
+            [-3.0, 0.0, 1.0],  # 2A height, face lifted 20 deg: ray clears the net
+            [-3.0, 0.0, 1.0],  # same contact, face flat: ray meets the net (needs ~10 deg up)
+            [-3.0, 0.0, 1.0],  # full_nov20_p3200 forehand: face ~60 deg at the floor
+            [-0.8, 0.0, 0.9],  # low contact close to the net, face lifted 20 deg: hits the net
+            [-1.5, 0.0, 2.2],  # high contact, smash 20 deg down: ray still clears the net
+            [-1.0, 0.0, 2.5],  # jump smash 40 deg down from 2.5 m, 1 m from the net
+            [-1.0, 0.0, 2.5],  # same contact 70 deg down: into the net
+            [-3.0, -2.0, 1.0],  # cross-court lift from the right side toward the far left
+            [-3.0, 0.0, 1.0],  # edge-on face pointing sideways
+            [-3.0, 0.0, 1.0],  # face turned to the sky (75 deg)
+            [-3.0, 0.0, 1.0],  # face pointing back at our own baseline
+        ]
+    )
+    dirs = [
+        _unit_dir(20.0),
+        _unit_dir(0.0),
+        _unit_dir(-60.0),
+        _unit_dir(20.0),
+        _unit_dir(-20.0),
+        _unit_dir(-40.0),
+        _unit_dir(-70.0),
+        _unit_dir(25.0, 45.0),
+        _unit_dir(0.0, 90.0),
+        _unit_dir(75.0),
+        _unit_dir(20.0, 180.0),
+    ]
+    normal = torch.tensor(dirs)
+    sign = torch.ones(len(dirs), dtype=torch.int8)
+    off, elev = RW.face_court_aim(contact, normal, sign, max_up_deg=60.0)
+    score = RW.face_aim_score(off, ramp_deg=20.0)
+    assert torch.allclose(elev[:3], torch.tensor([20.0, 0.0, -60.0]), atol=1e-3)
+    assert score[0] == 1.0 and 0.4 < score[1] < 0.6 and score[2] == 0.0
+    assert score[3] < 0.2  # below the net and close to it: only a steep lift goes over
+    assert score[4] == 1.0 and score[5] == 1.0 and score[6] == 0.0  # smash allowed when it clears the net
+    assert score[7] == 1.0
+    assert score[8] == 0.0 and abs(score[9] - 0.25) < 1e-3 and score[10] == 0.0
+    # The -X face is judged by its own outward normal: flipping both the normal and the face changes nothing.
+    off_bh, _ = RW.face_court_aim(contact, -normal, -sign, max_up_deg=60.0)
+    assert torch.allclose(off_bh, off, atol=1e-4)
+    assert RW.face_aim_score(torch.tensor([float("nan")])).item() == 0.0
+
+
+def test_stroke_face_score_binds_struck_face_to_required_stroke():
+    struck = torch.tensor([1, -1, 1, -1], dtype=torch.int8)
+    required = torch.tensor([1, 1, -1, -1], dtype=torch.int8)
+    aim = torch.tensor([0.0, 0.0, 0.0, 30.0])
+    serve = torch.tensor([False, False, True, False])
+    match, score = RW.stroke_face_score(struck, required, aim, serve)
+    assert match.tolist() == [True, False, True, True]
+    assert score.tolist() == [1.0, 0.0, 1.0, 0.0]  # wrong face 0; serve exempt; right face aimed at floor 0
+    bonus = RW.clean_stroke_posture_bonus(
+        torch.tensor([-0.5, -0.5]),
+        torch.tensor([-0.5, -0.5]),
+        torch.ones(2, dtype=torch.bool),
+        forehand=torch.tensor([True, True]),
+        face_score=torch.tensor([1.0, 0.0]),
+    )
+    assert math.isclose(bonus[0].item(), 2.0, abs_tol=1e-5) and bonus[1].item() == 0.0
+
+    try:
+        from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2AFastEnvCfg
+    except ModuleNotFoundError:
+        return
+    hr = T1Be2eHit2AFastEnvCfg().hit_rewards
+    assert hr.face_binding == "struck_face" and hr.side_dead_zone_m == 0.0
+    assert 45.0 <= hr.face_aim_max_up_deg < 90.0 and 0.0 < hr.face_aim_ramp_deg <= 30.0
+
+
 def test_per_env_skill_ladder_and_anti_forgetting_replay():
     from badmintonlab_game.be2e import ball_feeder as BF
     from badmintonlab_game.be2e.skill_ladder import PerEnvSkillLadder, SkillLadderCfg

@@ -385,6 +385,87 @@ def racket_face_match_multiplier(
     return torch.where(is_serve, torch.ones_like(mult), mult)
 
 
+FOREHAND = 1
+BACKHAND = -1
+
+
+def struck_racket_face(ball_offset_w: torch.Tensor, face_normal_w: torch.Tensor) -> torch.Tensor:
+    """Which physical racket face touched the shuttle: ``+1`` = ``+X`` (forehand), ``-1`` = ``-X`` (backhand).
+
+    ``ball_offset_w`` is shuttle centre minus racket centre at the contact substep and ``face_normal_w`` the
+    racket ``+X`` axis. A shuttle resting on a face lies on that face's side of the racket plane, so the sign
+    of the projection names the face. No threshold, no robot yaw, no court direction.
+    """
+    side = (ball_offset_w * face_normal_w).sum(-1)
+    return torch.where(side >= 0.0, FOREHAND, BACKHAND).to(torch.int8)
+
+
+def face_court_aim(
+    contact_pos: torch.Tensor,
+    face_normal_w: torch.Tensor,
+    face_sign: torch.Tensor,
+    *,
+    max_up_deg: float = 60.0,
+    net_half_width: float = 3.05,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Does a racket face point into the opponent's court? Returns ``(off_deg, elev_deg)``.
+
+    ``contact_pos`` is the contact point in the court frame (robot on ``x < 0``, net at ``x = 0``),
+    ``face_normal_w`` the racket ``+X`` axis and ``face_sign`` the face (``+1`` = ``+X``, ``-1`` = ``-X``).
+    The face points into the opponent's court when the ray along its outward normal from the contact point
+
+    * passes the net plane between the posts (``|y| <= net_half_width``),
+    * passes it above the net top, and
+    * is not steeper than ``max_up_deg`` (a face turned to the sky sends the shuttle up, not across).
+
+    There is no preferred shot: a contact below the net needs an upward face, a contact high above it
+    may point down (smash) as long as the ray still clears the net. ``off_deg`` is how many degrees the
+    normal lies outside that set (0 inside; the largest of the lateral, net and sky violations) and
+    ``elev_deg`` the outward normal's elevation (negative = downward).
+    """
+    n = face_normal_w * face_sign.to(face_normal_w.dtype).unsqueeze(-1)
+    n = n / n.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    elev = torch.rad2deg(torch.atan2(n[:, 2], n[:, :2].norm(dim=-1)))
+    heading = torch.atan2(n[:, 1], n[:, 0])  # 0 = straight at the opponent (+x)
+    d_net = (-contact_pos[:, 0]).clamp_min(0.05)
+    y_c = contact_pos[:, 1]
+    hi = torch.atan2(float(net_half_width) - y_c, d_net)
+    lo = torch.atan2(-float(net_half_width) - y_c, d_net)
+    lateral_off = torch.rad2deg((heading - hi).clamp_min(0.0) + (lo - heading).clamp_min(0.0))
+    cos_h = torch.cos(heading).clamp_min(0.05)
+    y_net = (y_c + d_net * torch.tan(heading.clamp(-1.52, 1.52))).clamp(-float(net_half_width), float(net_half_width))
+    clear_elev = torch.rad2deg(torch.atan2(net_height_at_y(y_net) - contact_pos[:, 2], d_net / cos_h))
+    net_off = (clear_elev - elev).clamp_min(0.0)
+    sky_off = (elev - float(max_up_deg)).clamp_min(0.0)
+    off = torch.maximum(lateral_off, torch.maximum(net_off, sky_off))
+    return off, elev
+
+
+def face_aim_score(off_deg: torch.Tensor, ramp_deg: float = 20.0) -> torch.Tensor:
+    """1 when the face points into the opponent's court (``off_deg == 0``), 0 from ``ramp_deg`` off; NaN -> 0."""
+    score = 1.0 - off_deg / max(float(ramp_deg), 1e-3)
+    return torch.nan_to_num(score.clamp(0.0, 1.0), nan=0.0)
+
+
+def stroke_face_score(
+    struck_face: torch.Tensor,
+    required_stroke: torch.Tensor,
+    aim_off_deg: torch.Tensor,
+    is_serve: torch.Tensor,
+    *,
+    ramp_deg: float = 20.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """The single forehand/backhand binding: ``(face_match, face_score)``.
+
+    ``face_match`` is True when the face that touched the shuttle is the face the shot requires
+    (``required_stroke`` is fixed once per shot, before the robot can move). ``face_score`` is
+    ``face_match * face_aim_score(aim_off_deg)``. Serves are exempt (match True, score 1).
+    """
+    match = (struck_face == required_stroke) | is_serve
+    score = torch.where(match, face_aim_score(aim_off_deg, ramp_deg), torch.zeros_like(aim_off_deg))
+    return match, torch.where(is_serve, torch.ones_like(score), score)
+
+
 def clean_stroke_posture_bonus(
     contact_y_h: torch.Tensor,
     yaw: torch.Tensor,
@@ -395,21 +476,28 @@ def clean_stroke_posture_bonus(
     side_min_y: float = 0.12,
     max_yaw_rad: float = 1.35,
     weight: float = 2.0,
+    forehand: torch.Tensor | None = None,
+    face_score: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Bonus for striking with the face that matches the side the ball arrived on.
 
     Right-side ball (``contact_y_h <= 0``) must use the fixed ``+X`` face, left-side ball the ``-X``
-    face; the side is taken from the ball itself, not from a latched intent.
+    face. ``forehand`` overrides the side with the required stroke; a ball struck on the other side then
+    scores zero, so stepping a forehand ball onto the left cannot collect a backhand bonus.
+    ``face_score`` (from :func:`stroke_face_score`) replaces the ``contact_face_nx`` ramp when given.
     """
     safe_y = torch.nan_to_num(contact_y_h, nan=0.0)
-    forehand = safe_y <= 0.0
+    if forehand is None:
+        forehand = safe_y <= 0.0
     fh_yaw_ok = (yaw >= -max_yaw_rad) & (yaw <= 0.45)
     bh_yaw_ok = (yaw >= -0.45) & (yaw <= max_yaw_rad)
     facing_ok = torch.where(forehand, fh_yaw_ok, bh_yaw_ok).to(dtype=safe_y.dtype)
     fh_side = ((-safe_y - side_min_y) / 0.25).clamp(0.0, 1.0)
     bh_side = ((safe_y - 0.02) / 0.25).clamp(0.0, 1.0)
     side = torch.where(forehand, fh_side, bh_side)
-    if contact_face_nx is not None:
+    if face_score is not None:
+        score = torch.nan_to_num(face_score, nan=0.0).clamp(0.0, 1.0) * (0.60 + 0.40 * side)
+    elif contact_face_nx is not None:
         safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
         desired = torch.where(forehand, 1.0, -1.0)
         face = (desired * safe_nx / max(float(face_min_align), 1e-3)).clamp(0.0, 1.0)

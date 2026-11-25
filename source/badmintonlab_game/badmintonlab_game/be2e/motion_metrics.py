@@ -125,9 +125,36 @@ def summarize_shot_motion(
     high_legal_airborne = [
         record for record in high_airborne if record.get("legal_in", 0.0) > 0.5 and record.get("fell", 0.0) <= 0.5
     ]
+    struck = [
+        record
+        for record in contacts
+        if _finite(record, "struck_face") and _finite(record, "required_stroke") and record["struck_face"] != 0
+    ]
+
+    def stroke_stats(sign: float) -> dict:
+        hit = [record for record in struck if float(record["struck_face"]) == sign]
+        req = [record for record in struck if float(record["required_stroke"]) == sign]
+        matched = [record for record in req if float(record["struck_face"]) == sign]
+        return {
+            "struck": len(hit),
+            "required": len(req),
+            "match_rate": _rate(len(matched), len(req)),
+            "aim_off_deg_mean": _mean_records(hit, "face_aim_off_deg"),
+            "aim_ok_rate": _rate(sum(float(record.get("face_aim_off_deg", 1.0)) <= 0.0 for record in hit), len(hit)),
+            "elev_deg_mean": _mean_records(hit, "face_elev_deg"),
+            "legal_rate_when_required": _rate(sum(record.get("legal_in", 0.0) > 0.5 for record in matched), len(req)),
+        }
+
     return {
         "trials": len(records),
         "contact_trials": len(contacts),
+        # Struck-face binding (the training definition): physical face that touched the shuttle vs the
+        # stroke latched at the feed; +1 forehand (+X face), -1 backhand (-X face).
+        "stroke_binding": {
+            "samples": len(struck),
+            "forehand": stroke_stats(1.0),
+            "backhand": stroke_stats(-1.0),
+        },
         "contact_side": {
             "samples": len(side),
             "coverage_rate": _rate(len(side), len(contacts)),
