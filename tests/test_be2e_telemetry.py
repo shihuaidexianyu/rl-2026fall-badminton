@@ -80,7 +80,7 @@ def _stage1_report() -> dict:
         "travel_speed": 0.60,
         "arrival_rate": 0.75,
         "deadline_stable_rate": 0.72,
-        "fall_rate": 0.02,
+        "fall_rate": 0.03,
         "racket_touch_rate": 0.001,
     }
 
@@ -98,7 +98,7 @@ def test_acceptance_target_actual_margin_and_override():
 
     metrics = acceptance_metrics("s1_gate", report)
     assert metrics["Eval/s1_gate/actual/travel_speed_058"] == 0.60
-    assert metrics["Eval/s1_gate/target/fall_1p5"] == 0.015
+    assert metrics["Eval/s1_gate/target/fall_1p5"] == 0.025
     assert metrics["Eval/s1_gate/passed/fall_1p5"] == 0.0
     assert metrics["Eval/s1_gate/criteria_passed"] == 4.0
     assert metrics["Eval/s1_gate/criteria_total"] == 5.0

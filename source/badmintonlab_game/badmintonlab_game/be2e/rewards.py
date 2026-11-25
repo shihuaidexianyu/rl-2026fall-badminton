@@ -50,6 +50,14 @@ def braking_vel_ref(
     return direction * speed.unsqueeze(-1), speed
 
 
+def phase_select(travel: torch.Tensor, base: float, travel_value: float | None) -> torch.Tensor:
+    """Per-env float: ``travel_value`` where ``travel`` is set (if configured), else the global ``base``."""
+    base_t = torch.full(travel.shape, float(base), device=travel.device)
+    if travel_value is None:
+        return base_t
+    return torch.where(travel, torch.full_like(base_t, float(travel_value)), base_t)
+
+
 def adaptive_vel_track(
     v_h: torch.Tensor,
     v_ref: torch.Tensor,
@@ -59,6 +67,8 @@ def adaptive_vel_track(
     subtract_zero_baseline: bool = False,
     moving_thresh: float = 0.15,
     gauss_gate: torch.Tensor | None = None,
+    sigma_narrow_frac: float = 0.20,
+    sigma_narrow_min: float = 0.22,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Narrow + wide Gaussian + SIGNED linear forward-projection velocity tracking.
 
@@ -68,10 +78,13 @@ def adaptive_vel_track(
       strong forward gradient at ``v = 0`` whose integral over zero-displacement torso sway is 0.
     * When ``subtract_zero_baseline=True``, the zero-velocity Gaussian value is subtracted
       and optional ``gauss_gate`` scales the Gaussian terms during moving commands.
+    * ``sigma_narrow_frac``/``sigma_narrow_min`` set the narrow kernel width ``max(frac * |v_ref|, min)``.
+      At high ``|v_ref|`` a 0.20 fraction leaves the narrow kernel ~0 below 60% of the reference, so a
+      walking policy sees no narrow-kernel gradient toward running speed; a wider fraction restores it.
     """
     ref_speed = v_ref.norm(dim=-1)
     err_sq = (v_h - v_ref).square().sum(dim=-1)
-    sig_n = (0.20 * ref_speed).clamp_min(0.22)
+    sig_n = (sigma_narrow_frac * ref_speed).clamp_min(sigma_narrow_min)
     sig_w = (0.50 * ref_speed).clamp_min(0.60)
     k_n = gauss(err_sq, sig_n)
     k_w = gauss(err_sq, sig_w)

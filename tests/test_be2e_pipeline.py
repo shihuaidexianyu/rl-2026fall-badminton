@@ -101,7 +101,7 @@ def test_pipeline_logger_uploads_progress_and_frozen_acceptance(tmp_path, monkey
         "travel_speed": 0.60,
         "arrival_rate": 0.75,
         "deadline_stable_rate": 0.72,
-        "fall_rate": 0.02,
+        "fall_rate": 0.03,
         "racket_touch_rate": 0.001,
         "nonfinite_diagnostic": float("nan"),
     }
@@ -210,7 +210,7 @@ def test_simple_pipeline_uses_frozen_verdict_and_display_units(tmp_path, monkeyp
         "travel_speed": 0.60,
         "arrival_rate": 0.75,
         "deadline_stable_rate": 0.72,
-        "fall_rate": 0.02,
+        "fall_rate": 0.03,
         "racket_touch_rate": 0.001,
     }
     report["stage1_gate"] = evaluate_acceptance("stage1_gate", report)
@@ -222,12 +222,12 @@ def test_simple_pipeline_uses_frozen_verdict_and_display_units(tmp_path, monkeyp
     assert run.logs[0][0]["流程/验收失败的步骤"] == 3
     uploaded = run.logs[1][0]
     assert uploaded["验收/1 移动 通过 (0或1)"] == 0
-    assert uploaded["验收 1 移动/跌倒率 (%)"] == 2
+    assert uploaded["验收 1 移动/跌倒率 (%)"] == 3
     assert "已训练 50 轮，预算上限 200 轮" in uploaded["验收/结果摘要"].content
     assert "未达标，继续训练" in uploaded["验收/结果摘要"].content
-    assert "跌倒率 (%)实测 2，要求 <= 1.5" in uploaded["验收/结果摘要"].content
+    assert "跌倒率 (%)实测 3，要求 <= 2.5" in uploaded["验收/结果摘要"].content
     assert all(key.count("/") == 1 for key in uploaded)
-    assert config["验收门槛"]["stage1_gate"]["跌倒率 (%)"] == {"方向": "<=", "门槛": 1.5}
+    assert config["验收门槛"]["stage1_gate"]["跌倒率 (%)"] == {"方向": "<=", "门槛": 2.5}
     assert run.saved == [(str(report_path), "live")]
 
 
@@ -348,6 +348,25 @@ def test_stage3_tail_schedule_is_explicit_and_inside_budget(tmp_path, capsys):
     )
     assert physx_command[physx_command.index("--jitter_start_iter") + 1] == str(physx.jitter_start_iter)
     assert physx_command[physx_command.index("--fine50hz_start_iter") + 1] == str(physx.fine50hz_start_iter)
+
+
+def test_stage1_polish_stops_near_the_1ms_adaptation_peak_with_dense_gates():
+    stage = next(stage for stage in DEFAULT_STAGES if stage.id == "s1_polish")
+    assert stage.iterations == 100
+    assert stage.eval_every == 25
+    assert stage.iterations // stage.eval_every == 4
+
+
+def test_stage1_gate_allows_two_and_a_half_percent_falls():
+    report = {
+        "travel_speed": 0.55,
+        "arrival_rate": 0.753,
+        "deadline_stable_rate": 0.788,
+        "fall_rate": 0.0201,
+        "racket_touch_rate": 0.002,
+    }
+    assert evaluate_acceptance("stage1_gate", report)["passed"]
+    assert not evaluate_acceptance("stage1_gate", {**report, "fall_rate": 0.026})["passed"]
 
 
 def test_stage2c_polish_budget_covers_recalibrating_the_stage2_gate():

@@ -71,8 +71,8 @@ python scripts/be2e/pipeline.py --name full_v1 --swanlab_mode offline
 The pipeline runs `s1_fast -> s1_polish -> s1_gate -> s2a_fast -> s2b_polish -> s2b_gate ->
 s2c_pool -> s2c_fast -> s2c_polish -> s2c_gate -> s3_fast -> s3_physx -> s3_gate -> s4_export`.
 State, console logs, reports and checkpoints live under `logs/pipelines/<name>/`.
-The pipeline runs frozen evaluation every 50 PPO iterations in `s1_polish`, `s2b_polish` and `s2c_polish`,
-and every 100 in `s3_physx`. It hands the first passing checkpoint to the next stage. An interim failure
+The pipeline runs frozen evaluation every 25 PPO iterations in `s1_polish` (100-iteration budget), every 50 in
+`s2b_polish` and `s2c_polish`, and every 100 in `s3_physx`. It hands the first passing checkpoint to the next stage. An interim failure
 resumes training from that checkpoint. If the budget runs out, the pipeline stops with the final report.
 Fast preparation stages use their configured training schedules. Each evaluation runs after the training
 process exits, so the evaluator and training do not compete for GPU memory.
@@ -104,8 +104,8 @@ previous stage's gate verdict, the run log path and the SwanLab URL.
 
 ```bash
 # Stage 1: Agile omnidirectional locomotion (5 ms fast -> 1 ms official polish)
-bash scripts/be2e/launch_tmux.sh s1_fast --task T1-Be2e-LocoFast-v0 --num_envs 49152 --max_iterations 3000 --seed 42
-bash scripts/be2e/launch_tmux.sh s1_polish --task T1-Be2e-Loco-v0 --num_envs 32768 --max_iterations 200 --init_checkpoint <s1_fast_ckpt> --std_profile precision
+bash scripts/be2e/launch_tmux.sh s1_fast --task T1-Be2e-LocoSpeedFast-v0 --num_envs 49152 --max_iterations 3000 --seed 42
+bash scripts/be2e/launch_tmux.sh s1_polish --task T1-Be2e-LocoSpeed-v0 --num_envs 32768 --max_iterations 100 --init_checkpoint <s1_fast_ckpt> --std_profile precision
 
 # Stage 2A -> 2B -> 2BPolish: Serve, full-court hitting & 1 ms precision baseline
 bash scripts/be2e/launch_tmux.sh s2a_fast --task T1-Be2e-Hit2AFast-v0 --num_envs 32768 --max_iterations 2700 --init_checkpoint <s1_polish_ckpt> --zero_stage2_obs_weights

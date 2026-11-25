@@ -151,11 +151,18 @@ class Be2eLocoRewardCfg:
     vel_track_narrow: float = 3.5
     vel_track_wide: float = 1.5
     vel_track_lin: float = 1.2
+    vel_sigma_narrow_frac: float = 0.20
+    vel_sigma_narrow_min: float = 0.22
     subtract_zero_baseline: bool = False
     fwd_gate_speed: float = 0.35
     air_time_floor: float = 0.40
     upright_tilt_full: float = 0.18
     upright_tilt_zero: float = 0.42
+    # Travel-phase (moving command, outside stop_radius) overrides; None keeps the global value.
+    # Accelerating at ~2 m/s^2 needs ~11 deg of forward lean, past the 10.3 deg upright_tilt_full.
+    upright_tilt_full_travel: float | None = None
+    upright_tilt_zero_travel: float | None = None
+    gravity_xy_travel: float | None = None
     stall_penalty: float = 0.0
     stall_speed_thresh: float = 0.25
     progress_best: float = 2.5
@@ -316,6 +323,41 @@ class T1Be2eLocoSprintFastEnvCfg(T1Be2eLocoFastEnvCfg):
         self.rewards.foot_slip = -0.02
         self.rewards.arm_ready = 0.0
         self.termination.max_tilt_rad = 1.15
+
+
+def apply_speed_shaping(cfg: T1Be2eLocoEnvCfg) -> None:
+    """Stage 1 speed-shaping package (default Stage 1 configs are untouched).
+
+    * PD target overshoot 1.5 (official eval-play sends unclipped targets).
+    * Travel-phase lean allowance: upright gate full credit to 0.30 rad, zero at 0.55 rad, and
+      gravity_xy -0.5 while travelling; the stop circle keeps 0.18/0.42, -2.0 and hold_tilt.
+    * Velocity kernel with a gradient toward running speed: narrow sigma 0.35 * |v_ref| and a
+      linear forward term of 3.0, keeping the 2.8 m/s L2 ceiling.
+    """
+    cfg.action_target_overshoot_scale = 1.5
+    cfg.rewards.upright_tilt_full_travel = 0.30
+    cfg.rewards.upright_tilt_zero_travel = 0.55
+    cfg.rewards.gravity_xy_travel = -0.5
+    cfg.rewards.vel_sigma_narrow_frac = 0.35
+    cfg.rewards.vel_track_lin = 3.0
+
+
+@configclass
+class T1Be2eLocoSpeedEnvCfg(T1Be2eLocoEnvCfg):
+    """Stage 1 speed-shaping package on the official 1 ms x 20 clock (polish)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        apply_speed_shaping(self)
+
+
+@configclass
+class T1Be2eLocoSpeedFastEnvCfg(T1Be2eLocoFastEnvCfg):
+    """Stage 1 speed-shaping package at 5 ms x 4 (fast pretraining)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        apply_speed_shaping(self)
 
 
 @configclass

@@ -731,15 +731,18 @@ class T1Be2eEnv(DirectRLEnv):
         valid_cmd = (~self.command_racket_failed).float()
         active_move = (~self.command_scored) & (~self.command_racket_failed)
 
-        # Upright gate: 1.0 for normal upright walking (tilt <= 10 deg), smoothly 0.0 when toppling (> 24 deg)
+        # Upright gate: 1.0 for normal upright walking (tilt <= 10 deg), smoothly 0.0 when toppling (> 24 deg).
+        # Optional travel-phase thresholds allow the forward lean that acceleration needs; inside
+        # stop_radius (and after scoring) the strict global thresholds and hold_tilt still apply.
         tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-        upright_gate = (
-            1.0 - (tilt - cfg.upright_tilt_full) / max(cfg.upright_tilt_zero - cfg.upright_tilt_full, 1e-4)
-        ).clamp(0.0, 1.0)
+        at_goal = dist < cfg.stop_radius
+        travel = active_move & (~at_goal) & (v_ref_mag > cfg.gait_cmd_speed)
+        tilt_full = RW.phase_select(travel, cfg.upright_tilt_full, cfg.upright_tilt_full_travel)
+        tilt_zero = RW.phase_select(travel, cfg.upright_tilt_zero, cfg.upright_tilt_zero_travel)
+        upright_gate = (1.0 - (tilt - tilt_full) / (tilt_zero - tilt_full).clamp_min(1e-4)).clamp(0.0, 1.0)
 
         # Stepping gate: floor=0.40 breaks the first-step Catch-22 (immediate liftoff credit),
         # ramping smoothly to 1.0 once moving forward at fwd_gate_speed so walking strictly beats marching.
-        at_goal = dist < cfg.stop_radius
         moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
         u_ref = v_ref / v_ref_mag.clamp_min(1e-6).unsqueeze(-1)
         v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
@@ -757,6 +760,8 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.vel_track_wide,
             cfg.vel_track_lin,
             subtract_zero_baseline=cfg.subtract_zero_baseline,
+            sigma_narrow_frac=cfg.vel_sigma_narrow_frac,
+            sigma_narrow_min=cfg.vel_sigma_narrow_min,
         )
         terms["vel_track"] = upright_gate * vel_rew
 
@@ -813,7 +818,8 @@ class T1Be2eEnv(DirectRLEnv):
         )
 
         # Physical regularization + Option 1 OOB pullback
-        terms["gravity_xy"] = cfg.gravity_xy * data.projected_gravity_b[:, :2].square().sum(-1)
+        gravity_w = RW.phase_select(travel, cfg.gravity_xy, cfg.gravity_xy_travel)
+        terms["gravity_xy"] = gravity_w * data.projected_gravity_b[:, :2].square().sum(-1)
         terms["root_height"] = cfg.root_height * (root[:, 2] - cfg.root_height_nominal).square()
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
         terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)

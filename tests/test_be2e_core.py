@@ -308,6 +308,24 @@ def test_rewards_anti_hacking_properties():
     assert vel_r[4].item() > 4.0  # standing still on v_ref=0 pays full hold score
 
 
+def test_speed_shaping_kernel_and_travel_phase_select():
+    # Default narrow sigma is unchanged (0.20 * |v_ref|, floor 0.22).
+    v_ref = torch.tensor([[2.8, 0.0]])
+    slow, fast = torch.tensor([[0.8, 0.0]]), torch.tensor([[1.3, 0.0]])
+    base_slow, _ = RW.adaptive_vel_track(slow, v_ref, 3.5, 1.5, 1.2)
+    base_fast, _ = RW.adaptive_vel_track(fast, v_ref, 3.5, 1.5, 1.2)
+    explicit, _ = RW.adaptive_vel_track(slow, v_ref, 3.5, 1.5, 1.2, sigma_narrow_frac=0.20, sigma_narrow_min=0.22)
+    assert torch.allclose(base_slow, explicit)
+    # The wider kernel plus a stronger linear term gives a larger 0.8 -> 1.3 m/s gain at a 2.8 m/s reference.
+    wide_slow, _ = RW.adaptive_vel_track(slow, v_ref, 3.5, 1.5, 3.0, sigma_narrow_frac=0.35)
+    wide_fast, _ = RW.adaptive_vel_track(fast, v_ref, 3.5, 1.5, 3.0, sigma_narrow_frac=0.35)
+    assert (wide_fast - wide_slow).item() > 2.0 * (base_fast - base_slow).item()
+
+    travel = torch.tensor([True, False])
+    assert torch.allclose(RW.phase_select(travel, 0.18, None), torch.tensor([0.18, 0.18]))
+    assert torch.allclose(RW.phase_select(travel, 0.18, 0.30), torch.tensor([0.30, 0.18]))
+
+
 def test_task_completion_is_terminal_but_external_timeout_bootstraps():
     fallen = torch.tensor([False, False, False, True, True])
     task_done = torch.tensor([True, False, True, False, True])

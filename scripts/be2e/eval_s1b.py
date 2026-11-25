@@ -18,6 +18,12 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--checkpoint", required=True)
 parser.add_argument("--output", default=None)
 parser.add_argument("--recoil", action="store_true", help="Enable full-strength virtual swing recoil stress test.")
+parser.add_argument(
+    "--overshoot",
+    type=float,
+    default=None,
+    help="PD target overshoot scale; defaults to the value recorded in the checkpoint's low-level contract.",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -28,6 +34,7 @@ import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
 from badmintonlab_game.be2e.acceptance import evaluate_acceptance  # noqa: E402
 from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa: E402
+from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.motion_metrics import summarize_sprint_brake  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from badmintonlab_game.skill import s1b  # noqa: E402
@@ -44,6 +51,9 @@ def main():
     env_cfg.scene.num_envs = s1b.EVAL_NUM_ENVS
     env_cfg.seed = s1b.EVAL_SEED
     env_cfg.episode_length_s = s1b.EPISODE_LENGTH_S
+    # Evaluate under the actuator-target contract the policy was trained with (eval-play never clips).
+    contract_info = resolve_low_level_contract(args.checkpoint, target_overshoot_override=args.overshoot)
+    env_cfg.action_target_overshoot_scale = float(contract_info["target_overshoot_scale"])
     if args.recoil:
         env_cfg.loco.recoil_env_fraction = 1.0
         env_cfg.loco.force_recoil_eval = True
@@ -104,7 +114,7 @@ def main():
         with torch.inference_mode():
             action = actor.act_inference(obs)
             q_raw = contract.raw_joint_target(action)
-            clipped = (q_raw > contract.soft_upper) | (q_raw < contract.soft_lower)
+            clipped = (q_raw > contract.target_upper) | (q_raw < contract.target_lower)
             obs, _, _, extras = env.step(action)
             torque_sat = base.robot.data.applied_torque.abs() >= 0.98 * base.rated_torque
             live = ((base.planned_commands > 0) & (~base.command_scored)).float().unsqueeze(-1)
@@ -174,16 +184,19 @@ def main():
     result["racket_touch_rate"] = float((table[:, 13] > 0.5).float().mean())
     result["torque_saturation_rate"] = float(sat_torque / sat_count.clamp_min(1))
     result["target_clip_rate"] = float(sat_clip / sat_count.clamp_min(1))
+    result["target_overshoot_scale"] = env_cfg.action_target_overshoot_scale
+    result["low_level_contract_source"] = contract_info["contract_source"]
     result["recoil_stress_test"] = bool(args.recoil)
     result["stage1_gate"] = evaluate_acceptance(
-        "stage1_gate", result, target_overrides={"fall_1p5": 0.03 if args.recoil else 0.015}
+        "stage1_gate", result, target_overrides={"fall_1p5": 0.03} if args.recoil else None
     )
     tag = "S1b+Recoil" if args.recoil else "S1b"
     print(
         f"[{tag}] cmds={result['commands']} travel={result['travel_speed']:.3f} "
         f"arrival={result['arrival_rate']:.2%} stable={result['deadline_stable_rate']:.2%} "
         f"fall={result['fall_rate']:.2%} racket={result['racket_touch_rate']:.2%} "
-        f"clip={result['target_clip_rate']:.2%} -> Stage1={'PASS' if result['stage1_gate']['passed'] else 'FAIL'}",
+        f"clip={result['target_clip_rate']:.2%} overshoot={env_cfg.action_target_overshoot_scale:g} "
+        f"-> Stage1={'PASS' if result['stage1_gate']['passed'] else 'FAIL'}",
         flush=True,
     )
     suffix = "_recoil" if args.recoil else ""

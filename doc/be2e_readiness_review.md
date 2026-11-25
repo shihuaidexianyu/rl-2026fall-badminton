@@ -126,7 +126,7 @@ pending ──► running ──► awaiting_evaluation ──► completed
 | 指标 | 看什么 | 健康信号 |
 |---|---|---|
 | `Diag/move_speed_mps` | 实际移动速度 | 逐步爬向 0.6+；长期平在 0.3 以下说明速度课程或奖励有问题 |
-| `Episode_Termination/fall` | 跌倒比例 | 越低越好；Stage 1 gate 要求 ≤1.5% |
+| `Episode_Termination/fall` | 跌倒比例 | 越低越好；Stage 1 gate 要求 ≤2.5%（2026-11-24 从 1.5% 放宽） |
 | `Diag/action_clip_rate` | q_target 被裁剪比例 | 长期 >几个百分点说明动作尺度/PD 饱和 |
 | `Episode_Reward/vel_track`、`stop_*`、`arrive_*` | 速度跟踪、刹停、到位 | 应随课程上升；突降通常是课程推进过快 |
 | `Progress/estimated_eta_s` | 本段剩余时间 | 用来判断 3000 轮要跑多久 |

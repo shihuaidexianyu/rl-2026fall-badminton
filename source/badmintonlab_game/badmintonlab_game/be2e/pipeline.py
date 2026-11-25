@@ -52,16 +52,21 @@ class Stage:
 
 
 DEFAULT_STAGES: tuple[Stage, ...] = (
-    Stage("s1_fast", "train", task="T1-Be2e-LocoFast-v0", num_envs=49152, iterations=3000),
+    # Stage 1 runs the speed-shaping package (PD overshoot 1.5, travel lean allowance, wider velocity kernel)
+    # in both the 5 ms pretraining and the 1 ms polish: the polish is where the old reward lost its speed.
+    Stage("s1_fast", "train", task="T1-Be2e-LocoSpeedFast-v0", num_envs=49152, iterations=3000),
+    # The 1 ms adaptation peaks around 100 iterations: in the full_v4 re-polish S1b reached 0.550 m/s /
+    # 75.3% arrival / 2.01% falls at 100, then traded arrival for falls (64.3% arrival at 199). Evaluate
+    # densely and hand over the first passing checkpoint.
     Stage(
         "s1_polish",
         "train",
         inputs={"checkpoint": "s1_fast"},
-        task="T1-Be2e-Loco-v0",
+        task="T1-Be2e-LocoSpeed-v0",
         num_envs=32768,
-        iterations=200,
+        iterations=100,
         std_profile="precision",
-        eval_every=50,
+        eval_every=25,
     ),
     Stage("s1_gate", "eval", inputs={"checkpoint": "s1_polish"}, gate_key="stage1_gate"),
     Stage(

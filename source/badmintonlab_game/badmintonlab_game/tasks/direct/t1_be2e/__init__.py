@@ -7,6 +7,13 @@ _PKG = __name__
 _TASKS = (
     ("T1-Be2e-Loco-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
     ("T1-Be2e-LocoFast-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoFastEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
+    ("T1-Be2e-LocoSpeed-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoSpeedEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
+    (
+        "T1-Be2e-LocoSpeedFast-v0",
+        "be2e_env:T1Be2eEnv",
+        "be2e_env_cfg:T1Be2eLocoSpeedFastEnvCfg",
+        "agents:Be2eLocoPPORunnerCfg",
+    ),
     (
         "T1-Be2e-LocoSprintFast-v0",
         "be2e_env:T1Be2eEnv",
