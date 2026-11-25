@@ -85,6 +85,9 @@ STAGE_KEY_METRICS: dict[str, tuple[tuple[str, str, float], ...]] = {
     ),
     "hit": (
         ("Hit/contact_rate", "触球率 (%)", 100),
+        ("Hit/legal_return_rate", "合法回球率 (%)", 100),
+        ("Hit/required_fh_legal_rate", "正手球合法回球率 (%)", 100),
+        ("Hit/required_bh_legal_rate", "反手球合法回球率 (%)", 100),
         ("Hit/land_err_m", "落点误差 (米)", 1),
         ("Hit/serve_high_fault", "发球过高 (%)", 100),
         ("Diag/chase_speed_mps", "追球速度 (米每秒)", 1),
@@ -113,6 +116,18 @@ def stage_family(raw: dict[str, float]) -> str | None:
     return None
 
 
+# Forehand/backhand binding (struck face vs the stroke required at the feed); logged only when a face struck.
+_STROKE = (
+    ("Hit/wrong_face_rate", "正反手/用错拍面 (%)", 100),
+    ("Stroke/struck_fh_frac", "正反手/正手面击球占比 (%)", 100),
+    ("Stroke/fh_aim_ok_rate", "正反手/正手拍面指向对方场地 (%)", 100),
+    ("Stroke/bh_aim_ok_rate", "正反手/反手拍面指向对方场地 (%)", 100),
+    ("Stroke/fh_elev_deg", "正反手/正手拍面仰角 (度)", 1),
+    ("Stroke/bh_elev_deg", "正反手/反手拍面仰角 (度)", 1),
+    ("Stroke/fh_net_cross_rate", "正反手/正手击球过网率 (%)", 100),
+    ("Stroke/bh_net_cross_rate", "正反手/反手击球过网率 (%)", 100),
+)
+
 KEY_GROUP = "① 关键指标"
 """One dashboard section holding only the decisive chart for each stage."""
 
@@ -127,7 +142,11 @@ def key_metrics(raw: dict[str, float]) -> dict[str, float]:
 
 def training_metrics(raw: dict[str, float]) -> dict[str, float]:
     metrics = key_metrics(raw)
-    metrics.update({label: raw[key] * scale for key, label, scale in _TRAIN if key in raw})
+    family = stage_family(raw)
+    # A number already in ① 关键指标 gets no second chart.
+    headline = {key for key, _, _ in STAGE_KEY_METRICS[family]} if family else set()
+    metrics.update({label: raw[key] * scale for key, label, scale in _TRAIN if key in raw and key not in headline})
+    metrics.update({label: raw[key] * scale for key, label, scale in _STROKE if key in raw})
     # Different termination and evidence definitions get distinct labels.
     if "Skill/serve_samples" in raw:
         metrics["表现/发球样本数"] = raw["Skill/serve_samples"]
@@ -144,19 +163,19 @@ def training_metrics(raw: dict[str, float]) -> dict[str, float]:
     ):
         metrics["表现/对历史策略胜率（平滑） (%)"] = 100 * raw["PFSP/win_vs_historical"]
 
-    for prefix, current, active in _COURSES:
+    for prefix, current, _active in _COURSES:
         reports_events = any(key.startswith(f"{current}/") for key in raw)
         if prefix == "Skill" and not reports_events:
             # Legacy 2C's 'mastered' field stores its current unlocked level.
             current = "EnvState/mastered_level_fraction"
-        level_label = "2A" if prefix == "Hit2ABCurriculum" else "L0"
+        # Two charts summarise the level distribution (one chart per level was mostly flat zeros: in 2A
+        # every env sits on the start level). The raw per-level fractions stay in the jsonl archive.
+        levels: dict[int, float] = {}
         promotions = fallbacks = 0.0
         for key, value in raw.items():
             group, _, leaf = key.rpartition("/")
-            if group in (current, active) and re.fullmatch(r"L\d+", leaf):
-                label = level_label if leaf == "L0" else leaf
-                kind = "当前档" if group == current else "出场档"
-                metrics[f"课程/{kind} {label} (%)"] = value * 100
+            if group == current and re.fullmatch(r"L\d+", leaf):
+                levels[int(leaf[1:])] = value
             if group != prefix:
                 continue
             if match := _EVENT.fullmatch(leaf):
@@ -176,12 +195,20 @@ def training_metrics(raw: dict[str, float]) -> dict[str, float]:
                     metrics[f"{label} 样本数"] = value
                 elif raw.get(key.removesuffix("_pass") + "_samples", 0) > 0:
                     metrics[f"{label} 通过率 (%)"] = value * 100
-        if reports_events:
-            metrics["课程/本轮升档数"] = promotions
-            metrics["课程/本轮回退数"] = fallbacks
-        replay_key = "EnvState/replay_fraction" if prefix == "Skill" else f"{prefix}/replay_fraction"
-        if replay_key in raw:
-            metrics["课程/回练占比 (%)"] = raw[replay_key] * 100
+        total = sum(levels.values())
+        left_start = 0.0
+        if total > 0:
+            left_start = max(total - levels.get(0, 0.0), 0.0) / total
+            metrics["课程/平均档位"] = sum(level * value for level, value in levels.items()) / total
+            metrics["课程/已过起始档 (%)"] = 100 * left_start
+        # Promotion, fallback and replay charts start once the curriculum moves; until then they are zeros.
+        if left_start > 0 or promotions > 0 or fallbacks > 0:
+            if reports_events:
+                metrics["课程/本轮升档数"] = promotions
+                metrics["课程/本轮回退数"] = fallbacks
+            replay_key = "EnvState/replay_fraction" if prefix == "Skill" else f"{prefix}/replay_fraction"
+            if replay_key in raw:
+                metrics["课程/回练占比 (%)"] = raw[replay_key] * 100
     return metrics
 
 

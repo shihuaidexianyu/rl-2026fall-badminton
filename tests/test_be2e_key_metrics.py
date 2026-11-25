@@ -40,4 +40,51 @@ def test_curriculum_namespaces_do_not_leak_into_the_group():
 def test_group_leads_the_compact_view_and_leaves_the_full_view_alone():
     metrics = training_metrics({"Loco/track_kernel": 0.51, "Diag/move_speed_mps": 0.65})
     assert list(metrics)[:2] == [f"{KEY_GROUP}/移动跟踪 (0-1)", f"{KEY_GROUP}/移动速度 (米每秒)"]
-    assert metrics["表现/移动速度 (米每秒)"] == 0.65
+    assert "表现/移动速度 (米每秒)" not in metrics  # already a ① chart: no second copy
+
+
+def test_stage2a_dashboard_shows_strokes_and_hides_flat_curriculum_charts():
+    raw = {
+        "Hit/contact_rate": 0.07,
+        "Hit/legal_return_rate": 0.01,
+        "Hit/required_fh_legal_rate": 0.0,
+        "Hit/required_bh_legal_rate": 0.02,
+        "Hit/wrong_face_rate": 0.4,
+        "Hit/serve_high_fault": 0.0,
+        "Episode_Termination/fall": 0.004,
+        "Progress/iterations_completed": 78,
+        "Stroke/struck_fh_frac": 0.1,
+        "Stroke/fh_aim_ok_rate": 0.0,
+        "Stroke/fh_elev_deg": -39.0,
+        "Stroke/bh_net_cross_rate": 0.03,
+        "Hit2ABCurriculum/current_level_fraction/L0": 1.0,
+        **{f"Hit2ABCurriculum/current_level_fraction/L{i}": 0.0 for i in range(1, 9)},
+        **{f"Hit2ABCurriculum/active_level_fraction/L{i}": 0.0 for i in range(0, 9)},
+        "Hit2ABCurriculum/L0_promoted_count": 0,
+        "Hit2ABCurriculum/L0_fallback_count": 0,
+        "Hit2ABCurriculum/replay_fraction": 0.0,
+    }
+    metrics = training_metrics(raw)
+    assert metrics[f"{KEY_GROUP}/正手球合法回球率 (%)"] == 0.0
+    assert metrics[f"{KEY_GROUP}/反手球合法回球率 (%)"] == 2.0
+    assert metrics["正反手/用错拍面 (%)"] == 40.0 and metrics["正反手/正手拍面仰角 (度)"] == -39.0
+    assert not any(key.startswith("表现/") for key in metrics)  # every 表现 number is already in ①
+    assert "训练/已完成轮数" not in metrics
+    courses = {key: value for key, value in metrics.items() if key.startswith("课程/")}
+    assert courses == {"课程/平均档位": 0.0, "课程/已过起始档 (%)": 0.0}
+
+    moving = {
+        **raw,
+        "Hit2ABCurriculum/current_level_fraction/L0": 0.75,
+        "Hit2ABCurriculum/current_level_fraction/L2": 0.25,
+        "Hit2ABCurriculum/L0_promoted_count": 3,
+        "Hit2ABCurriculum/replay_fraction": 0.1,
+    }
+    courses = {key: value for key, value in training_metrics(moving).items() if key.startswith("课程/")}
+    assert courses == {
+        "课程/平均档位": 0.5,
+        "课程/已过起始档 (%)": 25.0,
+        "课程/本轮升档数": 3.0,
+        "课程/本轮回退数": 0.0,
+        "课程/回练占比 (%)": 10.0,
+    }

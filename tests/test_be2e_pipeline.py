@@ -129,6 +129,7 @@ def test_simple_dashboard_keeps_episode_level_evidence_and_raw_diagnostics(tmp_p
     writer = SwanLabSummaryWriter(run, tmp_path, settings={"project": "unit"})
     raw = {
         "Hit2ABCurriculum/current_level_fraction/L0": 0.5,
+        "Hit2ABCurriculum/current_level_fraction/L1": 0.5,
         "Hit2ABCurriculum/active_level_fraction/L0": 0.75,
         "Hit2ABCurriculum/L0_frontier_receive_pass": 0.75,
         "Hit2ABCurriculum/L0_frontier_receive_samples": 8,
@@ -146,8 +147,8 @@ def test_simple_dashboard_keeps_episode_level_evidence_and_raw_diagnostics(tmp_p
         (
             {
                 "训练/本段预计剩余 (分钟)": 2.0,
-                "课程/当前档 2A (%)": 50.0,
-                "课程/出场档 2A (%)": 75.0,
+                "课程/平均档位": 0.5,
+                "课程/已过起始档 (%)": 50.0,
                 "攻关/2A 接发 通过率 (%)": 75.0,
                 "攻关/2A 接发 样本数": 8.0,
                 "回练/2A 接发 样本数": 0.0,
