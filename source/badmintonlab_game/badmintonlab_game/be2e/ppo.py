@@ -218,7 +218,7 @@ class Be2ePPO(TerminalBootstrapPPO):
         *args: Any,
         critic_learning_rate: float = 3.0e-4,
         max_kl: float = 0.03,
-        min_actor_lr: float = 1.0e-5,
+        min_actor_lr: float = 1.0e-6,
         max_actor_lr: float = 5.0e-4,
         critic_unfreeze_ev: float = 0.85,
         critic_warmup_max_iterations: int = 0,
@@ -274,6 +274,20 @@ class Be2ePPO(TerminalBootstrapPPO):
         )
         self.actor_target_lr = target
         return current
+
+    def _reset_actor_momentum(self) -> None:
+        """Drop the actor's Adam first moment after a KL early stop.
+
+        When the early stop fires after one or two mini-batches, each iteration's few steps reuse the same
+        fresh-data gradient direction, so the first moment turns coherent (|m|/sqrt(v) ~0.45 instead of
+        ~0.13), each step grows ~3.5x and the next iteration early-stops again. In the full_v4 1 ms polish
+        this locked training at one actor step per iteration and KL ran away to 0.16 at the LR floor.
+        Zeroing m restarts from small data-driven steps; the second moment v is kept.
+        """
+        for state in self.actor_optimizer.state.values():
+            exp_avg = state.get("exp_avg")
+            if exp_avg is not None:
+                exp_avg.zero_()
 
     def compute_returns(self, obs: TensorDict) -> None:
         last_values = self.policy.evaluate(obs).detach()
@@ -400,6 +414,7 @@ class Be2ePPO(TerminalBootstrapPPO):
 
             if self.max_kl > 0.0 and kl_val > self.max_kl:
                 early_stopped = True
+                self._reset_actor_momentum()
                 continue
 
             ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))

@@ -182,6 +182,50 @@ def test_save_load_preserves_the_next_ppo_update():
         assert torch.allclose(expected, actual, atol=1e-7), name
 
 
+def test_kl_early_stop_resets_actor_momentum_and_keeps_second_moment():
+    ppo = Be2ePPO(
+        policy=_policy(),
+        num_learning_epochs=2,
+        num_mini_batches=2,
+        learning_rate=4.0e-4,
+        max_kl=0.0,  # disabled for the first update so Adam builds a non-zero first moment
+        device="cpu",
+    )
+    num_envs = 4
+    torch.manual_seed(7)
+    obs = TensorDict({"policy": torch.randn(num_envs, 4), "critic": torch.randn(num_envs, 6)}, batch_size=[num_envs])
+    ppo.init_storage("rl", num_envs, 2, obs, (2,))
+
+    def one_update() -> dict[str, float]:
+        for step in range(2):
+            ppo.act(obs)
+            ppo.process_env_step(obs, torch.tensor([1.0, -0.5, 0.25, 2.0]) * (step + 1), torch.zeros(num_envs), {})
+        ppo.compute_returns(obs)
+        return ppo.update()
+
+    def actor_moments() -> list[tuple[torch.Tensor, torch.Tensor]]:
+        return [(s["exp_avg"].clone(), s["exp_avg_sq"].clone()) for s in ppo.actor_optimizer.state.values()]
+
+    assert one_update()["kl_early_stop"] == 0.0
+    assert any(m.abs().sum() > 0 for m, _ in actor_moments())
+
+    ppo.max_kl = 1.0e-9  # the first actor step of the next update always overshoots this
+    metrics = one_update()
+    assert metrics["kl_early_stop"] == 1.0
+    assert ppo.last_update_metrics["actor_update_batches"] >= 1.0
+    moments = actor_moments()
+    assert all(torch.count_nonzero(m) == 0 for m, _ in moments)
+    assert all(v.abs().sum() > 0 for _, v in moments)
+
+
+def test_be2e_ppo_cfg_leaves_room_below_the_kl_target_lr():
+    agents = pytest.importorskip("badmintonlab_game.tasks.direct.t1_be2e.agents")
+
+    # full_v4's 1 ms polish sat at a 1e-5 floor for 200 iterations, so the adaptive KL schedule could not back off.
+    for cfg in (agents.Be2ePPOAlgorithmCfg(), agents.Be2eHitPPOAlgorithmCfg()):
+        assert cfg.min_actor_lr <= 1.0e-6 < cfg.learning_rate
+
+
 def test_skill_ladder_checkpoint_restores_levels_and_requires_explicit_resize(tmp_path):
     ladder = PerEnvSkillLadder(3, "cpu", init_level=0)
     ladder.level.copy_(torch.tensor([1, 3, 4]))

@@ -32,7 +32,8 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
     lam: float = 0.95
     desired_kl: float = 0.01
     max_kl: float = 0.03
-    min_actor_lr: float = 1.0e-5
+    # 1e-5 left no room below: the full_v4 polish sat at the floor for all 200 iterations.
+    min_actor_lr: float = 1.0e-6
     max_actor_lr: float = 2.0e-4
     max_grad_norm: float = 1.0
     critic_unfreeze_ev: float = 0.85
