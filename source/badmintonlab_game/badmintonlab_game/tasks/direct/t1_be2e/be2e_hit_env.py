@@ -1577,9 +1577,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
         else:
             need_icebreak = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             app_w = base_app_w
+        sub_axis_x = RW.quat_axis_x(self._rec["racket_quat"])
         step_score = RW.racket_target_step(
             self._sub_rb_dist,
-            RW.quat_axis_x(self._rec["racket_quat"]),
+            sub_axis_x,
             RW.judged_face(self.shot_prefer_forehand, self.is_serve_shot),
             self.shot_target_normal,
             sigma=hrcfg.interval_approach_sigma,
@@ -1588,9 +1589,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             normal_sigma_wide=hrcfg.target_normal_sigma_wide,
         )
         required_stroke = self.shot_side_latched & (self.shot_required_side != 0) & (~self.is_serve_shot)
-        face_contrast = RW.racket_face_contrast_step(
+        correct_face_score, wrong_face_score = RW.racket_face_approach_step(
             self._sub_rb_dist,
-            RW.quat_axis_x(self._rec["racket_quat"]),
+            sub_axis_x,
             -self.shot_required_side,
             self.shot_target_normal,
             sigma=hrcfg.interval_approach_sigma,
@@ -1598,9 +1599,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             normal_sigma=hrcfg.target_normal_sigma,
             normal_sigma_wide=hrcfg.target_normal_sigma_wide,
         )
-        step_score = torch.where(required_stroke, face_contrast, step_score)
+        step_score = torch.where(required_stroke, correct_face_score, step_score)
         wrong_face_approach_ev = RW.wrong_face_approach_penalty(
-            face_contrast,
+            wrong_face_score,
             required_stroke,
             self.step_in_approach_win & (~self.fault) & (~self.fallen),
             weight=hrcfg.wrong_face_approach,

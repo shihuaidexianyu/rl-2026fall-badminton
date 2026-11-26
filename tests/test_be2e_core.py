@@ -1053,19 +1053,20 @@ def test_target_normal_kernel_has_a_slope_over_the_whole_half_turn():
     assert sc[1].item() < 0.02 and sc[0] > sc[2] > sc[3] > 0.0
 
 
-def test_signed_face_approach_rewards_required_face_and_penalizes_opposite_face():
+def test_face_approach_rewards_required_face_and_penalizes_opposite_face():
     distance = torch.full((1, 3), 0.20)
     axis_x = torch.tensor([[[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
     required = torch.tensor([1, 1, 0], dtype=torch.int8)
     target = torch.tensor([[1.0, 0.0, 0.0]]).expand(3, 3)
 
-    contrast = RW.racket_face_contrast_step(distance, axis_x, required, target)
-    assert contrast[0] > 0.0
-    assert contrast[1] < 0.0
-    assert contrast[2].item() == 0.0
+    correct, wrong = RW.racket_face_approach_step(distance, axis_x, required, target)
+    assert correct[0] > 0.0
+    assert wrong[1] > 0.0
+    assert torch.count_nonzero(correct[1:]) == 0
+    assert torch.count_nonzero(wrong[[0, 2]]) == 0
 
     penalty = RW.wrong_face_approach_penalty(
-        contrast,
+        wrong,
         torch.tensor([True, True, False]),
         torch.ones(3, dtype=torch.bool),
         weight=4.0,
@@ -1075,9 +1076,25 @@ def test_signed_face_approach_rewards_required_face_and_penalizes_opposite_face(
     assert penalty[1] < 0.0
     assert penalty[2].item() == 0.0
     inactive = RW.wrong_face_approach_penalty(
-        contrast, torch.ones(3), torch.zeros(3, dtype=torch.bool), weight=4.0, dt=0.02
+        wrong, torch.ones(3), torch.zeros(3, dtype=torch.bool), weight=4.0, dt=0.02
     )
     assert torch.count_nonzero(inactive) == 0
+
+
+def test_wrong_face_approach_survives_out_of_window_and_correct_face_substeps():
+    # Two courts each see a near, wrong-face approach. The second substep is outside the
+    # window at court 0 (10 m sentinel) and a near, correct-face approach at court 1.
+    distance = torch.tensor([[0.20, 0.20], [10.0, 0.20]])
+    axis_x = torch.tensor([[[-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]], [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    required = torch.ones(2, dtype=torch.int8)
+    target = torch.tensor([[1.0, 0.0, 0.0]]).expand(2, 3)
+
+    correct, wrong = RW.racket_face_approach_step(distance, axis_x, required, target)
+    _, wrong_near = RW.racket_face_approach_step(distance[:1], axis_x[:1], required, target)
+    assert correct[0] == 0.0 and correct[1] > 0.0
+    torch.testing.assert_close(wrong, wrong_near)
+    active = torch.ones(2, dtype=torch.bool)
+    assert (RW.wrong_face_approach_penalty(wrong, active, active) < 0.0).all()
 
 
 def test_contact_center_score_is_one_at_the_head_centre_and_zero_at_the_frame():

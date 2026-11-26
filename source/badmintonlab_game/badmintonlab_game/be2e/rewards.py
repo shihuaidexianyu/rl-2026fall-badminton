@@ -493,7 +493,7 @@ def racket_target_step(
     return racket_target_score(sub_dist, err, **sigmas).amax(dim=0)
 
 
-def racket_face_contrast_step(
+def racket_face_approach_step(
     sub_dist: torch.Tensor,
     sub_axis_x: torch.Tensor,
     required_face: torch.Tensor,
@@ -503,11 +503,12 @@ def racket_face_contrast_step(
     sigma_wide: float = 0.95,
     normal_sigma: float = 0.50,
     normal_sigma_wide: float = 1.60,
-) -> torch.Tensor:
-    """Best signed approach score, positive for the required face and negative for its opposite.
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Return the peak correct-face score and peak wrong-face severity for a control step.
 
     ``required_face`` uses ``+1`` for forehand, ``-1`` for backhand and ``0`` when neither is required.
-    Position proximity weights the difference between the two face-normal kernels at every substep.
+    Position proximity weights the signed face contrast at each substep. Reduce each sign separately so
+    a distant or correctly aligned substep cannot hide a wrong-face approach at another substep.
     """
     req = required_face.unsqueeze(0)
     other = -req
@@ -519,11 +520,11 @@ def racket_face_contrast_step(
     contrast = required_score - other_score
     position = interval_approach_kernel(sub_dist, sigma=sigma, sigma_wide=sigma_wide)
     contrast = contrast * position * (required_face != 0).unsqueeze(0).to(position.dtype)
-    return contrast.amax(dim=0)
+    return contrast.clamp_min(0.0).amax(dim=0), (-contrast).clamp_min(0.0).amax(dim=0)
 
 
 def wrong_face_approach_penalty(
-    signed_score: torch.Tensor,
+    wrong_face_score: torch.Tensor,
     side_strength: torch.Tensor,
     active: torch.Tensor,
     *,
@@ -531,8 +532,8 @@ def wrong_face_approach_penalty(
     dt: float = 0.02,
 ) -> torch.Tensor:
     """Dense per-second penalty while the opposite face is better aligned near the shuttle."""
-    wrong = (-signed_score).clamp_min(0.0)
-    return -float(weight) * side_strength.to(signed_score.dtype) * wrong * active.to(signed_score.dtype) * float(dt)
+    scale = side_strength.to(wrong_face_score.dtype) * active.to(wrong_face_score.dtype)
+    return -float(weight) * wrong_face_score * scale * float(dt)
 
 
 def contact_face_terms(
