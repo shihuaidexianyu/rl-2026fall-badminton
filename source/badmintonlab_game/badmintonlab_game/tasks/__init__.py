@@ -5,5 +5,8 @@
 
 """Register the badminton tasks with Gymnasium."""
 
-from .direct import t1_be2e  # noqa: F401
+from .direct import (
+    t1_be2e,  # noqa: F401
+    t1_be2e_v2,  # noqa: F401
+)
 from .manager_based import badmintonlab_game  # noqa: F401

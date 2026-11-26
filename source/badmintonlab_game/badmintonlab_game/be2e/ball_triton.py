@@ -382,6 +382,180 @@ if HAS_TRITON:
         tl.store(ok_ptr + idx, ok.to(tl.int8), mask=mask)
         tl.store(nz_ptr + idx, nz, mask=mask)
 
+    @triton.jit
+    def _rk4_intercept_height_kernel(
+        pos_ptr,
+        vel_ptr,
+        tz_ptr,
+        pimp_ptr,
+        vimp_ptr,
+        timp_ptr,
+        peak_ptr,
+        tpeak_ptr,
+        land_ptr,
+        tland_ptr,
+        net_y_ptr,
+        net_z_ptr,
+        flags_ptr,
+        n_items,
+        DT: tl.constexpr,
+        STEPS: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        idx = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = idx < n_items
+        off3 = idx * 3
+
+        px = tl.load(pos_ptr + off3 + 0, mask=mask, other=0.0)
+        py = tl.load(pos_ptr + off3 + 1, mask=mask, other=0.0)
+        pz = tl.load(pos_ptr + off3 + 2, mask=mask, other=0.0)
+        vx = tl.load(vel_ptr + off3 + 0, mask=mask, other=0.0)
+        vy = tl.load(vel_ptr + off3 + 1, mask=mask, other=0.0)
+        vz = tl.load(vel_ptr + off3 + 2, mask=mask, other=0.0)
+        tz = tl.load(tz_ptr + idx, mask=mask, other=0.0)
+
+        drag = 0.00110 / 0.00519
+        g = -9.81
+
+        pk_x, pk_y, pk_z = px, py, pz
+        pk_vx, pk_vy, pk_vz = vx, vy, vz
+        tpk = tl.zeros([BLOCK], dtype=tl.float32)
+        found_pk = vz <= 0.0
+
+        b_imp = (pz <= tz) & (vz <= 0.0)
+        f_imp = b_imp
+        ix, iy, iz = px, py, pz
+        ivx, ivy, ivz = vx, vy, vz
+        timp = tl.zeros([BLOCK], dtype=tl.float32)
+
+        landed = pz <= 0.03
+        lx, ly, lz = px, py, pz
+        tland = tl.zeros([BLOCK], dtype=tl.float32)
+        crossed = tl.zeros([BLOCK], dtype=tl.int1)
+        ny = tl.zeros([BLOCK], dtype=tl.float32)
+        nz = tl.zeros([BLOCK], dtype=tl.float32)
+
+        for i in range(STEPS):
+            t_now = i * DT
+            s1 = tl.sqrt(vx * vx + vy * vy + vz * vz)
+            k1x = -drag * s1 * vx
+            k1y = -drag * s1 * vy
+            k1z = -drag * s1 * vz + g
+
+            v2x = vx + 0.5 * DT * k1x
+            v2y = vy + 0.5 * DT * k1y
+            v2z = vz + 0.5 * DT * k1z
+            s2 = tl.sqrt(v2x * v2x + v2y * v2y + v2z * v2z)
+            k2x = -drag * s2 * v2x
+            k2y = -drag * s2 * v2y
+            k2z = -drag * s2 * v2z + g
+
+            v3x = vx + 0.5 * DT * k2x
+            v3y = vy + 0.5 * DT * k2y
+            v3z = vz + 0.5 * DT * k2z
+            s3 = tl.sqrt(v3x * v3x + v3y * v3y + v3z * v3z)
+            k3x = -drag * s3 * v3x
+            k3y = -drag * s3 * v3y
+            k3z = -drag * s3 * v3z + g
+
+            v4x = vx + DT * k3x
+            v4y = vy + DT * k3y
+            v4z = vz + DT * k3z
+            s4 = tl.sqrt(v4x * v4x + v4y * v4y + v4z * v4z)
+            k4x = -drag * s4 * v4x
+            k4y = -drag * s4 * v4y
+            k4z = -drag * s4 * v4z + g
+
+            nvx = vx + (DT / 6.0) * (k1x + 2.0 * k2x + 2.0 * k3x + k4x)
+            nvy = vy + (DT / 6.0) * (k1y + 2.0 * k2y + 2.0 * k3y + k4y)
+            nvz = vz + (DT / 6.0) * (k1z + 2.0 * k2z + 2.0 * k3z + k4z)
+            npx = px + (DT / 6.0) * (vx + 2.0 * v2x + 2.0 * v3x + v4x)
+            npy = py + (DT / 6.0) * (vy + 2.0 * v2y + 2.0 * v3y + v4y)
+            npz = pz + (DT / 6.0) * (vz + 2.0 * v2z + 2.0 * v3z + v4z)
+
+            live = ~landed
+            cross_pk = live & (~found_pk) & (vz > 0.0) & (nvz <= 0.0)
+            f_pk = tl.minimum(tl.maximum(vz / tl.maximum(vz - nvz, 1e-9), 0.0), 1.0)
+            hi = live & (~found_pk) & (~cross_pk) & (npz > pk_z)
+            pk_x = tl.where(cross_pk, px + f_pk * (npx - px), tl.where(hi, npx, pk_x))
+            pk_y = tl.where(cross_pk, py + f_pk * (npy - py), tl.where(hi, npy, pk_y))
+            pk_z = tl.where(cross_pk, pz + 0.5 * f_pk * vz * DT, tl.where(hi, npz, pk_z))
+            pk_vx = tl.where(cross_pk, vx + f_pk * (nvx - vx), tl.where(hi, nvx, pk_vx))
+            pk_vy = tl.where(cross_pk, vy + f_pk * (nvy - vy), tl.where(hi, nvy, pk_vy))
+            pk_vz = tl.where(cross_pk, vz + f_pk * (nvz - vz), tl.where(hi, nvz, pk_vz))
+            tpk = tl.where(cross_pk, t_now + f_pk * DT, tl.where(hi, (i + 1) * DT, tpk))
+            found_pk = found_pk | cross_pk
+
+            dz_p = tl.maximum(pz - npz, 1e-9)
+            c_imp = live & (~f_imp) & (pz >= tz) & (npz <= tz) & (nvz <= 0.0)
+            fr = tl.minimum(tl.maximum((pz - tz) / dz_p, 0.0), 1.0)
+            ix = tl.where(c_imp, px + fr * (npx - px), ix)
+            iy = tl.where(c_imp, py + fr * (npy - py), iy)
+            iz = tl.where(c_imp, pz + fr * (npz - pz), iz)
+            ivx = tl.where(c_imp, vx + fr * (nvx - vx), ivx)
+            ivy = tl.where(c_imp, vy + fr * (nvy - vy), ivy)
+            ivz = tl.where(c_imp, vz + fr * (nvz - vz), ivz)
+            timp = tl.where(c_imp, t_now + fr * DT, timp)
+            f_imp = f_imp | c_imp
+
+            cn = live & (~crossed) & (px < 0.0) & (npx >= 0.0)
+            fn = tl.minimum(tl.maximum((0.0 - px) / tl.maximum(npx - px, 1e-9), 0.0), 1.0)
+            ny = tl.where(cn, py + fn * (npy - py), ny)
+            nz = tl.where(cn, pz + fn * (npz - pz), nz)
+            crossed = crossed | cn
+
+            hg = live & (npz <= 0.03)
+            fg = tl.minimum(tl.maximum((pz - 0.03) / dz_p, 0.0), 1.0)
+            lx = tl.where(hg, px + fg * (npx - px), lx)
+            ly = tl.where(hg, py + fg * (npy - py), ly)
+            lz = tl.where(hg, pz + fg * (npz - pz), lz)
+            tland = tl.where(hg, t_now + fg * DT, tland)
+            landed = landed | hg
+
+            px, py, pz, vx, vy, vz = npx, npy, npz, nvx, nvy, nvz
+
+        hor = DT * STEPS
+        u_imp = (~f_imp) & (~b_imp)
+        bp = u_imp & (pk_z < tz)
+        bh = u_imp & (~bp)
+        ix = tl.where(bp, pk_x, tl.where(bh, px, ix))
+        iy = tl.where(bp, pk_y, tl.where(bh, py, iy))
+        iz = tl.where(bp, pk_z, tl.where(bh, pz, iz))
+        ivx = tl.where(bp, pk_vx, tl.where(bh, vx, ivx))
+        ivy = tl.where(bp, pk_vy, tl.where(bh, vy, ivy))
+        ivz = tl.where(bp, pk_vz, tl.where(bh, vz, ivz))
+        timp = tl.where(bp, tpk, tl.where(bh, hor, timp))
+        reached = b_imp | f_imp
+
+        lx = tl.where(landed, lx, px)
+        ly = tl.where(landed, ly, py)
+        lz = tl.where(landed, lz, pz)
+        tland = tl.where(landed, tland, hor)
+
+        tl.store(pimp_ptr + off3 + 0, ix, mask=mask)
+        tl.store(pimp_ptr + off3 + 1, iy, mask=mask)
+        tl.store(pimp_ptr + off3 + 2, iz, mask=mask)
+        tl.store(vimp_ptr + off3 + 0, ivx, mask=mask)
+        tl.store(vimp_ptr + off3 + 1, ivy, mask=mask)
+        tl.store(vimp_ptr + off3 + 2, ivz, mask=mask)
+        tl.store(timp_ptr + idx, timp, mask=mask)
+        tl.store(peak_ptr + off3 + 0, pk_x, mask=mask)
+        tl.store(peak_ptr + off3 + 1, pk_y, mask=mask)
+        tl.store(peak_ptr + off3 + 2, pk_z, mask=mask)
+        tl.store(tpeak_ptr + idx, tpk, mask=mask)
+        tl.store(land_ptr + off3 + 0, lx, mask=mask)
+        tl.store(land_ptr + off3 + 1, ly, mask=mask)
+        tl.store(land_ptr + off3 + 2, lz, mask=mask)
+        tl.store(tland_ptr + idx, tland, mask=mask)
+        tl.store(net_y_ptr + idx, ny, mask=mask)
+        tl.store(net_z_ptr + idx, nz, mask=mask)
+        tl.store(
+            flags_ptr + idx,
+            landed.to(tl.int8) + 2 * crossed.to(tl.int8) + 4 * reached.to(tl.int8),
+            mask=mask,
+        )
+
 
 def triton_preview_ball_trajectory(
     pos: torch.Tensor,
@@ -512,3 +686,75 @@ def triton_net_clear_incoming(
         BLOCK=block,
     )
     return ok_i8 != 0, nz.to(start.dtype)
+
+
+def triton_predict_intercept_at_height(
+    pos: torch.Tensor,
+    vel: torch.Tensor,
+    target_z: torch.Tensor,
+    dt: float = 0.02,
+    steps: int = 150,
+) -> dict[str, torch.Tensor]:
+    """Fused Triton GPU equivalent of ``ball_state.predict_intercept_at_height``."""
+    n = pos.shape[0]
+    dev = pos.device
+    pos_c = pos.to(torch.float32).contiguous()
+    vel_c = vel.to(torch.float32).contiguous()
+    tz_c = target_z.to(device=dev, dtype=torch.float32).reshape(n).contiguous()
+
+    p_imp = torch.empty_like(pos_c)
+    v_imp = torch.empty_like(pos_c)
+    t_imp = torch.empty(n, device=dev, dtype=torch.float32)
+    peak_p = torch.empty_like(pos_c)
+    t_peak = torch.empty(n, device=dev, dtype=torch.float32)
+    land_p = torch.empty_like(pos_c)
+    t_land = torch.empty(n, device=dev, dtype=torch.float32)
+    net_y_out = torch.empty(n, device=dev, dtype=torch.float32)
+    net_z_out = torch.empty(n, device=dev, dtype=torch.float32)
+    flags = torch.empty(n, device=dev, dtype=torch.int8)
+
+    if n > 0:
+        block = 256
+        grid = ((n + block - 1) // block,)
+        _rk4_intercept_height_kernel[grid](
+            pos_c,
+            vel_c,
+            tz_c,
+            p_imp,
+            v_imp,
+            t_imp,
+            peak_p,
+            t_peak,
+            land_p,
+            t_land,
+            net_y_out,
+            net_z_out,
+            flags,
+            n,
+            DT=dt,
+            STEPS=steps,
+            BLOCK=block,
+        )
+
+    landed = (flags & 1) != 0
+    crossed_out = (flags & 2) != 0
+    reached_target = (flags & 4) != 0
+    h_net = 1.524 + (1.55 - 1.524) * (net_y_out.abs() / 3.05).clamp(0.0, 1.0)
+    net_clear = crossed_out & (net_z_out >= h_net) & (net_y_out.abs() <= 3.05)
+    land_in_my = landed & (land_p[:, 0] < 0.0) & (land_p[:, 0] >= -6.70) & (land_p[:, 1].abs() <= 2.59)
+    land_in_opp = landed & net_clear & (land_p[:, 0] > 0.0) & (land_p[:, 0] <= 6.70) & (land_p[:, 1].abs() <= 2.59)
+
+    return {
+        "p_imp": p_imp,
+        "v_imp": v_imp,
+        "t_imp": t_imp,
+        "reached_target": reached_target,
+        "peak_p": peak_p,
+        "t_peak": t_peak,
+        "land_p": land_p,
+        "t_land": t_land,
+        "landed": landed,
+        "net_clear": net_clear,
+        "land_in_my": land_in_my,
+        "land_in_opp": land_in_opp,
+    }

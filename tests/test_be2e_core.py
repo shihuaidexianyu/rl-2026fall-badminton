@@ -1461,3 +1461,84 @@ def test_stage2_arm_guard_reward_gates_serve_swing_and_fall():
     )
     r_hang.sum().backward()
     assert q_var.grad.norm().item() > 0.05
+
+
+def test_predict_intercept_at_height_accuracy_and_parity():
+    pos = torch.tensor(
+        [
+            [4.5, 0.3, 0.90],  # rising high clear crossing 1.65 m and 1.05 m
+            [-2.55, 0.0, 2.20],  # official serve drop
+            [4.0, -0.4, 0.80],  # low rising shot whose apex (~1.1 m) stays below target_z=1.65 m
+            [-2.0, 0.2, 0.70],  # already below target_z and descending -> t_imp == 0
+            [-2.5, 0.0, 0.90],  # outgoing smash / drive crossing net and landing in opponent court
+        ]
+    )
+    vel = torch.tensor(
+        [
+            [-15.0, -0.5, 16.0],
+            [0.0, 0.0, 0.0],
+            [-10.0, 0.2, 3.0],
+            [-1.0, 0.0, -4.0],
+            [18.0, 0.2, 8.0],
+        ]
+    )
+    target_z = torch.tensor([1.65, 1.05, 1.65, 1.05, 1.40])
+
+    pred = BS.predict_intercept_at_height(pos, vel, target_z)
+    ref = BS.predict_intercept_at_height(pos, vel, target_z, dt=0.001, steps=3000)
+    assert (pred["p_imp"] - ref["p_imp"]).norm(dim=-1).max().item() < 0.002
+    assert (pred["t_imp"] - ref["t_imp"]).abs().max().item() < 0.002
+    assert (pred["land_p"] - ref["land_p"]).norm(dim=-1).max().item() < 0.002
+    assert (pred["t_land"] - ref["t_land"]).abs().max().item() < 0.002
+
+    assert pred["reached_target"].tolist() == [True, True, False, True, True]
+    # Low rising shot whose apex stays below target_z falls back to apex (t_imp == t_peak > 0)
+    assert pred["t_peak"][2].item() > 0.05
+    torch.testing.assert_close(pred["t_imp"][2], pred["t_peak"][2])
+    torch.testing.assert_close(pred["p_imp"][2], pred["peak_p"][2])
+    # Already below descending -> immediate intercept (t_imp == 0)
+    assert pred["t_imp"][3].item() == 0.0
+    torch.testing.assert_close(pred["p_imp"][3], pos[3])
+    # Outgoing drive clears net and lands in opponent half
+    assert bool(pred["net_clear"][4]) and bool(pred["land_in_opp"][4])
+
+    # Exact match against preview_ball_trajectory at 1.40 / 1.05 / 0.75 for descending crossings
+    for h_val, p_key, t_key in ((1.40, "p14", "t14"), (1.05, "p105", "t105"), (0.75, "p075", "t075")):
+        tz_h = torch.full((pos.shape[0],), h_val)
+        pv = BS.preview_ball_trajectory(pos, vel, dt=0.03, steps=100)
+        ih = BS.predict_intercept_at_height(pos, vel, tz_h, dt=0.03, steps=100)
+        crossed_mask = ih["reached_target"]
+        torch.testing.assert_close(ih["p_imp"][crossed_mask], pv[p_key][crossed_mask], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ih["t_imp"][crossed_mask], pv[t_key][crossed_mask], atol=1e-5, rtol=1e-5)
+
+    # TorchScript batched-reduction export matches sequential reference identically
+    scripted = torch.jit.script(BS.predict_intercept_at_height_export)
+    eager_exp = BS.predict_intercept_at_height_export(pos, vel, target_z)
+    jit_exp = scripted(pos, vel, target_z)
+    for out in (eager_exp, jit_exp):
+        for k, val in pred.items():
+            if val.dtype == torch.bool:
+                assert torch.equal(out[k], val), k
+            else:
+                torch.testing.assert_close(out[k], val, atol=2e-5, rtol=2e-5, msg=k)
+
+    # CUDA Triton kernel matches pure-PyTorch reference across randomized states
+    if torch.cuda.is_available():
+        gen = torch.Generator(device="cuda").manual_seed(17)
+        c_pos = torch.empty((256, 3), device="cuda")
+        c_pos[:, 0].uniform_(-5.0, 5.0, generator=gen)
+        c_pos[:, 1].uniform_(-2.5, 2.5, generator=gen)
+        c_pos[:, 2].uniform_(0.2, 3.0, generator=gen)
+        c_vel = torch.empty((256, 3), device="cuda")
+        c_vel[:, 0].uniform_(-18.0, 18.0, generator=gen)
+        c_vel[:, 1].uniform_(-6.0, 6.0, generator=gen)
+        c_vel[:, 2].uniform_(-8.0, 16.0, generator=gen)
+        c_tz = torch.empty((256,), device="cuda").uniform_(0.60, 1.85, generator=gen)
+
+        c_ref = BS.predict_intercept_at_height(c_pos, c_vel, c_tz)
+        c_fast = BS.predict_intercept_at_height_fast(c_pos, c_vel, c_tz)
+        for k, val in c_ref.items():
+            if val.dtype == torch.bool:
+                assert torch.equal(c_fast[k], val), k
+            else:
+                torch.testing.assert_close(c_fast[k], val, atol=1e-4, rtol=1e-4, msg=k)
