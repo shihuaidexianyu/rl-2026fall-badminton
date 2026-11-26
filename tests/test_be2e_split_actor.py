@@ -10,8 +10,10 @@ from badmintonlab_game.be2e.network import (
     Be2eActorCritic,
     SplitActor,
     actor_split_from_state_dict,
+    build_actor_from_state_dict,
     build_ln_mlp,
     build_split_actor,
+    expand_actor_input_state_dict,
 )
 from badmintonlab_game.be2e.ppo import Be2ePPO
 from badmintonlab_game.be2e.stage4_policy import Stage4HierarchicalPolicy
@@ -130,6 +132,35 @@ def test_transplant_rejects_mismatched_or_split_sources():
         transplant_split_actor(split_sd, _plain_sd(2), "right_arm", torch.zeros(OL.ACTOR_DIM))
 
 
+def test_legacy_plain_and_split_actors_expand_req_stroke_with_zero_weights(tmp_path):
+    old_plain = build_ln_mlp(OL.ACTOR_DIM - 1, 23, HIDDEN)
+    plain_path = tmp_path / "legacy_plain.pt"
+    torch.save({"model_state_dict": {f"actor.{k}": v for k, v in old_plain.state_dict().items()}}, plain_path)
+    frozen = load_frozen_actor_mlp(str(plain_path), "cpu", expected_in_dim=OL.ACTOR_DIM, expected_out_dim=23)
+    old_obs = torch.randn(16, OL.ACTOR_DIM - 1)
+    new_obs = torch.cat((old_obs, torch.zeros((16, 1))), dim=-1)
+    with torch.no_grad():
+        torch.testing.assert_close(frozen(new_obs), old_plain(old_obs))
+
+    body_obs, body_act, upper_act = OL.actor_split_indices("right_arm")
+    legacy_body_obs = body_obs[:-1]
+    old_split = SplitActor(
+        legacy_body_obs,
+        body_act,
+        upper_act,
+        HIDDEN,
+        in_dim=OL.ACTOR_DIM - 1,
+    )
+    _randomize(old_split, 21)
+    upgraded_sd = expand_actor_input_state_dict(old_split.state_dict())
+    upgraded_split = build_actor_from_state_dict(upgraded_sd)
+    upgraded_split.load_state_dict(upgraded_sd, strict=True)
+    old_obs = torch.randn(32, OL.ACTOR_DIM - 1)
+    new_obs = torch.cat((old_obs, torch.zeros((32, 1))), dim=-1)
+    with torch.no_grad():
+        torch.testing.assert_close(upgraded_split(new_obs), old_split(old_obs))
+
+
 def test_split_actor_scripts_inside_stage4_policy(tmp_path):
     actor = build_split_actor("upper_body", HIDDEN)
     _randomize(actor, 3)
@@ -213,6 +244,19 @@ def test_frozen_loader_and_column_zeroing_handle_split_actors(tmp_path):
     plain = _policy()
     plain.zero_actor_obs_columns(cols)
     assert torch.count_nonzero(plain.actor[0].weight[:, cols]) == 0
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA checkpoint loading")
+def test_frozen_loader_handles_cuda_split_actor_buffers(tmp_path):
+    policy = _policy("upper_body_waist")
+    _randomize(policy.actor, 9)
+    path = tmp_path / "model_0.pt"
+    torch.save({"model_state_dict": policy.state_dict()}, path)
+
+    frozen = load_frozen_actor_mlp(str(path), "cuda:0", expected_in_dim=OL.ACTOR_DIM, expected_out_dim=23)
+    obs = torch.randn(4, OL.ACTOR_DIM)
+    with torch.no_grad():
+        torch.testing.assert_close(frozen(obs.cuda()).cpu(), policy.actor(obs))
 
 
 def test_masked_kl_ignores_overridden_joints():

@@ -176,6 +176,14 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             torch.zeros((self.court_count, NUM_JOINTS), device=self.device),
             torch.zeros((self.court_count, NUM_JOINTS), device=self.device),
         ]
+        self._stroke_side = [
+            torch.zeros(self.court_count, dtype=torch.int8, device=self.device),
+            torch.zeros(self.court_count, dtype=torch.int8, device=self.device),
+        ]
+        self._stroke_was_incoming = [
+            torch.zeros(self.court_count, dtype=torch.bool, device=self.device),
+            torch.zeros(self.court_count, dtype=torch.bool, device=self.device),
+        ]
         self._proprio_hist = [
             OL.ProprioHistory(self.court_count, self.device),
             OL.ProprioHistory(self.court_count, self.device),
@@ -332,7 +340,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         ball_inc: torch.Tensor,
         is_serve: torch.Tensor,
     ) -> torch.Tensor:
-        """Assemble exact 216-dim Stage 2 Actor observation for ``side`` (180-deg invariant)."""
+        """Assemble exact 217-dim Stage 2 Actor observation for ``side`` (180-deg invariant)."""
         origins = self._env_origins()
         data = self._robots[side].data
         contract = self._contracts[side]
@@ -352,6 +360,15 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
         q_rel = data.joint_pos - contract.default_q
         hist = self._proprio_hist[side].fields()
         heading_err = wrap_to_pi(-yaw_canon)
+
+        receiving = ball_inc & (~is_serve)
+        newly_incoming = receiving & (~self._stroke_was_incoming[side])
+        _, anchor_xy = BS.causal_intercept_anchor(preview)
+        anchor_h = world_to_heading(anchor_xy - root_canon[:, :2], yaw_canon)
+        internal_side = torch.where(anchor_h[:, 1] <= 0.0, -1, 1).to(torch.int8)
+        self._stroke_side[side] = torch.where(newly_incoming, internal_side, self._stroke_side[side])
+        self._stroke_was_incoming[side].copy_(receiving)
+        req_stroke = -self._stroke_side[side].float()
 
         return OL.build_actor_obs(
             root_pos_court=root_canon,
@@ -378,6 +395,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             shot_arc=shot_arc,
             ball_incoming=ball_inc,
             is_serve=is_serve,
+            req_stroke=req_stroke,
         )
 
     def _reset_wrapper_buffers(self, court_ids: torch.Tensor) -> None:
@@ -390,6 +408,8 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             q_rel = robot.data.joint_pos[court_ids] - self._contracts[side].default_q
             zeros_a = torch.zeros_like(q_rel)
             self._a_sent[side][court_ids] = 0.0
+            self._stroke_side[side][court_ids] = 0
+            self._stroke_was_incoming[side][court_ids] = False
             self._proprio_hist[side].reset(court_ids, q_rel, zeros_a)
             self_f, opp_f, ball_f = frames_both[side]
             self._tactical_hist[side].reset(court_ids, self_f[court_ids], opp_f[court_ids], ball_f[court_ids])
@@ -571,7 +591,7 @@ class SelfPlayHierarchicalVecEnv(VecEnv):
             origins = self._env_origins()
             prev_ball_x = self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]
 
-            # 1. Build 216-dim low-level obs & run frozen Stage 2 Actor for both players in ONE batched forward pass
+            # 1. Build 217-dim low-level obs & run frozen Stage 2 Actor for both players in ONE batched forward pass
             with torch.no_grad():
                 ll_obs_pair: list[torch.Tensor] = []
                 for side in (0, 1):

@@ -10,7 +10,7 @@ from rsl_rl.modules import ActorCritic
 from tensordict import TensorDict
 from torch.distributions import Normal
 
-from .obs_layout import ACTOR_DIM, ACTOR_SPLITS, OFFICIAL_T1_JOINT_NAMES, actor_split_indices
+from .obs_layout import ACTOR_DIM, ACTOR_SPLITS, CRITIC_DIM, OFFICIAL_T1_JOINT_NAMES, actor_split_indices
 
 
 def _activation(name: str) -> nn.Module:
@@ -69,7 +69,7 @@ class SplitActor(nn.Module):
         upper_act = torch.as_tensor(upper_act_idx, dtype=torch.long).flatten()
         num_actions = int(body_act.numel() + upper_act.numel())
         order = torch.cat((body_act, upper_act))
-        if not torch.equal(order.sort().values, torch.arange(num_actions)):
+        if not torch.equal(order.sort().values, torch.arange(num_actions, device=order.device)):
             raise ValueError("body_act_idx and upper_act_idx must partition 0..num_actions-1")
         if body_obs.numel() == 0 or int(body_obs.min()) < 0 or int(body_obs.max()) >= in_dim:
             raise ValueError(f"body_obs_idx must index the {in_dim}-dim actor observation")
@@ -147,6 +147,54 @@ def build_actor_from_state_dict(state_dict: dict[str, torch.Tensor], activation:
     in_dim = int(state_dict["0.weight"].shape[1])
     last = max(int(k.split(".")[0]) for k in state_dict if k.endswith(".weight") and state_dict[k].ndim == 2)
     return build_ln_mlp(in_dim, int(state_dict[f"{last}.weight"].shape[0]), hidden, activation)
+
+
+def expand_actor_input_state_dict(
+    state_dict: dict[str, torch.Tensor], *, target_dim: int = ACTOR_DIM, prefix: str = ""
+) -> dict[str, torch.Tensor]:
+    """Zero-extend a legacy 216-input actor to the current observation width.
+
+    The split actor's body branch stores absolute observation indices, so its first-layer columns are remapped
+    against the current split layout before the new observation is added with zero weight.
+    """
+    upgraded = state_dict.copy()
+    split = actor_split_from_state_dict(upgraded, prefix=prefix)
+    if split is None:
+        key = f"{prefix}0.weight"
+        weight = upgraded.get(key)
+        if weight is not None and weight.shape[1] == target_dim - 1:
+            upgraded[key] = torch.cat((weight, weight.new_zeros((weight.shape[0], 1))), dim=1)
+        return upgraded
+
+    body_obs_key = f"{prefix}body_obs_idx"
+    body_weight_key = f"{prefix}body.0.weight"
+    old_body_obs = upgraded[body_obs_key].to(dtype=torch.long)
+    old_body_weight = upgraded[body_weight_key]
+    body_obs, body_act, upper_act = actor_split_indices(split)
+    if old_body_weight.shape[1] != old_body_obs.numel():
+        raise ValueError("Split actor body input width does not match body_obs_idx")
+    old_position = {int(index): column for column, index in enumerate(old_body_obs.tolist())}
+    new_body_weight = old_body_weight.new_zeros((old_body_weight.shape[0], len(body_obs)))
+    for column, index in enumerate(body_obs):
+        prior_column = old_position.get(index)
+        if prior_column is not None:
+            new_body_weight[:, column] = old_body_weight[:, prior_column]
+    upgraded[body_weight_key] = new_body_weight
+    upgraded[body_obs_key] = torch.tensor(body_obs, dtype=torch.long, device=upgraded[body_obs_key].device)
+
+    upper_weight_key = f"{prefix}upper.0.weight"
+    upper_weight = upgraded[upper_weight_key]
+    if upper_weight.shape[1] == target_dim - 1:
+        upgraded[upper_weight_key] = torch.cat(
+            (upper_weight, upper_weight.new_zeros((upper_weight.shape[0], 1))), dim=1
+        )
+    upgraded[f"{prefix}body_act_idx"] = torch.tensor(
+        body_act, dtype=torch.long, device=upgraded[f"{prefix}body_act_idx"].device
+    )
+    upgraded[f"{prefix}upper_act_idx"] = torch.tensor(
+        upper_act, dtype=torch.long, device=upgraded[f"{prefix}upper_act_idx"].device
+    )
+    return upgraded
 
 
 class Be2eActorCritic(ActorCritic):
@@ -233,17 +281,33 @@ class Be2eActorCritic(ActorCritic):
         """Load a checkpoint, first rebuilding the actor if the checkpoint holds a different actor architecture.
 
         Evaluators construct the default (plain MLP) policy and then load any checkpoint, so a split-actor
-        checkpoint must bring its own architecture. Training never reaches the rebuild: ``train.py`` sets
-        ``actor_split`` from the checkpoint before the optimizer is created, and ``Be2ePPO`` refuses to update
-        an actor that was replaced after its optimizer was built.
+        checkpoint must bring its own architecture. Legacy 216/240 observation inputs are extended with zero
+        weights for ``req_stroke``, preserving their function until training learns to use the new field.
+        Training sets ``actor_split`` from the checkpoint before optimizer creation, and ``Be2ePPO`` refuses to
+        update an actor that was replaced after its optimizer was built.
         """
-        actor_sd = {k[len("actor.") :]: v for k, v in state_dict.items() if k.startswith("actor.")}
-        split = actor_split_from_state_dict(state_dict)
+        upgraded = state_dict.copy()
+        actor_sd = {k[len("actor.") :]: v for k, v in upgraded.items() if k.startswith("actor.")}
+        if actor_sd:
+            actor_sd = expand_actor_input_state_dict(actor_sd)
+            upgraded.update({f"actor.{key}": value for key, value in actor_sd.items()})
+        critic_first = upgraded.get("critic.0.weight")
+        if critic_first is not None and critic_first.shape[1] == CRITIC_DIM - 1:
+            insert_at = ACTOR_DIM - 1
+            upgraded["critic.0.weight"] = torch.cat(
+                (
+                    critic_first[:, :insert_at],
+                    critic_first.new_zeros((critic_first.shape[0], 1)),
+                    critic_first[:, insert_at:],
+                ),
+                dim=1,
+            )
+        split = actor_split_from_state_dict(upgraded)
         # Only a split/plain (or split/split) mismatch rebuilds; a width mismatch still fails the strict load.
         if actor_sd and split != self.actor_split:
             self.actor = build_actor_from_state_dict(actor_sd, self._activation).to(self.log_std.device)
             self.actor_split = split
-        return super().load_state_dict(state_dict, strict=strict)
+        return super().load_state_dict(upgraded, strict=strict)
 
     def set_std_bounds(
         self,

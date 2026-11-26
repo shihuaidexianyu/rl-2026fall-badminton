@@ -1,4 +1,4 @@
-"""Clean-sheet T1 be2e DirectRLEnv (Stage 1 locomotion + recoil robustness; frozen 216/240 contract)."""
+"""Clean-sheet T1 be2e DirectRLEnv (Stage 1 locomotion + recoil robustness; frozen 217/241 contract)."""
 
 from __future__ import annotations
 
@@ -179,7 +179,7 @@ class T1Be2eEnv(DirectRLEnv):
         self.recoil_torques = torch.zeros((n, 2, 3), device=dev)
         self.push_next_t = torch.full((n,), math.inf, device=dev)
 
-        # Permanent 216-dim ball/tactical placeholders (Stage 1: ball_incoming=0, is_serve=0)
+        # Permanent ball/tactical placeholders (Stage 1 keeps ball_incoming, is_serve and req_stroke at 0).
         self.target_landing_court = torch.tensor((3.5, 0.0), device=dev).expand(n, 2).clone()
         self.shot_arc = torch.zeros(n, device=dev)
         self._zero_ball_p = torch.zeros((n, 3), device=dev)
@@ -740,14 +740,14 @@ class T1Be2eEnv(DirectRLEnv):
             passed = torch.where(cold, walking_ok, arrived) & (~self.command_racket_failed[real])
             self.episode_evidence[real] = torch.where(passed, self.command_coverage[real], 0)
 
-    # ================================================================== observations (216 / 240)
+    # ================================================================== observations (217 / 241)
     def _get_observations(self) -> dict:
         if self._obs_cache is None:
             self._obs_cache = self._attach_action_mask(self._compute_obs())
         return self._obs_cache
 
     def _compute_obs_idx(self, env_ids: torch.Tensor) -> dict:
-        """Compute 216/240 observations ONLY for ``env_ids`` (avoids 2x full-batch work on resets)."""
+        """Compute 217/241 observations ONLY for ``env_ids`` (avoids 2x full-batch work on resets)."""
         m = len(env_ids)
         data = self.robot.data
         root = data.root_pos_w[env_ids] - self.scene.env_origins[env_ids]
@@ -783,6 +783,7 @@ class T1Be2eEnv(DirectRLEnv):
             shot_arc=self.shot_arc[env_ids],
             ball_incoming=self._false_n[:m],
             is_serve=self._false_n[:m],
+            req_stroke=self._false_n[:m],
         )
         feet_force = self.feet_contact.data.force_matrix_w[env_ids].norm(dim=-1).amax(dim=-1)[:, self.feet_sensor_order]
         critic = OL.build_critic_obs(
@@ -833,6 +834,7 @@ class T1Be2eEnv(DirectRLEnv):
             shot_arc=self.shot_arc,
             ball_incoming=self._false_n,
             is_serve=self._false_n,
+            req_stroke=self._false_n,
         )
         feet_force = self._feet_force()
         critic = OL.build_critic_obs(

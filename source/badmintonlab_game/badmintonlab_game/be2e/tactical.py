@@ -13,7 +13,12 @@ import torch
 import torch.nn as nn
 
 from . import obs_layout as OL
-from .network import build_actor_from_state_dict, build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: F401 (re-export)
+from .network import (
+    build_actor_from_state_dict,
+    build_ln_mlp,  # noqa: F401 (re-export)
+    expand_actor_input_state_dict,
+    infer_ln_mlp_hidden_dims,  # noqa: F401 (re-export)
+)
 
 # Bounded 6D tactical command ranges in canonical court frame (own half x < 0, opponent half x > 0):
 #   0..1: target_landing_xy | 2: shot_arc | 3..4: home_pos_xy | 5: intercept_score in (-1, 1)
@@ -255,6 +260,8 @@ def load_frozen_actor_mlp(
     actor_sd = {k[len("actor.") :]: v for k, v in model_sd.items() if k.startswith("actor.")}
     if not actor_sd:
         raise KeyError(f"No 'actor.*' weights found in checkpoint: {checkpoint_path}")
+    if expected_in_dim is not None:
+        actor_sd = expand_actor_input_state_dict(actor_sd, target_dim=expected_in_dim)
 
     actor = build_actor_from_state_dict(actor_sd, activation=activation).to(device)
     actor.load_state_dict(actor_sd, strict=True)

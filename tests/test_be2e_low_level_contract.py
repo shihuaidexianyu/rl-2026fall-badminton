@@ -76,6 +76,22 @@ def test_contract_rejects_unknown_observation_version(tmp_path):
         resolve_low_level_contract(str(checkpoint))
 
 
+def test_legacy_216_observation_contract_is_recognized_as_zero_extended(tmp_path):
+    from badmintonlab_game.be2e.low_level_contract import (
+        LEGACY_LOW_LEVEL_OBSERVATION_VERSION,
+        LOW_LEVEL_OBSERVATION_VERSION,
+    )
+
+    checkpoint = tmp_path / "model_legacy.pt"
+    contract = make_low_level_contract("T1-Be2e-Hit2B-v0", 1.5)
+    contract["observation_version"] = LEGACY_LOW_LEVEL_OBSERVATION_VERSION
+    _save_payload(checkpoint, {LOW_LEVEL_CONTRACT_KEY: contract})
+
+    resolved = resolve_low_level_contract(str(checkpoint))
+    assert resolved["observation_version"] == LOW_LEVEL_OBSERVATION_VERSION
+    assert resolved["observation_migrated_from"] == LEGACY_LOW_LEVEL_OBSERVATION_VERSION
+
+
 @pytest.mark.parametrize("value", [-0.1, float("nan"), float("inf")])
 def test_invalid_overshoot_is_rejected(tmp_path, value):
     with pytest.raises(ValueError, match="non-negative"):

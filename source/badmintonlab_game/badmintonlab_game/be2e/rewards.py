@@ -26,6 +26,13 @@ RACKET_READY_RIGHT_ARM: dict[str, float] = {
     "Right_Elbow_Yaw": 1.55,
 }
 
+BH_GUARD: dict[str, float] = {
+    "Right_Shoulder_Pitch": -0.22,
+    "Right_Shoulder_Roll": 1.43,
+    "Right_Elbow_Pitch": 0.83,
+    "Right_Elbow_Yaw": 1.83,
+}
+
 
 def racket_ready_kernel(
     err_sq: torch.Tensor,
@@ -484,6 +491,48 @@ def racket_target_step(
     """
     err = face_normal_error(sub_axis_x, face.unsqueeze(0), target_normal.unsqueeze(0))
     return racket_target_score(sub_dist, err, **sigmas).amax(dim=0)
+
+
+def racket_face_contrast_step(
+    sub_dist: torch.Tensor,
+    sub_axis_x: torch.Tensor,
+    required_face: torch.Tensor,
+    target_normal: torch.Tensor,
+    *,
+    sigma: float = 0.30,
+    sigma_wide: float = 0.95,
+    normal_sigma: float = 0.50,
+    normal_sigma_wide: float = 1.60,
+) -> torch.Tensor:
+    """Best signed approach score, positive for the required face and negative for its opposite.
+
+    ``required_face`` uses ``+1`` for forehand, ``-1`` for backhand and ``0`` when neither is required.
+    Position proximity weights the difference between the two face-normal kernels at every substep.
+    """
+    req = required_face.unsqueeze(0)
+    other = -req
+    target = target_normal.unsqueeze(0)
+    required_err = face_normal_error(sub_axis_x, req, target)
+    other_err = face_normal_error(sub_axis_x, other, target)
+    required_score = target_normal_kernel(required_err, sigma=normal_sigma, sigma_wide=normal_sigma_wide)
+    other_score = target_normal_kernel(other_err, sigma=normal_sigma, sigma_wide=normal_sigma_wide)
+    contrast = required_score - other_score
+    position = interval_approach_kernel(sub_dist, sigma=sigma, sigma_wide=sigma_wide)
+    contrast = contrast * position * (required_face != 0).unsqueeze(0).to(position.dtype)
+    return contrast.amax(dim=0)
+
+
+def wrong_face_approach_penalty(
+    signed_score: torch.Tensor,
+    side_strength: torch.Tensor,
+    active: torch.Tensor,
+    *,
+    weight: float = 4.0,
+    dt: float = 0.02,
+) -> torch.Tensor:
+    """Dense per-second penalty while the opposite face is better aligned near the shuttle."""
+    wrong = (-signed_score).clamp_min(0.0)
+    return -float(weight) * side_strength.to(signed_score.dtype) * wrong * active.to(signed_score.dtype) * float(dt)
 
 
 def contact_face_terms(

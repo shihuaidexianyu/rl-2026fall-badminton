@@ -1,4 +1,4 @@
-"""Fixed 216-dim Actor / 240-dim Critic / 76-dim High-Level observation layouts (plan_ac.md §3.2–3.3, §6.1).
+"""Fixed 217-dim Actor / 241-dim Critic / 76-dim High-Level observation layouts (plan_ac.md §3.2–3.3, §6.1).
 
 Zero running-statistics (EmpiricalNormalization): every field uses a fixed physical
 scale constant and clamps to [-OBS_CLIP, +OBS_CLIP], eliminating stage-transfer
@@ -50,13 +50,14 @@ ACTOR_FIELDS: OrderedDict[str, int] = OrderedDict(
         ("preview_t075", 1),
         ("preview_land_xy_h", 2),
         ("preview_t_land", 1),
-        # minimal tactical command (9)
+        # minimal tactical command (10)
         ("home_pos_h", 2),
         ("home_heading_sc", 2),
         ("target_landing_h", 2),
         ("shot_arc", 1),
         ("ball_incoming", 1),
         ("is_serve", 1),
+        ("req_stroke", 1),  # +1 forehand, -1 backhand, 0 unlatched / serve / no required side
     ]
 )
 
@@ -88,8 +89,8 @@ HL_DIM: int = sum(HL_FIELDS.values())
 # 6D high-level tactical action: (target_x, target_y, shot_arc, home_x, home_y, intercept_logit)
 HL_ACT_DIM: int = 6
 
-assert ACTOR_DIM == 216, ACTOR_DIM
-assert CRITIC_DIM == 240, CRITIC_DIM
+assert ACTOR_DIM == 217, ACTOR_DIM
+assert CRITIC_DIM == 241, CRITIC_DIM
 assert HL_DIM == 76, HL_DIM
 
 
@@ -124,6 +125,7 @@ STAGE2_NEW_ACTOR_FIELDS: tuple[str, ...] = (
     "shot_arc",
     "ball_incoming",
     "is_serve",
+    "req_stroke",
 )
 
 
@@ -254,8 +256,9 @@ def build_actor_obs(
     shot_arc: torch.Tensor,
     ball_incoming: torch.Tensor,
     is_serve: torch.Tensor,
+    req_stroke: torch.Tensor,
 ) -> torch.Tensor:
-    """Assemble and fixed-scale the 216-dim Actor observation (single cos/sin, TorchScript-friendly)."""
+    """Assemble and fixed-scale the 217-dim Actor observation (single cos/sin, TorchScript-friendly)."""
     inc = ball_incoming.float().unsqueeze(-1)
     srv = is_serve.float().unsqueeze(-1)
 
@@ -315,6 +318,7 @@ def build_actor_obs(
             inc * shot_arc.unsqueeze(-1),
             inc,
             srv,
+            req_stroke.float().unsqueeze(-1),
         ),
         dim=-1,
     ).clamp(-5.0, 5.0)

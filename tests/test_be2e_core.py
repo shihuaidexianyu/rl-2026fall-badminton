@@ -152,8 +152,10 @@ def test_obs_layout_dimensions_and_clamping():
         shot_arc=torch.zeros(n),
         ball_incoming=inc,
         is_serve=srv,
+        req_stroke=torch.tensor([1.0, -1.0] * 4),
     )
-    assert actor.shape == (n, 216)
+    assert actor.shape == (n, OL.ACTOR_DIM)
+    assert torch.equal(actor[:, OL.ACTOR_SLICES["req_stroke"]].squeeze(-1), torch.tensor([1.0, -1.0] * 4))
     assert actor.abs().max().item() <= OL.OBS_CLIP + 1e-6
     # When ball_incoming is False (odd rows), ball & preview slices must be strictly zero
     assert actor[1::2, OL.ACTOR_SLICES["ball_pos_h"]].abs().max().item() == 0.0
@@ -170,7 +172,7 @@ def test_obs_layout_dimensions_and_clamping():
         stage_task_onehot=torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(n, 4),
         shot_progress_priv=torch.zeros((n, 5)),
     )
-    assert critic.shape == (n, 240)
+    assert critic.shape == (n, OL.CRITIC_DIM)
 
     hl = OL.build_hl_obs(
         self_hist=torch.zeros((n, 14)),
@@ -183,6 +185,46 @@ def test_obs_layout_dimensions_and_clamping():
         ball_outgoing=torch.zeros(n, dtype=torch.bool),
     )
     assert hl.shape == (n, 76)
+
+
+def test_legacy_actor_critic_checkpoint_zero_extends_req_stroke_input():
+    old_obs = TensorDict(
+        {"policy": torch.randn(4, OL.ACTOR_DIM - 1), "critic": torch.randn(4, OL.CRITIC_DIM - 1)},
+        batch_size=[4],
+    )
+    new_obs = TensorDict(
+        {"policy": torch.randn(4, OL.ACTOR_DIM), "critic": torch.randn(4, OL.CRITIC_DIM)}, batch_size=[4]
+    )
+    old_policy = Be2eActorCritic(
+        obs=old_obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=23,
+        actor_hidden_dims=(32, 16),
+        critic_hidden_dims=(32, 16),
+    ).eval()
+    new_policy = Be2eActorCritic(
+        obs=new_obs,
+        obs_groups={"policy": ["policy"], "critic": ["critic"]},
+        num_actions=23,
+        actor_hidden_dims=(32, 16),
+        critic_hidden_dims=(32, 16),
+    ).eval()
+    new_policy.load_state_dict(old_policy.state_dict(), strict=True)
+
+    actor_input = torch.randn(8, OL.ACTOR_DIM - 1)
+    actor_input_new = torch.cat((actor_input, torch.zeros((8, 1))), dim=-1)
+    old_critic_input = torch.randn(8, OL.CRITIC_DIM - 1)
+    new_critic_input = torch.cat(
+        (
+            old_critic_input[:, : OL.ACTOR_DIM - 1],
+            torch.zeros((8, 1)),
+            old_critic_input[:, OL.ACTOR_DIM - 1 :],
+        ),
+        dim=-1,
+    )
+    with torch.inference_mode():
+        torch.testing.assert_close(new_policy.actor(actor_input_new), old_policy.actor(actor_input))
+        torch.testing.assert_close(new_policy.critic(new_critic_input), old_policy.critic(old_critic_input))
 
 
 def test_action_contract_roundtrip_and_oob_penalty():
@@ -325,7 +367,7 @@ def test_task_completion_is_terminal_but_external_timeout_bootstraps():
 
     # Scalar PPO path: the task-completion reward is unchanged, while the external-timeout reward
     # receives exactly gamma * V(terminal_obs). This guards the semantics consumed by Be2eVecEnv.
-    obs = TensorDict({"policy": torch.randn(2, 216), "critic": torch.randn(2, 240)}, batch_size=[2])
+    obs = TensorDict({"policy": torch.randn(2, OL.ACTOR_DIM), "critic": torch.randn(2, OL.CRITIC_DIM)}, batch_size=[2])
     policy = Be2eActorCritic(
         obs=obs,
         obs_groups={"policy": ["policy"], "critic": ["critic"]},
@@ -502,7 +544,7 @@ def test_curriculum_distance_levels_resize_only_with_explicit_opt_in():
 
 def test_be2e_actor_critic_and_ppo_lifecycle():
     n, t = 16, 8
-    obs = TensorDict({"policy": torch.randn(n, 216), "critic": torch.randn(n, 240)}, batch_size=[n])
+    obs = TensorDict({"policy": torch.randn(n, OL.ACTOR_DIM), "critic": torch.randn(n, OL.CRITIC_DIM)}, batch_size=[n])
     joint_names = (
         [f"Hip_{i}" for i in range(9)]
         + [f"Ankle_{i}" for i in range(4)]
@@ -583,10 +625,10 @@ def test_torchscript_ball_preview_and_actor_batch_independence():
         assert torch.allclose(p_eager[k].float(), p_jit[k].float(), atol=1e-5)
 
     # LayerNorm actor TorchScript + batch independence across B=1, 2, 16
-    obs = TensorDict({"policy": torch.randn(2, 216), "critic": torch.randn(2, 240)}, batch_size=[2])
+    obs = TensorDict({"policy": torch.randn(2, OL.ACTOR_DIM), "critic": torch.randn(2, OL.CRITIC_DIM)}, batch_size=[2])
     policy = Be2eActorCritic(obs=obs, obs_groups={"policy": ["policy"], "critic": ["critic"]}, num_actions=23).eval()
     scripted_actor = torch.jit.script(policy.actor)
-    x = torch.randn(16, 216)
+    x = torch.randn(16, OL.ACTOR_DIM)
     with torch.inference_mode():
         y16 = scripted_actor(x)
         y1 = torch.cat([scripted_actor(x[i : i + 1]) for i in range(16)], dim=0)
@@ -1009,6 +1051,33 @@ def test_target_normal_kernel_has_a_slope_over_the_whole_half_turn():
     sc = RW.racket_target_score(d, a)
     assert math.isclose(sc[0].item(), 1.0, rel_tol=1e-6)
     assert sc[1].item() < 0.02 and sc[0] > sc[2] > sc[3] > 0.0
+
+
+def test_signed_face_approach_rewards_required_face_and_penalizes_opposite_face():
+    distance = torch.full((1, 3), 0.20)
+    axis_x = torch.tensor([[[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]]])
+    required = torch.tensor([1, 1, 0], dtype=torch.int8)
+    target = torch.tensor([[1.0, 0.0, 0.0]]).expand(3, 3)
+
+    contrast = RW.racket_face_contrast_step(distance, axis_x, required, target)
+    assert contrast[0] > 0.0
+    assert contrast[1] < 0.0
+    assert contrast[2].item() == 0.0
+
+    penalty = RW.wrong_face_approach_penalty(
+        contrast,
+        torch.tensor([True, True, False]),
+        torch.ones(3, dtype=torch.bool),
+        weight=4.0,
+        dt=0.02,
+    )
+    assert penalty[0].item() == 0.0
+    assert penalty[1] < 0.0
+    assert penalty[2].item() == 0.0
+    inactive = RW.wrong_face_approach_penalty(
+        contrast, torch.ones(3), torch.zeros(3, dtype=torch.bool), weight=4.0, dt=0.02
+    )
+    assert torch.count_nonzero(inactive) == 0
 
 
 def test_contact_center_score_is_one_at_the_head_centre_and_zero_at_the_frame():

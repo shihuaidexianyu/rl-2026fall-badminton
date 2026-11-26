@@ -12,7 +12,8 @@ from .action_contract import TRAIN_ACTION_SCALE
 
 LOW_LEVEL_CONTRACT_KEY = "low_level_contract"
 LOW_LEVEL_CONTRACT_VERSION = 1
-LOW_LEVEL_OBSERVATION_VERSION = "be2e_actor_216_v1"
+LOW_LEVEL_OBSERVATION_VERSION = "be2e_actor_217_v2"
+LEGACY_LOW_LEVEL_OBSERVATION_VERSION = "be2e_actor_216_v1"
 LOW_LEVEL_ACTION_VERSION = "uniform_radian_pd_target_v1"
 
 
@@ -88,7 +89,11 @@ def resolve_low_level_contract(
     missing = [key for key in required if key not in resolved]
     if missing:
         raise ValueError(f"Low-level contract in {checkpoint_path} is missing fields: {missing}")
-    if resolved["observation_version"] != LOW_LEVEL_OBSERVATION_VERSION:
+    saved_observation_version = resolved["observation_version"]
+    if saved_observation_version == LEGACY_LOW_LEVEL_OBSERVATION_VERSION:
+        resolved["observation_version"] = LOW_LEVEL_OBSERVATION_VERSION
+        resolved["observation_migrated_from"] = LEGACY_LOW_LEVEL_OBSERVATION_VERSION
+    elif saved_observation_version != LOW_LEVEL_OBSERVATION_VERSION:
         raise ValueError(f"Unsupported low-level observation contract in {checkpoint_path}: {resolved}")
     if resolved["action_version"] != LOW_LEVEL_ACTION_VERSION:
         raise ValueError(f"Unsupported low-level action contract in {checkpoint_path}: {resolved}")

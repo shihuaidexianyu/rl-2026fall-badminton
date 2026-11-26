@@ -125,6 +125,8 @@ def stage_family(raw: dict[str, float]) -> str | None:
 _STROKE = (
     ("Hit/wrong_face_rate", "正反手/用错拍面 (%)", 100),
     ("Stroke/struck_fh_frac", "正反手/正手面击球占比 (%)", 100),
+    ("Stroke/req_fh_match_rate", "要求正手/正手拍面命中率 (%)", 100),
+    ("Stroke/req_bh_match_rate", "要求反手/反手拍面命中率 (%)", 100),
     ("Stroke/fh_aim_ok_rate", "正反手/正手拍面指向对方场地 (%)", 100),
     ("Stroke/bh_aim_ok_rate", "正反手/反手拍面指向对方场地 (%)", 100),
     ("Stroke/fh_elev_deg", "正反手/正手拍面仰角 (度)", 1),

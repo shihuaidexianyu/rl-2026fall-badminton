@@ -360,7 +360,9 @@ def test_tactical_volley_gate_masks_incoming_ball_but_never_own_serve():
     with torch.inference_mode():
         policy(raw)
     inc = capture.last_obs[:, OL.ACTOR_SLICES["ball_incoming"]]
+    req = capture.last_obs[:, OL.ACTOR_SLICES["req_stroke"]]
     assert torch.equal(inc, torch.zeros_like(inc))
+    assert torch.equal(req, torch.zeros_like(req))
 
     serve = raw.clone()
     serve[:, 109:112] = torch.tensor([-2.55, 0.0, 1.2])
@@ -370,8 +372,10 @@ def test_tactical_volley_gate_masks_incoming_ball_but_never_own_serve():
         policy(serve)
     inc = capture.last_obs[:, OL.ACTOR_SLICES["ball_incoming"]]
     is_serve = capture.last_obs[:, OL.ACTOR_SLICES["is_serve"]]
+    req = capture.last_obs[:, OL.ACTOR_SLICES["req_stroke"]]
     assert torch.equal(inc, torch.ones_like(inc))
     assert torch.equal(is_serve, torch.ones_like(is_serve))
+    assert torch.equal(req, torch.zeros_like(req))
 
 
 def test_batched_preprocessing_matches_unbatched_reference():
@@ -418,6 +422,10 @@ def test_batched_preprocessing_matches_unbatched_reference():
     high_output = torch.tensor(high_action).unsqueeze(0).expand(2, -1)
     target, shot_arc, home, intercept_gate, _ = TAC.decode_tactical_action(high_output)
     effective_incoming = (flags[0] & intercept_gate) | flags[1]
+    _, anchor_xy = BS.causal_intercept_anchor(preview)
+    anchor_h = world_to_heading(anchor_xy - root_pos[:, :2], yaw)
+    internal_side = torch.where(anchor_h[:, 1] <= 0.0, -1.0, 1.0)
+    req_stroke = torch.where(effective_incoming & (~flags[1]), -internal_side, torch.zeros_like(internal_side))
     q_rel = raw[:, 17:40]
     expected_ll = OL.build_actor_obs(
         root_pos_court=root_pos,
@@ -444,6 +452,7 @@ def test_batched_preprocessing_matches_unbatched_reference():
         shot_arc=shot_arc,
         ball_incoming=effective_incoming,
         is_serve=flags[1],
+        req_stroke=req_stroke,
     )
     with torch.inference_mode():
         policy(raw)

@@ -59,6 +59,8 @@ def test_stage2a_dashboard_shows_strokes_and_hides_flat_curriculum_charts():
         "Episode_Termination/fall": 0.004,
         "Progress/iterations_completed": 78,
         "Stroke/struck_fh_frac": 0.1,
+        "Stroke/req_fh_match_rate": 0.15,
+        "Stroke/req_bh_match_rate": 0.04,
         "Stroke/fh_aim_ok_rate": 0.0,
         "Stroke/fh_elev_deg": -39.0,
         "Stroke/bh_net_cross_rate": 0.03,
@@ -74,6 +76,8 @@ def test_stage2a_dashboard_shows_strokes_and_hides_flat_curriculum_charts():
     assert metrics[f"{KEY_GROUP}/正手球合法回球率 (%)"] == 0.0
     assert metrics[f"{KEY_GROUP}/反手球合法回球率 (%)"] == 2.0
     assert metrics["正反手/用错拍面 (%)"] == 40.0 and metrics["正反手/正手拍面仰角 (度)"] == -39.0
+    assert metrics["要求正手/正手拍面命中率 (%)"] == 15.0
+    assert metrics["要求反手/反手拍面命中率 (%)"] == 4.0
     assert metrics["正反手/反手拍面偏离目标法线 (度)"] == 35.0
     assert not any(key.startswith("表现/") for key in metrics)  # every 表现 number is already in ①
     assert "训练/已完成轮数" not in metrics

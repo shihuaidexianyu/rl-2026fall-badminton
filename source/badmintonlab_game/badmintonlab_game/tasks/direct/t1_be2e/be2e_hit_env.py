@@ -1,7 +1,7 @@
 """Stage 2A–2C direct-physics hitting, official serve, and multi-rally environment (plan_ac.md §5).
 
 Subclasses :class:`T1Be2eEnv` so the robot kinematics, Option 1 uniform-radian action contract,
-fixed 216/240 observation layout, and Stage 1 locomotion rewards are shared verbatim with zero
+fixed 217/241 observation layout, and Stage 1 locomotion rewards are shared verbatim with zero
 code duplication.
 """
 
@@ -259,10 +259,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_max_dist_ep = torch.zeros(n, device=dev)
         self.chase_speed_sum = torch.zeros(n, device=dev)
         self.chase_speed_cnt = torch.zeros(n, device=dev)
-        # Arm-guard telemetry: right-arm RMS distance to the Stage 1.5 racket-ready pose while chasing.
+        # Arm-guard telemetry: right-arm RMS distance to the side-conditioned ready pose while chasing.
         guard_names = sorted(RW.RACKET_READY_RIGHT_ARM)
         self.guard_ids = torch.tensor([self.joint_names.index(k) for k in guard_names], device=dev, dtype=torch.long)
         self.guard_q = torch.tensor([RW.RACKET_READY_RIGHT_ARM[k] for k in guard_names], device=dev)
+        self.guard_q_bh = torch.tensor([RW.BH_GUARD[k] for k in guard_names], device=dev)
         self.chase_guard_rms_sum = torch.zeros(n, device=dev)
         self.chase_guard_cnt = torch.zeros(n, device=dev)
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
@@ -1064,7 +1065,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         loco_done = self.task_done & (self.hit_task == HIT_LOCO)
         return episode_end_flags(self.fallen, shot_done, external_timeout | loco_done)
 
-    # ================================================================== Observations (frozen 216 / 240)
+    # ================================================================== Observations (frozen 217 / 241)
     def _compute_obs(self) -> dict:
         data = self.robot.data
         root = self._root_local()
@@ -1101,6 +1102,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
             shot_arc=self.shot_arc,
             ball_incoming=bstate["ball_inc"],
             is_serve=bstate["is_serve"],
+            req_stroke=torch.where(
+                self.shot_side_latched & (~self.is_serve_shot),
+                -self.shot_required_side,
+                torch.zeros_like(self.shot_required_side),
+            ).float(),
         )
 
         # Critic 24-dim privileged extras (with live stage_task_onehot & shot_progress_priv)
@@ -1136,7 +1142,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         return {"policy": actor, "critic": critic}
 
     def _compute_obs_idx(self, env_ids: torch.Tensor) -> dict:
-        """Compute 216/240 observations ONLY for freshly reset ``env_ids`` (shuttle is parked -> zero RK4 cost)."""
+        """Compute 217/241 observations ONLY for freshly reset ``env_ids`` (shuttle is parked -> zero RK4 cost)."""
         m = len(env_ids)
         data = self.robot.data
         root = data.root_pos_w[env_ids] - self.scene.env_origins[env_ids]
@@ -1172,6 +1178,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             shot_arc=self.shot_arc[env_ids],
             ball_incoming=self._false_n[:m],
             is_serve=self._false_n[:m],
+            req_stroke=self._false_n[:m],
         )
         feet_force = self.feet_contact.data.force_matrix_w[env_ids].norm(dim=-1).amax(dim=-1)[:, self.feet_sensor_order]
         sweet_pos = data.body_link_pos_w[env_ids, self.sweet_id] - self.scene.env_origins[env_ids]
@@ -1484,27 +1491,33 @@ class T1Be2eHitEnv(T1Be2eEnv):
         far_chase = chase_active & (chase_dist > hrcfg.chase_vel_radius)
         self.chase_speed_sum += spd_xy * far_chase.float()
         self.chase_speed_cnt += far_chase.float()
-        guard = (chase_active & (~pre_swing)).float()
-        guard_err_sq = (data.joint_pos[:, self.guard_ids] - self.guard_q).square().mean(-1)
+        required_backhand = self.shot_required_side > 0
+        guard_target = torch.where(required_backhand.unsqueeze(-1), self.guard_q_bh, self.guard_q)
+        guard_err_sq = (data.joint_pos[:, self.guard_ids] - guard_target).square().mean(-1)
+        guard_ready = self.shot_side_latched & (self.shot_required_side != 0) & (~self.is_serve_shot)
+        guard = (chase_active & (~pre_swing) & guard_ready).float()
         guard_rms = guard_err_sq.sqrt()
         self.chase_guard_rms_sum += guard_rms * guard
         self.chase_guard_cnt += guard
         if hrcfg.arm_guard > 0.0:
             tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-            terms["arm_guard"] = RW.stage2_arm_guard_reward(
-                guard_err_sq,
-                tilt,
-                self.fallen,
-                ball_inc,
-                self.is_serve_shot,
-                t_pred_hit,
-                self.has_contact,
-                dt_hit,
-                weight=hrcfg.arm_guard,
-                sigma=hrcfg.arm_guard_sigma,
-                sigma_wide=hrcfg.arm_guard_sigma_wide,
-                release_s=hrcfg.arm_guard_release_s,
-                post_swing_s=hrcfg.swing_post_high_s,
+            terms["arm_guard"] = (
+                RW.stage2_arm_guard_reward(
+                    guard_err_sq,
+                    tilt,
+                    self.fallen,
+                    ball_inc,
+                    self.is_serve_shot,
+                    t_pred_hit,
+                    self.has_contact,
+                    dt_hit,
+                    weight=hrcfg.arm_guard,
+                    sigma=hrcfg.arm_guard_sigma,
+                    sigma_wide=hrcfg.arm_guard_sigma_wide,
+                    release_s=hrcfg.arm_guard_release_s,
+                    post_swing_s=hrcfg.swing_post_high_s,
+                )
+                * guard_ready.float()
             )
         chase_ns = chase_active & (~self.is_serve_shot)
         self.chase_yaw_abs_sum += yaw.abs() * chase_ns.float()
@@ -1573,6 +1586,25 @@ class T1Be2eHitEnv(T1Be2eEnv):
             sigma_wide=hrcfg.interval_approach_sigma_wide,
             normal_sigma=hrcfg.target_normal_sigma,
             normal_sigma_wide=hrcfg.target_normal_sigma_wide,
+        )
+        required_stroke = self.shot_side_latched & (self.shot_required_side != 0) & (~self.is_serve_shot)
+        face_contrast = RW.racket_face_contrast_step(
+            self._sub_rb_dist,
+            RW.quat_axis_x(self._rec["racket_quat"]),
+            -self.shot_required_side,
+            self.shot_target_normal,
+            sigma=hrcfg.interval_approach_sigma,
+            sigma_wide=hrcfg.interval_approach_sigma_wide,
+            normal_sigma=hrcfg.target_normal_sigma,
+            normal_sigma_wide=hrcfg.target_normal_sigma_wide,
+        )
+        step_score = torch.where(required_stroke, face_contrast, step_score)
+        wrong_face_approach_ev = RW.wrong_face_approach_penalty(
+            face_contrast,
+            required_stroke,
+            self.step_in_approach_win & (~self.fault) & (~self.fallen),
+            weight=hrcfg.wrong_face_approach,
+            dt=self.step_dt,
         )
         app_ev, self.best_approach_kern = RW.best_score_progress(
             active=self.step_in_approach_win & ~self.fault,
@@ -1753,6 +1785,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         )
         return {
             "racket_target": app_ev,
+            "wrong_face_approach": wrong_face_approach_ev,
             "out_progress": out_prog_ev,
             "contact": contact_ev,
             "hit_quality": hit_quality_ev,
@@ -1863,7 +1896,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 noise = (torch.rand((len(ready_idx), len(self.guard_ids)), device=dev) * 2.0 - 1.0) * float(
                     hcfg.ready_reset_noise_rad
                 )
-                joints[ready_idx.unsqueeze(1), self.guard_ids.unsqueeze(0)] = self.guard_q.unsqueeze(0) + noise
+                backhand_ready = torch.rand(len(ready_idx), device=dev) < 0.5
+                ready_target = torch.where(backhand_ready.unsqueeze(-1), self.guard_q_bh, self.guard_q)
+                joints[ready_idx.unsqueeze(1), self.guard_ids.unsqueeze(0)] = ready_target + noise
         limits = self.robot.data.soft_joint_pos_limits[env_ids]
         joints = joints.clamp(limits[..., 0], limits[..., 1])
         init_a_sent = torch.zeros_like(joints)
@@ -2405,6 +2440,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             log[f"Stroke/{name}_normal_err_deg"] = s_nerr[m].mean()
                         r = s_req == sign
                         if r.any():
+                            log[f"Stroke/req_{name}_match_rate"] = (s_face[r] == s_req[r]).float().mean()
                             log[f"Stroke/required_{name}_face_score"] = s_score[r].mean()
                 self._hit_cur_buf[0] += rec_legal_t.sum()
                 self._hit_cur_buf[1] += float(rec_legal_t.numel())

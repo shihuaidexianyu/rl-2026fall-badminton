@@ -80,6 +80,8 @@ class Stage4HierarchicalPolicy(nn.Module):
         self.register_buffer("self_hist", torch.zeros(0, 2, 7))
         self.register_buffer("opp_hist", torch.zeros(0, 2, 7))
         self.register_buffer("ball_hist", torch.zeros(0, 5, 6))
+        self.register_buffer("stroke_side", torch.zeros(0, dtype=torch.int8))
+        self.register_buffer("stroke_was_incoming", torch.zeros(0, dtype=torch.bool))
         self.batch_size = 0
 
     def _allocate(self, batch_size: int, reference: torch.Tensor) -> None:
@@ -88,6 +90,8 @@ class Stage4HierarchicalPolicy(nn.Module):
         self.self_hist = torch.zeros((batch_size, 2, 7), device=reference.device, dtype=reference.dtype)
         self.opp_hist = torch.zeros((batch_size, 2, 7), device=reference.device, dtype=reference.dtype)
         self.ball_hist = torch.zeros((batch_size, 5, 6), device=reference.device, dtype=reference.dtype)
+        self.stroke_side = torch.zeros((batch_size,), device=reference.device, dtype=torch.int8)
+        self.stroke_was_incoming = torch.zeros((batch_size,), device=reference.device, dtype=torch.bool)
         self.batch_size = batch_size
 
     def forward(self, raw: torch.Tensor) -> torch.Tensor:
@@ -171,6 +175,19 @@ class Stage4HierarchicalPolicy(nn.Module):
         )
         effective_incoming = (flags[0] & intercept_gate) | flags[1]
 
+        self.stroke_side = torch.where(reset, torch.zeros_like(self.stroke_side), self.stroke_side)
+        self.stroke_was_incoming = torch.where(
+            reset, torch.zeros_like(self.stroke_was_incoming), self.stroke_was_incoming
+        )
+        receiving = effective_incoming & (~flags[1])
+        newly_incoming = receiving & (~self.stroke_was_incoming)
+        _, anchor_xy = BS.causal_intercept_anchor(preview)
+        anchor_h = world_to_heading(anchor_xy - root_pos[:, :2], yaw)
+        internal_side = torch.where(anchor_h[:, 1] <= 0.0, -1, 1).to(torch.int8)
+        self.stroke_side = torch.where(newly_incoming, internal_side, self.stroke_side)
+        self.stroke_was_incoming = receiving
+        req_stroke = -self.stroke_side.float()
+
         # Reset states are initialized before constructing the current low-level observation.
         reset_q = reset.unsqueeze(0).unsqueeze(-1)
         self.q_hist = torch.where(reset_q, q_rel.unsqueeze(0), self.q_hist)
@@ -207,6 +224,7 @@ class Stage4HierarchicalPolicy(nn.Module):
             shot_arc=shot_arc,
             ball_incoming=effective_incoming,
             is_serve=flags[1],
+            req_stroke=req_stroke,
         )
         a_raw = self.low_level_actor(ll_obs.to(inference_device))
         q_target = torch.maximum(torch.minimum(self.default_q + 0.5 * a_raw, self.target_upper), self.target_lower)

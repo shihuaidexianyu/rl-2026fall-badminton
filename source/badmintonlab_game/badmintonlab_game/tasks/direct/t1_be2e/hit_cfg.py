@@ -68,7 +68,7 @@ class Be2eHitTaskCfg:
     inflight_push_prob: float = 0.0
     inflight_push_vel: tuple[float, float] = (0.15, 0.35)
     # Fraction of non-serve episodes (HIT_LOCO / HIT_RECEIVE / HIT_RALLY) whose right arm starts
-    # directly at RACKET_READY_RIGHT_ARM (matching receive/mid-rally readiness) instead of hanging.
+    # in a ready pose instead of hanging. Ready starts split evenly between forehand and backhand guards.
     # HIT_SERVE always resets hanging to match official eval-play, and eval_stage2.py forces 0.0.
     ready_reset_prob: float = 0.70
     ready_reset_noise_rad: float = 0.05
@@ -89,6 +89,7 @@ class Be2eHitRewardCfg:
     # one where an arc reward applies). Identical for a forehand and its mirrored backhand.
     interval_approach: float = 8.0
     interval_approach_active: float = 0.0
+    wrong_face_approach: float = 4.0
     interval_approach_sigma: float = 0.30
     interval_approach_sigma_wide: float = 0.95
     target_normal_sigma: float = 0.50
@@ -185,10 +186,10 @@ class Be2eHitRewardCfg:
     joint_power_swing_other_scale: float = 0.50
     joint_power_chase_leg_scale: float = 0.35
     joint_power_idle_mult: float = 1.35
-    # Lightweight non-swing racket-ready guard maintenance (RACKET_READY_RIGHT_ARM).
+    # Side-conditioned non-swing racket-ready guard maintenance (forehand or BH_GUARD).
     # Strictly gated OFF during serve drop, pre-swing (t_pred_hit < arm_guard_release_s), and
     # post-contact follow-through (dt_hit <= swing_post_high_s).
-    arm_guard: float = 0.35
+    arm_guard: float = 1.5
     arm_guard_sigma: float = 0.25
     arm_guard_sigma_wide: float = 1.10
     arm_guard_release_s: float = 0.45
@@ -221,7 +222,7 @@ class Be2eHitCurriculumCfg:
 
 @configclass
 class T1Be2eHitEnvCfg(T1Be2eLocoEnvCfg):
-    """Stage 2 base hitting & serve environment (frozen 216/240 contract, direct PhysX ball collision)."""
+    """Stage 2 base hitting & serve environment (frozen 217/241 contract, direct PhysX ball collision)."""
 
     episode_length_s = 10.0
     hit: Be2eHitTaskCfg = Be2eHitTaskCfg()

@@ -36,7 +36,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--body_checkpoint", required=True)
     parser.add_argument("--upper_checkpoint", required=True)
-    parser.add_argument("--mean_obs", required=True, help="JSON with a 216-entry 'mean_obs' (plain-pass probe mean).")
+    parser.add_argument(
+        "--mean_obs", required=True, help="JSON with a current-layout 'mean_obs' (plain-pass probe mean)."
+    )
     parser.add_argument("--split", nargs="+", choices=sorted(ACTOR_SPLITS), required=True)
     parser.add_argument("--output_dir", required=True)
     parser.add_argument("--overshoot", type=float, default=1.5, help="Recorded low-level target overshoot scale.")

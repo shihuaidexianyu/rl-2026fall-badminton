@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import torch
 from badmintonlab_game.be2e import arm_sweep as AS
+from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import Be2eActorCritic
 from badmintonlab_game.be2e.ppo import ACTION_MASK_KEY, Be2ePPO, masked_log_prob
 from badmintonlab_game.be2e.rewards import RACKET_READY_RIGHT_ARM
@@ -154,7 +155,12 @@ def test_ppo_update_leaves_policy_outputs_of_overridden_joints_untouched():
     mask = torch.ones(n, 23)
     mask[:, arm] = 0.0  # every env swept: the policy never drove these joints
     obs = TensorDict(
-        {"policy": torch.randn(n, 216), "critic": torch.randn(n, 240), ACTION_MASK_KEY: mask}, batch_size=[n]
+        {
+            "policy": torch.randn(n, OL.ACTOR_DIM),
+            "critic": torch.randn(n, OL.CRITIC_DIM),
+            ACTION_MASK_KEY: mask,
+        },
+        batch_size=[n],
     )
     policy = Be2eActorCritic(obs=obs, obs_groups={"policy": ["policy"], "critic": ["critic"]}, num_actions=23)
     ppo = Be2ePPO(

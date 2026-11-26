@@ -62,7 +62,7 @@ def test_tactical_action_decode_encode_and_zero_center():
 
 
 def test_180_degree_mirror_symmetry_low_and_high_level():
-    """Rotating robots + shuttle by 180 deg around Z must give IDENTICAL 216-dim LL & 76-dim HL obs."""
+    """Rotating robots + shuttle by 180 deg around Z must give IDENTICAL 217-dim LL & 76-dim HL obs."""
     n = 6
     torch.manual_seed(7)
     p0_pos = torch.stack(
@@ -131,7 +131,7 @@ def test_180_degree_mirror_symmetry_low_and_high_level():
     assert hl0.shape == (n, OL.HL_DIM)
     assert torch.allclose(hl0, hl1, atol=1e-5)
 
-    # Compare 216-dim LL obs (heading-frame vectors must be invariant!)
+    # Compare 217-dim LL obs (heading-frame vectors and latched stroke must be invariant).
     z_j = torch.zeros((n, NUM_JOINTS))
     z_ang = torch.zeros((n, 3))
     tgt = torch.tensor([[4.5, -1.2]]).expand(n, 2)
@@ -163,6 +163,7 @@ def test_180_degree_mirror_symmetry_low_and_high_level():
         shot_arc=arc,
         ball_incoming=BS.compute_ball_flags(bp0_c, bv0_c)[0],
         is_serve=BS.compute_ball_flags(bp0_c, bv0_c)[1],
+        req_stroke=torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0]),
     )
     ll1 = OL.build_actor_obs(
         root_pos_court=TAC.canonicalize_pos(p1_pos, 1),
@@ -189,6 +190,7 @@ def test_180_degree_mirror_symmetry_low_and_high_level():
         shot_arc=arc,
         ball_incoming=BS.compute_ball_flags(bp1_c, bv1_c)[0],
         is_serve=BS.compute_ball_flags(bp1_c, bv1_c)[1],
+        req_stroke=torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0]),
     )
     assert ll0.shape == (n, OL.ACTOR_DIM)
     assert torch.allclose(ll0, ll1, atol=1e-5)

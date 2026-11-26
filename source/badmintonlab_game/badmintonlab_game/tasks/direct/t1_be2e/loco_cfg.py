@@ -444,7 +444,7 @@ class T1Be2eLocoReadyEnvCfg(T1Be2eLocoEnvCfg):
 
 @configclass
 class T1Be2eS1bEvalEnvCfg(T1Be2eLocoEnvCfg):
-    """Frozen S1b evaluation scene exposing the 216-dim be2e observation."""
+    """Frozen S1b evaluation scene exposing the 217-dim be2e observation."""
 
     episode_length_s = 300.0
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import torch
 
-from .network import infer_ln_mlp_hidden_dims
+from .network import expand_actor_input_state_dict, infer_ln_mlp_hidden_dims
 from .obs_layout import ACTOR_DIM, actor_split_indices
 
 
@@ -26,6 +26,7 @@ def _plain_actor(state_dict: dict[str, torch.Tensor], prefix: str) -> tuple[dict
     actor = {k[len(prefix) :]: v for k, v in state_dict.items() if k.startswith(prefix)}
     if not actor or "upper_act_idx" in actor:
         raise ValueError(f"Expected a plain LayerNorm MLP actor under {prefix!r}")
+    actor = expand_actor_input_state_dict(actor, target_dim=ACTOR_DIM)
     hidden = infer_ln_mlp_hidden_dims(actor, prefix="")
     last = 3 * len(hidden)  # Linear, LayerNorm, activation per hidden layer, then the output Linear.
     if f"{last}.weight" not in actor or actor["0.weight"].shape[1] != ACTOR_DIM:

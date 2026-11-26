@@ -273,6 +273,14 @@ def main() -> None:
             )
 
         a_sent = [torch.zeros((1, NUM_JOINTS), device=dev), torch.zeros((1, NUM_JOINTS), device=dev)]
+        stroke_side = [
+            torch.zeros(1, dtype=torch.int8, device=dev),
+            torch.zeros(1, dtype=torch.int8, device=dev),
+        ]
+        stroke_was_incoming = [
+            torch.zeros(1, dtype=torch.bool, device=dev),
+            torch.zeros(1, dtype=torch.bool, device=dev),
+        ]
         proprio_hist = [OL.ProprioHistory(1, dev), OL.ProprioHistory(1, dev)]
         tactical_hist = [TacticalHistory(1, dev), TacticalHistory(1, dev)]
         id0 = torch.tensor([0], dtype=torch.long, device=dev)
@@ -348,8 +356,16 @@ def main() -> None:
             data = robots[side].data
             yaw_w = yaw_from_quat(data.root_quat_w)
             yaw_c = canonicalize_yaw(yaw_w, side)
+            receiving = ball_inc & (~is_srv)
+            newly_incoming = receiving & (~stroke_was_incoming[side])
+            _, anchor_xy = BS.causal_intercept_anchor(prev)
+            root_canon = canonicalize_pos(data.root_pos_w - orig, side)
+            anchor_h = world_to_heading(anchor_xy - root_canon[:, :2], yaw_c)
+            internal_side = torch.where(anchor_h[:, 1] <= 0.0, -1, 1).to(torch.int8)
+            stroke_side[side] = torch.where(newly_incoming, internal_side, stroke_side[side])
+            stroke_was_incoming[side].copy_(receiving)
             return OL.build_actor_obs(
-                root_pos_court=canonicalize_pos(data.root_pos_w - orig, side),
+                root_pos_court=root_canon,
                 yaw=yaw_c,
                 gravity_b=data.projected_gravity_b,
                 lin_vel_h=world_to_heading(data.root_lin_vel_w, yaw_w),
@@ -370,12 +386,15 @@ def main() -> None:
                 shot_arc=arc,
                 ball_incoming=ball_inc,
                 is_serve=is_srv,
+                req_stroke=-stroke_side[side].float(),
             )
 
         def _reset_point(server_side: int):
             base._reset_idx(id0)
             _set_server_drop(base, server_side)
             for side in (0, 1):
+                stroke_side[side][id0] = 0
+                stroke_was_incoming[side][id0] = False
                 q_rel = robots[side].data.joint_pos[id0] - contracts[side].default_q
                 a_sent[side].zero_()
                 proprio_hist[side].reset(id0, q_rel, torch.zeros_like(q_rel))
