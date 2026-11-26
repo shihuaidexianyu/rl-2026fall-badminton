@@ -1,0 +1,39 @@
+{
+  "commands": 507,
+  "travel_speed": 0.5421609878540039,
+  "arrival_rate": 0.8205128312110901,
+  "deadline_stable_rate": 0.848557710647583,
+  "fall_rate": 0.00788954645395279,
+  "deadline_stable_denominator": 416,
+  "acceptance": {
+    "travel_speed": false,
+    "arrival_rate": true,
+    "deadline_stable_rate": true,
+    "fall_rate": true,
+    "passed": false
+  },
+  "sprint_brake": {
+    "commands": 507,
+    "peak_speed_samples": 507,
+    "mean_peak_speed_mps": 1.0434765815734863,
+    "deadline_observed": 416,
+    "mean_deadline_speed_mps": 0.04362262040376663,
+    "stopped_at_deadline": 403,
+    "stopped_at_deadline_rate": 0.96875,
+    "mean_peak_to_deadline_reduction_mps": 0.9834878444671631
+  },
+  "racket_touch_rate": 0.0,
+  "torque_saturation_rate": 0.007249731570482254,
+  "target_clip_rate": 0.008021204732358456,
+  "target_overshoot_scale": 1.5,
+  "low_level_contract_source": "explicit_override",
+  "recoil_stress_test": false,
+  "stage1_gate": {
+    "travel_speed_058": true,
+    "arrival_70": true,
+    "stable_70": true,
+    "fall_1p5": true,
+    "racket_0p5": true,
+    "passed": true
+  }
+}

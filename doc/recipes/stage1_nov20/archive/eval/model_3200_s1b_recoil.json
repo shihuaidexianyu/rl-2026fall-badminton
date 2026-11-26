@@ -1,0 +1,27 @@
+{
+  "commands": 505,
+  "travel_speed": 0.5331307649612427,
+  "arrival_rate": 0.7663366198539734,
+  "deadline_stable_rate": 0.7456359267234802,
+  "fall_rate": 0.0019801980815827847,
+  "deadline_stable_denominator": 401,
+  "acceptance": {
+    "travel_speed": false,
+    "arrival_rate": true,
+    "deadline_stable_rate": true,
+    "fall_rate": true,
+    "passed": false
+  },
+  "racket_touch_rate": 0.0,
+  "torque_saturation_rate": 0.005483753513544798,
+  "target_clip_rate": 0.05906553193926811,
+  "recoil_stress_test": true,
+  "stage1_gate": {
+    "travel_speed_058": false,
+    "arrival_70": true,
+    "stable_70": true,
+    "fall_1p5": true,
+    "racket_0p5": true,
+    "passed": false
+  }
+}

@@ -1,0 +1,343 @@
+diff --git a/scripts/be2e/plot_curve.py b/scripts/be2e/plot_curve.py
+index 7740787..b24ef4c 100755
+--- a/scripts/be2e/plot_curve.py
++++ b/scripts/be2e/plot_curve.py
+@@ -268,6 +268,10 @@ def diagnose_health(log: ParsedLog) -> list[str]:
+         ready = log.latest("Loco/ready_rate") or 0.0
+         if it >= 100 and air < 1e-4 and prog < 0.02:
+             notes.append("🚨 警告：检测到疑似「死站不动」局部最优（feet_air_time≈0, progress_best≈0）")
++        elif it >= 150 and air < 0.005 and track < 0.02:
++            notes.append(
++                f"🚨 警告：检测到疑似「双脚贴地慢蹭」局部最优（feet_air_time={air:.4f}, progress={prog:.3f}, track={track:.3f}）"
++            )
+         elif it >= 80 and air > 0.05 and prog < 0.06 and track < 0.03:
+             notes.append("🚨 警告：检测到疑似「原地踏步」刷分（feet_air_time高，但前进进度与速度跟踪极低）")
+         elif it >= 60 and (fall or 0.0) > 0.85 and track > 0.12 and (ep_len or 400.0) < 120.0:
+diff --git a/source/badmintonlab_game/badmintonlab_game/be2e/action_contract.py b/source/badmintonlab_game/badmintonlab_game/be2e/action_contract.py
+index 1aaa132..b2de414 100644
+--- a/source/badmintonlab_game/badmintonlab_game/be2e/action_contract.py
++++ b/source/badmintonlab_game/badmintonlab_game/be2e/action_contract.py
+@@ -16,9 +16,11 @@ TRAIN_ACTION_SCALE: float = 0.5
+ """Uniform physical radian increment per action unit during training."""
+ 
+ # Per-joint-group exploration stds in training action units (multiply by 0.5 for rad).
+-# Legs / waist / ankles: 0.26 (= 0.13 rad ~ 7.5 deg), cap 0.45 (= 0.225 rad).
+-# Shoulders / elbows:    0.28 (= 0.14 rad ~ 8 deg), cap 0.55 (= 0.275 rad).
+-# Head:                  0.10 (= 0.05 rad ~ 3 deg), cap 0.20 (= 0.10 rad).
++# Matched to the working Booster T1 physical exploration envelope (~0.25-0.45 rad on hips/knees):
++# Hip / Knee / Waist:    0.55 (= 0.275 rad ~ 16 deg), cap 0.90 (= 0.45 rad ~ 26 deg).
++# Ankles:                0.35 (= 0.175 rad ~ 10 deg), cap 0.65 (= 0.325 rad ~ 19 deg).
++# Shoulders / Elbows:    0.35 (= 0.175 rad ~ 10 deg), cap 0.80 (= 0.40 rad ~ 23 deg).
++# Head:                  0.12 (= 0.06 rad ~ 3.4 deg), cap 0.25 (= 0.125 rad ~ 7 deg).
+ STD_MIN: float = 0.03
+ 
+ 
+@@ -29,14 +31,17 @@ def per_joint_std_bounds(joint_names: Sequence[str]) -> tuple[list[float], list[
+     max_std: list[float] = []
+     for name in joint_names:
+         if "Shoulder" in name or "Elbow" in name:
+-            init_std.append(0.28)
+-            max_std.append(0.55)
++            init_std.append(0.35)
++            max_std.append(0.80)
+         elif "Head" in name:
+-            init_std.append(0.10)
+-            max_std.append(0.20)
++            init_std.append(0.12)
++            max_std.append(0.25)
++        elif "Ankle" in name:
++            init_std.append(0.35)
++            max_std.append(0.65)
+         else:
+-            init_std.append(0.26)
+-            max_std.append(0.45)
++            init_std.append(0.55)
++            max_std.append(0.90)
+         min_std.append(STD_MIN)
+     return init_std, min_std, max_std
+ 
+diff --git a/source/badmintonlab_game/badmintonlab_game/be2e/rewards.py b/source/badmintonlab_game/badmintonlab_game/be2e/rewards.py
+index 54f88a3..2ba4c7a 100644
+--- a/source/badmintonlab_game/badmintonlab_game/be2e/rewards.py
++++ b/source/badmintonlab_game/badmintonlab_game/be2e/rewards.py
+@@ -52,20 +52,21 @@ def braking_vel_ref(
+ def adaptive_vel_track(
+     v_h: torch.Tensor,
+     v_ref: torch.Tensor,
+-    w_narrow: float = 2.5,
+-    w_wide: float = 1.0,
+-    w_lin: float = 2.5,
+-    subtract_zero_baseline: bool = True,
++    w_narrow: float = 3.0,
++    w_wide: float = 1.5,
++    w_lin: float = 1.0,
++    subtract_zero_baseline: bool = False,
+     moving_thresh: float = 0.15,
+     gauss_gate: torch.Tensor | None = None,
+ ) -> tuple[torch.Tensor, torch.Tensor]:
+     """Narrow + wide Gaussian + SIGNED linear forward-projection velocity tracking.
+ 
+-    When ``subtract_zero_baseline`` is enabled and ``|v_ref| > moving_thresh``:
+-    * The linear projection ``w_lin * clip((v_h . u_ref) / |v_ref|, -1, 1)`` is SIGNED
+-      so any zero-displacement forward/backward torso swaying cancels identically to 0.
+-    * Optional ``gauss_gate`` (e.g. ``stepped_gate`` requiring >0.15 m net travel) blocks
+-      in-place rocking from harvesting the asymmetric Gaussian tail.
++    * By default (``subtract_zero_baseline=False``), Gaussian tracking provides a positive
++      alive baseline (preventing suicide diving under gentle fall penalties) while the
++      signed linear projection ``w_lin * clip((v_h . u_ref) / |v_ref|, -1, 1)`` adds a
++      strong forward gradient at ``v = 0`` whose integral over zero-displacement torso sway is 0.
++    * When ``subtract_zero_baseline=True``, the zero-velocity Gaussian value is subtracted
++      and optional ``gauss_gate`` scales the Gaussian terms during moving commands.
+     """
+     ref_speed = v_ref.norm(dim=-1)
+     err_sq = (v_h - v_ref).square().sum(dim=-1)
+@@ -73,12 +74,16 @@ def adaptive_vel_track(
+     sig_w = (0.50 * ref_speed).clamp_min(0.60)
+     k_n = gauss(err_sq, sig_n)
+     k_w = gauss(err_sq, sig_w)
++    moving = ref_speed > moving_thresh
++    u_ref = v_ref / ref_speed.clamp_min(1e-6).unsqueeze(-1)
++    v_along_signed = (v_h * u_ref).sum(dim=-1)
++    lin_term = (
++        w_lin * (v_along_signed / ref_speed.clamp_min(0.30)).clamp(-1.0, 1.0)
++        if w_lin != 0.0
++        else torch.zeros_like(ref_speed)
++    )
+     if subtract_zero_baseline:
+-        moving = ref_speed > moving_thresh
+         ref_sq = ref_speed.square()
+-        u_ref = v_ref / ref_speed.clamp_min(1e-6).unsqueeze(-1)
+-        v_along_signed = (v_h * u_ref).sum(dim=-1)
+-        lin_term = w_lin * (v_along_signed / ref_speed.clamp_min(0.30)).clamp(-1.0, 1.0)
+         k_n_eff = torch.where(moving, (k_n - gauss(ref_sq, sig_n)).clamp_min(0.0), k_n)
+         k_w_eff = torch.where(moving, (k_w - gauss(ref_sq, sig_w)).clamp_min(0.0), k_w)
+         fwd_pos = (~moving) | (v_along_signed > 0.0)
+@@ -90,7 +95,8 @@ def adaptive_vel_track(
+             k_w_eff = k_w_eff * g
+         rew = w_narrow * k_n_eff + w_wide * k_w_eff + torch.where(moving, lin_term, torch.zeros_like(lin_term))
+         return rew, k_n_eff
+-    return w_narrow * k_n + w_wide * k_w, k_n
++    rew = w_narrow * k_n + w_wide * k_w + torch.where(moving, lin_term, torch.zeros_like(lin_term))
++    return rew, k_n
+ 
+ 
+ def best_distance_progress(
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/agents.py b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/agents.py
+index 199467e..10cb611 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/agents.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/agents.py
+@@ -22,7 +22,7 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
+     value_loss_coef: float = 1.0
+     use_clipped_value_loss: bool = True
+     clip_param: float = 0.2
+-    entropy_coef: float = 0.001
++    entropy_coef: float = 0.003
+     num_learning_epochs: int = 4
+     num_mini_batches: int = 8
+     learning_rate: float = 1.0e-4
+@@ -45,6 +45,7 @@ class Be2ePPOAlgorithmCfg(RslRlPpoAlgorithmCfg):
+ class Be2eHitPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
+     """Stage 2 transfer PPO: Critic EV>=0.85 unfreeze (<=30 iters) + 15-iter Actor warmup + KL<=0.015."""
+ 
++    entropy_coef: float = 0.001
+     learning_rate: float = 1.0e-4
+     critic_learning_rate: float = 3.0e-4
+     desired_kl: float = 0.01
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env.py b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env.py
+index 39ac354..e89ca6e 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env.py
+@@ -672,16 +672,16 @@ class T1Be2eEnv(DirectRLEnv):
+             1.0 - (tilt - cfg.upright_tilt_full) / max(cfg.upright_tilt_zero - cfg.upright_tilt_full, 1e-4)
+         ).clamp(0.0, 1.0)
+ 
+-        # Anti-sway stepped gate: 0 while net forward travel <= 0.15 m (torso sway radius), 1 by 0.50 m
++        # Stepping gate: floor=0.40 breaks the first-step Catch-22 (immediate liftoff credit),
++        # ramping smoothly to 1.0 once moving forward at fwd_gate_speed so walking strictly beats marching.
+         at_goal = dist < cfg.stop_radius
+         moving_cmd = (v_ref_mag > cfg.gait_cmd_speed) | (w_ref.abs() > cfg.gait_cmd_yaw)
+         u_ref = v_ref / v_ref_mag.clamp_min(1e-6).unsqueeze(-1)
+         v_along = (v_h * u_ref).sum(dim=-1).clamp_min(0.0)
+         move_far = (v_ref_mag > 0.20) & (~at_goal)
+-        net_travel = (self.initial_distance - self.min_dist_so_far).clamp_min(0.0)
+-        stepped_gate = torch.where(move_far, ((net_travel - 0.15) / 0.35).clamp(0.0, 1.0), torch.ones_like(net_travel))
+-        fwd_gate = torch.where(
+-            move_far, stepped_gate * (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0), torch.ones_like(v_along)
++        fwd_frac = (v_along / cfg.fwd_gate_speed).clamp(0.0, 1.0)
++        air_gate = torch.where(
++            move_far, cfg.air_time_floor + (1.0 - cfg.air_time_floor) * fwd_frac, torch.ones_like(fwd_frac)
+         )
+ 
+         terms: dict[str, torch.Tensor] = {}
+@@ -691,8 +691,7 @@ class T1Be2eEnv(DirectRLEnv):
+             cfg.vel_track_narrow,
+             cfg.vel_track_wide,
+             cfg.vel_track_lin,
+-            subtract_zero_baseline=True,
+-            gauss_gate=stepped_gate,
++            subtract_zero_baseline=cfg.subtract_zero_baseline,
+         )
+         terms["vel_track"] = upright_gate * vel_rew
+ 
+@@ -700,20 +699,18 @@ class T1Be2eEnv(DirectRLEnv):
+         terms["stall_penalty"] = cfg.stall_penalty * move_far.float() * stall_frac
+ 
+         yaw_err_sq = (w_z - w_ref).square()
+-        terms["yaw_track"] = (
+-            upright_gate
+-            * fwd_gate
+-            * (cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0))
++        terms["yaw_track"] = upright_gate * (
++            cfg.yaw_track_narrow * RW.gauss(yaw_err_sq, 0.5) + cfg.yaw_track_wide * RW.gauss(yaw_err_sq, 1.0)
+         )
+ 
+-        # Gait shaping (off inside stop_radius; air_time strictly gated by upright + forward velocity v_along!)
++        # Gait shaping (off inside stop_radius; 40% floor on liftoff -> 100% when walking forward)
+         gait = (moving_cmd & (~at_goal)).float()
+         touchdown = self.feet_contact.compute_first_contact(self.step_dt)[:, self.feet_sensor_order]
+         air = self.feet_contact.data.last_air_time[:, self.feet_sensor_order]
+         low_t, high_t = cfg.air_time_target
+         score = (air / low_t).clamp(0.0, 1.0) - ((air - high_t) / high_t).clamp(0.0, 1.0)
+         score = torch.where(air > cfg.air_time_min, score, torch.zeros_like(score))
+-        air_event = upright_gate * fwd_gate * gait * (touchdown.float() * score).sum(-1)
++        air_event = upright_gate * air_gate * gait * (touchdown.float() * score).sum(-1)
+ 
+         support = self._foot_support()
+         foot_pos = data.body_link_pos_w[:, self.foot_ids]
+@@ -744,10 +741,10 @@ class T1Be2eEnv(DirectRLEnv):
+             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
+         )
+ 
+-        # Gentle arm_ready ONLY on non-recoil envs and gated by forward progress during moving commands
++        # Gentle arm_ready ONLY on non-recoil envs (positive alive baseline, gated by upright)
+         arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
+         terms["arm_ready"] = (
+-            cfg.arm_ready * fwd_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
++            cfg.arm_ready * upright_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
+         )
+ 
+         # Physical regularization + Option 1 OOB pullback
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env_cfg.py b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env_cfg.py
+index 659cfc3..2ef7bcf 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env_cfg.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_env_cfg.py
+@@ -20,6 +20,8 @@ from badmintonlab_game.tasks.manager_based.badmintonlab_game.badminton_scene_cfg
+ )
+ from badmintonlab_game.tasks.manager_based.badmintonlab_game.mdp.events import spawn_urdf_with_racket_material
+ 
++from .contact_sensor import Be2eContactSensor
++
+ _OFFICIAL_SCENE = DualAgentSceneCfg(num_envs=1, env_spacing=15.0)
+ _GROUND_PRIM = _racket_sensor(0, ground=True).filter_prim_paths_expr[0]
+ _SHUTTLE_PRIM = "{ENV_REGEX_NS}/Shuttle"
+@@ -31,6 +33,7 @@ SUPPORT_BODIES = ("AL.*", "AR.*", "left_hand_link", "right_hand_link", "racket_l
+ 
+ def _bodies_sensor(bodies: tuple[str, ...], history: int, target: str, air_time: bool = False) -> ContactSensorCfg:
+     return ContactSensorCfg(
++        class_type=Be2eContactSensor,
+         prim_path=f"{_ROBOT_PRIM}/({'|'.join(bodies)})",
+         history_length=history,
+         track_air_time=air_time,
+@@ -47,6 +50,7 @@ class T1Be2eSceneCfg(InteractiveSceneCfg):
+     robot = BOOSTER_T1_CFG.replace(prim_path=_ROBOT_PRIM)
+     shuttle = _OFFICIAL_SCENE.shuttle
+     racket_contact = ContactSensorCfg(
++        class_type=Be2eContactSensor,
+         prim_path=f"{_ROBOT_PRIM}/racket_link",
+         history_length=DECIMATION,
+         track_air_time=False,
+@@ -98,7 +102,7 @@ class Be2eLocoCurriculumCfg:
+         (2.0, 1.5, 1.3),
+         (2.8, 2.2, 2.0),
+     )
+-    fall_penalties: tuple[float, ...] = (-10.0, -8.0, -8.0)
++    fall_penalties: tuple[float, ...] = (-2.5, -5.0, -8.0)
+     recoil_scales: tuple[float, ...] = (0.0, 0.5, 1.0)
+     push_scales: tuple[float, ...] = (0.0, 0.6, 1.0)
+     fixed_delay_s: float = 0.010
+@@ -137,18 +141,20 @@ class Be2eLocoRewardCfg:
+ 
+     a_brake: float = 2.5
+     r_dead: float = 0.08
+-    vel_track_narrow: float = 2.5
+-    vel_track_wide: float = 1.0
+-    vel_track_lin: float = 2.0
++    vel_track_narrow: float = 3.0
++    vel_track_wide: float = 1.5
++    vel_track_lin: float = 1.0
++    subtract_zero_baseline: bool = False
+     fwd_gate_speed: float = 0.35
++    air_time_floor: float = 0.40
+     upright_tilt_full: float = 0.18
+     upright_tilt_zero: float = 0.42
+-    stall_penalty: float = -0.4
++    stall_penalty: float = 0.0
+     stall_speed_thresh: float = 0.25
+     progress_best: float = 2.5
+     yaw_track_narrow: float = 1.0
+     yaw_track_wide: float = 0.3
+-    feet_air_time: float = 1.0
++    feet_air_time: float = 1.5
+     air_time_target: tuple[float, float] = (0.25, 0.35)
+     air_time_min: float = 0.05
+     foot_clearance: float = -0.4
+diff --git a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_hit_env.py b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_hit_env.py
+index db037f9..615990c 100644
+--- a/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_hit_env.py
++++ b/source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/be2e_hit_env.py
+@@ -708,7 +708,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
+         valid_cmd = (~(self.command_racket_failed & is_loco)).float()
+ 
+         terms: dict[str, torch.Tensor] = {}
+-        vel_rew, track_narrow = RW.adaptive_vel_track(v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide)
++        vel_rew, track_narrow = RW.adaptive_vel_track(
++            v_h, v_ref, cfg.vel_track_narrow, cfg.vel_track_wide, cfg.vel_track_lin
++        )
+         terms["vel_track"] = not_inc * vel_rew
+         yaw_err_sq = (w_z - w_ref).square()
+         terms["yaw_track"] = not_inc * (
+diff --git a/tests/test_be2e_core.py b/tests/test_be2e_core.py
+index e6a0476..596ee75 100644
+--- a/tests/test_be2e_core.py
++++ b/tests/test_be2e_core.py
+@@ -207,23 +207,33 @@ def test_rewards_anti_hacking_properties():
+     r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
+     assert r_acc[0] > r_acc[1] > r_acc[2]
+ 
+-    # 4. Signed velocity tracking cancels in-place forward/backward swaying identically to 0!
++    # 4. Positive alive baseline (default) + signed linear gradient + sway cancellation under subtracted mode
+     v_ref = torch.tensor([[0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.0, 0.0]])
+     v_h = torch.tensor([[0.0, 0.0], [0.0, 0.3], [-0.25, 0.0], [0.25, 0.0], [0.0, 0.0]])
+-    stepped = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0])  # still inside 15 cm sway radius
++    vel_pos, k_pos = RW.adaptive_vel_track(v_h, v_ref)
++    assert vel_pos[0].item() > 0.15  # positive alive baseline at v=0 (prevents suicide diving)
++    assert vel_pos[3].item() > vel_pos[0].item() + 0.35  # strong positive forward slope right at v=0
++    assert vel_pos[2].item() < vel_pos[0].item()  # backward drift strictly penalized relative to v=0
++    assert k_pos[0].item() < 1e-3  # narrow track kernel still ~0 at standstill (no false L0 promotion)
++    stepped = torch.tensor([0.0, 0.0, 0.0, 0.0, 1.0])
+     vel_r, k_n = RW.adaptive_vel_track(v_h, v_ref, subtract_zero_baseline=True, gauss_gate=stepped)
+-    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0  # standstill
+-    assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0  # pure sideways bobbing
++    assert vel_r[0].item() == 0.0 and k_n[0].item() == 0.0
++    assert vel_r[1].item() == 0.0 and k_n[1].item() == 0.0
+     assert math.isclose(vel_r[2].item() + vel_r[3].item(), 0.0, abs_tol=1e-5)  # +0.25 / -0.25 sway cancels to 0!
+-    assert vel_r[3].item() > 0.5  # strong positive forward gradient on real forward step
+-    assert vel_r[4].item() > 3.0  # standing still on v_ref=0 still pays full hold score
++    assert vel_r[4].item() > 4.0  # standing still on v_ref=0 pays full hold score
+ 
+ 
+ def test_be2e_actor_critic_and_ppo_lifecycle():
+     n, t = 16, 8
+     obs = TensorDict({"policy": torch.randn(n, 216), "critic": torch.randn(n, 240)}, batch_size=[n])
+-    joint_names = [f"Hip_{i}" for i in range(13)] + [f"Shoulder_{i}" for i in range(8)] + ["Head_0", "Head_1"]
++    joint_names = (
++        [f"Hip_{i}" for i in range(9)]
++        + [f"Ankle_{i}" for i in range(4)]
++        + [f"Shoulder_{i}" for i in range(8)]
++        + ["Head_0", "Head_1"]
++    )
+     init_s, min_s, max_s = AC.per_joint_std_bounds(joint_names)
++    assert init_s[0] > init_s[9] > init_s[-1]  # Hip > Ankle > Head physical exploration envelope
+     policy = Be2eActorCritic(
+         obs=obs,
+         obs_groups={"policy": ["policy"], "critic": ["critic"]},
