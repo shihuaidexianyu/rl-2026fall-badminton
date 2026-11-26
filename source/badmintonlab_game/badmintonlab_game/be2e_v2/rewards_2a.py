@@ -17,7 +17,7 @@ class Stage2ARewardWeights:
     """Three-group additive reward weights matching ``MultiCriticPPO`` heads ``(task, attractor, reg)``."""
 
     # Group 0: Task (sprint, brake, arrive, pelvis yaw, ground lunge height h)
-    a_brake: float = 8.0
+    a_brake: float = 6.5
     r_dead: float = 0.02
     vel_raw_speed: float = 6.5
     vel_perp_track: float = 1.2
@@ -41,6 +41,13 @@ class Stage2ARewardWeights:
     arrive_bonus: float = 3.0
     arrive_speed_bonus: float = 6.0
     sprint_air_time: float = 6.0
+    sprint_inertia_lean: float = 2.5
+    lean_accel_tau: float = 0.35
+    lean_brake_accel: float = 5.0
+    lean_max_accel: float = 4.2
+    lean_pitch_min_rad: float = -0.35
+    lean_pitch_max_rad: float = 0.38
+    lean_roll_max_rad: float = 0.35
     pelvis_yaw_narrow: float = 2.2
     pelvis_yaw_wide: float = 0.8
     height_track: float = 1.6
@@ -192,6 +199,32 @@ def compute_stage2a_rewards(
         )
     else:
         t_stride = torch.zeros_like(t_vel)
+
+    # Newton-Euler inverted-pendulum counter-lean: lean into desired acceleration, away from braking inertia.
+    u_to_tgt = e_pos_p / dist.clamp_min(1e-6).unsqueeze(-1)
+    v_rad = (v_xy_p * u_to_tgt).sum(dim=-1)
+    v_env_lean = torch.sqrt(2.0 * w.lean_brake_accel * (dist - w.r_dead).clamp_min(0.0))
+    v_ref_lean_mag = torch.minimum(cap_along, v_env_lean)
+    v_ref_lean = u_to_tgt * v_ref_lean_mag.unsqueeze(-1)
+    brake_blend = ((cap_along - v_env_lean) / 0.40).clamp(0.0, 1.0) * (dist > w.r_dead).float()
+    a_ff_mag = -w.lean_brake_accel * brake_blend * (v_rad.clamp_min(0.0) / v_env_lean.clamp_min(0.40)).clamp(0.0, 1.5)
+    a_des = u_to_tgt * a_ff_mag.unsqueeze(-1) + (v_ref_lean - v_xy_p) / w.lean_accel_tau
+    a_des_norm = a_des.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+    a_des = a_des * (w.lean_max_accel / a_des_norm).clamp_max(1.0)
+    g_const = torch.full_like(a_des[:, 0], 9.81)
+    pitch_des = (READY_PITCH_RAD + torch.atan2(a_des[:, 0], g_const)).clamp(
+        w.lean_pitch_min_rad, w.lean_pitch_max_rad
+    )
+    roll_des = (-torch.atan2(a_des[:, 1], g_const)).clamp(-w.lean_roll_max_rad, w.lean_roll_max_rad)
+    inertia_lean_err_sq = (trunk_pitch_rad - pitch_des).square() + (trunk_roll_rad - roll_des).square()
+    t_lean = (
+        dt
+        * w.sprint_inertia_lean
+        * active_move.float()
+        * (1.0 - g_ready)
+        * upright_gate
+        * (0.50 * RW.gauss(inertia_lean_err_sq, 0.18) + 0.50 * RW.gauss(inertia_lean_err_sq, 0.45))
+    )
     t_fall = w.fall_penalty * fallen.float()
 
     # --- Group 1: Ready Attractor (strictly multiplied by g_ready; zero during active sprinting/chasing) ---
@@ -216,7 +249,7 @@ def compute_stage2a_rewards(
     r_rate = dt * w.action_rate * (a_leg - prev_a_leg).square().mean(dim=-1)
     r_hard = dt * w.hard_limit_q * hard_limit_excess_leg.square().sum(dim=-1)
 
-    g_task = t_vel + t_pos + t_stop + t_yaw + t_height + t_prog + t_arrive + t_stride + t_fall
+    g_task = t_vel + t_pos + t_stop + t_yaw + t_height + t_prog + t_arrive + t_stride + t_lean + t_fall
     g_attr = a_pose + a_still + a_lean + a_dual + a_pin
     g_reg = r_rate + r_hard
 
@@ -231,6 +264,7 @@ def compute_stage2a_rewards(
         "task_prog": t_prog,
         "task_arrive": t_arrive,
         "task_stride": t_stride,
+        "task_lean": t_lean,
         "task_fall": t_fall,
         "attr_pose": a_pose,
         "attr_still": a_still,

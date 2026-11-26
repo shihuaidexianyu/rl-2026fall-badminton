@@ -166,6 +166,15 @@ def test_obs_v2_dims_pelvis_invariance_and_ready_gate():
     assert float(g[2]) == 0.0
     assert float(g[3]) < 1e-6
 
+    g_spd = compute_ready_gate(
+        torch.ones(2),
+        torch.zeros(2),
+        torch.zeros(2),
+        speed=torch.tensor([0.0, 1.5]),
+    )
+    torch.testing.assert_close(g_spd[0], torch.tensor(1.0))
+    assert float(g_spd[1]) < 0.01
+
     actor_obs = build_stage2a_actor_obs(
         root_z_local=torch.full((n,), 0.654816),
         gravity_b=torch.tensor([[0.0, 0.0, -1.0]] * n),
@@ -601,6 +610,65 @@ def test_rewards_2a_gating_stats_and_upper_disturbance():
     torch.testing.assert_close(yaw_terms["task_yaw"][0], yaw_terms["task_yaw"][1])
     torch.testing.assert_close(yaw_terms["task_vel"][1], yaw_terms["task_vel"][2])
     assert float(yaw_tot[1]) > float(yaw_tot[2])
+
+    # Inertia counter-lean: forward takeoff prefers +20 deg pitch, forward braking prefers -18 deg pitch,
+    # left takeoff prefers -18 deg roll, left braking prefers +18 deg roll.
+    lean_epos = torch.tensor([
+        [3.0, 0.0], [3.0, 0.0],     # forward takeoff (+20 vs -10 deg pitch)
+        [0.4, 0.0], [0.4, 0.0],     # forward braking (-18 vs +15 deg pitch)
+        [0.0, 2.5], [0.0, 2.5],     # left takeoff (-18 vs +12 deg roll)
+        [0.0, 0.4], [0.0, 0.4],     # left braking (+18 vs -15 deg roll)
+    ])
+    lean_vel = torch.tensor([
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [2.0, 0.0, 0.0], [2.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0], [0.0, 0.0, 0.0],
+        [0.0, 1.9, 0.0], [0.0, 1.9, 0.0],
+    ])
+    lean_pitch = torch.tensor([
+        math.radians(20.0), math.radians(-10.0),
+        math.radians(-18.0), math.radians(15.0),
+        READY_PITCH_RAD, READY_PITCH_RAD,
+        READY_PITCH_RAD, READY_PITCH_RAD,
+    ])
+    lean_roll = torch.tensor([
+        0.0, 0.0,
+        0.0, 0.0,
+        math.radians(-18.0), math.radians(12.0),
+        math.radians(18.0), math.radians(-15.0),
+    ])
+    _, _, lean_terms, _ = compute_stage2a_rewards(
+        w=w,
+        dt=0.02,
+        pelvis_vel_p=lean_vel,
+        e_pos_p=lean_epos,
+        speed_caps=torch.tensor([[3.5, 3.5, 3.5]] * 8),
+        pelvis_yaw=torch.zeros(8),
+        target_pelvis_yaw=torch.zeros(8),
+        root_z_local=torch.full((8,), 0.654816),
+        target_h=torch.full((8,), 0.654816),
+        root_ang_vel_w=torch.zeros(8, 3),
+        tilt_rad=torch.hypot(lean_pitch, lean_roll),
+        trunk_pitch_rad=lean_pitch,
+        trunk_roll_rad=lean_roll,
+        q_leg_actual=q_leg_ready.unsqueeze(0).expand(8, -1),
+        q_leg_ready=q_leg_ready,
+        qd_leg=torch.zeros(8, NUM_LEG_JOINTS),
+        hard_limit_excess_leg=torch.zeros(8, NUM_LEG_JOINTS),
+        a_leg=torch.zeros(8, NUM_LEG_JOINTS),
+        prev_a_leg=torch.zeros(8, NUM_LEG_JOINTS),
+        left_sole_z=torch.zeros(8),
+        right_sole_z=torch.zeros(8),
+        g_ready=torch.zeros(8),
+        active_move=torch.ones(8, dtype=torch.bool),
+        min_dist_so_far=lean_epos.norm(dim=-1),
+        arrived_event=torch.zeros(8, dtype=torch.bool),
+        fallen=torch.zeros(8, dtype=torch.bool),
+    )
+    assert float(lean_terms["task_lean"][0]) > 3.0 * float(lean_terms["task_lean"][1])
+    assert float(lean_terms["task_lean"][2]) > 3.0 * float(lean_terms["task_lean"][3])
+    assert float(lean_terms["task_lean"][4]) > 3.0 * float(lean_terms["task_lean"][5])
+    assert float(lean_terms["task_lean"][6]) > 3.0 * float(lean_terms["task_lean"][7])
 
     # RewardStatsTracker exact mean & std
     tracker = RewardStatsTracker(tuple(terms.keys()), ("task", "attractor", "reg"), "cpu")

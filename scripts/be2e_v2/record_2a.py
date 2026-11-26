@@ -172,7 +172,8 @@ def _setup_scene_state(
 
     pos_err = (env_u.target_xy - pelvis_xy0).norm(dim=-1)
     yaw_err = wrap_to_pi(env_u.target_yaw - pelvis_yaw0).abs()
-    env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err))
+    spd0 = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
+    env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err, speed=spd0))
 
     env_u.a_leg.zero_()
     env_u.prev_a_leg.zero_()
@@ -201,7 +202,8 @@ def _step_frozen(env_u, actor: torch.nn.Module):
         pelvis_yaw = yaw_from_quat(env_u.robot.data.body_link_quat_w[:, env_u.waist_id])
         pos_err = (env_u.target_xy - pelvis_xy).norm(dim=-1)
         yaw_err = wrap_to_pi(env_u.target_yaw - pelvis_yaw).abs()
-        env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err))
+        spd = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
+        env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err, speed=spd))
         env_u._last_obs_cache = env_u._compute_obs_idx(None)
         q_leg_rel = env_u.robot.data.joint_pos[:, env_u.leg_idx] - env_u.contract.q_ready[env_u.leg_idx]
         env_u.history.push(q_leg_rel, env_u.a_leg)

@@ -75,13 +75,18 @@ def compute_ready_gate(
     pos_err: torch.Tensor,
     yaw_err: torch.Tensor,
     *,
+    speed: torch.Tensor | None = None,
     sigma_pos: float = 0.25,
     sigma_yaw: float = 0.25,
+    sigma_speed: float = 0.55,
 ) -> torch.Tensor:
-    """Smooth dual-condition funnel ``g_ready = I_non_strike * exp(-e_p^2/sp^2) * exp(-e_y^2/sy^2)``."""
+    """Smooth ready-stance funnel gated by position, yaw, and (optionally) low horizontal speed."""
     pos_kern = torch.exp(-(pos_err / sigma_pos).square())
     yaw_kern = torch.exp(-(yaw_err / sigma_yaw).square())
-    return i_non_strike.to(dtype=pos_err.dtype) * pos_kern * yaw_kern
+    gate = i_non_strike.to(dtype=pos_err.dtype) * pos_kern * yaw_kern
+    if speed is not None:
+        gate = gate * torch.exp(-(speed / sigma_speed).square())
+    return gate
 
 
 class LegHistoryBuffer:

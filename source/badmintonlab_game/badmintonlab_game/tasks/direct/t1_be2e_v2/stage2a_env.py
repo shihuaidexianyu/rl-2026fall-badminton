@@ -60,6 +60,7 @@ TERM_NAMES = (
     "task_prog",
     "task_arrive",
     "task_stride",
+    "task_lean",
     "task_fall",
     "attr_pose",
     "attr_still",
@@ -347,7 +348,7 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
             f_ids = finish_hold.nonzero(as_tuple=False).squeeze(-1)
             self.next_command_time[f_ids] = self.clock[f_ids] + 0.30 + torch.rand(len(f_ids), device=self.device) * 0.40
 
-        self.g_ready.copy_(compute_ready_gate(self.i_non_strike.float(), pos_err, yaw_err))
+        self.g_ready.copy_(compute_ready_gate(self.i_non_strike.float(), pos_err, yaw_err, speed=speed))
 
     def _compute_and_track_rewards(self) -> tuple[torch.Tensor, torch.Tensor]:
         data = self.robot.data
@@ -691,7 +692,8 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
 
         pos_err = (self.target_xy[env_ids] - pelvis_xy).norm(dim=-1)
         yaw_err = wrap_to_pi(self.target_yaw[env_ids] - pelvis_yaw).abs()
-        self.g_ready[env_ids] = compute_ready_gate(self.i_non_strike[env_ids].float(), pos_err, yaw_err)
+        spd = self.robot.data.body_com_lin_vel_w[env_ids, self.waist_id, :2].norm(dim=-1)
+        self.g_ready[env_ids] = compute_ready_gate(self.i_non_strike[env_ids].float(), pos_err, yaw_err, speed=spd)
 
     def _sample_sprint_target(self, ids: torch.Tensor, *, allow_retarget: bool) -> None:
         k, dev = len(ids), self.device

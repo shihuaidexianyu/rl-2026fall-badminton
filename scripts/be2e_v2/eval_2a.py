@@ -107,7 +107,12 @@ def _setup_suite(
     env_u.target_h.fill_(float(target_h))
     env_u.i_non_strike.fill_(bool(i_non_strike))
     env_u.g_ready.copy_(
-        compute_ready_gate(env_u.i_non_strike.float(), torch.zeros(n, device=dev), torch.zeros(n, device=dev))
+        compute_ready_gate(
+            env_u.i_non_strike.float(),
+            torch.zeros(n, device=dev),
+            torch.zeros(n, device=dev),
+            speed=torch.zeros(n, device=dev),
+        )
     )
     env_u.a_leg.zero_()
     env_u.prev_a_leg.zero_()
@@ -136,7 +141,8 @@ def _step_frozen(env_u, actor: torch.nn.Module, actions_override: torch.Tensor |
         pelvis_yaw = yaw_from_quat(env_u.robot.data.body_link_quat_w[:, env_u.waist_id])
         pos_err = (env_u.target_xy - pelvis_xy).norm(dim=-1)
         yaw_err = wrap_to_pi(env_u.target_yaw - pelvis_yaw).abs()
-        env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err))
+        spd = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
+        env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err, speed=spd))
         env_u._last_obs_cache = env_u._compute_obs_idx(None)
         q_leg_rel = env_u.robot.data.joint_pos[:, env_u.leg_idx] - env_u.contract.q_ready[env_u.leg_idx]
         env_u.history.push(q_leg_rel, env_u.a_leg)
@@ -215,6 +221,9 @@ def main(env_cfg, _agent_cfg):
         sprint_yaw_cnt = torch.zeros(n, device=dev)
         sprint_yaw_max = torch.zeros(n, device=dev)
         body_vx_sum = torch.zeros(n, device=dev)
+        accel_pitch_sum = torch.zeros(n, device=dev)
+        accel_pitch_cnt = torch.zeros(n, device=dev)
+        brake_pitch_min = torch.full((n,), math.pi, device=dev)
         for _ in range(225):
             f = _step_frozen(env_u, actor)
             fallen_ever |= f
@@ -222,14 +231,22 @@ def main(env_cfg, _agent_cfg):
             vel_w = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id]
             spd = vel_w[:, :2].norm(dim=-1)
             peak_spd = torch.where(~fallen_ever, torch.maximum(peak_spd, spd), peak_spd)
-            moving = ((pxy - targets).norm(dim=-1) > 0.40) & (~fallen_ever)
+            dist_now = (pxy - targets).norm(dim=-1)
+            moving = (dist_now > 0.40) & (~fallen_ever)
             pyaw = yaw_from_quat(env_u.robot.data.body_link_quat_w[:, env_u.waist_id])
             yerr = wrap_to_pi(pyaw - y0).abs()
             vel_p = world_to_heading(vel_w, pyaw)
+            gx, gy, gz = env_u.robot.data.projected_gravity_b.unbind(-1)
+            pitch = torch.atan2(gx, torch.hypot(gy, gz).clamp_min(1e-6))
             sprint_yaw_sum += torch.where(moving, yerr, torch.zeros_like(yerr))
             sprint_yaw_cnt += moving.float()
             sprint_yaw_max = torch.where(moving, torch.maximum(sprint_yaw_max, yerr), sprint_yaw_max)
             body_vx_sum += torch.where(moving, vel_p[:, 0], torch.zeros_like(yerr))
+            accel_mask = (dist_now > 1.50) & (vel_p[:, 0] > 0.25) & (~fallen_ever)
+            accel_pitch_sum += torch.where(accel_mask, pitch, torch.zeros_like(pitch))
+            accel_pitch_cnt += accel_mask.float()
+            brake_mask = (dist_now < 1.20) & (vel_p[:, 0] > 0.25) & (~fallen_ever)
+            brake_pitch_min = torch.where(brake_mask, torch.minimum(brake_pitch_min, pitch), brake_pitch_min)
         final_pxy = env_u.robot.data.body_link_pos_w[:, env_u.waist_id, :2] - env_u.scene.env_origins[:, :2]
         final_err = (final_pxy - targets).norm(dim=-1)
         final_spd = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
@@ -237,6 +254,7 @@ def main(env_cfg, _agent_cfg):
         fwd_mask = (torch.arange(n, device=dev) % 8) == 0
         lat_mask = ((torch.arange(n, device=dev) % 8) == 2) | ((torch.arange(n, device=dev) % 8) == 6)
         back_mask = (torch.arange(n, device=dev) % 8) == 4
+        fwd_brake_valid = brake_pitch_min[fwd_mask] < 3.0
         results["omni_sprint_stop_350cm"] = {
             "falls": int(fallen_ever.sum().item()),
             "per_direction_falls": {
@@ -257,6 +275,14 @@ def main(env_cfg, _agent_cfg):
             "fwd_sprint_mean_body_vx_mps": float(
                 (body_vx_sum[fwd_mask] / sprint_yaw_cnt[fwd_mask].clamp_min(1.0)).mean().item()
             ),
+            "fwd_accel_mean_pitch_deg": float(
+                math.degrees(1.0) * (accel_pitch_sum[fwd_mask] / accel_pitch_cnt[fwd_mask].clamp_min(1.0)).mean().item()
+            ),
+            "fwd_brake_min_pitch_deg": float(
+                math.degrees(1.0) * brake_pitch_min[fwd_mask][fwd_brake_valid].mean().item()
+            )
+            if fwd_brake_valid.any()
+            else 0.0,
             "arrive_within_25cm_rate": float(((final_err < 0.25) & (~fallen_ever)).float().mean().item()),
             "mean_final_pos_err_cm": float(100.0 * final_err[~fallen_ever].mean().item()) if (~fallen_ever).any() else -1.0,
             "mean_final_speed_mps": float(final_spd[~fallen_ever].mean().item()) if (~fallen_ever).any() else -1.0,
