@@ -6,6 +6,7 @@ import ast
 import math
 from pathlib import Path
 
+import pytest
 import torch
 from badmintonlab_game.be2e import action_contract as AC
 from badmintonlab_game.be2e import ball_state as BS
@@ -20,11 +21,11 @@ from tensordict import TensorDict
 
 
 def test_side_decision_uses_heading_frame_not_court_y():
-    """One side definition for the whole shot: stance latch and contact rule both read y_h.
+    """One side definition for the whole shot: the required-stroke latch reads the heading frame y_h.
 
     A robot yawed +60 deg (open stance toward court-left) sees a ball that is court-left of it as being on
-    its RIGHT in body frame (y_h < 0). Reading court y instead would latch a backhand stance for a ball the
-    contact rule then demands a forehand face on -- the same shot gated in opposite directions.
+    its RIGHT in body frame (y_h < 0), so the shot needs a forehand. Reading court y instead would demand a
+    backhand for a ball on the robot's racket side.
     """
     yaw = torch.tensor([0.0, math.pi / 3.0, -math.pi / 3.0])
     ball_rel_w = torch.tensor([[0.60, 0.50], [0.60, 0.50], [0.60, 0.50]])  # ahead and court-left
@@ -35,22 +36,6 @@ def test_side_decision_uses_heading_frame_not_court_y():
     assert rel_h[2, 1].item() > 0.0  # yawed -60 deg: body-left again
     # Court-frame reading (the old bug) disagrees with the body-frame reading exactly when yawed.
     assert (ball_rel_w[:, 1] > 0).all()
-
-    # Stance anchor = shuttle minus a body-relative offset, rotated by the LATCHED yaw. The offset length is
-    # yaw-invariant (same stance shape in the body frame), but the point itself really does move with yaw --
-    # which is why the caller must feed the latched yaw, never the live pose.
-    ball = torch.tensor([[-3.0, 0.0], [-3.0, 0.0], [-3.0, 0.0]])
-    anchor = RW.nearest_side_stance_anchor(ball, torch.tensor([True, True, True]), yaw)
-    dist = (anchor - ball).norm(dim=-1)
-    assert torch.allclose(dist, torch.full_like(dist, math.hypot(0.30, 0.50)), atol=1e-5)
-    assert not torch.allclose(anchor[0], anchor[1], atol=1e-3)
-
-    # Clamping keeps the target on the own half and off the net.
-    court = RW.clamp_court_xy(torch.tensor([[0.10, -9.0], [-9.0, 9.0]]))
-    assert math.isclose(court[0, 0].item(), -0.40, abs_tol=1e-6)
-    assert math.isclose(court[0, 1].item(), -3.30, abs_tol=1e-6)
-    assert math.isclose(court[1, 0].item(), -7.50, abs_tol=1e-6)
-    assert math.isclose(court[1, 1].item(), 3.30, abs_tol=1e-6)
 
 
 def test_stateless_ball_flags_all_regimes():
@@ -258,39 +243,38 @@ def test_rewards_anti_hacking_properties():
     r_acc = RW.landing_accuracy_reward(land_near, target, torch.tensor([True, True, True]))
     assert r_acc[0] > r_acc[1] > r_acc[2]
 
-    # 3b. Dual-kernel interval_approach gives clear gradient at 0.8 m and peaks at 0 m
-    d_rb = torch.tensor([0.0, 0.30, 0.80, 1.50])
-    r_app = RW.interval_approach_event(torch.ones(4, dtype=torch.bool), d_rb)
-    assert r_app[0] > r_app[1] > r_app[2] > r_app[3] and r_app[2].item() > 1.2
+    # 3b. Dual-kernel position bell keeps a clear slope at 0.8 m and peaks at 0 m
+    k_pos = RW.interval_approach_kernel(torch.tensor([0.0, 0.30, 0.80, 1.50]))
+    assert k_pos[0] > k_pos[1] > k_pos[2] > k_pos[3] and k_pos[2].item() > 0.15
+    assert math.isclose(k_pos[0].item(), 1.0, rel_tol=1e-6)
 
-    # 3c. Monotonic telescoping interval_approach_progress equals one-shot event, zero backswing penalty
+    # 3c. Best-so-far progress telescopes to weight * best score, a backswing never costs anything
     best_k = torch.tensor([0.0])
     tot_app = 0.0
     for d in (1.10, 0.80, 1.20, 0.45, 0.90, 0.20, 0.60):
-        step_r, best_k = RW.interval_approach_progress(
-            torch.tensor([True]), torch.tensor([d]), best_k, torch.tensor([False]), weight=8.0
+        score = RW.interval_approach_kernel(torch.tensor([d]))
+        step_r, best_k = RW.best_score_progress(
+            torch.tensor([True]), score, best_k, torch.tensor([False]), torch.tensor([0.0]), weight=8.0
         )
-        assert step_r.item() >= 0.0  # pulling back never incurs negative reward
+        assert step_r.item() >= 0.0
         tot_app += step_r.item()
-    expected_app = RW.interval_approach_event(torch.tensor([True]), torch.tensor([0.20]), weight=8.0).item()
+    expected_app = 8.0 * RW.interval_approach_kernel(torch.tensor([0.20])).item()
     assert math.isclose(tot_app, expected_app, rel_tol=1e-5)
-    # Contact completes remaining kernel up to full weight=8.0
-    hit_r, best_k = RW.interval_approach_progress(
-        torch.tensor([False]), torch.tensor([0.50]), best_k, torch.tensor([True]), weight=8.0
+    # A clean contact tops the shot up to the contact score at once
+    hit_r, best_k = RW.best_score_progress(
+        torch.tensor([False]), torch.tensor([0.0]), best_k, torch.tensor([True]), torch.tensor([1.0]), weight=8.0
     )
     assert math.isclose(tot_app + hit_r.item(), 8.0, rel_tol=1e-5)
-
-    # Face-gated approach progress pays ZERO when approaching/hitting with the wrong racket face
-    wrong_r, wrong_k = RW.interval_approach_progress(
-        torch.tensor([True, False]),
-        torch.tensor([0.10, 0.05]),
-        torch.tensor([0.0, 0.0]),
-        torch.tensor([False, True]),
+    # Outside the window nothing is paid; a wrong-face contact (contact score 0) pays nothing; NaN pays nothing
+    idle_r, idle_k = RW.best_score_progress(
+        torch.tensor([False, False, True]),
+        torch.tensor([0.9, 0.9, float("nan")]),
+        torch.zeros(3),
+        torch.tensor([False, True, False]),
+        torch.tensor([0.0, 0.0, 0.0]),
         weight=8.0,
-        face_gate=torch.tensor([0.0, 0.0]),
-        contact_face_gate=torch.tensor([0.0, 0.0]),
     )
-    assert wrong_r.abs().max().item() == 0.0 and wrong_k.abs().max().item() == 0.0
+    assert idle_r.abs().max().item() == 0.0 and idle_k.abs().max().item() == 0.0
 
     # 4. Positive alive baseline (default) + signed linear gradient + sway cancellation under subtracted mode
     v_ref = torch.tensor([[0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.85, 0.0], [0.0, 0.0]])
@@ -872,61 +856,6 @@ def test_stage2c_clean_precision_contract():
     assert math.isclose(score[2].item(), 1.0, abs_tol=1e-5) and in_air[2].item()
     assert score[3].item() > 1.30 and in_air[3].item()
 
-    # Nearest-side striking stance anchor: shuttle minus a body-relative offset, rotated by the LATCHED yaw.
-    # Facing the net (yaw=0):
-    #   right ball (-3.0, -2.0) -> forehand (-0.30 fwd, +0.50 left) = (-3.30, -1.50) [saves 0.50 m!]
-    #   left ball  (-3.0, +2.0) -> backhand (-0.30 fwd, -0.35 left) = (-3.30, +1.65) [saves 0.35 m!]
-    stance = RW.nearest_side_stance_anchor(
-        ball_xy=torch.tensor([[-3.0, -2.0], [-3.0, 2.0]]),
-        prefer_forehand=torch.tensor([True, False]),
-        yaw=torch.zeros(2),
-    )
-    assert math.isclose(stance[0, 0].item(), -3.30, abs_tol=1e-5)
-    assert math.isclose(stance[0, 1].item(), -1.50, abs_tol=1e-5)
-    assert math.isclose(stance[1, 0].item(), -3.30, abs_tol=1e-5)
-    assert math.isclose(stance[1, 1].item(), 1.65, abs_tol=1e-5)
-
-    # Badminton face-net penalty: free inside +/-60 deg (1.05 rad), smooth penalty past 60 deg
-    fn_pen = RW.badminton_face_net_penalty(
-        yaw=torch.tensor([0.0, -0.80, 0.90, 2.50]),
-        active=torch.tensor([True, True, True, True]),
-    )
-    assert fn_pen[0].item() == 0.0 and fn_pen[1].item() == 0.0 and fn_pen[2].item() == 0.0
-    assert fn_pen[3].item() < -2.0
-
-    # Clean stroke bonus: the fixed grip has no wrist joint, so the ball's side alone fixes the face.
-    #   0) Right ball (y=-0.50) + +X forehand face -> full bonus (2.0)
-    #   1) Left ball (y=+0.45) + -X backhand face -> full bonus (2.0)
-    #   2) Right ball + -X backhand face (wrong face for that side) -> 0.0
-    #   3) Backward twist yaw=2.20 -> 0.0
-    st_b = RW.clean_stroke_posture_bonus(
-        contact_y_h=torch.tensor([-0.50, 0.45, -0.50, -0.50, float("nan")]),
-        yaw=torch.tensor([-0.50, 0.50, 0.30, 2.20, 0.0]),
-        eligible=torch.tensor([True, True, True, True, False]),
-        contact_face_nx=torch.tensor([0.85, -0.85, -0.80, 0.85, float("nan")]),
-    )
-    assert math.isclose(st_b[0].item(), 2.0, abs_tol=1e-5)
-    assert math.isclose(st_b[1].item(), 2.0, abs_tol=1e-5)
-    assert st_b[2].item() == 0.0 and st_b[3].item() == 0.0 and st_b[4].item() == 0.0
-    assert torch.isfinite(st_b).all()
-
-    # Fixed-grip face multiplier: ball on the right -> +X face, ball on the left -> -X face.
-    # Smooth ramp (no hard step at nx=0), serves always pay 1.0.
-    fm = RW.racket_face_match_multiplier(
-        contact_face_nx=torch.tensor([0.90, 0.125, 0.0, -0.90, -0.80, 0.80, -0.80]),
-        ball_on_right=torch.tensor([True, True, True, True, False, False, True]),
-        is_serve=torch.tensor([False, False, False, False, False, False, True]),
-        min_align=0.25,
-        wrong_face_scale=0.15,
-    )
-    assert math.isclose(fm[0].item(), 1.0, abs_tol=1e-5)  # right ball, +X forehand face
-    assert math.isclose(fm[1].item(), 0.575, abs_tol=1e-5)  # half-way up the ramp
-    assert math.isclose(fm[2].item(), 0.15, abs_tol=1e-5)  # side-on face is the floor, not a cliff
-    assert math.isclose(fm[3].item(), 0.15, abs_tol=1e-5)  # right ball, wrong -X face
-    assert math.isclose(fm[4].item(), 1.0, abs_tol=1e-5)  # left ball, -X backhand face
-    assert math.isclose(fm[5].item(), 0.15, abs_tol=1e-5)  # left ball, wrong +X face
-    assert math.isclose(fm[6].item(), 1.0, abs_tol=1e-5)  # serves are never face-gated
-
     # Unified per_joint_std_bounds profiles cover default, finetune, precision, athletic, and stroke cleanly
     sample_joints = ["Left_Hip_Pitch", "Left_Ankle_Pitch", "Right_Shoulder_Pitch", "AAHead_yaw"]
     for prof in ("default", "finetune", "precision", "athletic", "stroke"):
@@ -956,32 +885,6 @@ def test_stage2c_clean_precision_contract():
     assert hr.net_cross >= 5.0 and hr.land_acc_exp >= 16.0 and hr.clawback_cap >= 20.0
 
 
-def test_required_stroke_side_overrides_the_contact_side_in_the_clean_stroke_bonus():
-    # Ball 0 was fed on the right (forehand required) but the robot let it arrive on its left and struck it
-    # with the -X backhand face. Judged by the contact side that earned the full bonus (the full_v4_p100
-    # backhand-only exploit); judged by the required stroke it earns nothing.
-    y = torch.tensor([0.45, -0.50, 0.45])
-    yaw = torch.tensor([0.50, -0.50, 0.50])
-    nx = torch.tensor([-0.85, 0.85, -0.85])
-    eligible = torch.ones(3, dtype=torch.bool)
-    by_contact = RW.clean_stroke_posture_bonus(y, yaw, eligible, contact_face_nx=nx)
-    by_required = RW.clean_stroke_posture_bonus(
-        y, yaw, eligible, contact_face_nx=nx, forehand=torch.tensor([True, True, False])
-    )
-    assert math.isclose(by_contact[0].item(), 2.0, abs_tol=1e-5)
-    assert by_required[0].item() == 0.0
-    assert math.isclose(by_required[1].item(), 2.0, abs_tol=1e-5)  # required forehand, struck forehand
-    assert math.isclose(by_required[2].item(), 2.0, abs_tol=1e-5)  # required backhand, struck backhand
-
-    try:
-        from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2AFastEnvCfg
-    except ModuleNotFoundError:
-        return
-    cfg = T1Be2eHit2AFastEnvCfg()
-    assert cfg.hit_rewards.face_from_latched_side and cfg.hit_rewards.side_dead_zone_m <= 0.15
-    assert cfg.hit.lateral_drill_2a and 0.0 < cfg.hit.lateral_drill_min_dist < cfg.hit.receive_dist_start
-
-
 def test_struck_face_is_the_side_of_the_racket_plane_the_shuttle_touches():
     normal = torch.tensor([[0.5, 0.0, -0.86], [0.5, 0.0, -0.86], [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]])
     offset = torch.tensor([[0.02, 0.0, -0.03], [-0.02, 0.0, 0.03], [0.3, 0.04, 0.1], [0.3, -0.04, 0.1]])
@@ -993,7 +896,7 @@ def _unit_dir(elev_deg: float, heading_deg: float = 0.0) -> list[float]:
     return [math.cos(e) * math.cos(h), math.cos(e) * math.sin(h), math.sin(e)]
 
 
-def test_face_aim_needs_the_normal_into_the_opponent_court_with_no_preferred_shot():
+def test_face_court_aim_telemetry_measures_how_far_the_normal_misses_the_opponent_court():
     contact = torch.tensor(
         [
             [-3.0, 0.0, 1.0],  # 2A height, face lifted 20 deg: ray clears the net
@@ -1025,43 +928,211 @@ def test_face_aim_needs_the_normal_into_the_opponent_court_with_no_preferred_sho
     normal = torch.tensor(dirs)
     sign = torch.ones(len(dirs), dtype=torch.int8)
     off, elev = RW.face_court_aim(contact, normal, sign, max_up_deg=60.0)
-    score = RW.face_aim_score(off, ramp_deg=20.0)
     assert torch.allclose(elev[:3], torch.tensor([20.0, 0.0, -60.0]), atol=1e-3)
-    assert score[0] == 1.0 and 0.4 < score[1] < 0.6 and score[2] == 0.0
-    assert score[3] < 0.2  # below the net and close to it: only a steep lift goes over
-    assert score[4] == 1.0 and score[5] == 1.0 and score[6] == 0.0  # smash allowed when it clears the net
-    assert score[7] == 1.0
-    assert score[8] == 0.0 and abs(score[9] - 0.25) < 1e-3 and score[10] == 0.0
+    assert off[0] == 0.0 and 8.0 < off[1] < 12.0 and off[2] >= 20.0
+    assert off[3] > 16.0  # below the net and close to it: only a steep lift goes over
+    assert off[4] == 0.0 and off[5] == 0.0 and off[6] >= 20.0  # smash allowed when it clears the net
+    assert off[7] == 0.0
+    assert off[8] >= 20.0 and abs(off[9] - 15.0) < 0.02 and off[10] >= 20.0
     # The -X face is judged by its own outward normal: flipping both the normal and the face changes nothing.
     off_bh, _ = RW.face_court_aim(contact, -normal, -sign, max_up_deg=60.0)
     assert torch.allclose(off_bh, off, atol=1e-4)
-    assert RW.face_aim_score(torch.tensor([float("nan")])).item() == 0.0
 
 
-def test_stroke_face_score_binds_struck_face_to_required_stroke():
-    struck = torch.tensor([1, -1, 1, -1], dtype=torch.int8)
-    required = torch.tensor([1, 1, -1, -1], dtype=torch.int8)
-    aim = torch.tensor([0.0, 0.0, 0.0, 30.0])
-    serve = torch.tensor([False, False, True, False])
-    match, score = RW.stroke_face_score(struck, required, aim, serve)
-    assert match.tolist() == [True, False, True, True]
-    assert score.tolist() == [1.0, 0.0, 1.0, 0.0]  # wrong face 0; serve exempt; right face aimed at floor 0
-    bonus = RW.clean_stroke_posture_bonus(
-        torch.tensor([-0.5, -0.5]),
-        torch.tensor([-0.5, -0.5]),
-        torch.ones(2, dtype=torch.bool),
-        forehand=torch.tensor([True, True]),
-        face_score=torch.tensor([1.0, 0.0]),
-    )
-    assert math.isclose(bonus[0].item(), 2.0, abs_tol=1e-5) and bonus[1].item() == 0.0
+def test_contact_face_terms_bind_struck_face_to_required_stroke():
+    struck = torch.tensor([1, -1, 1, -1, -1], dtype=torch.int8)
+    required = torch.tensor([1, 1, -1, -1, -1], dtype=torch.int8)
+    serve = torch.tensor([False, False, True, False, False])
+    n_t = torch.tensor([[1.0, 0.0, 0.0]]).expand(5, 3)
+    axis_x = torch.tensor([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    match, err, score, mult = RW.contact_face_terms(struck, required, serve, axis_x, n_t, wrong_face_scale=0.0)
+    assert match.tolist() == [True, False, True, True, True]
+    # forehand face on the normal; serve judged by the closer face (-X here); backhand -X on the normal; 90 deg off
+    assert torch.allclose(err, torch.tensor([0.0, math.pi, 0.0, 0.0, math.pi / 2]), atol=1e-3)
+    assert torch.allclose(score[[0, 2, 3]], torch.ones(3), atol=1e-6)
+    assert score[1].item() == 0.0  # wrong face: no quality
+    assert 0.15 < score[4].item() < 0.30  # right face, 90 deg off the normal: still a slope
+    assert mult.tolist() == [1.0, 0.0, 1.0, 1.0, 1.0]
+    q = RW.hit_quality_bonus(torch.zeros(5, 2), score, match, center_weight=1.5, normal_weight=2.0)
+    assert math.isclose(q[0].item(), 3.5, rel_tol=1e-6) and q[1].item() == 0.0
+    assert RW.judged_face(torch.tensor([True, False, True]), torch.tensor([False, False, True])).tolist() == [1, -1, 0]
 
     try:
         from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eHit2AFastEnvCfg
     except ModuleNotFoundError:
         return
-    hr = T1Be2eHit2AFastEnvCfg().hit_rewards
-    assert hr.face_binding == "struck_face" and hr.side_dead_zone_m == 0.0
-    assert 45.0 <= hr.face_aim_max_up_deg < 90.0 and 0.0 < hr.face_aim_ramp_deg <= 30.0
+    cfg = T1Be2eHit2AFastEnvCfg()
+    hr = cfg.hit_rewards
+    assert hr.face_from_latched_side and hr.side_dead_zone_m == 0.0 and hr.forehand_y_bias == 0.0
+    assert cfg.hit.lateral_drill_2a and 0.0 < cfg.hit.lateral_drill_min_dist < cfg.hit.receive_dist_start
+    assert hr.wrong_face_reward_scale == 0.0 and hr.wrong_face_penalty < 0.0
+    assert hr.hit_center_bonus > 0.0 and hr.hit_normal_bonus > 0.0
+    assert 45.0 <= hr.face_aim_max_up_deg < 90.0
+    assert hr.target_normal_sigma < hr.target_normal_sigma_wide
+
+
+def test_target_face_normal_is_the_impulse_direction_and_faces_the_ball():
+    gen = torch.Generator().manual_seed(3)
+    v_in = torch.randn(64, 3, generator=gen) * 4.0
+    v_out = torch.randn(64, 3, generator=gen) * 8.0
+    n = RW.target_face_normal(v_in, v_out)
+    assert torch.allclose(n.norm(dim=-1), torch.ones(64), atol=1e-5)
+    # Delta v is along n, so v_out = v_in + j n with j > 0 (the face pushes the shuttle)
+    j = ((v_out - v_in) * n).sum(-1)
+    assert (j > 0).all() and torch.allclose(v_in + j.unsqueeze(-1) * n, v_out, atol=1e-4)
+    # A typical receive: shuttle descending toward the robot, returned high to the far court.
+    # The normal faces the incoming shuttle and leans up toward the shot.
+    v_in1 = torch.tensor([[-5.0, 0.3, -3.0]])
+    v_out1 = torch.tensor([[9.0, 0.0, 6.0]])
+    n1 = RW.target_face_normal(v_in1, v_out1)
+    assert (n1 * v_in1).sum().item() < 0.0 and n1[0, 0] > 0.0 and n1[0, 2] > 0.0
+    # quat_axis_x is the first column of the rotation matrix
+    q = torch.nn.functional.normalize(torch.randn(16, 4, generator=gen), dim=-1)
+    w, x, y, z = q.unbind(-1)
+    col0 = torch.stack((w * w + x * x - y * y - z * z, 2 * (x * y + w * z), 2 * (x * z - w * y)), dim=-1)
+    assert torch.allclose(RW.quat_axis_x(q), col0, atol=1e-5)
+
+
+def test_target_normal_kernel_has_a_slope_over_the_whole_half_turn():
+    ang = torch.deg2rad(torch.arange(0.0, 181.0, 10.0))
+    k = RW.target_normal_kernel(ang)
+    assert math.isclose(k[0].item(), 1.0, rel_tol=1e-6)
+    assert (k[1:] < k[:-1]).all()  # strictly decreasing from 0 to 180 deg
+    assert 0.15 < k[9].item() < 0.30  # 90 deg
+    assert k[-1].item() < 0.03  # 180 deg (the wrong face turned exactly onto the normal)
+    slope = (k[:-1] - k[1:]) / math.radians(10.0)
+    assert slope[9:15].min().item() > 0.02  # still learning which way to turn at 90-150 deg
+
+    # Position and orientation must hold together: the wrong face at the ball earns ~1% of the right one
+    d = torch.tensor([0.0, 0.0, 0.5, 2.0])
+    a = torch.tensor([0.0, math.pi, 0.0, 0.0])
+    sc = RW.racket_target_score(d, a)
+    assert math.isclose(sc[0].item(), 1.0, rel_tol=1e-6)
+    assert sc[1].item() < 0.02 and sc[0] > sc[2] > sc[3] > 0.0
+
+
+def test_contact_center_score_is_one_at_the_head_centre_and_zero_at_the_frame():
+    yz = torch.tensor([[0.0, 0.0], [0.035, 0.0], [0.0, 0.10], [0.07, 0.0], [0.08, 0.08], [float("nan"), 0.0]])
+    c = RW.contact_center_score(yz, half_y=0.07, half_z=0.10)
+    assert torch.allclose(c, torch.tensor([1.0, 0.5, 0.0, 0.0, 0.0, 0.0]), atol=1e-6)
+    assert torch.allclose(c, RW.contact_center_score(yz * torch.tensor([-1.0, 1.0])), atol=1e-6)
+
+
+def test_ideal_return_velocity_lands_on_target_with_the_slowest_launch():
+    from badmintonlab_game.be2e import ball_feeder as BF
+
+    hit = torch.tensor([[-3.0, 0.5, 1.05], [-5.5, -1.5, 1.05], [-1.5, 0.0, 1.05]])
+    target = torch.tensor([[4.0, -1.0], [5.5, 2.0], [2.5, 0.0]])
+    v = BF.ideal_return_velocity(hit, target)
+    pv = BS.preview_ball_trajectory(hit, v, dt=0.01, steps=400)
+    assert pv["landed"].all() and pv["net_clear"].all()
+    assert torch.allclose(pv["land_p"][:, :2], target, atol=0.15)
+    # No single flight-time candidate that also lands reaches the target more slowly
+    for t in BF.IDEAL_FLIGHT_TIMES:
+        land = torch.cat((target, torch.full((3, 1), BS.LANDING_Z)), dim=-1)
+        v_t, res = BF.solve_launch(hit, land, torch.full((3,), t), iters=5)
+        ok = res <= 0.10
+        assert (v.norm(dim=-1)[ok] <= v_t.norm(dim=-1)[ok] + 1e-4).all()
+    # An arc command picks the candidate whose net crossing is closest to the commanded height
+    net_hi = torch.tensor([4.5, 4.5, float("nan")])
+    v_arc = BF.ideal_return_velocity(hit, target, net_hi)
+    z_lo = BS.preview_ball_trajectory(hit, v, dt=0.01, steps=400)["net_z_out"]
+    z_hi = BS.preview_ball_trajectory(hit, v_arc, dt=0.01, steps=400)["net_z_out"]
+    assert (z_hi[:2] > z_lo[:2] + 0.5).all() and torch.allclose(v_arc[2], v[2])
+
+
+def _mirror(v: torch.Tensor) -> torch.Tensor:
+    return v * torch.tensor([1.0, -1.0, 1.0])
+
+
+def test_forehand_and_its_mirrored_backhand_earn_identical_rewards():
+    """Mirror every shot across the robot's sagittal plane: a forehand becomes a backhand and every term pays
+    the same. The racket frame mirrors as X' = -M X (the other face), Y' = M Y, Z' = M Z, a proper rotation.
+    """
+    from badmintonlab_game.be2e import ball_feeder as BF
+
+    gen = torch.Generator().manual_seed(11)
+    n = 256
+    root = torch.stack((-3.0 + torch.rand(n, generator=gen), torch.zeros(n), torch.full((n,), 0.68)), dim=-1)
+    lat = (0.15 + 0.6 * torch.rand(n, generator=gen)) * torch.where(torch.rand(n, generator=gen) < 0.5, -1.0, 1.0)
+    hit = root + torch.stack((0.3 * torch.rand(n, generator=gen), lat, torch.full((n,), 0.37)), dim=-1)
+    v_in = torch.stack(
+        (-4.0 - 3.0 * torch.rand(n, generator=gen), torch.randn(n, generator=gen), -3.0 * torch.ones(n)), -1
+    )
+    target = torch.stack((2.0 + 3.0 * torch.rand(n, generator=gen), 3.6 * torch.rand(n, generator=gen) - 1.8), -1)
+    arc = torch.where(torch.rand(n, generator=gen) < 0.5, RW.arc_net_height(torch.rand(n, generator=gen)), float("nan"))
+
+    # Required stroke: ball right of the robot (y_h <= 0, robot facing +x) -> forehand
+    fh = (hit[:, 1] - root[:, 1]) <= 0.0
+    serve = torch.rand(n, generator=gen) < 0.2
+
+    # Racket state per substep: S substeps, axis and distance
+    s_steps = 5
+    axis = torch.nn.functional.normalize(torch.randn(s_steps, n, 3, generator=gen), dim=-1)
+    width = torch.nn.functional.normalize(torch.cross(axis, torch.randn(s_steps, n, 3, generator=gen), dim=-1), dim=-1)
+    dist = 1.2 * torch.rand(s_steps, n, generator=gen)
+    best0 = 0.3 * torch.rand(n, generator=gen)
+    contact = torch.rand(n, generator=gen) < 0.5
+    offset = torch.randn(n, 3, generator=gen) * 0.05
+    local_yz = torch.stack(
+        ((offset * width[-1]).sum(-1), (offset * torch.cross(axis[-1], width[-1], dim=-1)).sum(-1)), -1
+    )
+
+    def terms(hit, v_in, target, arc, fh, axis, width, offset, local_yz):
+        v_out = BF.ideal_return_velocity(hit, target, arc)
+        n_t = RW.target_face_normal(v_in, v_out)
+        face = RW.judged_face(fh, serve)
+        step = RW.racket_target_step(dist, axis, face, n_t)
+        app, best = RW.best_score_progress(
+            torch.ones(n, dtype=torch.bool), step, best0, torch.zeros_like(contact), step
+        )
+        struck = RW.struck_racket_face(offset, axis[-1])
+        required = torch.where(fh, RW.FOREHAND, RW.BACKHAND).to(torch.int8)
+        match, err, score, mult = RW.contact_face_terms(struck, required, serve, axis[-1], n_t)
+        top, _ = RW.best_score_progress(torch.zeros_like(contact), step, best, contact, score)
+        quality = RW.hit_quality_bonus(local_yz, score, match)
+        return dict(
+            v_out=v_out,
+            n_t=n_t,
+            face=face,
+            step=step,
+            app=app,
+            struck=struck,
+            match=match,
+            err=err,
+            score=score,
+            mult=mult,
+            top=top,
+            quality=quality,
+        )
+
+    a = terms(hit, v_in, target, arc, fh, axis, width, offset, local_yz)
+    # Mirror: points and velocities by M, the racket frame by (X, Y) -> (-M X, M Y), required side flips
+    b = terms(
+        _mirror(hit),
+        _mirror(v_in),
+        target * torch.tensor([1.0, -1.0]),
+        arc,
+        ~fh,
+        -_mirror(axis),
+        _mirror(width),
+        _mirror(offset),
+        local_yz,
+    )
+    # Local (y, z) of the shuttle on the mirrored racket is unchanged: (M o).(M Y) = o.Y, (M o).(-M X x M Y) = o.Z
+    mz = torch.cross(-_mirror(axis[-1]), _mirror(width[-1]), dim=-1)
+    yz_b = torch.stack(((_mirror(offset) * _mirror(width[-1])).sum(-1), (_mirror(offset) * mz).sum(-1)), -1)
+    assert torch.allclose(yz_b, local_yz, atol=1e-6)
+
+    assert torch.allclose(b["v_out"], _mirror(a["v_out"]), atol=1e-3)
+    assert torch.allclose(b["n_t"], _mirror(a["n_t"]), atol=1e-4)
+    assert torch.equal(b["face"], -a["face"]) and torch.equal(b["struck"], -a["struck"])
+    assert torch.equal(b["match"], a["match"]) and torch.equal(b["mult"], a["mult"])
+    for key in ("step", "app", "err", "score", "top", "quality"):
+        assert torch.allclose(b[key], a[key], atol=1e-4), key
+    # Both strokes are actually exercised, with and without the arc command
+    assert fh.any() and (~fh).any() and torch.isnan(arc).any() and (~torch.isnan(arc)).any()
+    assert a["match"].any() and (~a["match"]).any() and (a["app"] > 0).any()
 
 
 def test_per_env_skill_ladder_and_anti_forgetting_replay():
@@ -1205,3 +1276,102 @@ def test_stage3_ppo_uses_elapsed_time_and_substep_reward_order():
     expected = torch.stack((r0_continue, torch.tensor(2 * gamma**0.1 + gamma**0.2 * terminal_value), torch.tensor(3.0)))
     torch.testing.assert_close(ppo.storage.returns[0, :, 0], expected)
     torch.testing.assert_close(ppo.storage.returns[1, :, 0], r1)
+
+
+def test_racket_ready_kernel_keeps_gradient_at_official_hanging_pose():
+    """Wide+narrow ready bell stays steep at the official hanging pose where a narrow bell is flat."""
+    hanging = {
+        "Right_Shoulder_Pitch": 0.20,
+        "Right_Shoulder_Roll": 1.30,
+        "Right_Elbow_Pitch": 0.00,
+        "Right_Elbow_Yaw": 0.50,
+    }
+    names = sorted(RW.RACKET_READY_RIGHT_ARM)
+    q_hang = torch.tensor([hanging[n] for n in names], dtype=torch.float64, requires_grad=True)
+    q_ready = torch.tensor([RW.RACKET_READY_RIGHT_ARM[n] for n in names], dtype=torch.float64)
+
+    mse = (q_hang - q_ready).square().mean()
+    narrow_val = RW.gauss(mse, 0.30).item()
+    dual_val = RW.racket_ready_kernel(mse, sigma=0.25, sigma_wide=1.10)
+    dual_val.backward()
+
+    assert narrow_val < 0.005  # Single narrow bell is virtually flat at the hanging pose
+    assert 0.30 < dual_val.item() < 0.40
+    assert q_hang.grad.norm().item() > 0.20  # Strong non-zero pull toward lifted ready pose
+    # Monotonicity from 0 error to far away, peaking at 1.0
+    grid = torch.linspace(0.0, 1.5, 16).square()
+    vals = RW.racket_ready_kernel(grid)
+    assert abs(vals[0].item() - 1.0) < 1e-6
+    assert torch.all(vals[:-1] > vals[1:])
+
+
+def test_stage2_arm_guard_reward_gates_serve_swing_and_fall():
+    """Stage 2 arm guard pays when ready outside serve/swing windows, stays zero during serve/swing, and lifts hanging arms."""
+    hanging = {
+        "Right_Shoulder_Pitch": 0.20,
+        "Right_Shoulder_Roll": 1.30,
+        "Right_Elbow_Pitch": 0.00,
+        "Right_Elbow_Yaw": 0.50,
+    }
+    names = sorted(RW.RACKET_READY_RIGHT_ARM)
+    q_hang = torch.tensor([hanging[n] for n in names], dtype=torch.float64)
+    q_ready = torch.tensor([RW.RACKET_READY_RIGHT_ARM[n] for n in names], dtype=torch.float64)
+    hang_err_sq = (q_hang - q_ready).square().mean()
+
+    # Cases:
+    # 0: ready, upright, no incoming ball -> full weight (0.35)
+    # 1: ready, serve drop active (ball_inc & is_serve) -> 0.0
+    # 2: ready, pre-swing window (ball_inc & t_pred_hit < 0.45) -> 0.0
+    # 3: ready, post-contact follow-through (has_contact & 0 <= dt_hit <= 0.55) -> 0.0
+    # 4: ready, fallen -> 0.0
+    # 5: ready, large tilt (>= 0.55 rad) -> 0.0
+    # 6: ready, post-hit recovery (has_contact & dt_hit > 0.55 & ~ball_inc) -> full weight
+    # 7: ready, far chase (ball_inc & ~is_serve & t_pred_hit >= 0.45) -> full weight
+    # 8: hanging pose, active & upright -> strictly in (0, weight)
+    n = 9
+    arm_err_sq = torch.zeros(n, dtype=torch.float64)
+    arm_err_sq[8] = hang_err_sq
+    tilt = torch.zeros(n, dtype=torch.float64)
+    tilt[5] = 0.60
+    fallen = torch.zeros(n, dtype=torch.bool)
+    fallen[4] = True
+    ball_inc = torch.tensor([False, True, True, False, False, False, False, True, False])
+    is_serve = torch.tensor([False, True, False, False, False, False, False, False, False])
+    t_pred_hit = torch.tensor([1.0, 0.8, 0.30, 1.0, 1.0, 1.0, 1.0, 0.75, 1.0], dtype=torch.float64)
+    has_contact = torch.tensor([False, False, False, True, False, False, True, False, False])
+    dt_hit = torch.tensor([-1.0, -1.0, -1.0, 0.25, -1.0, -1.0, 0.70, -1.0, -1.0], dtype=torch.float64)
+
+    rew = RW.stage2_arm_guard_reward(
+        arm_err_sq,
+        tilt,
+        fallen,
+        ball_inc,
+        is_serve,
+        t_pred_hit,
+        has_contact,
+        dt_hit,
+        weight=0.35,
+    )
+    assert rew[0].item() == pytest.approx(0.35)
+    for idx in (1, 2, 3, 4, 5):
+        assert rew[idx].item() == pytest.approx(0.0), f"expected zero at case {idx}"
+    assert rew[6].item() == pytest.approx(0.35)
+    assert rew[7].item() == pytest.approx(0.35)
+    assert 0.08 < rew[8].item() < 0.16
+
+    # Non-trivial positive gradient pulling hanging pose toward RACKET_READY_RIGHT_ARM
+    q_var = q_hang.clone().requires_grad_(True)
+    err_sq = (q_var - q_ready).square().mean().unsqueeze(0)
+    r_hang = RW.stage2_arm_guard_reward(
+        err_sq,
+        torch.zeros(1, dtype=torch.float64),
+        torch.zeros(1, dtype=torch.bool),
+        torch.zeros(1, dtype=torch.bool),
+        torch.zeros(1, dtype=torch.bool),
+        torch.ones(1, dtype=torch.float64),
+        torch.zeros(1, dtype=torch.bool),
+        torch.full((1,), -1.0, dtype=torch.float64),
+        weight=0.35,
+    )
+    r_hang.sum().backward()
+    assert q_var.grad.norm().item() > 0.05

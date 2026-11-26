@@ -14,6 +14,7 @@ from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_c
 from badmintonlab_game.assets.robots.booster import BOOSTER_T1_CFG
 from badmintonlab_game.be2e.actuator_delay import apply_delay_bounds
 from badmintonlab_game.be2e.obs_layout import ACTOR_DIM, CRITIC_DIM
+from badmintonlab_game.be2e.rewards import RACKET_READY_RIGHT_ARM
 from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, NUM_JOINTS, PHYSICS_DT
 from badmintonlab_game.tasks.manager_based.badmintonlab_game.badminton_scene_cfg import (
     DualAgentSceneCfg,
@@ -143,6 +144,37 @@ class Be2eLocoTaskCfg:
 
 
 @configclass
+class Be2eArmSweepCfg:
+    """Scripted right-arm takeover (be2e/arm_sweep.py) so the footwork trains under moving-arm states.
+
+    In ``env_fraction`` of episodes (all of them with ``force``) the environment drives the four right-arm
+    joints hub <-> library pose instead of the policy, and the ``action_mask`` observation group drops those
+    policy outputs from the PPO ratio. ``enabled`` alone builds the machinery without taking over any arm, so
+    evaluators can switch it on later without disturbing the global RNG stream of a plain pass.
+    """
+
+    enabled: bool = False
+    env_fraction: float = 0.0
+    force: bool = False
+    library_size: int = 512
+    library_candidates: int = 30000
+    library_seed: int = 7
+    # Sampling box (rad) in RIGHT_ARM_JOINTS order: shoulder pitch, shoulder roll, elbow pitch, elbow yaw.
+    pose_lower: tuple[float, float, float, float] = (-2.6, 0.10, -2.0, -1.4)
+    pose_upper: tuple[float, float, float, float] = (0.9, 1.49, 1.0, 1.9)
+    hold_s: tuple[float, float] = (0.0, 0.4)
+    hub_hold_s: tuple[float, float] = (0.1, 0.8)
+    move_s: tuple[float, float] = (0.3, 0.8)
+    swing_s: tuple[float, float] = (0.10, 0.20)
+    swing_prob: float = 0.4
+    hub_noise: float = 0.15
+    peak_speed: float = 20.0
+    full_arm_ready: bool = False
+    """Pay sweep episodes the full ``arm_ready`` reward (kernel = 1) instead of zero, so taking over the arm does not
+    lower the return of the footwork it is training. Off keeps the original (ready_v2) reward."""
+
+
+@configclass
 class Be2eLocoRewardCfg:
     """Stage 1 pure-additive reward weights (plan_ac.md §4.2)."""
 
@@ -192,6 +224,8 @@ class Be2eLocoRewardCfg:
     arrive_speed_bonus: float = 4.0
     arm_ready: float = 0.2
     arm_ready_sigma: float = 0.30
+    arm_ready_sigma_wide: float | None = None
+    arm_ready_target: dict[str, float] | None = None
     action_oob: float = -2.0
     racket_fail: float = -2.0
     gravity_xy: float = -2.0
@@ -240,6 +274,7 @@ class T1Be2eLocoEnvCfg(DirectRLEnvCfg):
     loco: Be2eLocoTaskCfg = Be2eLocoTaskCfg()
     rewards: Be2eLocoRewardCfg = Be2eLocoRewardCfg()
     termination: TerminationCfg = TerminationCfg()
+    arm_sweep: Be2eArmSweepCfg = Be2eArmSweepCfg()
 
     def __post_init__(self):
         for sensor in ("racket_contact", "feet_contact", "fall_contact", "support_contact"):
@@ -358,6 +393,53 @@ class T1Be2eLocoSpeedFastEnvCfg(T1Be2eLocoFastEnvCfg):
     def __post_init__(self):
         super().__post_init__()
         apply_speed_shaping(self)
+
+
+# Stage 1 reward values the Nov 20 s1_polish (model_3200) was trained with
+# (doc/recipes/stage1_nov20/archive/s1_polish/env.yaml). The defaults have been retuned since.
+NOV20_LOCO_REWARDS: dict[str, float | tuple[float, float]] = {
+    "a_brake": 2.5,
+    "r_dead": 0.08,
+    "vel_track_narrow": 3.0,
+    "vel_track_lin": 1.0,
+    "vel_sigma_narrow_frac": 0.25,
+    "vel_sigma_narrow_min": 0.25,
+    "feet_air_time": 1.5,
+    "air_time_target": (0.25, 0.35),
+    "clearance_band": (0.06, 0.10),
+    "both_feet_air": -0.4,
+    "stop_radius": 0.25,
+    "arrive_speed_bonus": 2.0,
+    "root_height": -1.0,
+    "action_rate_legs_scale": 5.0,
+}
+
+
+@configclass
+class T1Be2eLocoReadyEnvCfg(T1Be2eLocoEnvCfg):
+    """Stage 1.5 (1 ms x 20): fine-tune right-arm lifted racket-ready posture on top of polished footwork.
+
+    Pins the Stage 1 reward values the Nov 20 model_3200 was polished with, so a footwork regression can be
+    attributed to the arm term alone, and runs the 1.5x PD target overshoot Stage 2 runs with. In 40% of the
+    episodes the environment sweeps the right arm itself (``arm_sweep``) so the legs learn to hold the S1b
+    footwork while the arm moves; the remaining episodes train the policy's own lifted guard.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.action_target_overshoot_scale = 1.5
+        for name, value in NOV20_LOCO_REWARDS.items():
+            setattr(self.rewards, name, value)
+        # Legacy seeds (Nov 20 model_3200) carry no curriculum state; start them at L2 like their polish did
+        # (env.curriculum.start_level=2, no lower-level replay). Seeds with a saved curriculum restore their own.
+        self.curriculum.start_level = self.curriculum.max_level
+        self.curriculum.replay_prob = 0.0
+        self.rewards.arm_ready = 1.5
+        self.rewards.arm_ready_target = dict(RACKET_READY_RIGHT_ARM)
+        self.rewards.arm_ready_sigma = 0.25
+        self.rewards.arm_ready_sigma_wide = 1.10
+        self.arm_sweep.enabled = True
+        self.arm_sweep.env_fraction = 0.4
 
 
 @configclass

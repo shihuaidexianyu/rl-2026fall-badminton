@@ -127,6 +127,84 @@ STAGE2_NEW_ACTOR_FIELDS: tuple[str, ...] = (
 )
 
 
+# Live Isaac Lab / PhysX articulation order shared by training and the official action terms. This differs
+# from T1Kinematics' URDF traversal order; actor outputs and q/qd/action observations all use this order.
+OFFICIAL_T1_JOINT_NAMES: tuple[str, ...] = (
+    "AAHead_yaw",
+    "Left_Shoulder_Pitch",
+    "Right_Shoulder_Pitch",
+    "Waist",
+    "Head_pitch",
+    "Left_Shoulder_Roll",
+    "Right_Shoulder_Roll",
+    "Left_Hip_Pitch",
+    "Right_Hip_Pitch",
+    "Left_Elbow_Pitch",
+    "Right_Elbow_Pitch",
+    "Left_Hip_Roll",
+    "Right_Hip_Roll",
+    "Left_Elbow_Yaw",
+    "Right_Elbow_Yaw",
+    "Left_Hip_Yaw",
+    "Right_Hip_Yaw",
+    "Left_Knee_Pitch",
+    "Right_Knee_Pitch",
+    "Left_Ankle_Pitch",
+    "Right_Ankle_Pitch",
+    "Left_Ankle_Roll",
+    "Right_Ankle_Roll",
+)
+assert len(OFFICIAL_T1_JOINT_NAMES) == J
+
+# Actor fields with one column per joint (in OFFICIAL_T1_JOINT_NAMES order), and the measured racket state.
+PER_JOINT_ACTOR_FIELDS: tuple[str, ...] = (
+    "q_rel",
+    "qd",
+    "last_a_sent",
+    "hist1_q_rel",
+    "hist1_a_sent",
+    "hist2_q_rel",
+    "hist2_a_sent",
+)
+RACKET_ACTOR_FIELDS: tuple[str, ...] = ("racket_pos_h", "racket_vel_h", "racket_normal_h")
+
+_HEAD = ("AAHead_yaw", "Head_pitch")
+_LEFT_ARM = ("Left_Shoulder_Pitch", "Left_Shoulder_Roll", "Left_Elbow_Pitch", "Left_Elbow_Yaw")
+_RIGHT_ARM = ("Right_Shoulder_Pitch", "Right_Shoulder_Roll", "Right_Elbow_Pitch", "Right_Elbow_Yaw")
+
+ACTOR_SPLITS: dict[str, tuple[str, ...]] = {
+    # Only the racket arm moves independently of the footwork. The 37 inputs the body branch loses are exactly
+    # the ones the Stage 1.5 arm-blind probe pinned (doc/recipes/ready_v2/README.md).
+    "right_arm": _RIGHT_ARM,
+    # Upper/lower body with the waist on the leg side: in the URDF both hips hang off the Waist link, so the
+    # Waist joint turns the whole lower body relative to the IMU trunk.
+    "upper_body": _HEAD + _LEFT_ARM + _RIGHT_ARM,
+    # Upper/lower body with the waist on the upper side (the V2 plan's original grouping).
+    "upper_body_waist": _HEAD + ("Waist",) + _LEFT_ARM + _RIGHT_ARM,
+}
+"""Joint groups a split actor drives from its ``upper`` branch; every other joint belongs to the ``body`` branch."""
+
+
+def actor_split_indices(split: str) -> tuple[list[int], list[int], list[int]]:
+    """Return ``(body_obs_idx, body_act_idx, upper_act_idx)`` for ``split`` (sorted, in actor / joint order).
+
+    The ``body`` branch drives every joint outside the split group and sees every actor input except the
+    split joints' per-joint fields and the racket state. The ``upper`` branch drives the split group and
+    sees all ``ACTOR_DIM`` inputs.
+    """
+    if split not in ACTOR_SPLITS:
+        raise ValueError(f"Unknown actor split {split!r}; expected one of {sorted(ACTOR_SPLITS)}")
+    upper_act = sorted(OFFICIAL_T1_JOINT_NAMES.index(name) for name in ACTOR_SPLITS[split])
+    body_act = [j for j in range(J) if j not in upper_act]
+    hidden: set[int] = set()
+    for field in PER_JOINT_ACTOR_FIELDS:
+        hidden.update(ACTOR_SLICES[field].start + j for j in upper_act)
+    for field in RACKET_ACTOR_FIELDS:
+        hidden.update(range(ACTOR_SLICES[field].start, ACTOR_SLICES[field].stop))
+    body_obs = [c for c in range(ACTOR_DIM) if c not in hidden]
+    return body_obs, body_act, upper_act
+
+
 def pack_clamped(fields: OrderedDict[str, int], parts: dict[str, torch.Tensor]) -> torch.Tensor:
     missing = set(fields) - set(parts)
     extra = set(parts) - set(fields)

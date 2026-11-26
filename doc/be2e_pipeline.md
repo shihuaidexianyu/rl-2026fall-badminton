@@ -15,6 +15,7 @@ Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codeba
 | `obs_layout.py` | Frozen **216D Actor / 240D Critic** low-level contract and **76D → 6D** high-level tactical contract (`target_x, target_y, shot_arc, home_x, home_y, intercept_logit`). |
 | `network.py` & `ppo.py` | LayerNorm MLP `Be2eActorCritic` (no `EmpiricalNormalization`) and `Be2ePPO` (Split Actor/Critic Adam, Critic-EV dynamic unfreeze, Actor LR warmup, per-mini-batch KL early stop). |
 | `ball_state.py`, `ball_triton.py`, `ball_feeder.py` | Triton-accelerated RK4 shuttle free-flight preview, causal intercept anchor, ballistic incoming feed solver, and Stage 2C `StratifiedBallPool`. |
+| `arm_sweep.py` | Stage 1.5 scripted right-arm takeover: FK-screened collision-free pose library (hub = racket-ready guard) and per-env min-jerk hub <-> pose trajectories. Pure torch. |
 | `rewards.py` | Pure-PyTorch unit-tested reward primitives (locomotion, chase, nearest-side stance anchor, face-net footwork, RK4 placement/tempo-arc, contact-coupled airborne smash, fall clawback). |
 | `skill_ladder.py` | Per-environment 5-stage progressive skill ladder (`L0..L4`: forehand/backhand → pinpoint accuracy → full-court sprint → extreme corners → multi-rally + noise/push) with 25% anti-forgetting retention replay. |
 | `tactical.py`, `tactical_baseline.py`, `pfsp_pool.py`, `selfplay_env.py`, `fast_selfplay_env.py` | Stage 3 high-level 6D tactical policy (including `intercept_logit` out-of-bounds gate), 8-style baseline opponents, PFSP historical pool, fast surrogate warmup env, and 1 ms PhysX dual-agent self-play env. |
@@ -22,7 +23,7 @@ Single-source-of-truth map of the refactored `be2e` humanoid badminton RL codeba
 ### Environments & Configs (`source/badmintonlab_game/badmintonlab_game/tasks/direct/t1_be2e/`)
 | Module | Role |
 |---|---|
-| `loco_cfg.py` | Shared scene/termination/subtask constants + Stage 1 locomotion configs (`Loco`, `LocoFast`, `LocoSprintFast`, `S1bEval`). |
+| `loco_cfg.py` | Shared scene/termination/subtask constants + Stage 1 locomotion configs (`Loco`, `LocoFast`, `LocoSpeed`, `LocoSpeedFast`, `LocoReady`, `LocoSprintFast`, `S1bEval`). |
 | `hit_cfg.py` | Stage 2 hitting configs (`Hit2A`, `Hit2AFast`, `Hit2B`, `Hit2BFast`, `Hit2BPolish`, `Hit2C`, `Hit2CFast`). |
 | `be2e_env_cfg.py` | Backward-compatible re-export barrel for `loco_cfg` + `hit_cfg`. |
 | `agents.py` | RSL-RL PPO runner/algorithm configs for Stage 1, Stage 2A/2B, Stage 2BPolish, and Stage 2C. |
@@ -68,10 +69,10 @@ python scripts/be2e/pipeline.py --name full_v1 --status
 python scripts/be2e/pipeline.py --name full_v1 --swanlab_mode offline
 ```
 
-The pipeline runs `s1_fast -> s1_polish -> s1_gate -> s2a_fast -> s2b_polish -> s2b_gate ->
+The pipeline runs `s1_fast -> s1_polish -> s1_gate -> s1_ready -> s1_ready_gate -> s2a_fast -> s2b_polish -> s2b_gate ->
 s2c_pool -> s2c_fast -> s2c_polish -> s2c_gate -> s3_fast -> s3_physx -> s3_gate -> s4_export`.
 State, console logs, reports and checkpoints live under `logs/pipelines/<name>/`.
-The pipeline runs frozen evaluation every 25 PPO iterations in `s1_polish` (100-iteration budget), every 50 in
+The pipeline runs frozen evaluation every 25 PPO iterations in `s1_polish` (100-iteration budget) and `s1_ready` (300-iteration 1 ms racket-ready fine-tune with the scripted arm takeover), every 50 in
 `s2b_polish` and `s2c_polish`, and every 100 in `s3_physx`. It hands the first passing checkpoint to the next stage. An interim failure
 resumes training from that checkpoint. If the budget runs out, the pipeline stops with the final report.
 Fast preparation stages use their configured training schedules. Each evaluation runs after the training
@@ -146,6 +147,25 @@ movement window.
 fast-to-polish transfer with `--init_checkpoint` carries the level distribution and collects fresh
 evidence at the new physics step size. The fixed S1b acceptance suite runs independently of the
 training curriculum.
+
+### Stage 1.5 scripted right-arm takeover
+
+`T1-Be2e-LocoReady-v0` hands the right arm (shoulder pitch/roll, elbow pitch/yaw) to the environment in
+40% of the episodes (`Be2eArmSweepCfg`). The arm alternates between the racket-ready guard (plus up to
+0.15 rad noise) and poses from a 512-entry library. The library is screened with URDF forward kinematics:
+every point of the straight joint-space path from the guard must keep the forearm and racket clear of the
+torso, head, left arm, legs and the floor. Segments follow a minimum-jerk profile (40% are 0.1-0.2 s
+swings, peak speed at most 20 rad/s). The footwork therefore trains while the arm really moves and pushes
+back on the trunk.
+
+In takeover episodes the policy's four right-arm outputs never reach the robot. The env adds an
+`action_mask` observation group, and `Be2ePPO` drops the masked joints from the PPO ratio
+(`masked_log_prob`). `arm_ready`, torque, action-rate and soft-limit terms ignore those joints too.
+`ArmSweep/*` metrics compare fall rate and tracking between takeover and own-arm episodes.
+
+`stage1_ready_gate` runs S1b twice. The plain pass is unchanged: the library uses a private generator, and
+nothing is drawn from the global RNG until a takeover is live. The second pass takes over the arm in every
+episode and is reported under `arm_sweep`. Its thresholds are in `be2e/acceptance.py`.
 
 ### Stage 2A and 2B per-environment curriculum
 

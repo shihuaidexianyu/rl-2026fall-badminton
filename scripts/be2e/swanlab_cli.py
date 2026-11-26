@@ -5,9 +5,8 @@ from __future__ import annotations
 import argparse
 from typing import Any
 
+from badmintonlab_game.be2e.swanlab_logger import SWANLAB_PROJECT
 from badmintonlab_game.be2e.swanlab_metrics import METRIC_VIEWS
-
-SWANLAB_PROJECT = "badmintonlab-be2e"
 
 
 def add_swanlab_args(parser: argparse.ArgumentParser) -> None:

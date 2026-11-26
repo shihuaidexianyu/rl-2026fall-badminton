@@ -9,11 +9,16 @@ def test_group_keeps_only_the_decisive_numbers_in_display_units():
     metrics = key_metrics(
         {
             "Loco/track_kernel": 0.51,
+            "Loco/right_arm_ready_rms": 0.24,
             "Episode_Termination/fall": 0.005,
             "Loco/some_noise": 9.0,
         }
     )
-    assert metrics == {f"{KEY_GROUP}/移动跟踪 (0-1)": 0.51, f"{KEY_GROUP}/跌倒率 (%)": 0.5}
+    assert metrics == {
+        f"{KEY_GROUP}/移动跟踪 (0-1)": 0.51,
+        f"{KEY_GROUP}/右臂架拍误差 (弧度)": 0.24,
+        f"{KEY_GROUP}/跌倒率 (%)": 0.5,
+    }
 
 
 def test_each_stage_family_picks_its_own_charts():
@@ -57,6 +62,7 @@ def test_stage2a_dashboard_shows_strokes_and_hides_flat_curriculum_charts():
         "Stroke/fh_aim_ok_rate": 0.0,
         "Stroke/fh_elev_deg": -39.0,
         "Stroke/bh_net_cross_rate": 0.03,
+        "Stroke/bh_normal_err_deg": 35.0,
         "Hit2ABCurriculum/current_level_fraction/L0": 1.0,
         **{f"Hit2ABCurriculum/current_level_fraction/L{i}": 0.0 for i in range(1, 9)},
         **{f"Hit2ABCurriculum/active_level_fraction/L{i}": 0.0 for i in range(0, 9)},
@@ -68,6 +74,7 @@ def test_stage2a_dashboard_shows_strokes_and_hides_flat_curriculum_charts():
     assert metrics[f"{KEY_GROUP}/正手球合法回球率 (%)"] == 0.0
     assert metrics[f"{KEY_GROUP}/反手球合法回球率 (%)"] == 2.0
     assert metrics["正反手/用错拍面 (%)"] == 40.0 and metrics["正反手/正手拍面仰角 (度)"] == -39.0
+    assert metrics["正反手/反手拍面偏离目标法线 (度)"] == 35.0
     assert not any(key.startswith("表现/") for key in metrics)  # every 表现 number is already in ①
     assert "训练/已完成轮数" not in metrics
     courses = {key: value for key, value in metrics.items() if key.startswith("课程/")}

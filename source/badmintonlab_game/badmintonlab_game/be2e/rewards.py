@@ -1,20 +1,79 @@
 """Pure-torch reward primitives for Stage 1 locomotion and Stage 2 ball-intercept hitting (plan_ac.md §4–5).
 
-Every function is strictly additive (no kernel x kernel products) and simulator-free
-so all anti-hacking properties (monotonic progress, smooth boundaries, linear-decay
-clawback, backswing-invariant approach) are unit-tested directly.
+Every function is simulator-free so all anti-hacking properties (monotonic progress, smooth
+boundaries, linear-decay clawback, backswing-invariant approach, forehand/backhand mirror symmetry)
+are unit-tested directly. Terms are additive; the one kernel x kernel product is
+:func:`racket_target_score`, where position and face orientation must hold together.
 """
 
 from __future__ import annotations
 
 import torch
 
-from ..skill.contract import heading_to_world
 from .ball_state import net_height_at_y
 
 
 def gauss(err_sq: torch.Tensor, sigma: float | torch.Tensor) -> torch.Tensor:
     return torch.exp(-err_sq / (sigma * sigma))
+
+
+# Verified cliff-free right-arm ready posture (Waist=0, grip_z=0.86 m, sweet_z=1.35 m, +X elev=+14.4 deg).
+# Keeps CoM centered (margin 9.5 cm) and unlocks gradient-cliff-free access to both mid/high forehand & backhand.
+RACKET_READY_RIGHT_ARM: dict[str, float] = {
+    "Right_Shoulder_Pitch": -0.62,
+    "Right_Shoulder_Roll": 1.31,
+    "Right_Elbow_Pitch": -0.76,
+    "Right_Elbow_Yaw": 1.55,
+}
+
+
+def racket_ready_kernel(
+    err_sq: torch.Tensor,
+    sigma: float = 0.25,
+    sigma_wide: float = 1.10,
+) -> torch.Tensor:
+    """Wide + narrow bell on mean-squared right-arm joint error ``mean(dq^2)`` (rad^2).
+
+    A single narrow bell (``sigma=0.30``) collapses to ~0.0015 at the official hanging pose
+    (RMS 0.77 rad from ``RACKET_READY_RIGHT_ARM``), leaving zero gradient to lift the arm.
+    With ``sigma_wide=1.10`` the wide bell's steepest slope (``sigma_wide / sqrt(2) = 0.78 rad``)
+    lands directly on the hanging pose while ``sigma=0.25`` refines precision once lifted.
+    """
+    return 0.55 * gauss(err_sq, sigma_wide) + 0.45 * gauss(err_sq, sigma)
+
+
+def stage2_arm_guard_reward(
+    arm_err_sq: torch.Tensor,
+    tilt: torch.Tensor,
+    fallen: torch.Tensor,
+    ball_inc: torch.Tensor,
+    is_serve: torch.Tensor,
+    t_pred_hit: torch.Tensor,
+    has_contact: torch.Tensor,
+    dt_hit: torch.Tensor,
+    *,
+    weight: float = 0.35,
+    sigma: float = 0.25,
+    sigma_wide: float = 1.10,
+    release_s: float = 0.45,
+    post_swing_s: float = 0.55,
+    tilt_full: float = 0.30,
+    tilt_zero: float = 0.55,
+) -> torch.Tensor:
+    """Lightweight non-swing racket-ready guard reward for Stage 2.
+
+    Strictly gated OFF during serve drop (avoiding >1.15 m high-serve faults), backswing/swing
+    lead-in (``t_pred_hit < release_s``), post-contact follow-through (``0 <= dt_hit <= post_swing_s``),
+    and falls. Uses an athletic tilt gate (``0.30..0.55 rad``) so forward sprint lean keeps full credit.
+    """
+    if weight <= 0.0:
+        return torch.zeros_like(arm_err_sq)
+    upright = (1.0 - (tilt - tilt_full) / max(tilt_zero - tilt_full, 1e-4)).clamp(0.0, 1.0)
+    pre_swing = ball_inc & ((t_pred_hit < release_s) | is_serve)
+    post_swing = has_contact & (dt_hit >= 0.0) & (dt_hit <= post_swing_s)
+    active = (~fallen) & (~pre_swing) & (~post_swing)
+    kern = racket_ready_kernel(arm_err_sq, sigma=sigma, sigma_wide=sigma_wide)
+    return weight * upright * active.to(dtype=arm_err_sq.dtype) * kern
 
 
 def directional_cap(direction_h: torch.Tensor, caps: torch.Tensor) -> torch.Tensor:
@@ -155,46 +214,25 @@ def interval_approach_kernel(
     return 0.55 * gauss(d_sq, sigma_wide) + 0.45 * gauss(d_sq, sigma)
 
 
-def interval_approach_event(
-    settle_mask: torch.Tensor,
-    min_racket_ball_dist: torch.Tensor,
-    weight: float = 6.0,
-    sigma: float = 0.30,
-    sigma_wide: float = 0.95,
-) -> torch.Tensor:
-    """One-shot dual-kernel approach reward settled on contact or miss; zero penalty on backswing."""
-    kern = interval_approach_kernel(min_racket_ball_dist, sigma=sigma, sigma_wide=sigma_wide)
-    return weight * kern * settle_mask.float()
-
-
-def interval_approach_progress(
+def best_score_progress(
     active: torch.Tensor,
-    dist: torch.Tensor,
-    best_kern: torch.Tensor,
+    score: torch.Tensor,
+    best: torch.Tensor,
     contact_now: torch.Tensor,
+    contact_score: torch.Tensor,
     weight: float | torch.Tensor = 8.0,
-    sigma: float = 0.30,
-    sigma_wide: float = 0.95,
-    face_gate: torch.Tensor | None = None,
-    contact_face_gate: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Monotonic telescoping dual-kernel approach progress (zero delay, zero backswing penalty).
+    """Telescoping best-so-far progress in ``[0, 1]``: pays ``weight * max(0, score - best)``.
 
-    Pays ``weight * max(0, kern(d_t) * face_gate - best_kern)`` immediately on the exact control
-    step the racket achieves a new closest approach with the desired signed racket face.
+    Pulling back (a backswing) never costs anything and oscillating cannot farm: the total over a shot is
+    ``weight * final_best``. On the contact step the score is ``contact_score`` instead, so a clean contact
+    tops the shot up to that value at once. Returns ``(reward_event, updated_best)``.
     """
-    raw_k = interval_approach_kernel(dist, sigma=sigma, sigma_wide=sigma_wide)
-    if face_gate is not None:
-        raw_k = raw_k * torch.nan_to_num(face_gate, nan=0.0).clamp(0.0, 1.0)
-    c_k = (
-        torch.nan_to_num(contact_face_gate, nan=0.0).clamp(0.0, 1.0)
-        if contact_face_gate is not None
-        else torch.ones_like(best_kern)
-    )
-    k_now = torch.where(contact_now, c_k, raw_k)
+    k_now = torch.where(contact_now, contact_score, score)
+    k_now = torch.nan_to_num(k_now, nan=0.0).clamp(0.0, 1.0)
     elig = active | contact_now
-    delta = (k_now - best_kern).clamp_min(0.0) * elig.float()
-    updated = torch.where(elig, torch.maximum(best_kern, k_now), best_kern)
+    delta = (k_now - best).clamp_min(0.0) * elig.float()
+    updated = torch.where(elig, torch.maximum(best, k_now), best)
     return weight * delta, updated
 
 
@@ -229,6 +267,11 @@ def landing_accuracy_reward(
     return raw * net_clear_pred.float()
 
 
+def arc_net_height(shot_arc: torch.Tensor, tempo: bool = False) -> torch.Tensor:
+    """Net crossing height (m) a ``shot_arc in [-1, 1]`` command asks for (flat drive -> high clear)."""
+    return 2.60 + 1.05 * shot_arc if tempo else 2.65 + 1.0 * shot_arc
+
+
 def arc_match_reward(
     pred_net_z: torch.Tensor,
     shot_arc: torch.Tensor,
@@ -237,7 +280,7 @@ def arc_match_reward(
     sigma: float = 0.65,
 ) -> torch.Tensor:
     """40 ms net-clearance height match for ``shot_arc in [-1, 1]`` (1.65 m flat <-> 3.65 m high)."""
-    z_target = 2.65 + 1.0 * shot_arc
+    z_target = arc_net_height(shot_arc)
     return weight * gauss((pred_net_z - z_target).square(), sigma) * legal_pred.float()
 
 
@@ -263,7 +306,7 @@ def tempo_arc_match_reward(
     * ``shot_arc = +1.0`` (High Defensive Clear): high net clearance (~3.65 m) and long
       hang-time (``t_target = 1.35 s``).
     """
-    z_target = 2.60 + 1.05 * shot_arc
+    z_target = arc_net_height(shot_arc, tempo=True)
     t_target = 0.90 + 0.45 * shot_arc
     z_k = gauss((pred_net_z - z_target).square(), sigma_z)
     t_k = gauss((pred_t_land - t_target).square(), sigma_t)
@@ -298,91 +341,6 @@ def airborne_contact_score(
     in_air_hit = both_air & (root_z >= true_air_z)
     score = high_frac * (0.20 + 0.40 * lift_at_hit + 0.60 * in_air_hit.to(dtype=contact_z.dtype))
     return score, in_air_hit
-
-
-def nearest_side_stance_anchor(
-    ball_xy: torch.Tensor,
-    prefer_forehand: torch.Tensor,
-    yaw: torch.Tensor,
-    *,
-    forehand_y_offset: float = 0.50,
-    backhand_y_offset: float = 0.35,
-    x_back_offset: float = 0.30,
-    x_bounds: tuple[float, float] = (-7.50, -0.40),
-    y_bounds: tuple[float, float] = (-3.30, 3.30),
-) -> torch.Tensor:
-    """Court-frame striking-stance target: the shuttle minus a body-relative offset.
-
-    The offset is built in the robot's heading frame ``H`` (x forward toward the net, y left) -- 0.30 m
-    behind the shuttle along the body's own forward axis, plus 0.50 m (forehand) or 0.35 m (backhand) to the
-    inner side of the striking arm -- and rotated into the court by ``yaw``. Because ``H`` is also the frame
-    the contact-side rule uses (``world_to_heading``), the stance the robot runs to and the racket face it is
-    asked to strike with cannot disagree.
-
-    ``yaw`` must be the yaw that was **latched together with the side decision** and held fixed for the whole
-    shot. Feeding the live yaw instead lets the target orbit around a spinning robot, which a telescoping
-    chase reward would collect as free "distance closed". It is an input the caller owns, not a pose lookup.
-
-    Booster T1's right-hand racket workspace is 8-18x larger on the forehand side (y_h in [-1.05, -0.30],
-    x_h in [+0.15, +0.52]) than backhand (y_h in [+0.20, +0.53]). Offsetting the chase anchor behind and
-    beside the shuttle prevents running pelvis-first into the ball (jamming the chest / twisting backhand)
-    while shortening the sprint distance by 0.35-0.50 m on sideline shots.
-    """
-    neg_back = torch.full_like(ball_xy[:, :1], -x_back_offset)
-    off_y = torch.where(
-        prefer_forehand.unsqueeze(-1),
-        torch.full_like(ball_xy[:, 1:2], forehand_y_offset),
-        torch.full_like(ball_xy[:, 1:2], -backhand_y_offset),
-    )
-    off_h = torch.cat((neg_back, off_y), dim=-1)
-    return clamp_court_xy(ball_xy + heading_to_world(off_h, yaw), x_bounds=x_bounds, y_bounds=y_bounds)
-
-
-def clamp_court_xy(
-    xy: torch.Tensor,
-    *,
-    x_bounds: tuple[float, float] = (-7.50, -0.40),
-    y_bounds: tuple[float, float] = (-3.30, 3.30),
-) -> torch.Tensor:
-    """Clamp court-frame xy targets: x keeps the robot on its own half and off the net, y inside the run-off."""
-    return torch.stack((xy[:, 0].clamp(*x_bounds), xy[:, 1].clamp(*y_bounds)), dim=-1)
-
-
-def badminton_face_net_penalty(
-    yaw: torch.Tensor,
-    active: torch.Tensor,
-    *,
-    free_yaw_rad: float = 1.05,
-    weight: float = -1.5,
-) -> torch.Tensor:
-    """Allow natural +/-60 deg badminton shoulder-open stance (forehand -45 deg / backhand +45 deg) with zero
-    penalty, while smoothly discouraging turning sideways/backwards past ``free_yaw_rad`` during chases."""
-    excess = (yaw.abs() - free_yaw_rad).clamp_min(0.0)
-    return weight * excess.square() * active.to(dtype=yaw.dtype)
-
-
-def racket_face_match_multiplier(
-    contact_face_nx: torch.Tensor,
-    ball_on_right: torch.Tensor,
-    is_serve: torch.Tensor,
-    *,
-    min_align: float = 0.25,
-    wrong_face_scale: float = 0.15,
-) -> torch.Tensor:
-    """Racket-face match in ``[wrong_face_scale, 1.0]`` (serves always ``1.0``).
-
-    The T1 has no wrist joint, so the racket is rigidly attached to the right hand: ``racket_link``
-    local ``+X`` (``normal = rot[:, :, 0]``) is always one physical face and ``-X`` the other. The
-    shuttle arrives from the opponent's half, so whichever face strikes it must point forward; the side
-    the ball arrives on therefore alone fixes the correct face: ball on the right (``y_h <= 0``) -> ``+X``
-    forehand face, ball on the left -> ``-X`` backhand face. The ramp is zero at a side-on face and
-    reaches 1.0 at ``min_align``, so there is no hard step at ``nx = 0``.
-    """
-    desired = torch.where(ball_on_right, 1.0, -1.0)
-    safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
-    ramp = (desired * safe_nx / max(float(min_align), 1e-3)).clamp(0.0, 1.0)
-    mult = float(wrong_face_scale) + (1.0 - float(wrong_face_scale)) * ramp
-    return torch.where(is_serve, torch.ones_like(mult), mult)
 
 
 FOREHAND = 1
@@ -441,70 +399,132 @@ def face_court_aim(
     return off, elev
 
 
-def face_aim_score(off_deg: torch.Tensor, ramp_deg: float = 20.0) -> torch.Tensor:
-    """1 when the face points into the opponent's court (``off_deg == 0``), 0 from ``ramp_deg`` off; NaN -> 0."""
-    score = 1.0 - off_deg / max(float(ramp_deg), 1e-3)
-    return torch.nan_to_num(score.clamp(0.0, 1.0), nan=0.0)
+def quat_axis_x(quat_wxyz: torch.Tensor) -> torch.Tensor:
+    """First column of the rotation matrix of ``(w, x, y, z)`` quaternions: the racket's ``+X`` face normal."""
+    w, x, y, z = quat_wxyz.unbind(-1)
+    return torch.stack((1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z), 2.0 * (x * z - w * y)), dim=-1)
 
 
-def stroke_face_score(
-    struck_face: torch.Tensor,
-    required_stroke: torch.Tensor,
-    aim_off_deg: torch.Tensor,
-    is_serve: torch.Tensor,
-    *,
-    ramp_deg: float = 20.0,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """The single forehand/backhand binding: ``(face_match, face_score)``.
+def target_face_normal(v_in: torch.Tensor, v_out: torch.Tensor) -> torch.Tensor:
+    """Racket-face normal that turns the incoming shuttle velocity ``v_in`` into ``v_out``.
 
-    ``face_match`` is True when the face that touched the shuttle is the face the shot requires
-    (``required_stroke`` is fixed once per shot, before the robot can move). ``face_score`` is
-    ``face_match * face_aim_score(aim_off_deg)``. Serves are exempt (match True, score 1).
+    A frictionless racket changes the shuttle velocity only along its face normal, so the face has to be
+    normal to ``v_out - v_in`` however fast it swings: the swing speed sets how far the shuttle flies, not
+    which way the face points. The normal faces the incoming shuttle and leans toward the shot.
     """
-    match = (struck_face == required_stroke) | is_serve
-    score = torch.where(match, face_aim_score(aim_off_deg, ramp_deg), torch.zeros_like(aim_off_deg))
-    return match, torch.where(is_serve, torch.ones_like(score), score)
+    d = v_out - v_in
+    return d / d.norm(dim=-1, keepdim=True).clamp_min(1e-6)
 
 
-def clean_stroke_posture_bonus(
-    contact_y_h: torch.Tensor,
-    yaw: torch.Tensor,
+def face_normal_error(face_axis_x: torch.Tensor, face_sign: torch.Tensor, target_normal: torch.Tensor) -> torch.Tensor:
+    """Angle in ``[0, pi]`` rad between a racket face's outward normal and the target normal.
+
+    ``face_axis_x`` is the racket ``+X`` axis, ``face_sign`` the face judged: ``+1`` the ``+X`` face (forehand),
+    ``-1`` the ``-X`` face (backhand), ``0`` whichever face is closer (serves name no face).
+    """
+    cos = (face_axis_x * target_normal).sum(-1)
+    cos = torch.where(face_sign == 0, cos.abs(), face_sign.to(cos.dtype) * cos)
+    return torch.acos(cos.clamp(-1.0, 1.0))
+
+
+def target_normal_kernel(angle: torch.Tensor, sigma: float = 0.50, sigma_wide: float = 1.60) -> torch.Tensor:
+    """Wide + narrow bell on the face-normal error (rad): 1 at 0, ~0.21 at 90 deg, ~0.01 at 180 deg.
+
+    The wide bell keeps a slope over the whole half-turn, so a face far off still learns which way to turn;
+    the narrow one asks for precision near the target. Both act at once, nothing is annealed.
+    """
+    a_sq = angle.square()
+    return 0.55 * gauss(a_sq, sigma_wide) + 0.45 * gauss(a_sq, sigma)
+
+
+def racket_target_score(
+    dist: torch.Tensor,
+    angle: torch.Tensor,
+    *,
+    sigma: float = 0.30,
+    sigma_wide: float = 0.95,
+    normal_sigma: float = 0.50,
+    normal_sigma_wide: float = 1.60,
+) -> torch.Tensor:
+    """Target racket state in ``(0, 1]``: the sweet spot on the shuttle and the required face along the target
+    normal, at the same instant.
+
+    ``dist`` is sweet spot to shuttle centre, so being at the hit point too early or too late is simply far
+    from the shuttle. The product is deliberate: approaching with the wrong face (the shuttle would have to
+    pass through the racket to reach the required face) scores about 1% of a correct approach, and both
+    kernels keep a wide component so neither factor is ever flat.
+    """
+    pos = interval_approach_kernel(dist, sigma=sigma, sigma_wide=sigma_wide)
+    return pos * target_normal_kernel(angle, sigma=normal_sigma, sigma_wide=normal_sigma_wide)
+
+
+def contact_center_score(local_yz: torch.Tensor, half_y: float = 0.07, half_z: float = 0.10) -> torch.Tensor:
+    """1 at the racket-head centre, falling linearly to 0 at the frame edge (elliptic radius); NaN -> 0."""
+    r = ((local_yz[..., 0] / half_y).square() + (local_yz[..., 1] / half_z).square()).sqrt()
+    return torch.nan_to_num((1.0 - r).clamp(0.0, 1.0), nan=0.0)
+
+
+def judged_face(prefer_forehand: torch.Tensor, is_serve: torch.Tensor) -> torch.Tensor:
+    """Face the approach is judged on: ``+1`` forehand, ``-1`` backhand, ``0`` either (serves name no face)."""
+    face = torch.where(prefer_forehand, FOREHAND, BACKHAND).to(torch.int8)
+    return torch.where(is_serve, torch.zeros_like(face), face)
+
+
+def racket_target_step(
+    sub_dist: torch.Tensor,
+    sub_axis_x: torch.Tensor,
+    face: torch.Tensor,
+    target_normal: torch.Tensor,
+    **sigmas: float,
+) -> torch.Tensor:
+    """Best :func:`racket_target_score` over a control step's substeps, ``(N,)``.
+
+    ``sub_dist`` ``(S, N)`` is sweet spot to shuttle per substep (large outside the hitting window),
+    ``sub_axis_x`` ``(S, N, 3)`` the racket ``+X`` axis per substep, ``face`` ``(N,)`` the judged face.
+    """
+    err = face_normal_error(sub_axis_x, face.unsqueeze(0), target_normal.unsqueeze(0))
+    return racket_target_score(sub_dist, err, **sigmas).amax(dim=0)
+
+
+def contact_face_terms(
+    struck: torch.Tensor,
+    required: torch.Tensor,
+    is_serve: torch.Tensor,
+    axis_x: torch.Tensor,
+    target_normal: torch.Tensor,
+    *,
+    normal_sigma: float = 0.50,
+    normal_sigma_wide: float = 1.60,
+    wrong_face_scale: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The forehand/backhand binding at contact: ``(match, normal_err_rad, face_score, face_mult)``.
+
+    ``match``: the face that struck is the face the shot requires (serves always match). ``normal_err_rad``:
+    angle of the struck face (serves: the closer face) to the target normal. ``face_score``: ``match`` x
+    :func:`target_normal_kernel`. ``face_mult``: what the contact and outcome rewards are multiplied by,
+    1 for a match and ``wrong_face_scale`` otherwise.
+    """
+    match = (struck == required) | is_serve
+    err = face_normal_error(axis_x, torch.where(is_serve, torch.zeros_like(struck), struck), target_normal)
+    score = match.to(err.dtype) * target_normal_kernel(err, sigma=normal_sigma, sigma_wide=normal_sigma_wide)
+    mult = float(wrong_face_scale) + (1.0 - float(wrong_face_scale)) * match.to(err.dtype)
+    return match, err, score, mult
+
+
+def hit_quality_bonus(
+    local_yz: torch.Tensor,
+    face_score: torch.Tensor,
     eligible: torch.Tensor,
     *,
-    contact_face_nx: torch.Tensor | None = None,
-    face_min_align: float = 0.25,
-    side_min_y: float = 0.12,
-    max_yaw_rad: float = 1.35,
-    weight: float = 2.0,
-    forehand: torch.Tensor | None = None,
-    face_score: torch.Tensor | None = None,
+    center_weight: float = 1.5,
+    normal_weight: float = 2.0,
+    half_y: float = 0.07,
+    half_z: float = 0.10,
 ) -> torch.Tensor:
-    """Bonus for striking with the face that matches the side the ball arrived on.
-
-    Right-side ball (``contact_y_h <= 0``) must use the fixed ``+X`` face, left-side ball the ``-X``
-    face. ``forehand`` overrides the side with the required stroke; a ball struck on the other side then
-    scores zero, so stepping a forehand ball onto the left cannot collect a backhand bonus.
-    ``face_score`` (from :func:`stroke_face_score`) replaces the ``contact_face_nx`` ramp when given.
-    """
-    safe_y = torch.nan_to_num(contact_y_h, nan=0.0)
-    if forehand is None:
-        forehand = safe_y <= 0.0
-    fh_yaw_ok = (yaw >= -max_yaw_rad) & (yaw <= 0.45)
-    bh_yaw_ok = (yaw >= -0.45) & (yaw <= max_yaw_rad)
-    facing_ok = torch.where(forehand, fh_yaw_ok, bh_yaw_ok).to(dtype=safe_y.dtype)
-    fh_side = ((-safe_y - side_min_y) / 0.25).clamp(0.0, 1.0)
-    bh_side = ((safe_y - 0.02) / 0.25).clamp(0.0, 1.0)
-    side = torch.where(forehand, fh_side, bh_side)
-    if face_score is not None:
-        score = torch.nan_to_num(face_score, nan=0.0).clamp(0.0, 1.0) * (0.60 + 0.40 * side)
-    elif contact_face_nx is not None:
-        safe_nx = torch.nan_to_num(contact_face_nx, nan=0.0)
-        desired = torch.where(forehand, 1.0, -1.0)
-        face = (desired * safe_nx / max(float(face_min_align), 1e-3)).clamp(0.0, 1.0)
-        score = face * (0.60 + 0.40 * side)
-    else:
-        score = side
-    return torch.where(eligible, float(weight) * score * facing_ok, torch.zeros_like(safe_y))
+    """Contact quality for an eligible (required-face) hit: shuttle near the head centre + face along the target
+    normal. Only racket-frame quantities, so a forehand and its mirrored backhand score the same."""
+    quality = center_weight * contact_center_score(local_yz, half_y, half_z) + normal_weight * face_score
+    return torch.where(eligible, quality, torch.zeros_like(quality))
 
 
 def serve_height_warning_penalty(

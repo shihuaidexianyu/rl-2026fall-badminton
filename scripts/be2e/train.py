@@ -99,7 +99,8 @@ from badmintonlab_game.be2e.checkpoint_transfer import (  # noqa: E402
 )
 from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.low_level_contract import make_low_level_contract  # noqa: E402
-from badmintonlab_game.be2e.obs_layout import ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
+from badmintonlab_game.be2e.network import actor_split_from_state_dict  # noqa: E402
+from badmintonlab_game.be2e.obs_layout import ACTOR_DIM, ACTOR_SLICES, STAGE2_NEW_ACTOR_FIELDS  # noqa: E402
 from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
@@ -160,6 +161,24 @@ def main(env_cfg, agent_cfg):
             log_root, agent_cfg.load_run, agent_cfg.load_checkpoint
         )
         resume_payload = torch.load(resume_checkpoint, map_location="cpu", weights_only=False)
+    init_payload = (
+        torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
+        if args_cli.init_checkpoint and not agent_cfg.resume
+        else None
+    )
+    # The actor architecture (plain MLP or a named split) must be fixed before the runner builds the optimizer.
+    source_payload = resume_payload or init_payload
+    if source_payload:
+        ckpt_split = actor_split_from_state_dict(source_payload["model_state_dict"])
+        cfg_split = agent_cfg.policy.actor_split or None
+        if cfg_split is not None and cfg_split != ckpt_split:
+            raise ValueError(
+                f"agent.policy.actor_split={cfg_split} but the checkpoint actor is {ckpt_split or 'a plain MLP'}; "
+                "build a split checkpoint with scripts/be2e/make_split_actor.py instead"
+            )
+        agent_cfg.policy.actor_split = ckpt_split
+    if agent_cfg.policy.actor_split:
+        print(f"[INFO] Split actor: {agent_cfg.policy.actor_split}")
     ladder_state = resume_payload.get(SKILL_LADDER_STATE_KEY)
     hit_curriculum = getattr(env_cfg, "hit_curriculum", None)
     uses_ladder = hit_curriculum is not None and hit_curriculum.use_skill_ladder
@@ -255,7 +274,6 @@ def main(env_cfg, agent_cfg):
             print(
                 f"[INFO] Actor exploration std: {'inherited source log_std' if inherit_std else std_profile + ' init'}"
             )
-            init_payload = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
             sd = init_payload["model_state_dict"]
             load_actor_transfer(
                 runner.alg.policy,
@@ -266,14 +284,9 @@ def main(env_cfg, agent_cfg):
                 inherit_log_std=inherit_std,
             )
             if args_cli.zero_stage2_obs_weights:
-                with torch.no_grad():
-                    w0 = runner.alg.policy.actor[0].weight
-                    zeroed = 0
-                    for fname in STAGE2_NEW_ACTOR_FIELDS:
-                        sl = ACTOR_SLICES[fname]
-                        w0[:, sl].zero_()
-                        zeroed += sl.stop - sl.start
-                print(f"[INFO] Zero-initialized {zeroed} newly activated Stage 2 Actor input columns.")
+                cols = [c for fname in STAGE2_NEW_ACTOR_FIELDS for c in range(*ACTOR_SLICES[fname].indices(ACTOR_DIM))]
+                runner.alg.policy.zero_actor_obs_columns(cols)
+                print(f"[INFO] Zero-initialized {len(cols)} newly activated Stage 2 Actor input columns.")
             source_curriculum = init_payload.get(CURRICULUM_STATE_KEY)
             if loco_curriculum is not None and source_curriculum and "in_2b_plus" not in source_curriculum:
                 vec_env.unwrapped.restore_loco_levels(source_curriculum, transfer=True)

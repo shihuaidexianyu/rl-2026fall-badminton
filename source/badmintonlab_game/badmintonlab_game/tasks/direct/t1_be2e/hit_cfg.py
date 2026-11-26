@@ -67,6 +67,11 @@ class Be2eHitTaskCfg:
     ball_obs_noise_m: float = 0.0
     inflight_push_prob: float = 0.0
     inflight_push_vel: tuple[float, float] = (0.15, 0.35)
+    # Fraction of non-serve episodes (HIT_LOCO / HIT_RECEIVE / HIT_RALLY) whose right arm starts
+    # directly at RACKET_READY_RIGHT_ARM (matching receive/mid-rally readiness) instead of hanging.
+    # HIT_SERVE always resets hanging to match official eval-play, and eval_stage2.py forces 0.0.
+    ready_reset_prob: float = 0.70
+    ready_reset_noise_rad: float = 0.05
 
 
 @configclass
@@ -74,10 +79,21 @@ class Be2eHitRewardCfg:
     """Clean, orthogonal Stage 2 outcome + placement + chase + biomechanics reward weights."""
 
     # --- 1. Exploration bridges (2A initial -> linearly annealed to 0 in 2B)
+    # Target racket state (episode term "racket_target"), paid as best-so-far progress up to this weight:
+    #   position = sweet spot to shuttle, 1 ms substeps, wide 0.95 m + narrow 0.30 m bells;
+    #   normal   = angle of the required face (+X forehand, -X backhand; serves the closer face) to the target
+    #              normal, wide target_normal_sigma_wide + narrow target_normal_sigma bells (rad);
+    #   score    = position x normal, so an approach with the wrong face (through the racket) earns ~1%.
+    # Target normal = normalize(v_out - v_in) at the predicted hit point (descending 1.05 m crossing), v_out
+    # the slowest drag-exact launch to the commanded landing point among ideal_flight_times (the arc-matching
+    # one where an arc reward applies). Identical for a forehand and its mirrored backhand.
     interval_approach: float = 8.0
     interval_approach_active: float = 0.0
     interval_approach_sigma: float = 0.30
     interval_approach_sigma_wide: float = 0.95
+    target_normal_sigma: float = 0.50
+    target_normal_sigma_wide: float = 1.60
+    ideal_flight_times: tuple[float, ...] = (0.55, 0.75, 0.95, 1.20, 1.45, 1.75, 2.10)
     contact_bridge_2a: float = 2.5
     out_progress: float = 2.5
 
@@ -115,9 +131,9 @@ class Be2eHitRewardCfg:
     clawback_window_s: float = 1.5
     clawback_cap: float = 10.0
 
-    # --- 4. Incoming-ball chase, nearest-side stance anchor & signed racket-face forehand/backhand
-    # Enabled across ALL Stage 2 stages (2A/2B/2C) so end-to-end Stage 1 -> 2A -> 2C training learns
-    # true +X forehand on right balls and -X backhand on left balls cleanly from iteration 1!
+    # --- 4. Incoming-ball chase & forehand/backhand binding (same rules in 2A/2B/2C, mirror-symmetric)
+    # Chase: telescoping progress toward the predicted intercept itself, no lateral stance offset and no
+    # facing rule; inside chase_radius_floor the robot picks its own stance and how it turns to run.
     chase_progress_per_m: float = 1.5
     chase_radius_floor: float = 0.35
     chase_vel_weight: float = 0.0
@@ -125,10 +141,7 @@ class Be2eHitRewardCfg:
     chase_vel_radius: float = 0.65
     chase_turn_boost: float = 0.0
     chase_turn_radius: float = 1.05
-    use_stance_anchor: bool = True
     forehand_y_bias: float = 0.0  # right side (ball_y <= root_y) -> forehand (+X); left side -> backhand (-X)
-    forehand_y_offset: float = 0.50
-    backhand_y_offset: float = 0.35
     # The required racket face comes from the side latched when the ball is fed, not from where the robot
     # lets it arrive. Judging by the contact side let the policy step every ball onto its left and play
     # backhand only. Inside the dead zone (|y_h| < side_dead_zone_m at the latch) the contact side decides;
@@ -139,26 +152,17 @@ class Be2eHitRewardCfg:
     #   required stroke = side of the robot (heading frame) the fed ball's intercept lies on, latched once
     #                     at the feed before the robot can move: right -> forehand, left -> backhand.
     #   struck face     = the physical racket face that touched the shuttle (+X forehand, -X backhand),
-    #                     from the shuttle's side of the racket plane at the contact substep.
-    #   face aim        = the struck face's outward normal must point into the opponent's court: its ray
-    #                     from the contact point passes over the net top between the posts and is not
-    #                     steeper than face_aim_max_up_deg. No preferred shot: a contact below the net
-    #                     needs an upward face, a high contact may point down (smash) while the ray still
-    #                     clears the net. Score 1 inside, falling to 0 face_aim_ramp_deg outside.
-    # struck face != required stroke -> wrong_face_penalty, no shot reward, episode cannot pass the curriculum.
-    # struck face == required stroke -> outcome rewards in full; contact / clean-stroke pay x aim score.
-    # "legacy_nx" restores the old test (sign of the +X normal's court-x component >= face_min_align),
-    # which full_nov20_p3200 met with a forehand face pointing ~60 deg at the floor.
-    face_binding: str = "struck_face"
+    #                     from the shuttle's side of the racket plane in the substep before contact.
+    # struck face != required stroke -> wrong_face_penalty, no contact / quality / shot reward, episode cannot
+    # pass the curriculum. struck face == required stroke -> contact and outcome rewards in full, plus
+    # hit quality = hit_center_bonus x centring + hit_normal_bonus x target-normal score.
+    # face_aim_max_up_deg only feeds the court-aim telemetry (Stroke/*_aim_ok_rate), not a reward.
     face_aim_max_up_deg: float = 60.0
-    face_aim_ramp_deg: float = 20.0
-    stance_x_back_offset: float = 0.30
-    face_net_chase_weight: float = -1.0
-    face_net_free_yaw_rad: float = 1.25
     wrong_face_reward_scale: float = 0.0
     wrong_face_penalty: float = -3.0
-    face_min_align: float = 0.25
-    clean_stroke_bonus: float = 3.5
+    face_min_align: float = 0.25  # telemetry only: |+X normal . court x| a "forehand/backhand face" needs
+    hit_center_bonus: float = 1.5
+    hit_normal_bonus: float = 2.0
     ladder_l0_approach: float = 6.0
     ladder_l0_out_progress: float = 2.5
 
@@ -181,6 +185,13 @@ class Be2eHitRewardCfg:
     joint_power_swing_other_scale: float = 0.50
     joint_power_chase_leg_scale: float = 0.35
     joint_power_idle_mult: float = 1.35
+    # Lightweight non-swing racket-ready guard maintenance (RACKET_READY_RIGHT_ARM).
+    # Strictly gated OFF during serve drop, pre-swing (t_pred_hit < arm_guard_release_s), and
+    # post-contact follow-through (dt_hit <= swing_post_high_s).
+    arm_guard: float = 0.35
+    arm_guard_sigma: float = 0.25
+    arm_guard_sigma_wide: float = 1.10
+    arm_guard_release_s: float = 0.45
 
 
 @configclass
@@ -358,7 +369,7 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_curriculum.ladder_replay_prob = 0.25
         self.hit_curriculum.ladder_l4_rally_prob = 0.70
 
-        # 1. Sprint & nearest-side forehand/backhand badminton footwork
+        # 1. Sprint footwork
         self.curriculum.speed_caps = (
             (0.85, 0.55, 0.45),
             (2.0, 1.5, 1.3),
@@ -380,21 +391,13 @@ class T1Be2eHit2CEnvCfg(T1Be2eHit2BEnvCfg):
         self.hit_rewards.chase_progress_per_m = 1.2
         self.hit_rewards.chase_vel_weight = 2.8
         self.hit_rewards.chase_vel_target = 3.4
-        self.hit_rewards.use_stance_anchor = True
         # Ball on the robot's right (y_h <= 0) -> forehand (+X face); ball on the left -> backhand (-X face).
         self.hit_rewards.forehand_y_bias = 0.0
-        self.hit_rewards.forehand_y_offset = 0.50
-        self.hit_rewards.backhand_y_offset = 0.35
-        self.hit_rewards.stance_x_back_offset = 0.30
         self.hit_rewards.chase_vel_radius = 0.60
         self.hit_rewards.chase_turn_boost = 0.0
         self.hit_rewards.chase_turn_radius = 1.05
-        self.hit_rewards.face_net_chase_weight = -1.2  # free +/-72 deg open stance; discourages +108 deg back-twist
-        self.hit_rewards.face_net_free_yaw_rad = 1.25
         self.hit_rewards.wrong_face_reward_scale = 0.0  # wrong racket face earns ZERO shot upside!
         self.hit_rewards.wrong_face_penalty = -3.0
-        self.hit_rewards.face_min_align = 0.25
-        self.hit_rewards.clean_stroke_bonus = 4.0
         self.hit_rewards.ladder_l0_approach = 6.0
         self.hit_rewards.ladder_l0_out_progress = 2.5
         self.hit_rewards.sprint_grav_scale = 0.10

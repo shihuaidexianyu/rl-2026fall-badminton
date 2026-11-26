@@ -59,6 +59,8 @@ STAGE_TITLES = {
     "s1_fast": "1 移动 · 快速代理",
     "s1_polish": "1 移动 · 1ms 精修",
     "s1_gate": "1 移动 · 验收",
+    "s1_ready": "1.5 架拍 · 1ms 微调",
+    "s1_ready_gate": "1.5 架拍 · 验收",
     "s2a_fast": "2A 发球接发",
     "s2b_polish": "2B 全场接球",
     "s2b_gate": "2B 接球 · 验收",
@@ -79,6 +81,8 @@ STAGE_KEY_METRICS: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("Loco/track_kernel", "移动跟踪 (0-1)", 1),
         ("Diag/move_speed_mps", "移动速度 (米每秒)", 1),
         ("Diag/peak_speed_mps", "峰值速度 (米每秒)", 1),
+        ("Loco/right_arm_ready_rms", "右臂架拍误差 (弧度)", 1),
+        ("Loco/racket_sweet_z", "球拍甜区高度 (米)", 1),
         ("Episode_Termination/fall", "跌倒率 (%)", 100),
         ("LocoCurriculum/L1_frontier_pass", "L1 攻关通过率 (%)", 100),
         ("Progress/iterations_completed", "已训练轮数", 1),
@@ -91,6 +95,7 @@ STAGE_KEY_METRICS: dict[str, tuple[tuple[str, str, float], ...]] = {
         ("Hit/land_err_m", "落点误差 (米)", 1),
         ("Hit/serve_high_fault", "发球过高 (%)", 100),
         ("Diag/chase_speed_mps", "追球速度 (米每秒)", 1),
+        ("Hit/chase_arm_guard_rms", "追球时右臂离架拍姿态 (弧度)", 1),
         ("Episode_Termination/fall", "跌倒率 (%)", 100),
         ("Progress/iterations_completed", "已训练轮数", 1),
     ),
@@ -124,8 +129,19 @@ _STROKE = (
     ("Stroke/bh_aim_ok_rate", "正反手/反手拍面指向对方场地 (%)", 100),
     ("Stroke/fh_elev_deg", "正反手/正手拍面仰角 (度)", 1),
     ("Stroke/bh_elev_deg", "正反手/反手拍面仰角 (度)", 1),
+    ("Stroke/fh_normal_err_deg", "正反手/正手拍面偏离目标法线 (度)", 1),
+    ("Stroke/bh_normal_err_deg", "正反手/反手拍面偏离目标法线 (度)", 1),
     ("Stroke/fh_net_cross_rate", "正反手/正手击球过网率 (%)", 100),
     ("Stroke/bh_net_cross_rate", "正反手/反手击球过网率 (%)", 100),
+)
+
+# Stage 1.5 scripted right-arm takeover (be2e/arm_sweep.py): footwork while the environment moves the arm.
+_ARM_SWEEP = (
+    ("ArmSweep/episode_fraction", "手臂接管/接管回合占比 (%)", 100),
+    ("ArmSweep/swept_fall_rate", "手臂接管/接管回合跌倒率 (%)", 100),
+    ("ArmSweep/own_arm_fall_rate", "手臂接管/自控回合跌倒率 (%)", 100),
+    ("ArmSweep/swept_track_kernel", "手臂接管/接管回合移动跟踪 (0到1)", 1),
+    ("ArmSweep/own_arm_track_kernel", "手臂接管/自控回合移动跟踪 (0到1)", 1),
 )
 
 KEY_GROUP = "① 关键指标"
@@ -147,6 +163,7 @@ def training_metrics(raw: dict[str, float]) -> dict[str, float]:
     headline = {key for key, _, _ in STAGE_KEY_METRICS[family]} if family else set()
     metrics.update({label: raw[key] * scale for key, label, scale in _TRAIN if key in raw and key not in headline})
     metrics.update({label: raw[key] * scale for key, label, scale in _STROKE if key in raw})
+    metrics.update({label: raw[key] * scale for key, label, scale in _ARM_SWEEP if key in raw})
     # Different termination and evidence definitions get distinct labels.
     if "Skill/serve_samples" in raw:
         metrics["表现/发球样本数"] = raw["Skill/serve_samples"]
@@ -212,13 +229,23 @@ def training_metrics(raw: dict[str, float]) -> dict[str, float]:
     return metrics
 
 
-_GATE_NAMES = {"s1_gate": "1 移动", "s2b_gate": "2B 接球", "s2c_gate": "2C 击球", "s3_gate": "3 对打"}
+_GATE_NAMES = {
+    "s1_gate": "1 移动",
+    "s1_ready_gate": "1.5 架拍",
+    "s2b_gate": "2B 接球",
+    "s2c_gate": "2C 击球",
+    "s3_gate": "3 对打",
+}
 _GATE_LABELS = {
     "travel_speed": ("移动速度 (米每秒)", 1),
     "arrival_rate": ("到位率 (%)", 100),
     "deadline_stable_rate": ("限时到位且稳定率 (%)", 100),
     "fall_rate": ("跌倒率 (%)", 100),
     "racket_touch_rate": ("球拍触地率 (%)", 100),
+    "right_arm_ready_rms": ("右臂架拍误差 (弧度)", 1),
+    "arm_sweep.arrival_rate": ("手臂乱动时到位率 (%)", 100),
+    "arm_sweep.deadline_stable_rate": ("手臂乱动时限时到位且稳定率 (%)", 100),
+    "arm_sweep.fall_rate": ("手臂乱动时跌倒率 (%)", 100),
     "serve.legal_rate": ("发球合法率 (%)", 100),
     "serve.high_fault_rate": ("发球过高率 (%)", 100),
     "serve.fall_rate": ("发球跌倒率 (%)", 100),
@@ -260,7 +287,14 @@ def gate_targets() -> dict[str, Any]:
     }
 
 
-def gate_summary(stage: str, report: dict[str, Any], *, rounds: int | None, iteration_budget: int | None) -> str:
+def gate_summary(
+    stage: str,
+    report: dict[str, Any],
+    *,
+    rounds: int | None,
+    iteration_budget: int | None,
+    soft_gates: bool = False,
+) -> str:
     lines = [_GATE_NAMES.get(stage, stage)]
     if rounds is not None and iteration_budget is not None:
         lines.append(f"已训练 {rounds} 轮，预算上限 {iteration_budget} 轮")
@@ -273,7 +307,7 @@ def gate_summary(stage: str, report: dict[str, Any], *, rounds: int | None, iter
         elif rounds is not None and iteration_budget is not None and rounds < iteration_budget:
             lines.append("未达标，继续训练")
         else:
-            lines.append("验收未通过，流水线暂停")
+            lines.append("验收未通过，软门禁继续推进" if soft_gates else "验收未通过，流水线暂停")
         for key, (path, comparison, target) in criteria.items():
             if not verdict[key]:
                 label, scale = _GATE_LABELS[path]

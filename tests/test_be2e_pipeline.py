@@ -14,6 +14,7 @@ import pytest
 from badmintonlab_game.be2e.acceptance import evaluate_acceptance
 from badmintonlab_game.be2e.pipeline import (
     DEFAULT_STAGES,
+    STAGE_PRESETS,
     GateFailed,
     Pipeline,
     PipelineError,
@@ -169,7 +170,7 @@ def test_simple_dashboard_keeps_episode_level_evidence_and_raw_diagnostics(tmp_p
 
 @pytest.mark.parametrize("saved_view", [None, "simple", "full"])
 def test_pipeline_resume_keeps_metric_view_and_splits_incompatible_run(tmp_path, monkeypatch, saved_view):
-    metadata = {"id": "existing", "mode": "online"}
+    metadata = {"id": "existing", "mode": "online", "project": "unit"}
     if saved_view is not None:
         metadata["metric_view"] = saved_view
     (tmp_path / "params").mkdir()
@@ -179,6 +180,10 @@ def test_pipeline_resume_keeps_metric_view_and_splits_incompatible_run(tmp_path,
     previous_view = saved_view or "simple"
     assert flags[flags.index("--swanlab_metrics") + 1] == previous_view
     assert flags[flags.index("--swanlab_run_id") + 1] == "existing"
+
+    # The run id belongs to the project it was created in: another project starts a new run
+    flags = _swanlab_args({**settings, "project": "elsewhere"}, str(tmp_path))
+    assert "--swanlab_run_id" not in flags
 
     other_view = "full" if previous_view == "simple" else "simple"
     flags = _swanlab_args({**settings, "metric_view": other_view}, str(tmp_path))
@@ -198,6 +203,8 @@ def test_pipeline_resume_keeps_metric_view_and_splits_incompatible_run(tmp_path,
     pipeline_cli.PipelineEventLogger(tmp_path, args)
     assert calls[0]["run_id"] == "existing"
     assert calls[0]["metric_view"] == previous_view
+    pipeline_cli.PipelineEventLogger(tmp_path, SimpleNamespace(**{**vars(args), "swanlab_project": "elsewhere"}))
+    assert calls[1]["run_id"] is None and calls[1]["project"] == "elsewhere"
 
 
 def test_simple_pipeline_uses_frozen_verdict_and_display_units(tmp_path, monkeypatch):
@@ -373,6 +380,119 @@ def test_stage1_gate_allows_two_and_a_half_percent_falls():
     }
     assert evaluate_acceptance("stage1_gate", report)["passed"]
     assert not evaluate_acceptance("stage1_gate", {**report, "fall_rate": 0.026})["passed"]
+
+
+def test_stage1_ready_stage_and_gate_sit_between_s1_polish_and_s2a(tmp_path):
+    ids = [stage.id for stage in DEFAULT_STAGES]
+    i_gate = ids.index("s1_gate")
+    assert ids[i_gate + 1 : i_gate + 4] == ["s1_ready", "s1_ready_gate", "s2a_fast"]
+
+    ready = next(stage for stage in DEFAULT_STAGES if stage.id == "s1_ready")
+    ready_gate = next(stage for stage in DEFAULT_STAGES if stage.id == "s1_ready_gate")
+    s2a = next(stage for stage in DEFAULT_STAGES if stage.id == "s2a_fast")
+    assert ready.task == "T1-Be2e-LocoReady-v0"
+    assert ready.inputs == {"checkpoint": "s1_polish", "report": "s1_gate"}
+    assert ready.std_profile == "stroke"
+    assert ready.eval_every == 25
+    assert ready_gate.inputs == {"checkpoint": "s1_ready"}
+    assert ready_gate.gate_key == "stage1_ready_gate"
+    assert s2a.inputs == {"checkpoint": "s1_ready", "report": "s1_ready_gate"}
+    assert s2a.std_profile == "stroke"
+
+    cmd = build_stage_command(
+        ready_gate,
+        artifacts={"s1_ready": {"checkpoint": str(tmp_path / "model_49.pt")}},
+        run_dir=str(tmp_path / "eval"),
+        output_path=str(tmp_path / "report.json"),
+        swanlab={"mode": "disabled", "project": "p", "group": "g"},
+    )
+    assert cmd[1] == "scripts/be2e/eval_s1b.py"
+    assert cmd[cmd.index("--gate_key") + 1] == "stage1_ready_gate"
+
+    assert ready.iterations == 300
+
+    # Ready_split_v1 attempt_003 (0.505 m/s, 78.0% arrival, 79.6% stable, 0.60% falls, 0.214 rad ready RMS) passes
+    # the relaxed stage1_ready_gate, while a hanging arm, folded arm-sweep, or metrics below the relaxed line fail.
+    base_report = {
+        "travel_speed": 0.505,
+        "arrival_rate": 0.780,
+        "deadline_stable_rate": 0.796,
+        "fall_rate": 0.006,
+        "racket_touch_rate": 0.0,
+        "right_arm_ready_rms": 0.214,
+        "arm_sweep": {"arrival_rate": 0.764, "deadline_stable_rate": 0.775, "fall_rate": 0.0},
+    }
+    assert evaluate_acceptance("stage1_ready_gate", base_report)["passed"]
+    folded = {"arrival_rate": 0.357, "deadline_stable_rate": 0.295, "fall_rate": 0.620}
+    assert not evaluate_acceptance("stage1_ready_gate", {**base_report, "arm_sweep": folded})["passed"]
+    for key, value in (("arrival_rate", 0.64), ("deadline_stable_rate", 0.61), ("fall_rate", 0.041)):
+        sweep = {**base_report["arm_sweep"], key: value}
+        assert not evaluate_acceptance("stage1_ready_gate", {**base_report, "arm_sweep": sweep})["passed"], key
+    # Footwork passes but arm is still hanging -> must NOT advance into Stage 2
+    assert not evaluate_acceptance("stage1_ready_gate", {**base_report, "right_arm_ready_rms": 0.76})["passed"]
+    for regressed in (
+        {"travel_speed": 0.47},
+        {"arrival_rate": 0.71},
+        {"deadline_stable_rate": 0.71},
+        {"fall_rate": 0.026},
+    ):
+        assert not evaluate_acceptance("stage1_ready_gate", {**base_report, **regressed})["passed"], regressed
+
+
+def test_overnight_preset_and_relaxed_stage2_stage3_gates(tmp_path):
+    overnight = STAGE_PRESETS["overnight"]
+    assert [s.id for s in overnight] == [s.id for s in DEFAULT_STAGES]
+    by_id = {s.id: s for s in overnight}
+    assert by_id["s2a_fast"].iterations == 1000 and by_id["s2a_fast"].std_profile == "stroke"
+    assert by_id["s2b_polish"].iterations == 150 and by_id["s2b_polish"].eval_every == 50
+    assert by_id["s2c_fast"].iterations == 200
+    assert by_id["s2c_polish"].iterations == 150 and by_id["s2c_polish"].eval_every == 50
+    s3_fast = by_id["s3_fast"]
+    s3_physx = by_id["s3_physx"]
+    assert 0 < s3_fast.jitter_start_iter < s3_fast.fine50hz_start_iter < s3_fast.iterations == 300
+    assert 0 < s3_physx.jitter_start_iter < s3_physx.fine50hz_start_iter < s3_physx.iterations == 80
+    assert s3_physx.eval_every == 40
+    cmd = build_stage_command(
+        s3_physx,
+        artifacts={
+            "s2c_gate": {"report": str(tmp_path / "r.json")},
+            "s2c_polish": {"checkpoint": str(tmp_path / "low.pt")},
+            "s3_fast": {"checkpoint": str(tmp_path / "high.pt")},
+        },
+        run_dir=str(tmp_path / "run"),
+        output_path=str(tmp_path / "run"),
+        swanlab={"mode": "disabled", "project": "p", "group": "g"},
+    )
+    assert "env.selfplay.promote_max_serve_fault=0.12" in cmd
+    assert "env.selfplay.promote_max_fall_rate=0.10" in cmd
+    assert cmd[cmd.index("--promote_win_rate") + 1] == "0.55"
+    assert cmd[cmd.index("--gate_override_reason") + 1] == "overnight_relaxed"
+
+    s2_report = {
+        "serve": {"legal_rate": 0.88, "high_fault_rate": 0.02, "fall_rate": 0.03},
+        "receive": {"legal_rate": 0.65, "median_land_err_m": 1.20, "arc_net_z_sep_m": 0.40, "fall_rate": 0.08},
+        "rally3": {"three_shot_clean_rate": 0.35},
+    }
+    assert evaluate_acceptance("stage2_gate", s2_report)["passed"]
+    assert not evaluate_acceptance("stage2_gate", {**s2_report, "rally3": {"three_shot_clean_rate": 0.34}})["passed"]
+    assert not evaluate_acceptance(
+        "stage2_gate", {**s2_report, "receive": {**s2_report["receive"], "legal_rate": 0.64}}
+    )["passed"]
+
+    s3_report = {
+        "vs_baseline": {"corners": {"win_rate": 0.52}},
+        "mirror_50hz": {"serve_legal_rate": 0.85, "mean_rally_hits": 2.5},
+    }
+    assert evaluate_acceptance("stage3_gate", s3_report)["passed"]
+    assert not evaluate_acceptance("stage3_gate", {**s3_report, "vs_baseline": {"corners": {"win_rate": 0.51}}})[
+        "passed"
+    ]
+    assert not evaluate_acceptance(
+        "stage3_gate", {**s3_report, "mirror_50hz": {"serve_legal_rate": 0.84, "mean_rally_hits": 2.5}}
+    )["passed"]
+    assert not evaluate_acceptance(
+        "stage3_gate", {**s3_report, "mirror_50hz": {"serve_legal_rate": 0.85, "mean_rally_hits": 2.4}}
+    )["passed"]
 
 
 def test_stage2c_polish_budget_covers_recalibrating_the_stage2_gate():
@@ -645,3 +765,139 @@ def test_interrupted_executor_stops_the_trainer_like_ctrl_c(tmp_path):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
     assert marker.read_text() == "finished"
+
+
+def test_stage_overrides_reach_init_and_resume_commands(tmp_path):
+    stage = next(item for item in DEFAULT_STAGES if item.id == "s1_ready")
+    assert "env.arm_sweep.full_arm_ready=true" in stage.overrides
+    checkpoint = tmp_path / "model_24.pt"
+    checkpoint.write_bytes(b"x")
+    artifacts = {"s1_polish": {"checkpoint": str(checkpoint)}, "s1_gate": {"report": str(tmp_path / "r.json")}}
+    swanlab = {"mode": "disabled", "project": "p", "group": "g"}
+    fresh = build_stage_command(
+        stage, artifacts=artifacts, run_dir=str(tmp_path / "a"), output_path=str(tmp_path / "a"), swanlab=swanlab
+    )
+    resumed = build_stage_command(
+        stage,
+        artifacts=artifacts,
+        run_dir=str(tmp_path / "b"),
+        output_path=str(tmp_path / "b"),
+        swanlab=swanlab,
+        resume_from=str(checkpoint),
+        previous_run_dir=str(tmp_path / "a"),
+        training_target=50,
+    )
+    for command in (fresh, resumed):
+        assert command[-len(stage.overrides) :] == list(stage.overrides)
+
+
+def test_pipeline_stop_after_returns_before_later_stages(tmp_path):
+    calls = []
+
+    def executor(command, *, cwd, log_path, env, on_start):
+        calls.append(command)
+        if command[1].endswith("train.py"):
+            run_dir = Path(command[command.index("--log_dir") + 1])
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "model_3.pt").write_bytes(b"final")
+        return 0
+
+    pipeline = Pipeline(
+        repo=tmp_path, pipeline_dir=tmp_path / "pipeline", name="unit", stages=_three_stage_plan(), executor=executor
+    )
+    with pytest.raises(PipelineError, match="Unknown stop_after"):
+        pipeline.run(stop_after="nope")
+    pipeline.run(stop_after="s1_fast")
+    assert len(calls) == 1 and "s1_gate" not in pipeline.state["stages"]
+    assert pipeline.state["status"] == "stopped"
+
+
+def test_soft_gates_advances_with_best_checkpoint_and_retries_startup_crash(tmp_path, monkeypatch):
+    stages = _three_stage_plan()
+    plan = (replace(stages[0], iterations=5, eval_every=2), *stages[1:])
+    evaluated = []
+    init_calls = 0
+    downstream_cmd = []
+
+    def executor(command, *, cwd, log_path, env, on_start):
+        nonlocal init_calls
+        on_start(123)
+
+        def arg(flag):
+            return command[command.index(flag) + 1]
+
+        if command[1].endswith("eval_s1b.py"):
+            tested = Path(arg("--checkpoint"))
+            rounds = int(tested.stem.split("_")[-1]) + 1
+            evaluated.append((rounds, tested))
+            verdict = (
+                {"c1": True, "c2": True, "c3": False, "passed": False}
+                if rounds == 2
+                else {"c1": True, "c2": False, "c3": False, "passed": False}
+            )
+            Path(arg("--output")).write_text(json.dumps({"stage1_gate": verdict}))
+            return 0
+
+        run_dir = Path(arg("--log_dir"))
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if arg("--task") == "T1-Be2e-LocoFast-v0":
+            if "--resume" not in command:
+                init_calls += 1
+                if init_calls == 1:
+                    return 1
+            target = int(arg("--max_iterations"))
+            prior = int(Path(arg("--checkpoint")).stem.split("_")[-1]) + 1 if "--resume" in command else 0
+            (run_dir / f"model_{prior + target - 1}.pt").write_bytes(b"training")
+        else:
+            downstream_cmd.extend(command)
+            (run_dir / "model_0.pt").write_bytes(b"downstream")
+        return 0
+
+    pipeline = Pipeline(
+        repo=tmp_path,
+        pipeline_dir=tmp_path / "pipeline",
+        name="unit-soft",
+        stages=plan,
+        max_attempts=2,
+        soft_gates=True,
+        executor=executor,
+    )
+    pipeline.run()
+
+    assert init_calls == 2
+    assert [rounds for rounds, _ in evaluated] == [2, 4, 5]
+    gate_state = pipeline.state["stages"]["s1_gate"]
+    assert gate_state["status"] == "completed"
+    assert gate_state["soft_gate_continued"] is True
+    assert gate_state["gate_passed"] is False
+    best_ckpt = str(evaluated[0][1])
+    assert pipeline.state["stages"]["s1_fast"]["artifacts"]["checkpoint"] == best_ckpt
+    assert downstream_cmd[downstream_cmd.index("--init_checkpoint") + 1] == best_ckpt
+    assert Path(downstream_cmd[downstream_cmd.index("--source_eval_report") + 1]).name == "s1_gate_attempt_001.json"
+    assert pipeline.state["status"] == "completed"
+
+    run = FakeRun()
+    monkeypatch.setattr(pipeline_cli, "init_swanlab_run", lambda **_kwargs: run)
+    args = SimpleNamespace(
+        swanlab_mode="offline",
+        swanlab_project="unit",
+        swanlab_metrics=None,
+        name="p-soft",
+        max_attempts=5,
+        soft_gates=True,
+    )
+    logger = pipeline_cli.PipelineEventLogger(tmp_path / "swan_soft", args)
+    logger.event("s1_gate", "soft_gate_continue", passed=0.0)
+    assert run.logs[-1][0]["流程/软门禁放行的步骤"] == 3
+    fail_report = {
+        "travel_speed": 0.60,
+        "arrival_rate": 0.75,
+        "deadline_stable_rate": 0.72,
+        "fall_rate": 0.03,
+        "racket_touch_rate": 0.001,
+    }
+    fail_report["stage1_gate"] = evaluate_acceptance("stage1_gate", fail_report)
+    rp = tmp_path / "fail.json"
+    rp.write_text(json.dumps(fail_report))
+    logger.report("s1_gate", fail_report, rp, rounds=5, iteration_budget=5)
+    assert "验收未通过，软门禁继续推进" in run.logs[-1][0]["验收/结果摘要"].content

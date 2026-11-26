@@ -9,6 +9,12 @@ _TASKS = (
     ("T1-Be2e-LocoFast-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoFastEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
     ("T1-Be2e-LocoSpeed-v0", "be2e_env:T1Be2eEnv", "be2e_env_cfg:T1Be2eLocoSpeedEnvCfg", "agents:Be2eLocoPPORunnerCfg"),
     (
+        "T1-Be2e-LocoReady-v0",
+        "be2e_env:T1Be2eEnv",
+        "be2e_env_cfg:T1Be2eLocoReadyEnvCfg",
+        "agents:Be2eLocoReadyPPORunnerCfg",
+    ),
+    (
         "T1-Be2e-LocoSpeedFast-v0",
         "be2e_env:T1Be2eEnv",
         "be2e_env_cfg:T1Be2eLocoSpeedFastEnvCfg",

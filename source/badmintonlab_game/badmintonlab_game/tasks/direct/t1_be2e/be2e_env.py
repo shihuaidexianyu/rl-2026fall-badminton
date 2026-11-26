@@ -17,6 +17,13 @@ from badmintonlab_game.be2e import curriculum_state
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e.action_contract import Be2eActionContract, action_overshoot_mask
+from badmintonlab_game.be2e.arm_sweep import (
+    RIGHT_ARM_JOINTS,
+    UPPER_SWEEP_GROUPS,
+    ArmSweep,
+    build_pose_library,
+    upper_body_sweep,
+)
 from badmintonlab_game.be2e.loco_curriculum import STATE_KEY as LOCO_CURRICULUM_KEY
 from badmintonlab_game.be2e.loco_curriculum import LocoCurriculum
 from badmintonlab_game.be2e.obs_layout import ProprioHistory
@@ -83,6 +90,14 @@ class T1Be2eEnv(DirectRLEnv):
         self.leg_ids = self._joint_ids(LEG_WAIST_REGEX)
         self.arm_ids = self._joint_ids(ARM_REGEX)
         self.upper_ids = self._joint_ids(ARM_REGEX + HEAD_REGEX)
+        arm_target = self.cfg.rewards.arm_ready_target
+        if arm_target is not None:
+            names = sorted(arm_target)
+            self.arm_ready_ids = torch.tensor([self.joint_names.index(k) for k in names], device=dev, dtype=torch.long)
+            self.arm_ready_q = torch.tensor([float(arm_target[k]) for k in names], device=dev)
+        else:
+            self.arm_ready_ids = self.arm_ids
+            self.arm_ready_q = self.contract.default_q[self.arm_ids].clone()
         self.rated_torque = self._rated_torque()
         self.spread = torch.tensor(s1b.reset_joint_spread(self.joint_names), device=dev)
         self.fk = T1Kinematics()
@@ -197,8 +212,130 @@ class T1Be2eEnv(DirectRLEnv):
         self.loco_peak_speed_ep = torch.zeros(n, device=dev)
         self.loco_move_speed_sum = torch.zeros(n, device=dev)
         self.loco_move_speed_cnt = torch.zeros(n, device=dev)
+        self.arm_ready_rms_sum = torch.zeros(n, device=dev)
+        self.arm_ready_rms_cnt = torch.zeros(n, device=dev)
+        self.racket_sweet_z_sum = torch.zeros(n, device=dev)
         self._obs_cache: dict | None = None
         self._step_log: dict = {}
+        self._init_arm_sweep(limits)
+
+    def _init_arm_sweep(self, soft_limits: torch.Tensor) -> None:
+        """Scripted right-arm takeover (be2e/arm_sweep.py); a no-op unless ``cfg.arm_sweep.enabled``."""
+        n, dev, sweep = self.num_envs, self.device, self.cfg.arm_sweep
+        self.arm_sweep: ArmSweep | None = None
+        self.sweep_env = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._sweep_live = False
+        # Evaluator-only left-arm/head takeover (set_upper_sweep); never built by a training config.
+        self.upper_sweep: ArmSweep | None = None
+        self.upper_sweep_group: str | None = None
+        self.upper_sweep_ids = torch.zeros(0, dtype=torch.long, device=dev)
+        if not sweep.enabled:
+            return
+        self.sweep_ids = torch.tensor(
+            [self.joint_names.index(k) for k in RIGHT_ARM_JOINTS], device=dev, dtype=torch.long
+        )
+        hub = torch.tensor([float(RW.RACKET_READY_RIGHT_ARM[k]) for k in RIGHT_ARM_JOINTS])
+        soft = soft_limits[self.sweep_ids].cpu()
+        lower = torch.maximum(torch.tensor(sweep.pose_lower), soft[:, 0])
+        upper = torch.minimum(torch.tensor(sweep.pose_upper), soft[:, 1])
+        library = build_pose_library(
+            hub,
+            lower,
+            upper,
+            num_poses=sweep.library_size,
+            num_candidates=sweep.library_candidates,
+            seed=sweep.library_seed,
+            fk=self.fk,
+        )
+        self.arm_sweep = ArmSweep(
+            library,
+            hub,
+            lower,
+            upper,
+            n,
+            dev,
+            hold_s=sweep.hold_s,
+            hub_hold_s=sweep.hub_hold_s,
+            move_s=sweep.move_s,
+            swing_s=sweep.swing_s,
+            swing_prob=sweep.swing_prob,
+            hub_noise=sweep.hub_noise,
+            peak_speed=sweep.peak_speed,
+        )
+        self._sweep_live = sweep.force or sweep.env_fraction > 0.0
+
+    def set_arm_sweep(self, *, force: bool | None = None, env_fraction: float | None = None) -> None:
+        """Change the takeover share at run time (evaluators); applies to episodes reset afterwards."""
+        if self.arm_sweep is None:
+            raise RuntimeError("arm_sweep.enabled must be set in the env cfg to build the sweep machinery")
+        sweep = self.cfg.arm_sweep
+        if force is not None:
+            sweep.force = bool(force)
+        if env_fraction is not None:
+            sweep.env_fraction = float(env_fraction)
+        self._sweep_live = sweep.force or sweep.env_fraction > 0.0
+        if not self._sweep_live:
+            self.sweep_env.zero_()
+
+    def set_upper_sweep(self, group: str | None) -> None:
+        """Evaluator hook: drive the ``UPPER_SWEEP_GROUPS[group]`` joints (left arm and/or head) in every episode
+        reset afterwards, around the official default pose; ``None`` hands them back to the policy.
+
+        Building the sweep draws nothing from the global RNG stream (the pose library has its own generator).
+        """
+        if group is None:
+            self.upper_sweep, self.upper_sweep_group = None, None
+            self.upper_sweep_ids = torch.zeros(0, dtype=torch.long, device=self.device)
+            return
+        if group not in UPPER_SWEEP_GROUPS:
+            raise ValueError(f"Unknown upper sweep group {group!r}; choose from {sorted(UPPER_SWEEP_GROUPS)}")
+        joints = UPPER_SWEEP_GROUPS[group]
+        ids = torch.tensor([self.joint_names.index(k) for k in joints], device=self.device, dtype=torch.long)
+        limits = self.robot.data.soft_joint_pos_limits[0][ids]
+        self.upper_sweep = upper_body_sweep(
+            joints,
+            self.contract.default_q[ids],
+            limits[:, 0],
+            limits[:, 1],
+            self.num_envs,
+            self.device,
+            seed=self.cfg.arm_sweep.library_seed,
+            fk=self.fk,
+        )
+        self.upper_sweep_group = group
+        self.upper_sweep_ids = ids
+
+    def _policy_joint_mask(self) -> torch.Tensor:
+        """(n, 23) float: 1 where the policy's action drives the joint, 0 for joints a sweep overrides."""
+        mask = torch.ones((self.num_envs, self.cfg.action_space), device=self.device)
+        if self.arm_sweep is not None:
+            mask[:, self.sweep_ids] = (~self.sweep_env).float().unsqueeze(-1)
+        if self.upper_sweep is not None:
+            mask[:, self.upper_sweep_ids] = 0.0
+        return mask
+
+    def _apply_arm_sweep(self, action: torch.Tensor) -> torch.Tensor:
+        """Replace the scripted joints' actions (right arm of takeover episodes, upper sweep) with their targets."""
+        live = self.arm_sweep is not None and self._sweep_live
+        if not live and self.upper_sweep is None:
+            return action
+        action = action.clone()
+        if live:
+            q_arm = self.arm_sweep.targets(self.clock)
+            a_arm = (q_arm - self.contract.default_q[self.sweep_ids]) / self.contract.train_scale
+            action[:, self.sweep_ids] = torch.where(self.sweep_env.unsqueeze(-1), a_arm, action[:, self.sweep_ids])
+        if self.upper_sweep is not None:
+            ids = self.upper_sweep_ids
+            action[:, ids] = (self.upper_sweep.targets(self.clock) - self.contract.default_q[ids]) / (
+                self.contract.train_scale
+            )
+        return action
+
+    def _attach_action_mask(self, obs: dict) -> dict:
+        # Only tasks that build the sweep carry the extra group, so every other task keeps its obs layout.
+        if self.arm_sweep is not None:
+            obs["action_mask"] = self._policy_joint_mask()
+        return obs
 
     def _root_local(self) -> torch.Tensor:
         return self.robot.data.root_pos_w - self.scene.env_origins
@@ -237,7 +374,7 @@ class T1Be2eEnv(DirectRLEnv):
 
     # ================================================================== step
     def step(self, action: torch.Tensor):
-        q_target, a_sent, q_raw = self.contract(action.to(self.device))
+        q_target, a_sent, q_raw = self.contract(self._apply_arm_sweep(action.to(self.device)))
         self.prev_q_target.copy_(self.q_target)
         self.q_target.copy_(q_target)
         self.q_raw.copy_(q_raw)
@@ -298,6 +435,7 @@ class T1Be2eEnv(DirectRLEnv):
             self.extras["log"] = self._step_log
             self._step_log = {}
         self._push_history()
+        obs = self._attach_action_mask(obs)
         self._obs_cache = obs
         self.obs_buf = obs
         return obs, self.reward_buf, self.reset_terminated, self.reset_time_outs, self.extras
@@ -605,7 +743,7 @@ class T1Be2eEnv(DirectRLEnv):
     # ================================================================== observations (216 / 240)
     def _get_observations(self) -> dict:
         if self._obs_cache is None:
-            self._obs_cache = self._compute_obs()
+            self._obs_cache = self._attach_action_mask(self._compute_obs())
         return self._obs_cache
 
     def _compute_obs_idx(self, env_ids: torch.Tensor) -> dict:
@@ -811,19 +949,39 @@ class T1Be2eEnv(DirectRLEnv):
             cfg.stop_heading * still_gate * RW.gauss((1.0 - torch.cos(heading_err)).square(), cfg.stop_heading_sigma)
         )
 
-        # Gentle arm_ready ONLY on non-recoil envs (positive alive baseline, gated by upright)
-        arm_err = (data.joint_pos[:, self.arm_ids] - self.contract.default_q[self.arm_ids]).square().mean(-1)
-        terms["arm_ready"] = (
-            cfg.arm_ready * upright_gate * (~self.recoil_env).float() * RW.gauss(arm_err, cfg.arm_ready_sigma)
-        )
+        # Arm ready posture: default Stage 1 uses a gentle narrow bell around default_q on non-recoil envs;
+        # Stage 1.5 (arm_ready_target set) uses a wide+narrow bell on the right arm so the official hanging
+        # start keeps a strong lift gradient, pausing only during active recoil impulses.
+        arm_err = (data.joint_pos[:, self.arm_ready_ids] - self.arm_ready_q).square().mean(-1)
+        if cfg.arm_ready_sigma_wide is not None:
+            arm_kern = RW.racket_ready_kernel(arm_err, sigma=cfg.arm_ready_sigma, sigma_wide=cfg.arm_ready_sigma_wide)
+        else:
+            arm_kern = RW.gauss(arm_err, cfg.arm_ready_sigma)
+        if cfg.arm_ready_target is not None:
+            arm_gate = (~(self.recoil_env & (self.clock < self.recoil_end_t))).float()
+        else:
+            arm_gate = (~self.recoil_env).float()
+        # Arm-sweep episodes: the environment drives the right arm, so its posture is not the policy's doing. Either
+        # drop the term there (original) or pay its full value, so a sweep episode is not worth less than a plain one.
+        if self.cfg.arm_sweep.full_arm_ready:
+            arm_kern = torch.where(self.sweep_env, torch.ones_like(arm_kern), arm_kern)
+            own_arm = torch.ones_like(arm_kern)
+        else:
+            own_arm = (~self.sweep_env).float()
+        terms["arm_ready"] = cfg.arm_ready * upright_gate * arm_gate * own_arm * arm_kern
 
         # Physical regularization + Option 1 OOB pullback
+        own_joint = self._policy_joint_mask() if self.arm_sweep is not None else None
         gravity_w = RW.phase_select(travel, cfg.gravity_xy, cfg.gravity_xy_travel)
         terms["gravity_xy"] = gravity_w * data.projected_gravity_b[:, :2].square().sum(-1)
         terms["root_height"] = cfg.root_height * (root[:, 2] - cfg.root_height_nominal).square()
         terms["action_oob"] = cfg.action_oob * self.contract.oob_penalty(self.q_raw, self.q_target)
-        terms["torque"] = cfg.torque * (data.applied_torque / self.rated_torque).square().mean(-1)
+        torque_sq = (data.applied_torque / self.rated_torque).square()
         dq = (self.q_target - self.prev_q_target) / dt
+        if own_joint is not None:
+            torque_sq = torque_sq * own_joint
+            dq = dq * own_joint
+        terms["torque"] = cfg.torque * torque_sq.mean(-1)
         terms["action_rate_legs"] = cfg.action_rate_legs * (
             dq[:, self.leg_ids] / cfg.action_rate_legs_scale
         ).square().mean(-1)
@@ -834,7 +992,10 @@ class T1Be2eEnv(DirectRLEnv):
         loaded = normal_force > cfg.foot_slip_force_frac * self.robot_weight
         slip = (foot_vel[..., :2].norm(dim=-1) / cfg.foot_slip_scale).square() * loaded
         terms["foot_slip"] = cfg.foot_slip * slip.mean(-1)
-        terms["soft_limit"] = cfg.soft_limit * self.contract.soft_limit_excess(data.joint_pos).square().mean(-1)
+        limit_sq = self.contract.soft_limit_excess(data.joint_pos).square()
+        if own_joint is not None:
+            limit_sq = limit_sq * own_joint
+        terms["soft_limit"] = cfg.soft_limit * limit_sq.mean(-1)
         terms["non_foot_support"] = cfg.non_foot_support * self.non_foot_support.float()
 
         # One-shot / event rewards (not scaled by dt; progress gated by upright_gate to block face-plant dives)
@@ -868,6 +1029,12 @@ class T1Be2eEnv(DirectRLEnv):
         far_move = (dist > 0.60) & (~self.fallen)
         self.loco_move_speed_sum += spd_xy * far_move.float()
         self.loco_move_speed_cnt += far_move.float()
+        if cfg.arm_ready_target is not None:
+            alive = (~self.fallen).float() * own_arm
+            self.arm_ready_rms_sum += arm_err.sqrt() * alive
+            self.arm_ready_rms_cnt += alive
+            sweet_z = data.body_link_pos_w[:, self.sweet_id, 2] - self.scene.env_origins[:, 2]
+            self.racket_sweet_z_sum += sweet_z * alive
         return reward
 
     # ================================================================== reset
@@ -898,10 +1065,24 @@ class T1Be2eEnv(DirectRLEnv):
         self._reset_robot(env_ids)
         self._park_ball(env_ids)
         self._reset_task_state(env_ids)
+        self._reset_arm_sweep(env_ids)
         q_rel = self.robot.data.joint_pos[env_ids] - self.contract.default_q
         self.a_sent[env_ids] = 0.0
         self.history.reset(env_ids, q_rel, torch.zeros_like(q_rel))
         self._obs_cache = None
+
+    def _reset_arm_sweep(self, env_ids: torch.Tensor) -> None:
+        # Draw nothing unless some episode can be taken over, so plain evaluation keeps its frozen RNG stream.
+        if self.upper_sweep is not None:
+            self.upper_sweep.reset(env_ids, self.robot.data.joint_pos[env_ids][:, self.upper_sweep_ids])
+        if self.arm_sweep is None or not self._sweep_live:
+            return
+        sweep = self.cfg.arm_sweep
+        if sweep.force:
+            self.sweep_env[env_ids] = True
+        else:
+            self.sweep_env[env_ids] = torch.rand(len(env_ids), device=self.device) < sweep.env_fraction
+        self.arm_sweep.reset(env_ids, self.robot.data.joint_pos[env_ids][:, self.sweep_ids])
 
     def _sample_delays(
         self, env_ids: torch.Tensor, *, generator: torch.Generator | None = None, rows: torch.Tensor | None = None
@@ -1007,6 +1188,9 @@ class T1Be2eEnv(DirectRLEnv):
         self.loco_peak_speed_ep[env_ids] = 0.0
         self.loco_move_speed_sum[env_ids] = 0.0
         self.loco_move_speed_cnt[env_ids] = 0.0
+        self.arm_ready_rms_sum[env_ids] = 0.0
+        self.arm_ready_rms_cnt[env_ids] = 0.0
+        self.racket_sweet_z_sum[env_ids] = 0.0
 
         # Recoil env assignment
         lcfg = self.cfg.loco
@@ -1085,11 +1269,26 @@ class T1Be2eEnv(DirectRLEnv):
             log["Diag/move_speed_mps"] = (
                 self.loco_move_speed_sum[ran][has_mv] / self.loco_move_speed_cnt[ran][has_mv]
             ).mean()
+        if self.cfg.rewards.arm_ready_target is not None:
+            has_arm = self.arm_ready_rms_cnt[ran] > 0.5
+            if has_arm.any():
+                cnt_arm = self.arm_ready_rms_cnt[ran][has_arm]
+                log["Loco/right_arm_ready_rms"] = (self.arm_ready_rms_sum[ran][has_arm] / cnt_arm).mean()
+                log["Loco/racket_sweet_z"] = (self.racket_sweet_z_sum[ran][has_arm] / cnt_arm).mean()
 
         t_cnt = self.track_count[ran]
         has = t_cnt > 0
         t_ratios = torch.where(has, self.track_sum[ran] / t_cnt.clamp_min(1.0), torch.zeros_like(t_cnt))
         n_has = has.float().sum()
+        if self.arm_sweep is not None and self._sweep_live:
+            swept = self.sweep_env[ran]
+            log["ArmSweep/episode_fraction"] = swept.float().mean()
+            for tag, group in (("swept", swept), ("own_arm", ~swept)):
+                if group.any():
+                    log[f"ArmSweep/{tag}_fall_rate"] = fell[group].mean()
+                    tracked = group & has
+                    if tracked.any():
+                        log[f"ArmSweep/{tag}_track_kernel"] = t_ratios[tracked].mean()
         log["Loco/track_kernel"] = torch.where(
             n_has > 0, t_ratios.sum() / n_has.clamp_min(1.0), torch.tensor(self.ema_track, device=self.device)
         )

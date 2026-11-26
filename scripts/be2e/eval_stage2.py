@@ -217,6 +217,7 @@ def main():
     env_cfg.hit.pool_fraction = 0.0
     env_cfg.hit.ball_obs_noise_m = 0.0
     env_cfg.hit.inflight_push_prob = 0.0
+    env_cfg.hit.ready_reset_prob = 0.0
     env_cfg.episode_length_s = 16.0
     ll_contract = resolve_low_level_contract(
         args.checkpoint,

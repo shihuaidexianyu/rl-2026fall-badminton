@@ -11,9 +11,19 @@ import torch.optim as optim
 from rsl_rl.algorithms import PPO
 from rsl_rl.env import VecEnv
 from tensordict import TensorDict
+from torch.distributions import Normal
 
 from .network import Be2eActorCritic
 from .stage3_returns import discount_macro_rewards, variable_duration_returns
+
+ACTION_MASK_KEY = "action_mask"
+"""Optional observation group (n, num_actions): 1 where the policy's action drove the joint, 0 where the
+environment overrode it (Stage 1.5 arm sweep). Stored with the rollout like any observation group."""
+
+
+def masked_log_prob(mu: torch.Tensor, sigma: torch.Tensor, actions: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Diagonal-Gaussian log-probability summed over the action dims where ``mask`` is 1."""
+    return (Normal(mu, sigma).log_prob(actions) * mask).sum(dim=-1)
 
 
 class TerminalBootstrapPPO(PPO):
@@ -247,7 +257,9 @@ class Be2ePPO(TerminalBootstrapPPO):
         )
         self.actor_params = actor_params
         self.critic_params = critic_params
-
+        # Be2eActorCritic.load_state_dict can swap in a new actor module (plain <-> split checkpoint). Training
+        # must set the policy's actor_split before this optimizer exists; update() checks the module is unchanged.
+        self._optimized_actor = policy.actor
         self.actor_optimizer = optim.Adam(actor_params, lr=self.actor_target_lr)
         self.critic_optimizer = optim.Adam(critic_params, lr=self.critic_lr)
         self.optimizer = SplitOptimizer(
@@ -319,6 +331,11 @@ class Be2ePPO(TerminalBootstrapPPO):
                 )
 
     def update(self) -> dict[str, float]:
+        if self.policy.actor is not self._optimized_actor:
+            raise RuntimeError(
+                "The policy's actor was rebuilt after the optimizer was created (a split/plain checkpoint mismatch). "
+                "Set agent.policy.actor_split to the checkpoint's split before building the runner."
+            )
         mean_value_loss = 0.0
         mean_surrogate_loss = 0.0
         mean_entropy = 0.0
@@ -384,9 +401,20 @@ class Be2ePPO(TerminalBootstrapPPO):
             mu_batch = self.policy.action_mean
             sigma_batch = self.policy.action_std
             entropy_batch = self.policy.entropy
+            old_log_prob_batch = torch.squeeze(old_actions_log_prob_batch)
+            action_mask = obs_batch[ACTION_MASK_KEY] if ACTION_MASK_KEY in obs_batch.keys() else None
+            if action_mask is not None:
+                # Joints the environment overrode (arm sweep) never reached the robot: drop them from the ratio
+                # and from the KL that drives the adaptive LR and the early stop.
+                actions_log_prob_batch = masked_log_prob(mu_batch, sigma_batch, actions_batch, action_mask)
+                old_log_prob_batch = masked_log_prob(old_mu_batch, old_sigma_batch, actions_batch, action_mask)
 
             with torch.inference_mode():
-                kl_val = float(Be2eActorCritic.gaussian_kl(old_mu_batch, old_sigma_batch, mu_batch, sigma_batch).item())
+                kl_val = float(
+                    Be2eActorCritic.gaussian_kl(
+                        old_mu_batch, old_sigma_batch, mu_batch, sigma_batch, action_mask
+                    ).item()
+                )
             mean_kl += kl_val
 
             # Actor-only adaptive KL learning rate (during linear warmup, still allow emergency KL backoff!).
@@ -417,7 +445,7 @@ class Be2ePPO(TerminalBootstrapPPO):
                 self._reset_actor_momentum()
                 continue
 
-            ratio = torch.exp(actions_log_prob_batch - torch.squeeze(old_actions_log_prob_batch))
+            ratio = torch.exp(actions_log_prob_batch - old_log_prob_batch)
             adv = torch.squeeze(advantages_batch)
             surrogate = -adv * ratio
             surrogate_clipped = -adv * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)

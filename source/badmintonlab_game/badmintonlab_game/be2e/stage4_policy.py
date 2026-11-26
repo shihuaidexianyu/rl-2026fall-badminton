@@ -46,33 +46,8 @@ RAW_FIELDS: OrderedDict[str, int] = OrderedDict(
 RAW_OBS_DIM = sum(RAW_FIELDS.values())
 assert RAW_OBS_DIM == 116
 
-# Live Isaac Lab / PhysX articulation order shared by training and the official action terms. This differs
-# from T1Kinematics' URDF traversal order; actor outputs and q/qd/action observations all use this order.
-OFFICIAL_T1_JOINT_NAMES = (
-    "AAHead_yaw",
-    "Left_Shoulder_Pitch",
-    "Right_Shoulder_Pitch",
-    "Waist",
-    "Head_pitch",
-    "Left_Shoulder_Roll",
-    "Right_Shoulder_Roll",
-    "Left_Hip_Pitch",
-    "Right_Hip_Pitch",
-    "Left_Elbow_Pitch",
-    "Right_Elbow_Pitch",
-    "Left_Hip_Roll",
-    "Right_Hip_Roll",
-    "Left_Elbow_Yaw",
-    "Right_Elbow_Yaw",
-    "Left_Hip_Yaw",
-    "Right_Hip_Yaw",
-    "Left_Knee_Pitch",
-    "Right_Knee_Pitch",
-    "Left_Ankle_Pitch",
-    "Right_Ankle_Pitch",
-    "Left_Ankle_Roll",
-    "Right_Ankle_Roll",
-)
+# Live Isaac Lab / PhysX articulation order (defined with the observation layout it indexes).
+OFFICIAL_T1_JOINT_NAMES = OL.OFFICIAL_T1_JOINT_NAMES
 
 
 def _quat_rotate_x(quat_wxyz: torch.Tensor) -> torch.Tensor:

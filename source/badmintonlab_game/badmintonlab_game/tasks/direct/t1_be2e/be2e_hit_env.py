@@ -259,6 +259,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_max_dist_ep = torch.zeros(n, device=dev)
         self.chase_speed_sum = torch.zeros(n, device=dev)
         self.chase_speed_cnt = torch.zeros(n, device=dev)
+        # Arm-guard telemetry: right-arm RMS distance to the Stage 1.5 racket-ready pose while chasing.
+        guard_names = sorted(RW.RACKET_READY_RIGHT_ARM)
+        self.guard_ids = torch.tensor([self.joint_names.index(k) for k in guard_names], device=dev, dtype=torch.long)
+        self.guard_q = torch.tensor([RW.RACKET_READY_RIGHT_ARM[k] for k in guard_names], device=dev)
+        self.chase_guard_rms_sum = torch.zeros(n, device=dev)
+        self.chase_guard_cnt = torch.zeros(n, device=dev)
         self.head_vel_sq_sum = torch.zeros(n, device=dev)
         self.foot_impact_peak_ep = torch.zeros(n, device=dev)
         self.last_mech_power_w = torch.zeros(n, device=dev)
@@ -273,11 +279,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_airborne_hit = torch.zeros(n, dtype=torch.bool, device=dev)
         # Nearest-side forehand/backhand stance latch & signed racket-face telemetry
         self.shot_side_latched = torch.zeros(n, dtype=torch.bool, device=dev)
-        # Intended stroke, latched once per shot for stance/anchor and approach shaping only.
+        # Required stroke as a bool (True = forehand), latched once per shot; the approach shaping reads it.
         self.shot_prefer_forehand = torch.ones(n, dtype=torch.bool, device=dev)
-        # Body yaw latched with the side decision. The stance offset is rotated by THIS yaw, not the live one:
-        # a live yaw would let the chase target orbit around a spinning robot (free telescoping progress).
-        self.shot_latch_yaw = torch.zeros(n, device=dev)
         # Fixed grip (no wrist joint): the ball side at contact alone fixes the correct racket face.
         self.shot_contact_on_right = torch.ones(n, dtype=torch.bool, device=dev)
         # Stroke the shot requires, latched with the side: -1 forehand (ball right), +1 backhand, 0 either
@@ -294,15 +297,21 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_contact_face_nx = torch.full((n,), float("nan"), device=dev)
         self.shot_contact_face_nz = torch.full((n,), float("nan"), device=dev)
         self.shot_face_mult = torch.ones(n, device=dev)
-        # Struck-face binding (hit_rewards.face_binding == "struck_face"): +1 forehand / -1 backhand face that
-        # touched the shuttle, the stroke the shot required, the struck face's aim angle and the resulting
-        # contact score (match x aim). Outcome rewards use shot_face_mult (match only).
+        # Struck-face binding: +1 forehand / -1 backhand face that touched the shuttle, the stroke the shot
+        # required, the struck face's court-aim angle (telemetry) and the contact score (match x target-normal
+        # kernel). Outcome rewards use shot_face_mult (match only).
         self.shot_struck_face = torch.zeros(n, dtype=torch.int8, device=dev)
         self.shot_required_stroke = torch.zeros(n, dtype=torch.int8, device=dev)
         self.shot_face_aim_off_deg = torch.full((n,), float("nan"), device=dev)
         self.shot_face_elev_deg = torch.full((n,), float("nan"), device=dev)
         self.shot_face_score = torch.ones(n, device=dev)
         self.shot_face_match = torch.ones(n, dtype=torch.bool, device=dev)
+        # Target racket state, set at launch: the face normal that turns the shuttle at the predicted hit point
+        # into the ideal return to the commanded landing point; at contact, the judged face's angle to it (deg).
+        self.shot_target_normal = torch.zeros((n, 3), device=dev)
+        self.shot_normal_err_deg = torch.full((n,), float("nan"), device=dev)
+        # Sweet spot to shuttle per recorded substep inside the hitting window (10 m outside it).
+        self._sub_rb_dist = torch.full((d1, n), 10.0, device=dev)
         self.chase_yaw_abs_sum = torch.zeros(n, device=dev)
         self.chase_yaw_abs_cnt = torch.zeros(n, device=dev)
 
@@ -469,28 +478,20 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.shot_required_stroke[ids] = required
             self.shot_face_aim_off_deg[ids] = aim_off
             self.shot_face_elev_deg[ids] = elev
-            if hr.face_binding == "struck_face":
-                serve = self.is_serve_shot[ids]
-                match, score = RW.stroke_face_score(
-                    struck,
-                    required,
-                    aim_off,
-                    serve,
-                    ramp_deg=hr.face_aim_ramp_deg,
-                )
-                self.shot_face_match[ids] = match
-                self.shot_face_score[ids] = score
-                mult = hr.wrong_face_reward_scale + (1.0 - hr.wrong_face_reward_scale) * match.float()
-                self.shot_face_mult[ids] = torch.where(serve, torch.ones_like(mult), mult)
-            else:
-                self.shot_face_mult[ids] = RW.racket_face_match_multiplier(
-                    normal[:, 0],
-                    face_on_right,
-                    self.is_serve_shot[ids],
-                    min_align=hr.face_min_align,
-                    wrong_face_scale=hr.wrong_face_reward_scale,
-                )
-                self.shot_face_score[ids] = self.shot_face_mult[ids]
+            match, err, score, mult = RW.contact_face_terms(
+                struck,
+                required,
+                self.is_serve_shot[ids],
+                pre_normal,
+                self.shot_target_normal[ids],
+                normal_sigma=hr.target_normal_sigma,
+                normal_sigma_wide=hr.target_normal_sigma_wide,
+                wrong_face_scale=hr.wrong_face_reward_scale,
+            )
+            self.shot_face_match[ids] = match
+            self.shot_normal_err_deg[ids] = torch.rad2deg(err)
+            self.shot_face_score[ids] = score
+            self.shot_face_mult[ids] = mult
             # Note: episode_length_buf will be incremented by +1 right after _after_substeps()
             self.contact_step[ids] = self.episode_length_buf[ids] + 1
             self.hit_time[ids] = self.clock[ids] + k * self.physics_dt
@@ -604,7 +605,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_airborne_hit[env_ids] = False
         self.shot_side_latched[env_ids] = False
         self.shot_prefer_forehand[env_ids] = True
-        self.shot_latch_yaw[env_ids] = 0.0
         self.shot_contact_on_right[env_ids] = True
         self.shot_required_side[env_ids] = 0
         self.shot_face_on_right[env_ids] = True
@@ -621,6 +621,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shot_face_elev_deg[env_ids] = float("nan")
         self.shot_face_score[env_ids] = 1.0
         self.shot_face_match[env_ids] = True
+        self.shot_normal_err_deg[env_ids] = float("nan")
 
     def _park_ball(self, env_ids: torch.Tensor) -> None:
         super()._park_ball(env_ids)
@@ -642,6 +643,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.shuttle.write_root_state_to_sim(state, env_ids=env_ids)
         self._clear_shot(env_ids)
         self.is_serve_shot[env_ids] = is_serve
+        self._plan_target_normal(env_ids, pos_local, vel_w)
         self.ball_active[env_ids] = True
         self._prev_dirty[env_ids] = True
         self._prev_age[env_ids] = 0
@@ -668,6 +670,29 @@ class T1Be2eHitEnv(T1Be2eEnv):
             )
         else:
             self.inflight_push_t[env_ids] = math.inf
+
+    def _plan_target_normal(self, env_ids: torch.Tensor, pos_local: torch.Tensor, vel_w: torch.Tensor) -> None:
+        """Target racket-face normal for the shot just launched (reward side only, never observed).
+
+        Predicted hit point: the shuttle's descending 1.05 m crossing, the chase anchor's height. Ideal return:
+        the slowest launch from there to the commanded landing point, or the one matching the commanded arc
+        where an arc reward applies. Target normal: the face that turns the incoming velocity at the hit point
+        into that return. The same normal serves a forehand and a backhand; only the face compared differs.
+        """
+        hr = self.cfg.hit_rewards
+        pv = BS.preview_ball_trajectory_fast(pos_local, vel_w)
+        net_z = None
+        if hr.arc_match > 0.0:
+            arc_on = self._episode_is_2b(env_ids)
+            if isinstance(arc_on, bool):
+                arc_on = torch.full((len(env_ids),), arc_on, dtype=torch.bool, device=self.device)
+            if arc_on.any():
+                z = RW.arc_net_height(self.shot_arc[env_ids], tempo=hr.use_tempo_arc)
+                net_z = torch.where(arc_on, z, torch.full_like(z, float("nan")))
+        v_out = BF.ideal_return_velocity(
+            pv["p105"], self.target_landing_court[env_ids], net_z, flight_times=hr.ideal_flight_times
+        )
+        self.shot_target_normal[env_ids] = RW.target_face_normal(pv["v105"], v_out)
 
     # ================================================================== Stateless ball state & preview
     def _get_ball_state(self) -> dict:
@@ -967,7 +992,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
             & (rec_b[..., 2] >= 0.40)
             & (rec_b[..., 2] <= z_hi.unsqueeze(0))
         )
-        step_min_d = torch.where(sub_win, sub_dist, torch.full_like(sub_dist, 10.0)).amin(dim=0)
+        self._sub_rb_dist = torch.where(sub_win, sub_dist, torch.full_like(sub_dist, 10.0))
+        step_min_d = self._sub_rb_dist.amin(dim=0)
         in_win = sub_win.any(dim=0) & (~self.has_contact) & (~is_loco) & (~self.fallen)
         self.step_min_rb_dist = step_min_d
         self.step_in_approach_win = in_win
@@ -1298,11 +1324,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
         chase_active = ball_inc & (~self.has_contact) & (~self.fallen)
 
         # Ball anchor in the robot's heading frame (x forward toward the net, y left). This is the ONE side
-        # definition: the stance latch below and the contact-side rule in `_latch_ball_events` both read y_h,
-        # so a yawed open stance can no longer demand one racket face while walking the stance to the other side.
+        # definition: the stroke latch below and the contact-side rule in `_latch_ball_events` both read y_h.
         rel_anchor_h = world_to_heading(p_anchor_xy - root[:, :2], yaw)
 
-        # Latch nearest-side forehand/backhand decision once per shot on first active chase step
+        # Latch the required stroke once per shot on the first active chase step, before the robot can move:
+        # ball on the right -> forehand (+X face), on the left -> backhand (-X face).
         latch_now = chase_active & (~self.shot_side_latched)
         if latch_now.any():
             dy_ball = rel_anchor_h[:, 1]
@@ -1312,20 +1338,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
             required = torch.where(dy_ball <= hrcfg.forehand_y_bias, -1, 1)
             required = torch.where(dy_ball.abs() < hrcfg.side_dead_zone_m, 0, required).to(torch.int8)
             self.shot_required_side = torch.where(latch_now, required, self.shot_required_side)
-            self.shot_latch_yaw = torch.where(latch_now, yaw, self.shot_latch_yaw)
             self.shot_side_latched |= latch_now
-        if hrcfg.use_stance_anchor:
-            stance_xy = RW.nearest_side_stance_anchor(
-                p_anchor_xy,
-                self.shot_prefer_forehand,
-                self.shot_latch_yaw,
-                forehand_y_offset=hrcfg.forehand_y_offset,
-                backhand_y_offset=hrcfg.backhand_y_offset,
-                x_back_offset=hrcfg.stance_x_back_offset,
-            )
-            chase_target_xy = torch.where(self.is_serve_shot.unsqueeze(-1), p_anchor_xy, stance_xy)
-        else:
-            chase_target_xy = p_anchor_xy
+        # Run to the predicted intercept itself; within chase_radius_floor the robot picks its own stance.
+        chase_target_xy = p_anchor_xy
         chase_dist = (root[:, :2] - chase_target_xy).norm(dim=-1)
 
         # Causal balance & jump-height relaxation window + true vertical jump telemetry
@@ -1420,13 +1435,6 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 turn_radius=hrcfg.chase_turn_radius,
                 turn_boost=hrcfg.chase_turn_boost,
             )
-        if hrcfg.face_net_chase_weight != 0.0:
-            terms["face_net_chase"] = RW.badminton_face_net_penalty(
-                yaw,
-                chase_active & (~self.is_serve_shot),
-                free_yaw_rad=hrcfg.face_net_free_yaw_rad,
-                weight=hrcfg.face_net_chase_weight,
-            )
         dq = (self.q_target - self.prev_q_target) / dt
         terms["action_rate_legs"] = cfg.action_rate_legs * (
             dq[:, self.leg_ids] / cfg.action_rate_legs_scale
@@ -1476,6 +1484,28 @@ class T1Be2eHitEnv(T1Be2eEnv):
         far_chase = chase_active & (chase_dist > hrcfg.chase_vel_radius)
         self.chase_speed_sum += spd_xy * far_chase.float()
         self.chase_speed_cnt += far_chase.float()
+        guard = (chase_active & (~pre_swing)).float()
+        guard_err_sq = (data.joint_pos[:, self.guard_ids] - self.guard_q).square().mean(-1)
+        guard_rms = guard_err_sq.sqrt()
+        self.chase_guard_rms_sum += guard_rms * guard
+        self.chase_guard_cnt += guard
+        if hrcfg.arm_guard > 0.0:
+            tilt = torch.acos((-data.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+            terms["arm_guard"] = RW.stage2_arm_guard_reward(
+                guard_err_sq,
+                tilt,
+                self.fallen,
+                ball_inc,
+                self.is_serve_shot,
+                t_pred_hit,
+                self.has_contact,
+                dt_hit,
+                weight=hrcfg.arm_guard,
+                sigma=hrcfg.arm_guard_sigma,
+                sigma_wide=hrcfg.arm_guard_sigma_wide,
+                release_s=hrcfg.arm_guard_release_s,
+                post_swing_s=hrcfg.swing_post_high_s,
+            )
         chase_ns = chase_active & (~self.is_serve_shot)
         self.chase_yaw_abs_sum += yaw.abs() * chase_ns.float()
         self.chase_yaw_abs_cnt += chase_ns.float()
@@ -1512,8 +1542,9 @@ class T1Be2eHitEnv(T1Be2eEnv):
         hrcfg = self.cfg.hit_rewards
         legal_contact = self.contact_new & (~self.fault) & (~self.fallen)
 
-        # (a) Monotonic dual-kernel approach progress gated on signed racket face (serves unrestricted!).
-        # Prevents wrong-face backhand contacts from farming +6/+8 approach bribes on right-side balls!
+        # (a) Target racket state: sweet spot on the shuttle with the required face along the target normal,
+        # best substep of the step, paid as telescoping progress (backswings cost nothing). Serves judge the
+        # closer face. On a legal contact the best jumps to the contact score (0 for the wrong face).
         bridge = self.bridge_scale if self.hit_2ab_curriculum is None else self.hit_2ab_curriculum.ep_bridge
         scaled_approach = bridge * hrcfg.interval_approach
         base_app_w = (
@@ -1533,86 +1564,48 @@ class T1Be2eHitEnv(T1Be2eEnv):
         else:
             need_icebreak = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
             app_w = base_app_w
-        if hrcfg.wrong_face_reward_scale < 1.0:
-            r_norm_w = quat_apply(
-                self.robot.data.body_link_quat_w[:, self.racket_id], self._unit[0].expand(self.num_envs, 3)
-            )
-            if hrcfg.face_binding == "struck_face":
-                # Approach progress counts only while the required stroke's face points into the opponent's
-                # court from where the racket is now (same aim test as at contact).
-                want = torch.where(self.shot_prefer_forehand, RW.FOREHAND, RW.BACKHAND)
-                racket_c = self.robot.data.body_link_pos_w[:, self.sweet_id] - self.scene.env_origins
-                step_off, _ = RW.face_court_aim(racket_c, r_norm_w, want, max_up_deg=hrcfg.face_aim_max_up_deg)
-                step_aim = RW.face_aim_score(step_off, hrcfg.face_aim_ramp_deg)
-                step_face_gate = torch.where(self.is_serve_shot, torch.ones_like(step_aim), step_aim)
-                contact_face_gate = self.shot_face_score
-            else:
-                step_face_gate = RW.racket_face_match_multiplier(
-                    r_norm_w[:, 0],
-                    self.shot_prefer_forehand,
-                    self.is_serve_shot,
-                    min_align=hrcfg.face_min_align,
-                    wrong_face_scale=0.0,
-                )
-                contact_face_gate = RW.racket_face_match_multiplier(
-                    self.shot_contact_face_nx,
-                    self.shot_face_on_right,
-                    self.is_serve_shot,
-                    min_align=hrcfg.face_min_align,
-                    wrong_face_scale=0.0,
-                )
-        else:
-            step_face_gate = None
-            contact_face_gate = None
-        app_ev, self.best_approach_kern = RW.interval_approach_progress(
-            active=self.step_in_approach_win & ~self.fault,
-            dist=self.step_min_rb_dist,
-            best_kern=self.best_approach_kern,
-            contact_now=legal_contact & (~is_loco),
-            weight=app_w,
+        step_score = RW.racket_target_step(
+            self._sub_rb_dist,
+            RW.quat_axis_x(self._rec["racket_quat"]),
+            RW.judged_face(self.shot_prefer_forehand, self.is_serve_shot),
+            self.shot_target_normal,
             sigma=hrcfg.interval_approach_sigma,
             sigma_wide=hrcfg.interval_approach_sigma_wide,
-            face_gate=step_face_gate,
-            contact_face_gate=contact_face_gate,
+            normal_sigma=hrcfg.target_normal_sigma,
+            normal_sigma_wide=hrcfg.target_normal_sigma_wide,
+        )
+        app_ev, self.best_approach_kern = RW.best_score_progress(
+            active=self.step_in_approach_win & ~self.fault,
+            score=step_score,
+            best=self.best_approach_kern,
+            contact_now=legal_contact & (~is_loco),
+            contact_score=self.shot_face_score,
+            weight=app_w,
         )
 
-        # (b) Legal contact + signed racket-face gate, wrong-face penalty & clean posture bonus
+        # (b) Contact with the required face pays in full; the wrong face pays nothing and is penalised.
         frame_value = self._stage_value(hrcfg.contact_sweet, hrcfg.contact_frame_2b)
         c_val = torch.where(self.sweet_hit, hrcfg.contact_sweet, frame_value)
-        struck_binding = hrcfg.face_binding == "struck_face"
-        contact_mult = self.shot_face_score if struck_binding else self.shot_face_mult
-        contact_ev = legal_contact.float() * contact_mult * (c_val + bridge * hrcfg.contact_bridge_2a)
+        contact_ev = legal_contact.float() * self.shot_face_mult * (c_val + bridge * hrcfg.contact_bridge_2a)
         new_rec_hit = legal_contact & (~self.is_serve_shot)
-        if struck_binding:
-            # The face that touched the shuttle is not the face the shot required.
-            wrong_face_hit = new_rec_hit & (~self.shot_face_match)
-        else:
-            desired_face = torch.where(self.shot_face_on_right, 1.0, -1.0)
-            # Penalize only a clearly opposite face; an edge-on graze (|nx| < face_min_align) is left to the
-            # smooth multiplier so the same threshold means "this is the wrong face" everywhere.
-            wrong_face_hit = (
-                new_rec_hit
-                & torch.isfinite(self.shot_contact_face_nx)
-                & ((desired_face * self.shot_contact_face_nx) <= -hrcfg.face_min_align)
-            )
+        wrong_face_hit = new_rec_hit & (~self.shot_face_match)
         wrong_face_ev = (
             hrcfg.wrong_face_penalty * wrong_face_hit.float()
             if hrcfg.wrong_face_penalty != 0.0
             else torch.zeros_like(self.clock)
         )
-        if hrcfg.clean_stroke_bonus > 0.0:
-            contact_ev = contact_ev + RW.clean_stroke_posture_bonus(
-                self.shot_contact_y_h,
-                self.shot_contact_yaw,
-                new_rec_hit,
-                contact_face_nx=self.shot_contact_face_nx,
-                face_min_align=hrcfg.face_min_align,
-                weight=hrcfg.clean_stroke_bonus,
-                forehand=self.shot_face_on_right if hrcfg.face_from_latched_side else None,
-                face_score=self.shot_face_score if struck_binding else None,
-            )
+        # Hit quality, receives struck with the required face only.
+        hit_quality_ev = RW.hit_quality_bonus(
+            self.contact_local_yz,
+            self.shot_face_score,
+            new_rec_hit & self.shot_face_match,
+            center_weight=hrcfg.hit_center_bonus,
+            normal_weight=hrcfg.hit_normal_bonus,
+            half_y=hrcfg.collider_half_y,
+            half_z=hrcfg.collider_half_z,
+        )
         self.ep_wrong_face |= wrong_face_hit
-        self.shot_paid += contact_ev + app_ev + wrong_face_ev
+        self.shot_paid += contact_ev + app_ev + wrong_face_ev + hit_quality_ev
 
         # (b2) Strictly contact-coupled airborne high-point bonus (25% at contact + 75% at 40 ms net_clear)
         airborne_contact_ev = torch.zeros_like(self.clock)
@@ -1759,9 +1752,10 @@ class T1Be2eHitEnv(T1Be2eEnv):
             cap_paid=hrcfg.clawback_cap,
         )
         return {
-            "interval_approach": app_ev,
+            "racket_target": app_ev,
             "out_progress": out_prog_ev,
             "contact": contact_ev,
+            "hit_quality": hit_quality_ev,
             "wrong_face": wrong_face_ev,
             "airborne_contact": airborne_contact_ev,
             "net_cross": net_ev,
@@ -1833,7 +1827,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self._sample_delays(env_ids, generator=plan.generator, rows=plan.rows)
         else:
             self._sample_delays(env_ids)
-        self._reset_hit_robot(env_ids)
+        init_a_sent = self._reset_hit_robot(env_ids)
         if planning_reset:
             plan.build(
                 self.cfg.hit,
@@ -1846,12 +1840,12 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self._setup_hit_episodes(env_ids)
 
         q_rel = self.robot.data.joint_pos[env_ids] - self.contract.default_q
-        self.a_sent[env_ids] = 0.0
-        self.history.reset(env_ids, q_rel, torch.zeros_like(q_rel))
+        self.a_sent[env_ids] = init_a_sent
+        self.history.reset(env_ids, q_rel, init_a_sent)
         self._obs_cache = None
         self._ball_cache = None
 
-    def _reset_hit_robot(self, env_ids: torch.Tensor) -> None:
+    def _reset_hit_robot(self, env_ids: torch.Tensor) -> torch.Tensor:
         n, dev = len(env_ids), self.device
         hcfg = self.cfg.hit
         ht = self.hit_task[env_ids]
@@ -1861,8 +1855,21 @@ class T1Be2eHitEnv(T1Be2eEnv):
         generator = plan.generator if planning_reset else None
         joints = self.robot.data.default_joint_pos[env_ids].clone()
         joints += (torch.rand(joints.shape, device=dev, generator=generator) * 2.0 - 1.0) * self.spread * s1b.POSE_SCALE
+        ready_idx = torch.zeros(0, dtype=torch.long, device=dev)
+        if plan is None and hcfg.ready_reset_prob > 0.0:
+            ready_mask = (ht != HIT_SERVE) & (torch.rand(n, device=dev) < float(hcfg.ready_reset_prob))
+            if ready_mask.any():
+                ready_idx = ready_mask.nonzero(as_tuple=False).squeeze(-1)
+                noise = (torch.rand((len(ready_idx), len(self.guard_ids)), device=dev) * 2.0 - 1.0) * float(
+                    hcfg.ready_reset_noise_rad
+                )
+                joints[ready_idx.unsqueeze(1), self.guard_ids.unsqueeze(0)] = self.guard_q.unsqueeze(0) + noise
         limits = self.robot.data.soft_joint_pos_limits[env_ids]
         joints = joints.clamp(limits[..., 0], limits[..., 1])
+        init_a_sent = torch.zeros_like(joints)
+        if len(ready_idx) > 0:
+            ready_a = self.contract.official_sent_action(joints[ready_idx])[:, self.guard_ids]
+            init_a_sent[ready_idx.unsqueeze(1), self.guard_ids.unsqueeze(0)] = ready_a
 
         roll, pitch = ((torch.rand(n, device=dev, generator=generator) * 2.0 - 1.0) * 0.01 for _ in range(2))
         # Evaluation suites assign all courts to serve or receive; these coordinates are overwritten below.
@@ -1906,6 +1913,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
         self.q_target[env_ids] = joints
         self.q_raw[env_ids] = joints
         self.prev_q_target[env_ids] = joints
+        return init_a_sent
 
     def _setup_hit_episodes(self, env_ids: torch.Tensor) -> None:
         dev = self.device
@@ -2054,6 +2062,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     "face_aim_off_deg": float(self.shot_face_aim_off_deg[i].item()),
                     "face_elev_deg": float(self.shot_face_elev_deg[i].item()),
                     "face_score": float(self.shot_face_score[i].item()),
+                    "normal_err_deg": float(self.shot_normal_err_deg[i].item()),
                     "contact_racket_vx_h": float(self.shot_contact_racket_vel_h[i, 0].item()),
                     "contact_racket_vy_h": float(self.shot_contact_racket_vel_h[i, 1].item()),
                     "contact_racket_vz_h": float(self.shot_contact_racket_vel_h[i, 2].item()),
@@ -2165,6 +2174,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
                 self.shot_max_dist_ep,
                 self.chase_speed_sum,
                 self.chase_speed_cnt,
+                self.chase_guard_rms_sum,
+                self.chase_guard_cnt,
                 self.head_vel_sq_sum,
                 self.foot_impact_peak_ep,
             ):
@@ -2201,6 +2212,11 @@ class T1Be2eHitEnv(T1Be2eEnv):
             log["Diag/chase_speed_mps"] = (
                 self.chase_speed_sum[ran][has_chase] / self.chase_speed_cnt[ran][has_chase]
             ).mean()
+        has_guard = self.chase_guard_cnt[ran] > 0.5
+        if has_guard.any():
+            log["Hit/chase_arm_guard_rms"] = (
+                self.chase_guard_rms_sum[ran][has_guard] / self.chase_guard_cnt[ran][has_guard]
+            ).mean()
         has_chase_yaw = self.chase_yaw_abs_cnt[ran] > 0.5
         if has_chase_yaw.any():
             log["Hit/face_net_yaw_deg"] = (
@@ -2217,6 +2233,8 @@ class T1Be2eHitEnv(T1Be2eEnv):
             self.chase_peak_speed_ep,
             self.chase_speed_sum,
             self.chase_speed_cnt,
+            self.chase_guard_rms_sum,
+            self.chase_guard_cnt,
             self.chase_yaw_abs_sum,
             self.chase_yaw_abs_cnt,
             self.head_vel_sq_sum,
@@ -2374,6 +2392,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                     s_elev = self.shot_face_elev_deg[rec_ids][touched]
                     s_clear = rec_clear_all[touched]
                     s_score = self.shot_face_score[rec_ids][touched]
+                    s_nerr = self.shot_normal_err_deg[rec_ids][touched]
                     log["Stroke/struck_fh_frac"] = (s_face == RW.FOREHAND).float().mean()
                     log["Stroke/face_match_rate"] = (s_face == s_req).float().mean()
                     for name, sign in (("fh", RW.FOREHAND), ("bh", RW.BACKHAND)):
@@ -2383,6 +2402,7 @@ class T1Be2eHitEnv(T1Be2eEnv):
                             log[f"Stroke/{name}_aim_ok_rate"] = (s_aim[m] <= 0.0).float().mean()
                             log[f"Stroke/{name}_elev_deg"] = s_elev[m].mean()
                             log[f"Stroke/{name}_net_cross_rate"] = s_clear[m].float().mean()
+                            log[f"Stroke/{name}_normal_err_deg"] = s_nerr[m].mean()
                         r = s_req == sign
                         if r.any():
                             log[f"Stroke/required_{name}_face_score"] = s_score[r].mean()

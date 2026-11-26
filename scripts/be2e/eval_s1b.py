@@ -5,6 +5,19 @@ and identical denominators to ``scripts/skill/eval_s1b.py``.
 
     python scripts/be2e/eval_s1b.py --headless --checkpoint logs/rsl_rl/t1_be2e/<run>/model_N.pt
     python scripts/be2e/eval_s1b.py --headless --recoil --checkpoint logs/rsl_rl/t1_be2e/<run>/model_N.pt
+    python scripts/be2e/eval_s1b.py --headless --arm_sweep --checkpoint logs/rsl_rl/t1_be2e/<run>/model_N.pt
+    python scripts/be2e/eval_s1b.py --headless --upper_sweep left_arm_head left_arm head --checkpoint X
+
+``--arm_sweep`` (implied by ``--gate_key stage1_ready_gate``) reruns the same schedule after the plain pass with
+the environment sweeping the right arm through screened poses in every episode (be2e/arm_sweep.py), so the
+footwork is measured while the arm moves. The plain pass is unchanged: it draws nothing from the sweep.
+
+``--upper_sweep GROUP...`` adds one more pass per group with the environment driving the left arm and/or head
+(be2e/arm_sweep.py ``UPPER_SWEEP_GROUPS``) around their official default pose in every episode, while the policy
+keeps its own right arm. A leg branch that still reads those joints can be tripped by them; one blind to them
+(the ``upper_body`` split actor) only feels their physical reaction. Reported under ``upper_sweep/<group>``;
+no gate reads them. Each pass reseeds the global RNG to the S1b seed, so every checkpoint starts it from the same
+command schedule.
 """
 
 import argparse
@@ -24,6 +37,25 @@ parser.add_argument(
     default=None,
     help="PD target overshoot scale; defaults to the value recorded in the checkpoint's low-level contract.",
 )
+parser.add_argument(
+    "--gate_key",
+    choices=("stage1_gate", "stage1_ready_gate"),
+    default="stage1_gate",
+    help="Acceptance gate to evaluate ('stage1_ready_gate' adds the lifted right-arm ready check).",
+)
+parser.add_argument(
+    "--arm_sweep",
+    action="store_true",
+    help="After the plain pass, rerun S1b with the environment sweeping the right arm in every episode "
+    "(always on for 'stage1_ready_gate'); reported under 'arm_sweep'.",
+)
+parser.add_argument(
+    "--upper_sweep",
+    nargs="+",
+    choices=("left_arm_head", "left_arm", "head"),
+    default=(),
+    help="Extra passes with the environment driving these upper-body joint groups (reported under 'upper_sweep').",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
@@ -37,6 +69,7 @@ from badmintonlab_game.be2e.action_contract import per_joint_std_bounds  # noqa:
 from badmintonlab_game.be2e.low_level_contract import resolve_low_level_contract  # noqa: E402
 from badmintonlab_game.be2e.motion_metrics import summarize_sprint_brake  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv, install_be2e_ppo_classes  # noqa: E402
+from badmintonlab_game.be2e.rewards import RACKET_READY_RIGHT_ARM  # noqa: E402
 from badmintonlab_game.skill import s1b  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.agents import Be2eLocoPPORunnerCfg  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e.be2e_env_cfg import T1Be2eS1bEvalEnvCfg  # noqa: E402
@@ -60,12 +93,100 @@ def main():
     agent_cfg = Be2eLocoPPORunnerCfg()
     agent_cfg.seed = s1b.EVAL_SEED
 
+    sweep_pass = args.arm_sweep or args.gate_key == "stage1_ready_gate"
+    if sweep_pass or args.upper_sweep:
+        # Build the sweep machinery without taking over any arm: the plain pass keeps the frozen S1b RNG stream.
+        env_cfg.arm_sweep.enabled = True
+        env_cfg.arm_sweep.env_fraction = 0.0
+        env_cfg.arm_sweep.force = False
+
     env = Be2eVecEnv(gym.make("T1-Be2e-S1bEval-v0", cfg=env_cfg))
     runner = OnPolicyRunner(env, agent_cfg.to_dict(), log_dir=None, device=env.device)
     init_s, min_s, max_s = per_joint_std_bounds(env.unwrapped.joint_names)
     runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
     runner.load(args.checkpoint, load_optimizer=False)
     actor = runner.alg.policy.eval()
+
+    result = run_pass(env, actor, env.get_observations())
+    if sweep_pass:
+        # The plain pass stepped under inference mode, so the env buffers are inference tensors: reset there too.
+        with torch.inference_mode():
+            env.unwrapped.set_arm_sweep(force=True)
+            obs, _ = env.reset()
+        sweep = run_pass(env, actor, obs)
+        result["arm_sweep"] = {key: sweep[key] for key in SWEEP_REPORT_KEYS}
+        print(
+            f"[S1b+ArmSweep] cmds={sweep['commands']} travel={sweep['travel_speed']:.3f} "
+            f"arrival={sweep['arrival_rate']:.2%} stable={sweep['deadline_stable_rate']:.2%} "
+            f"fall={sweep['fall_rate']:.2%} racket={sweep['racket_touch_rate']:.2%} "
+            f"arm_rms={sweep['right_arm_ready_rms']:.3f} sweet_z={sweep['racket_sweet_z_mean']:.2f}m",
+            flush=True,
+        )
+    if args.upper_sweep:
+        base = env.unwrapped
+        base.set_arm_sweep(force=False, env_fraction=0.0)
+        result["upper_sweep"] = {}
+        for group in args.upper_sweep:
+            with torch.inference_mode():
+                base.set_upper_sweep(group)
+                torch.manual_seed(s1b.EVAL_SEED)
+                obs, _ = env.reset()
+            upper = run_pass(env, actor, obs)
+            result["upper_sweep"][group] = {key: upper[key] for key in SWEEP_REPORT_KEYS}
+            print(
+                f"[S1b+UpperSweep:{group}] cmds={upper['commands']} travel={upper['travel_speed']:.3f} "
+                f"arrival={upper['arrival_rate']:.2%} stable={upper['deadline_stable_rate']:.2%} "
+                f"fall={upper['fall_rate']:.2%} racket={upper['racket_touch_rate']:.2%} "
+                f"arm_rms={upper['right_arm_ready_rms']:.3f}",
+                flush=True,
+            )
+        with torch.inference_mode():
+            base.set_upper_sweep(None)
+    result["target_overshoot_scale"] = env_cfg.action_target_overshoot_scale
+    result["low_level_contract_source"] = contract_info["contract_source"]
+    result["recoil_stress_test"] = bool(args.recoil)
+    result[args.gate_key] = evaluate_acceptance(
+        args.gate_key, result, target_overrides={"fall_1p5": 0.03} if args.recoil else None
+    )
+    tag = "S1b+Recoil" if args.recoil else "S1b"
+    gate_label = "Stage1Ready" if args.gate_key == "stage1_ready_gate" else "Stage1"
+    print(
+        f"[{tag}] cmds={result['commands']} travel={result['travel_speed']:.3f} "
+        f"arrival={result['arrival_rate']:.2%} stable={result['deadline_stable_rate']:.2%} "
+        f"fall={result['fall_rate']:.2%} racket={result['racket_touch_rate']:.2%} "
+        f"arm_rms={result['right_arm_ready_rms']:.3f} sweet_z={result['racket_sweet_z_mean']:.2f}m "
+        f"clip={result['target_clip_rate']:.2%} overshoot={env_cfg.action_target_overshoot_scale:g} "
+        f"-> {gate_label}={'PASS' if result[args.gate_key]['passed'] else 'FAIL'}",
+        flush=True,
+    )
+    suffix = "_recoil" if args.recoil else ""
+    out = args.output or os.path.join(
+        os.path.dirname(os.path.abspath(args.checkpoint)),
+        f"s1b_{os.path.splitext(os.path.basename(args.checkpoint))[0]}{suffix}.json",
+    )
+    with open(out, "w") as f:
+        json.dump(result, f, indent=2)
+    print(f"[{tag}] report: {out}")
+    env.close()
+
+
+SWEEP_REPORT_KEYS = (
+    "commands",
+    "travel_speed",
+    "arrival_rate",
+    "deadline_stable_rate",
+    "fall_rate",
+    "racket_touch_rate",
+    "sprint_brake",
+    "torque_saturation_rate",
+    "target_clip_rate",
+    "right_arm_ready_rms",
+    "racket_sweet_z_mean",
+)
+
+
+def run_pass(env, actor, obs) -> dict:
+    """Roll the frozen S1b schedule once (256 envs x 750 steps, deterministic mean) and summarize it."""
     base = env.unwrapped
     n, dev = base.num_envs, base.device
 
@@ -106,10 +227,15 @@ def main():
                 )
 
     contract = base.contract
+    ready_names = sorted(RACKET_READY_RIGHT_ARM)
+    ready_ids = torch.tensor([base.joint_names.index(k) for k in ready_names], device=dev, dtype=torch.long)
+    ready_q = torch.tensor([RACKET_READY_RIGHT_ARM[k] for k in ready_names], device=dev)
+    arm_rms_sum = torch.zeros((), device=dev)
+    sweet_z_sum = torch.zeros((), device=dev)
+    arm_rms_count = torch.zeros((), device=dev)
     sat_torque = torch.zeros((), device=dev)
     sat_clip = torch.zeros((), device=dev)
     sat_count = torch.zeros((), device=dev)
-    obs = env.get_observations()
     for _ in range(s1b.EVAL_STEPS):
         with torch.inference_mode():
             action = actor.act_inference(obs)
@@ -121,6 +247,13 @@ def main():
             sat_torque += (torque_sat.float() * live).sum()
             sat_clip += (clipped.float() * live).sum()
             sat_count += live.sum() * clipped.shape[1]
+            # Measure steady-state right-arm ready posture after the initial 0.5 s lift-up window from hanging spawn.
+            settled = ((~base.fallen) & (base.clock >= 0.5)).float()
+            arm_rms = (base.robot.data.joint_pos[:, ready_ids] - ready_q).square().mean(-1).sqrt()
+            sweet_z = base.robot.data.body_link_pos_w[:, base.sweet_id, 2] - base.scene.env_origins[:, 2]
+            arm_rms_sum += (arm_rms * settled).sum()
+            sweet_z_sum += (sweet_z * settled).sum()
+            arm_rms_count += settled.sum()
         fell_now = extras["fallen"] & (extras["fallen_command_uid"] == uid) & (uid >= 0)
         fell = torch.where(fell_now, torch.ones_like(fell), fell)
         root = base.robot.data.root_pos_w[:, :2] - base.scene.env_origins[:, :2]
@@ -182,32 +315,11 @@ def main():
     result = s1b.summarize(table[:, :13])
     result["sprint_brake"] = summarize_sprint_brake(table[:, 14:16], stop_speed=s1b.STABLE_SPEED)
     result["racket_touch_rate"] = float((table[:, 13] > 0.5).float().mean())
+    result["right_arm_ready_rms"] = float(arm_rms_sum / arm_rms_count.clamp_min(1.0))
+    result["racket_sweet_z_mean"] = float(sweet_z_sum / arm_rms_count.clamp_min(1.0))
     result["torque_saturation_rate"] = float(sat_torque / sat_count.clamp_min(1))
     result["target_clip_rate"] = float(sat_clip / sat_count.clamp_min(1))
-    result["target_overshoot_scale"] = env_cfg.action_target_overshoot_scale
-    result["low_level_contract_source"] = contract_info["contract_source"]
-    result["recoil_stress_test"] = bool(args.recoil)
-    result["stage1_gate"] = evaluate_acceptance(
-        "stage1_gate", result, target_overrides={"fall_1p5": 0.03} if args.recoil else None
-    )
-    tag = "S1b+Recoil" if args.recoil else "S1b"
-    print(
-        f"[{tag}] cmds={result['commands']} travel={result['travel_speed']:.3f} "
-        f"arrival={result['arrival_rate']:.2%} stable={result['deadline_stable_rate']:.2%} "
-        f"fall={result['fall_rate']:.2%} racket={result['racket_touch_rate']:.2%} "
-        f"clip={result['target_clip_rate']:.2%} overshoot={env_cfg.action_target_overshoot_scale:g} "
-        f"-> Stage1={'PASS' if result['stage1_gate']['passed'] else 'FAIL'}",
-        flush=True,
-    )
-    suffix = "_recoil" if args.recoil else ""
-    out = args.output or os.path.join(
-        os.path.dirname(os.path.abspath(args.checkpoint)),
-        f"s1b_{os.path.splitext(os.path.basename(args.checkpoint))[0]}{suffix}.json",
-    )
-    with open(out, "w") as f:
-        json.dump(result, f, indent=2)
-    print(f"[{tag}] report: {out}")
-    env.close()
+    return result
 
 
 if __name__ == "__main__":

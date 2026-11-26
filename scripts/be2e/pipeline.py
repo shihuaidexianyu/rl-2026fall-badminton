@@ -27,14 +27,16 @@ from badmintonlab_game.be2e.acceptance import acceptance_config, acceptance_metr
 from badmintonlab_game.be2e.notify import SENDKEY_ENV, notify_stage_entry
 from badmintonlab_game.be2e.pipeline import (
     DEFAULT_STAGES,
+    STAGE_PRESETS,
     GateFailed,
     Pipeline,
+    Stage,
     atomic_json,
     interrupt_on_termination,
     load_json,
     swanlab_metadata,
 )
-from badmintonlab_game.be2e.swanlab_logger import init_swanlab_run, write_run_metadata
+from badmintonlab_game.be2e.swanlab_logger import SWANLAB_PROJECT, init_swanlab_run, write_run_metadata
 from badmintonlab_game.be2e.swanlab_metrics import (
     METRIC_VIEWS,
     gate_metrics,
@@ -49,6 +51,7 @@ _EVENT_NAMES = {
     "checkpoint_ready": "已保存待验收",
     "needs_training": "需要续训",
     "gate_failed": "验收失败",
+    "soft_gate_continue": "软门禁放行",
     "failed": "运行失败",
 }
 
@@ -68,8 +71,16 @@ def numeric_metrics(value: Any, prefix: str = "") -> dict[str, float]:
 
 
 class PipelineEventLogger:
-    def __init__(self, pipeline_dir: Path, args: argparse.Namespace):
+    def __init__(
+        self,
+        pipeline_dir: Path,
+        args: argparse.Namespace,
+        *,
+        stages: tuple[Stage, ...] = DEFAULT_STAGES,
+    ):
         self.pipeline_dir = pipeline_dir
+        self.stages = stages
+        self.soft_gates = bool(getattr(args, "soft_gates", False))
         self.run = None
         self.step = 0
         self.step_path = pipeline_dir / "params" / "swanlab_event_step.json"
@@ -90,6 +101,7 @@ class PipelineEventLogger:
                 if previous
                 and previous.get("mode") == args.swanlab_mode == "online"
                 and self.metric_view == previous_view
+                and previous.get("project", args.swanlab_project) == args.swanlab_project
                 else None
             ),
             "resume": "allow",
@@ -97,8 +109,9 @@ class PipelineEventLogger:
         }
         config = {
             "pipeline": args.name,
-            "stages": [stage.id for stage in DEFAULT_STAGES],
+            "stages": [stage.id for stage in self.stages],
             "max_attempts": args.max_attempts,
+            "soft_gates": self.soft_gates,
             "acceptance_targets": acceptance_config(),
             "acceptance_source": "frozen eval_s1b/eval_stage2/eval_stage3 gates; export numeric checks",
         }
@@ -117,11 +130,11 @@ class PipelineEventLogger:
     def event(self, stage: str, status: str, **metrics: float) -> None:
         if self.run is None:
             return
-        stage_index = next(index for index, item in enumerate(DEFAULT_STAGES, 1) if item.id == stage)
+        stage_index = next(index for index, item in enumerate(self.stages, 1) if item.id == stage)
         state_path = self.pipeline_dir / "state.json"
         state = load_json(state_path) if state_path.is_file() else {"stages": {}}
         completed = sum(item.get("status") == "completed" for item in state["stages"].values())
-        total = len(DEFAULT_STAGES)
+        total = len(self.stages)
         if self.metric_view == "simple":
             data = {
                 "流程/当前步骤": float(stage_index),
@@ -167,7 +180,9 @@ class PipelineEventLogger:
         if self.metric_view == "simple" and metrics:
             import swanlab
 
-            summary = gate_summary(stage, report, rounds=rounds, iteration_budget=iteration_budget)
+            summary = gate_summary(
+                stage, report, rounds=rounds, iteration_budget=iteration_budget, soft_gates=self.soft_gates
+            )
             metrics["验收/结果摘要"] = swanlab.Text(summary)
         self._log(metrics)
         self.run.save(path, policy="live")
@@ -196,11 +211,12 @@ def print_status(pipeline_dir: Path) -> None:
         location = (
             artifacts.get("checkpoint") or artifacts.get("report") or artifacts.get("model") or last.get("log", "-")
         )
-        print(f"  {planned['id']:12s} {stage.get('status', 'pending'):12s} attempts={len(attempts)} {location}")
+        status = "soft_pass" if stage.get("soft_gate_continued") else stage.get("status", "pending")
+        print(f"  {planned['id']:12s} {status:12s} attempts={len(attempts)} {location}")
 
 
-def print_plan() -> None:
-    for index, stage in enumerate(DEFAULT_STAGES, 1):
+def print_plan(stages: tuple[Stage, ...] = DEFAULT_STAGES) -> None:
+    for index, stage in enumerate(stages, 1):
         inputs = ", ".join(f"{key}={value}" for key, value in stage.inputs.items()) or "from scratch"
         iterations = f", max_iterations={stage.iterations}" if stage.iterations is not None else ""
         checks = f", evaluate_every={stage.eval_every}" if stage.eval_every is not None else ""
@@ -209,6 +225,8 @@ def print_plan() -> None:
             schedule += f", jitter_start_iter={stage.jitter_start_iter}"
         if stage.fine50hz_start_iter is not None:
             schedule += f", fine50hz_start_iter={stage.fine50hz_start_iter}"
+        if stage.overrides:
+            schedule += f", overrides={' '.join(stage.overrides)}"
         print(f"{index:2d}. {stage.id:12s} {stage.kind:13s} {inputs}{iterations}{checks}{schedule}")
 
 
@@ -216,9 +234,20 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--name", required=True, help="Stable pipeline id; reuse it to resume the same lineage.")
     parser.add_argument("--run_root", default="logs/pipelines")
+    parser.add_argument(
+        "--schedule",
+        choices=tuple(STAGE_PRESETS),
+        default="default",
+        help="Stage budget preset ('default' full chain or 'overnight' compressed Stage 2-4 chain).",
+    )
     parser.add_argument("--max_attempts", type=int, default=3, help="Total attempts per stage, including the first.")
+    parser.add_argument(
+        "--soft_gates",
+        action="store_true",
+        help="At a gated stage's budget limit, log failed criteria and advance with the best evaluated checkpoint instead of stopping.",
+    )
     parser.add_argument("--swanlab_mode", choices=("online", "offline", "local", "disabled"), default="online")
-    parser.add_argument("--swanlab_project", default="badmintonlab-be2e")
+    parser.add_argument("--swanlab_project", default=SWANLAB_PROJECT)
     parser.add_argument("--swanlab_metrics", choices=METRIC_VIEWS, help="Select the dashboard format.")
     parser.add_argument(
         "--notify",
@@ -226,13 +255,20 @@ def main() -> int:
         default="auto",
         help=f"Server酱 stage briefings; auto uses {SENDKEY_ENV} when set.",
     )
+    parser.add_argument(
+        "--stop_after",
+        choices=[stage.id for stage in DEFAULT_STAGES],
+        default=None,
+        help="Return once this stage has completed instead of running the rest of the chain.",
+    )
     parser.add_argument("--status", action="store_true", help="Print persisted state without starting anything.")
     parser.add_argument("--plan", action="store_true", help="Print the DAG without creating processes or state.")
     args = parser.parse_args()
+    stages = STAGE_PRESETS[args.schedule]
     if args.max_attempts < 1:
         parser.error("--max_attempts must be >= 1")
     if args.plan:
-        print_plan()
+        print_plan(stages)
         return 0
 
     repo = Path(__file__).resolve().parents[2]
@@ -256,7 +292,7 @@ def main() -> int:
         print(f"Another orchestrator holds {pipeline_dir / '.lock'}; refusing a duplicate pipeline", file=sys.stderr)
         return 2
 
-    logger = PipelineEventLogger(pipeline_dir, args)
+    logger = PipelineEventLogger(pipeline_dir, args, stages=stages)
     notifier = None
     if args.notify != "off":
         if os.environ.get(SENDKEY_ENV):
@@ -269,7 +305,9 @@ def main() -> int:
             repo=repo,
             pipeline_dir=pipeline_dir,
             name=args.name,
+            stages=stages,
             max_attempts=args.max_attempts,
+            soft_gates=args.soft_gates,
             swanlab={
                 "mode": args.swanlab_mode,
                 "project": args.swanlab_project,
@@ -279,7 +317,7 @@ def main() -> int:
             event_logger=logger,
             on_stage_enter=notifier,
         )
-        pipeline.run()
+        pipeline.run(stop_after=args.stop_after)
     except GateFailed as exc:
         logger.finish("aborted", str(exc)[:4000])
         print(f"[pipeline] GATE STOP: {exc}", file=sys.stderr, flush=True)

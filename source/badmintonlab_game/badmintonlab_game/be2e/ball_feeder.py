@@ -14,6 +14,7 @@ import torch
 from . import ball_triton as BT
 from .ball_state import (
     COURT_HALF_LEN,
+    LANDING_Z,
     SINGLES_HALF_W,
     _rk4_step,
     net_height_at_y,
@@ -90,6 +91,49 @@ def solve_launch(
         vel = vel - step.clamp(-25.0, 25.0)
     residual = (flight_position(start, vel, time, dt=dt) - target).norm(dim=-1)
     return vel, residual
+
+
+# Candidate flight times (s) for the ideal return; solve_launch's fused Triton rollout covers up to 2.56 s.
+IDEAL_FLIGHT_TIMES: tuple[float, ...] = (0.55, 0.75, 0.95, 1.20, 1.45, 1.75, 2.10)
+
+
+def ideal_return_velocity(
+    hit_pos: torch.Tensor,
+    target_xy: torch.Tensor,
+    net_z_target: torch.Tensor | None = None,
+    flight_times: Sequence[float] = IDEAL_FLIGHT_TIMES,
+    max_residual: float = 0.10,
+) -> torch.Tensor:
+    """Outgoing shuttle velocity ``(N, 3)`` of the ideal return from ``hit_pos`` to land on ``target_xy``.
+
+    One drag-exact launch per candidate flight time. Without an arc command (``net_z_target`` None or NaN in
+    that row) the slowest launch wins: it reaches the same landing point with the least racket speed, so the
+    face normal derived from it never asks for a harder swing than the shot needs. With an arc command the
+    launch whose net crossing height is closest to ``net_z_target`` wins. Mirror-equivariant in ``y``.
+    """
+    m, k = hit_pos.shape[0], len(flight_times)
+    if m == 0:
+        return torch.zeros_like(hit_pos)
+    dev, dtype = hit_pos.device, hit_pos.dtype
+    start = hit_pos.repeat(k, 1)
+    land = torch.cat((target_xy, torch.full((m, 1), LANDING_Z, device=dev, dtype=dtype)), dim=-1).repeat(k, 1)
+    times = torch.tensor(tuple(flight_times), device=dev, dtype=dtype).repeat_interleave(m)
+    vel, res = solve_launch(start, land, times, iters=5)
+    vel_k = vel.view(k, m, 3)
+    cost = vel_k.norm(dim=-1)
+    if net_z_target is not None:
+        pv = preview_ball_trajectory_fast(start, vel)
+        z_err = (pv["net_z_out"].view(k, m) - net_z_target.unsqueeze(0)).abs()
+        z_err = torch.where(pv["crossed_out"].view(k, m), z_err, torch.full_like(z_err, math.inf))
+        cost = torch.where(torch.isnan(net_z_target).unsqueeze(0), cost, z_err)
+    res_k = torch.nan_to_num(res.view(k, m), nan=math.inf)
+    ok = (res_k <= max_residual) & torch.isfinite(cost) & torch.isfinite(vel_k).all(dim=-1)
+    best = torch.where(
+        ok.any(dim=0),
+        torch.where(ok, cost, torch.full_like(cost, math.inf)).argmin(dim=0),
+        res_k.argmin(dim=0),
+    )
+    return vel_k[best, torch.arange(m, device=dev)]
 
 
 def _net_clear_incoming(

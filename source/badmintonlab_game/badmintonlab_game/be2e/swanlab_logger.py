@@ -16,6 +16,10 @@ from typing import Any
 
 from .swanlab_metrics import training_metrics
 
+SWANLAB_PROJECT = "badmintonlab-be2e-v2"
+"""Default cloud project. The first one (``badmintonlab-be2e``) still lists the English full-view metrics
+of its earliest runs in its chart catalogue; runs from 2026-11-25 on start in this clean project."""
+
 
 def metric_view(settings: dict[str, Any]) -> str:
     """Chinese ``simple`` is the default for fresh runs and for resumes alike."""

@@ -14,6 +14,9 @@ class Be2eActorCriticCfg(RslRlPpoActorCriticCfg):
     activation: str = "elu"
     init_noise_std: float = 0.14
     noise_std_type: str = "log"
+    actor_split: str | None = None
+    """Name in ``be2e.obs_layout.ACTOR_SPLITS`` for a two-branch actor whose body branch never sees that group's
+    joint and racket observations; None keeps the single MLP. train.py sets it from the init/resume checkpoint."""
 
 
 @configclass
@@ -69,6 +72,21 @@ class Be2eHitPolishPPOAlgorithmCfg(Be2eHitPPOAlgorithmCfg):
     max_kl: float = 0.030
     critic_warmup_max_iterations: int = 20
     actor_warmup_iterations: int = 10
+
+
+@configclass
+class Be2eLocoReadyPPOAlgorithmCfg(Be2ePPOAlgorithmCfg):
+    """Stage 1.5 fine-tune from a seed loaded actor-only: fit the fresh Critic before the Actor moves.
+
+    Without a warmup the first update follows an untrained Critic (iteration-0 KL 4-6 against a 0.01 target).
+    Entropy matches the Nov 20 1 ms polish the seed came from.
+    """
+
+    entropy_coef: float = 0.0005
+    critic_unfreeze_ev: float = 0.85
+    critic_warmup_max_iterations: int = 30
+    critic_unfreeze_patience: int = 2
+    actor_warmup_iterations: int = 15
 
 
 @configclass
@@ -143,3 +161,8 @@ class Be2eHit2CPPORunnerCfg(Be2eHitPPORunnerCfg):
     max_iterations = 500
     save_interval = 50
     algorithm = Be2eHit2CPPOAlgorithmCfg()
+
+
+@configclass
+class Be2eLocoReadyPPORunnerCfg(Be2eLocoPPORunnerCfg):
+    algorithm = Be2eLocoReadyPPOAlgorithmCfg()

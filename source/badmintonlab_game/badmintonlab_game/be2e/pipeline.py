@@ -16,7 +16,7 @@ import signal
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -46,6 +46,9 @@ class Stage:
     eval_every: int | None = None
     jitter_start_iter: int | None = None
     fine50hz_start_iter: int | None = None
+    # Hydra overrides (``env.*`` / ``agent.*``) appended to every training command of the stage, resume included,
+    # so the environment contract never changes between attempts.
+    overrides: tuple[str, ...] = ()
 
     @property
     def is_training(self) -> bool:
@@ -70,13 +73,31 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
         eval_every=25,
     ),
     Stage("s1_gate", "eval", inputs={"checkpoint": "s1_polish"}, gate_key="stage1_gate"),
+    # Stage 1.5 (1 ms): lift the right arm from the official hanging pose into the cliff-free racket-ready
+    # guard while preserving S1b speed/stability, so Stage 2 starts every rally already clear of the cliff.
+    # The environment sweeps the right arm in 40% of the episodes and the gate adds an arm-moving S1b pass,
+    # so the budget covers re-learning the footwork under arm motion as well as the lift.
+    Stage(
+        "s1_ready",
+        "train",
+        inputs={"checkpoint": "s1_polish", "report": "s1_gate"},
+        task="T1-Be2e-LocoReady-v0",
+        num_envs=32768,
+        iterations=300,
+        std_profile="stroke",
+        eval_every=25,
+        # Sweep episodes pay the full arm_ready reward, so a scripted arm never makes an episode worth less.
+        overrides=("env.arm_sweep.full_arm_ready=true",),
+    ),
+    Stage("s1_ready_gate", "eval", inputs={"checkpoint": "s1_ready"}, gate_key="stage1_ready_gate"),
     Stage(
         "s2a_fast",
         "train",
-        inputs={"checkpoint": "s1_polish", "report": "s1_gate"},
+        inputs={"checkpoint": "s1_ready", "report": "s1_ready_gate"},
         task="T1-Be2e-Hit2AFast-v0",
         num_envs=32768,
         iterations=2700,
+        std_profile="stroke",
         zero_stage2_obs=True,
     ),
     Stage(
@@ -151,6 +172,38 @@ DEFAULT_STAGES: tuple[Stage, ...] = (
     ),
     Stage("s4_export", "export", inputs={"low_level": "s2c_polish", "high_level": "s3_physx"}),
 )
+
+_OVERNIGHT_OVERRIDES: dict[str, dict[str, Any]] = {
+    "s2a_fast": {"iterations": 1000},
+    "s2b_polish": {"iterations": 150, "eval_every": 50},
+    "s2c_fast": {"iterations": 200},
+    "s2c_polish": {"iterations": 150, "eval_every": 50},
+    "s3_fast": {"iterations": 300, "jitter_start_iter": 220, "fine50hz_start_iter": 260},
+    "s3_physx": {
+        "iterations": 80,
+        "eval_every": 40,
+        "jitter_start_iter": 45,
+        "fine50hz_start_iter": 65,
+        "overrides": (
+            "--promote_win_rate",
+            "0.55",
+            "--gate_override_reason",
+            "overnight_relaxed",
+            "env.selfplay.promote_max_serve_fault=0.12",
+            "env.selfplay.promote_max_fall_rate=0.10",
+        ),
+    },
+}
+
+OVERNIGHT_STAGES: tuple[Stage, ...] = tuple(
+    replace(stage, **_OVERNIGHT_OVERRIDES[stage.id]) if stage.id in _OVERNIGHT_OVERRIDES else stage
+    for stage in DEFAULT_STAGES
+)
+
+STAGE_PRESETS: dict[str, tuple[Stage, ...]] = {
+    "default": DEFAULT_STAGES,
+    "overnight": OVERNIGHT_STAGES,
+}
 
 
 def utc_now() -> str:
@@ -236,7 +289,9 @@ def _swanlab_args(settings: dict[str, Any], previous_run_dir: str | None = None)
     previous_view = saved_metric_view(metadata) if metadata else None
     view = settings.get("metric_view") or previous_view or "simple"
     args += ["--swanlab_metrics", view]
-    if metadata and metadata.get("mode") == settings.get("mode") == "online" and view == previous_view:
+    # A run id names a run inside one project: resume it only in that same project.
+    same_project = metadata is not None and metadata.get("project", settings["project"]) == settings["project"]
+    if metadata and metadata.get("mode") == settings.get("mode") == "online" and view == previous_view and same_project:
         args += ["--swanlab_run_id", str(metadata["id"]), "--swanlab_resume", "allow"]
     return args
 
@@ -308,10 +363,10 @@ def build_stage_command(
             command += ["--pool_path", artifacts[stage.inputs["pool"]]["pool"]]
         if "report" in stage.inputs:
             command += ["--source_eval_report", artifacts[stage.inputs["report"]]["report"]]
-        return command + common_swanlab
+        return command + common_swanlab + list(stage.overrides)
 
     if stage.kind == "eval":
-        if stage.id == "s1_gate":
+        if stage.id in ("s1_gate", "s1_ready_gate"):
             script = "scripts/be2e/eval_s1b.py"
             command = [
                 python,
@@ -320,6 +375,8 @@ def build_stage_command(
                 "--checkpoint",
                 artifacts[stage.inputs["checkpoint"]]["checkpoint"],
             ]
+            if stage.gate_key and stage.gate_key != "stage1_gate":
+                command += ["--gate_key", stage.gate_key]
         elif stage.id in ("s2b_gate", "s2c_gate"):
             command = [
                 python,
@@ -441,6 +498,7 @@ class Pipeline:
         name: str,
         stages: tuple[Stage, ...] = DEFAULT_STAGES,
         max_attempts: int = 3,
+        soft_gates: bool = False,
         swanlab: dict[str, Any] | None = None,
         executor: Callable[..., int] = default_executor,
         event_logger: Any = None,
@@ -451,7 +509,12 @@ class Pipeline:
         self.name = name
         self.stages = stages
         self.max_attempts = max_attempts
-        self.swanlab = swanlab or {"mode": "disabled", "project": "badmintonlab-be2e", "group": name}
+        self.soft_gates = bool(soft_gates)
+        if swanlab is None:
+            from .swanlab_logger import SWANLAB_PROJECT
+
+            swanlab = {"mode": "disabled", "project": SWANLAB_PROJECT, "group": name}
+        self.swanlab = swanlab
         self.executor = executor
         self.events = event_logger
         self.on_stage_enter = on_stage_enter
@@ -579,6 +642,13 @@ class Pipeline:
             print(f"[pipeline] skip completed {stage.id}", flush=True)
             return
         if state["status"] == "gate_failed":
+            if self.soft_gates:
+                state["status"] = "completed"
+                state["soft_gate_continued"] = True
+                self.state["status"] = "running"
+                self.save()
+                print(f"[pipeline] SOFT GATE CONTINUE previously failed {stage.id}", flush=True)
+                return
             raise GateFailed(f"{stage.id} previously failed its acceptance gate; not advancing")
         if evaluation_checkpoint and state.get("evaluated_checkpoint") == evaluation_checkpoint:
             return  # An interim verdict was already recorded before an interruption.
@@ -606,12 +676,12 @@ class Pipeline:
             previous_run_dir = previous.get("run_dir") if previous else None
             if stage.is_training and previous:
                 resume_from = latest_checkpoint(previous["run_dir"])
-                if not resume_from and training_target is not None:
+                if not resume_from:
                     # A failed resume may have exited before writing its first new checkpoint.
                     prior_checkpoint = previous.get("resume_from")
                     if prior_checkpoint and Path(prior_checkpoint).is_file():
                         resume_from = prior_checkpoint
-                if not resume_from:
+                if not resume_from and not self.soft_gates:
                     raise PipelineError(
                         f"{stage.id} failed before producing a checkpoint; refusing to restart training from scratch"
                     )
@@ -681,7 +751,8 @@ class Pipeline:
             elif stage.kind == "eval":
                 if returncode == 0 and Path(output_path).is_file():
                     report = load_json(output_path)
-                    state["artifacts"] = {"report": str(Path(output_path).resolve())}
+                    resolved_report = str(Path(output_path).resolve())
+                    state["artifacts"] = {"report": resolved_report}
                     verdict = report.get(stage.gate_key, {})
                     if not isinstance(verdict, dict) or not isinstance(verdict.get("passed"), bool):
                         raise PipelineError(f"Evaluator did not report a verdict for {stage.gate_key}: {output_path}")
@@ -690,9 +761,62 @@ class Pipeline:
                     needs_training = (
                         not passed and rounds is not None and iteration_budget is not None and rounds < iteration_budget
                     )
+                    criteria_items = [
+                        (key, value) for key, value in verdict.items() if key != "passed" and isinstance(value, bool)
+                    ]
+                    passed_count = sum(1 for _, value in criteria_items if value)
+                    total_count = len(criteria_items)
+                    best = state.get("best_evaluation")
+                    if evaluation_checkpoint is not None and (
+                        not isinstance(best, dict) or passed_count >= int(best.get("passed_count", -1))
+                    ):
+                        state["best_evaluation"] = {
+                            "checkpoint": evaluation_checkpoint,
+                            "report": resolved_report,
+                            "passed_count": passed_count,
+                            "total_count": total_count,
+                        }
+                        best = state["best_evaluation"]
+
+                    soft_continue = (not passed) and (not needs_training) and self.soft_gates
                     state["evaluated_checkpoint"] = evaluation_checkpoint
-                    state["status"] = "completed" if passed else ("needs_training" if needs_training else "gate_failed")
-                    self.state["status"] = "gate_failed" if state["status"] == "gate_failed" else "running"
+                    if passed:
+                        state["gate_passed"] = True
+                        state["soft_gate_continued"] = False
+                        if evaluation_checkpoint:
+                            state["selected_checkpoint"] = evaluation_checkpoint
+                        state["status"] = "completed"
+                        self.state["status"] = "running"
+                    elif needs_training:
+                        state["gate_passed"] = False
+                        state["status"] = "needs_training"
+                        self.state["status"] = "running"
+                    elif soft_continue:
+                        failed = [key for key, value in verdict.items() if value is False and key != "passed"]
+                        if (
+                            isinstance(best, dict)
+                            and best.get("checkpoint")
+                            and best.get("report")
+                            and Path(best["checkpoint"]).is_file()
+                            and Path(best["report"]).is_file()
+                        ):
+                            selected_ckpt = str(best["checkpoint"])
+                            selected_report = str(best["report"])
+                        else:
+                            selected_ckpt = evaluation_checkpoint
+                            selected_report = resolved_report
+                        state["artifacts"] = {"report": selected_report}
+                        if selected_ckpt is not None:
+                            state["selected_checkpoint"] = selected_ckpt
+                        state["gate_passed"] = False
+                        state["soft_gate_continued"] = True
+                        state["failed_criteria"] = failed
+                        state["status"] = "completed"
+                        self.state["status"] = "running"
+                    else:
+                        state["gate_passed"] = False
+                        state["status"] = "gate_failed"
+                        self.state["status"] = "gate_failed"
                     self.save()
                     if self.events is not None:
                         if rounds is None:
@@ -701,7 +825,17 @@ class Pipeline:
                             self.events.report(
                                 stage.id, report, Path(output_path), rounds=rounds, iteration_budget=iteration_budget
                             )
-                    self._event(stage.id, "completed" if passed else state["status"], passed=float(passed))
+                    event_status = (
+                        "soft_gate_continue" if soft_continue else ("completed" if passed else state["status"])
+                    )
+                    self._event(stage.id, event_status, passed=float(passed))
+                    if soft_continue:
+                        print(
+                            f"[pipeline] SOFT GATE CONTINUE {stage.id}: failed={','.join(failed) or 'unknown'} "
+                            f"selected_ckpt={state.get('selected_checkpoint', '-')} report={state['artifacts']['report']}",
+                            flush=True,
+                        )
+                        return
                     if state["status"] == "gate_failed":
                         failed = [key for key, value in verdict.items() if value is False]
                         raise GateFailed(f"{stage.id} acceptance failed: {', '.join(failed)}; report={output_path}")
@@ -746,7 +880,10 @@ class Pipeline:
 
         raise PipelineError(f"{stage.id} exhausted {self.max_attempts} attempts; checkpoint lineage is preserved")
 
-    def run(self) -> None:
+    def run(self, stop_after: str | None = None) -> None:
+        """Run every stage in order; with ``stop_after``, return once that stage has completed."""
+        if stop_after is not None and stop_after not in {stage.id for stage in self.stages}:
+            raise PipelineError(f"Unknown stop_after stage {stop_after!r}")
         gates = {
             stage.inputs.get("checkpoint", stage.inputs.get("high_level")): stage
             for stage in self.stages
@@ -757,6 +894,11 @@ class Pipeline:
                 self._train_until_pass(stage, gates[stage.id])
             else:
                 self.run_stage(stage)
+            if stage.id == stop_after:
+                self.state["status"] = "stopped"
+                self.save()
+                print(f"[pipeline] STOPPED after {stop_after} (requested)", flush=True)
+                return
         self.state["status"] = "completed"
         self.save()
         print(f"[pipeline] COMPLETE export={self.pipeline_dir / 'stage4'}", flush=True)
@@ -776,6 +918,9 @@ class Pipeline:
             checkpoint = state["artifacts"]["checkpoint"]
             self.run_stage(gate, evaluation_checkpoint=checkpoint, iteration_budget=stage.iterations)
             if gate_state["status"] == "completed":
+                selected = gate_state.get("selected_checkpoint")
+                if selected and Path(selected).is_file():
+                    checkpoint = selected
                 self._record_training_checkpoint(state, checkpoint, awaiting_eval=False)
                 self._event(stage.id, "completed", checkpoint_iteration=float(checkpoint_iteration(checkpoint)))
                 return

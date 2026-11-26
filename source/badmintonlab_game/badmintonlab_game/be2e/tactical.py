@@ -13,7 +13,7 @@ import torch
 import torch.nn as nn
 
 from . import obs_layout as OL
-from .network import build_ln_mlp
+from .network import build_actor_from_state_dict, build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: F401 (re-export)
 
 # Bounded 6D tactical command ranges in canonical court frame (own half x < 0, opponent half x > 0):
 #   0..1: target_landing_xy | 2: shot_arc | 3..4: home_pos_xy | 5: intercept_score in (-1, 1)
@@ -241,18 +241,6 @@ def build_stage3_hl_obs(
     )
 
 
-def infer_ln_mlp_hidden_dims(state_dict: dict[str, torch.Tensor], prefix: str = "actor.") -> tuple[int, ...]:
-    """Infer hidden layer widths from a ``build_ln_mlp`` state dict (Linear, LayerNorm, Act repeating)."""
-    linear_indices = sorted(
-        int(k[len(prefix) :].split(".")[0])
-        for k in state_dict
-        if k.startswith(prefix) and k.endswith(".weight") and state_dict[k].ndim == 2
-    )
-    if len(linear_indices) < 2:
-        raise ValueError(f"Cannot infer MLP hidden dims from prefix {prefix!r}")
-    return tuple(int(state_dict[f"{prefix}{idx}.weight"].shape[0]) for idx in linear_indices[:-1])
-
-
 def load_frozen_actor_mlp(
     checkpoint_path: str,
     device: torch.device | str,
@@ -260,26 +248,30 @@ def load_frozen_actor_mlp(
     expected_in_dim: int | None = None,
     expected_out_dim: int | None = None,
     activation: str = "elu",
-) -> nn.Sequential:
-    """Load and freeze an ``actor.*`` LayerNorm MLP directly from an RSL-RL ``model_*.pt`` checkpoint."""
+) -> nn.Module:
+    """Load and freeze an ``actor.*`` network (plain LayerNorm MLP or split actor) from a ``model_*.pt`` checkpoint."""
     payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
     model_sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
     actor_sd = {k[len("actor.") :]: v for k, v in model_sd.items() if k.startswith("actor.")}
     if not actor_sd:
         raise KeyError(f"No 'actor.*' weights found in checkpoint: {checkpoint_path}")
 
-    hidden_dims = infer_ln_mlp_hidden_dims(model_sd, prefix="actor.")
-    in_dim = int(actor_sd["0.weight"].shape[1])
-    last_idx = max(int(k.split(".")[0]) for k in actor_sd if k.endswith(".weight") and actor_sd[k].ndim == 2)
-    out_dim = int(actor_sd[f"{last_idx}.weight"].shape[0])
+    actor = build_actor_from_state_dict(actor_sd, activation=activation).to(device)
+    actor.load_state_dict(actor_sd, strict=True)
+    actor.eval()
+    for p in actor.parameters():
+        p.requires_grad_(False)
+    with torch.no_grad():
+        probe = torch.zeros(1, _actor_in_dim(actor_sd), device=device)
+        out_dim = int(actor(probe).shape[-1])
+    in_dim = int(probe.shape[-1])
     if expected_in_dim is not None and in_dim != expected_in_dim:
         raise ValueError(f"Expected actor input dim {expected_in_dim}, got {in_dim} in {checkpoint_path}")
     if expected_out_dim is not None and out_dim != expected_out_dim:
         raise ValueError(f"Expected actor output dim {expected_out_dim}, got {out_dim} in {checkpoint_path}")
+    return actor
 
-    mlp = build_ln_mlp(in_dim, out_dim, hidden_dims, activation=activation).to(device)
-    mlp.load_state_dict(actor_sd, strict=True)
-    mlp.eval()
-    for p in mlp.parameters():
-        p.requires_grad_(False)
-    return mlp
+
+def _actor_in_dim(actor_sd: dict[str, torch.Tensor]) -> int:
+    key = "upper.0.weight" if "upper_act_idx" in actor_sd else "0.weight"
+    return int(actor_sd[key].shape[1])
