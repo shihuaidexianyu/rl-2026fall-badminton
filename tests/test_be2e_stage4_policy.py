@@ -481,3 +481,54 @@ def test_torchscript_inlined_constants_stay_pinned_to_their_python_sources():
         torch.tensor([[0.0, 0.0, 0.0, 0.0, 0.0, below], [0.0, 0.0, 0.0, 0.0, 0.0, above]])
     )[3]
     assert gate.tolist() == [False, True]
+
+
+class CountingCaptureActor(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("output", torch.tensor([0.1, -0.2, 0.3, -0.4, 0.5]))
+        self.register_buffer("calls", torch.zeros((), dtype=torch.long))
+
+    def forward(self, obs: torch.Tensor) -> torch.Tensor:
+        self.calls += 1
+        result = self.output + self.calls.to(torch.float32)
+        return result.unsqueeze(0).expand(obs.shape[0], -1)
+
+
+def test_legacy_5d_policy_holds_tactics_for_ten_ticks_and_refreshes_on_reset(tmp_path):
+    high = CountingCaptureActor()
+    policy = Stage4HierarchicalPolicy(
+        CaptureActor(torch.zeros(23)),
+        high,
+        default_q=torch.zeros(23),
+        official_scale=torch.ones(23),
+        target_lower=torch.full((23,), -2.0),
+        target_upper=torch.full((23,), 2.0),
+        legacy_5d=True,
+        high_level_period=10,
+    ).eval()
+    scripted = torch.jit.script(copy.deepcopy(policy))
+    path = tmp_path / "legacy_stage4.pt"
+    scripted.save(str(path))
+    loaded = torch.jit.load(str(path)).eval()
+
+    held = []
+    with torch.inference_mode():
+        for step in range(12):
+            frame = _raw(reset=step in (0, 5))
+            frame[:, 17:40] += 0.001 * step
+            expected = policy(frame)
+            actual = loaded(frame)
+            torch.testing.assert_close(actual, expected, atol=2e-6, rtol=2e-6)
+            held.append(policy.high_action.clone())
+
+    # Decisions happen at ticks 0 and 10, plus the mid-macro reset at tick 5. The actor is not even
+    # evaluated on the other ticks, and its held sixth component keeps legacy unconditional intercept.
+    assert int(high.calls) == 3
+    torch.testing.assert_close(held[0], held[1])
+    assert not torch.equal(held[1], held[5])
+    torch.testing.assert_close(held[5], held[9])
+    assert not torch.equal(held[9], held[10])
+    torch.testing.assert_close(policy.high_action[:, 5], torch.full((1,), 0.85))
+    inc = policy.low_level_actor.last_obs[:, OL.ACTOR_SLICES["ball_incoming"]]
+    assert torch.equal(inc, torch.ones_like(inc))

@@ -29,9 +29,24 @@ parser.add_argument(
     default=None,
     help="Explicit legacy low-level target overshoot; otherwise use checkpoint metadata or params/env.yaml.",
 )
+parser.add_argument(
+    "--legacy_5d",
+    action="store_true",
+    help="Export the 2026-11-21 successful PhysX self-play interface: 5D tactics, always intercept.",
+)
+parser.add_argument(
+    "--high_level_period",
+    type=int,
+    default=None,
+    help="Hold each tactical action for this many 20 ms ticks (default: 10 for --legacy_5d, else 1).",
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 args.headless = True
+if args.high_level_period is None:
+    args.high_level_period = 10 if args.legacy_5d else 1
+if args.high_level_period < 1:
+    parser.error("--high_level_period must be positive")
 output_dir = Path(args.output_dir).expanduser().resolve()
 if output_dir.exists() and any(output_dir.iterdir()):
     raise FileExistsError(f"Refusing to overwrite non-empty export directory: {output_dir}")
@@ -158,7 +173,12 @@ def main() -> None:
     low_contract_info = resolve_low_level_contract(str(low_path), target_overshoot_override=args.ll_overshoot_scale)
     contract, joint_names = _action_contract(low_contract_info)
     low_actor = load_frozen_actor_mlp(str(low_path), "cpu", expected_in_dim=OL.ACTOR_DIM, expected_out_dim=NUM_JOINTS)
-    high_actor = load_frozen_actor_mlp(str(high_path), "cpu", expected_in_dim=OL.HL_DIM, expected_out_dim=OL.HL_ACT_DIM)
+    high_actor = load_frozen_actor_mlp(
+        str(high_path),
+        "cpu",
+        expected_in_dim=OL.HL_DIM,
+        expected_out_dim=5 if args.legacy_5d else OL.HL_ACT_DIM,
+    )
     eager = Stage4HierarchicalPolicy(
         low_actor,
         high_actor,
@@ -166,6 +186,8 @@ def main() -> None:
         official_scale=contract.official_scale,
         target_lower=contract.target_lower,
         target_upper=contract.target_upper,
+        legacy_5d=args.legacy_5d,
+        high_level_period=args.high_level_period,
     ).eval()
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -214,12 +236,14 @@ def main() -> None:
     (output_dir / "player_cfg.py").write_text(template.replace("__SIDE__", "0"), encoding="utf-8")
 
     metadata = {
-        "format": "be2e_stage4_hierarchical_v2",
+        "format": "be2e_stage4_hierarchical_v2_legacy5d" if args.legacy_5d else "be2e_stage4_hierarchical_v2",
         "raw_obs_dim": RAW_OBS_DIM,
         "raw_fields": [{"name": name, "width": width} for name, width in RAW_FIELDS.items()],
         "action_dim": NUM_JOINTS,
         "policy_dt_s": 0.02,
-        "high_level_inference_hz": 50,
+        "high_level_inference_hz": 50.0 / args.high_level_period,
+        "high_level_period": args.high_level_period,
+        "legacy_5d": args.legacy_5d,
         "torchscript_runtime": {
             "ball_preview": "built-in TorchScript RK4",
             "feature_device": "cpu",

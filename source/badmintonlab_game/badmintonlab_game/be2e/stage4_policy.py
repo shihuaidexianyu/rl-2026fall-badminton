@@ -67,10 +67,18 @@ class Stage4HierarchicalPolicy(nn.Module):
         official_scale: torch.Tensor,
         target_lower: torch.Tensor,
         target_upper: torch.Tensor,
+        legacy_5d: bool = False,
+        high_level_period: int = 1,
     ) -> None:
         super().__init__()
+        if high_level_period < 1:
+            raise ValueError(f"high_level_period must be positive, got {high_level_period}")
         self.low_level_actor = low_level_actor
         self.high_level_actor = high_level_actor
+        # The successful 2026-11-21 PhysX self-play lineage used a 5D tactical actor held for ten
+        # 20 ms ticks. Later 6D actors run every tick by default; keep both contracts explicit.
+        self.legacy_5d = legacy_5d
+        self.high_level_period = high_level_period
         self.register_buffer("default_q", default_q.detach().clone().float())
         self.register_buffer("official_scale", official_scale.detach().clone().float())
         self.register_buffer("target_lower", target_lower.detach().clone().float())
@@ -80,6 +88,8 @@ class Stage4HierarchicalPolicy(nn.Module):
         self.register_buffer("self_hist", torch.zeros(0, 2, 7))
         self.register_buffer("opp_hist", torch.zeros(0, 2, 7))
         self.register_buffer("ball_hist", torch.zeros(0, 5, 6))
+        self.register_buffer("high_action", torch.zeros(0, 6))
+        self.register_buffer("high_tick", torch.zeros((), dtype=torch.long))
         self.register_buffer("stroke_side", torch.zeros(0, dtype=torch.int8))
         self.register_buffer("stroke_was_incoming", torch.zeros(0, dtype=torch.bool))
         self.batch_size = 0
@@ -90,6 +100,8 @@ class Stage4HierarchicalPolicy(nn.Module):
         self.self_hist = torch.zeros((batch_size, 2, 7), device=reference.device, dtype=reference.dtype)
         self.opp_hist = torch.zeros((batch_size, 2, 7), device=reference.device, dtype=reference.dtype)
         self.ball_hist = torch.zeros((batch_size, 5, 6), device=reference.device, dtype=reference.dtype)
+        self.high_action = torch.zeros((batch_size, 6), device=reference.device, dtype=reference.dtype)
+        self.high_tick = torch.zeros((), device=reference.device, dtype=torch.long)
         self.stroke_side = torch.zeros((batch_size,), device=reference.device, dtype=torch.int8)
         self.stroke_was_incoming = torch.zeros((batch_size,), device=reference.device, dtype=torch.bool)
         self.batch_size = batch_size
@@ -170,9 +182,22 @@ class Stage4HierarchicalPolicy(nn.Module):
             opp_is_serve=flags[2],
             ball_outgoing=flags[3],
         )
-        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(
-            self.high_level_actor(hl_obs.to(inference_device)).cpu()
-        )
+        if self.high_level_period > 1:
+            refresh_high = ((self.high_tick % self.high_level_period) == 0) | reset
+            if bool(refresh_high.any()):
+                high_new = self.high_level_actor(hl_obs.to(inference_device)).cpu()
+                if self.legacy_5d:
+                    # Legacy 5D has no leave-out logit. A fixed positive sixth output preserves its
+                    # unconditional intercept behavior while sharing the current tactical decoder.
+                    high_new = torch.cat((high_new, torch.full((n, 1), 0.85, dtype=high_new.dtype)), dim=-1)
+                self.high_action = torch.where(refresh_high.unsqueeze(-1), high_new, self.high_action)
+            high_raw = self.high_action
+            self.high_tick += 1
+        else:
+            high_raw = self.high_level_actor(hl_obs.to(inference_device)).cpu()
+            if self.legacy_5d:
+                high_raw = torch.cat((high_raw, torch.full((n, 1), 0.85, dtype=high_raw.dtype)), dim=-1)
+        target, shot_arc, home, intercept_gate, _ = decode_tactical_action(high_raw)
         effective_incoming = (flags[0] & intercept_gate) | flags[1]
 
         self.stroke_side = torch.where(reset, torch.zeros_like(self.stroke_side), self.stroke_side)
