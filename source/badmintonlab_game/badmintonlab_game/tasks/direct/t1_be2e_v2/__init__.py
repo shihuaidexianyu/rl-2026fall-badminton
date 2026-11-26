@@ -17,6 +17,12 @@ _TASKS = (
         "stage2a_cfg:T1Be2eV2Stage2AEnvCfg",
         "agents:V2Stage2APolishPPORunnerCfg",
     ),
+    (
+        "T1-Be2eV2-Stage2B-v0",
+        "stage2b_env:T1Be2eV2Stage2BEnv",
+        "stage2b_cfg:T1Be2eV2Stage2BEnvCfg",
+        "agents:V2Stage2BPPORunnerCfg",
+    ),
 )
 
 for _task_id, _entry, _env_cfg, _agent_cfg in _TASKS:

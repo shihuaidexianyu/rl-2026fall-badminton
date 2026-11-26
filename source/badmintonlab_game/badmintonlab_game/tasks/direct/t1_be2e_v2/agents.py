@@ -83,3 +83,27 @@ class V2Stage2APolishPPORunnerCfg(V2Stage2AFastPPORunnerCfg):
     max_iterations = 400
     save_interval = 100
     algorithm = V2Stage2APolishAlgorithmCfg()
+
+
+@configclass
+class V2Stage2BAlgorithmCfg(V2MultiCriticPPOAlgorithmCfg):
+    head_adv_weights: tuple[float, ...] = (1.0, 0.35, 0.05)
+    num_learning_epochs: int = 4
+    num_mini_batches: int = 16
+    entropy_coef: float = 0.0025
+    learning_rate: float = 2.5e-4
+    critic_learning_rate: float = 6.0e-4
+    desired_kl: float = 0.02
+    max_kl: float = 0.05
+    max_actor_lr: float = 8.0e-4
+    critic_warmup_max_iterations: int = 10
+    actor_warmup_iterations: int = 6
+
+
+@configclass
+class V2Stage2BPPORunnerCfg(V2Stage2AFastPPORunnerCfg):
+    num_steps_per_env = 24
+    max_iterations = 2000
+    save_interval = 100
+    experiment_name = "t1_be2e_v2_s2b"
+    algorithm = V2Stage2BAlgorithmCfg()
