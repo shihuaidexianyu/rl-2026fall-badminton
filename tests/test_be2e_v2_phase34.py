@@ -1,0 +1,245 @@
+"""CPU unit tests for ``be2e_v2`` Phase 3/4 single-file TorchScript policy, parity, symmetry, and OOB gating."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import torch
+from badmintonlab_game.be2e import obs_layout as OL
+from badmintonlab_game.be2e.network import build_ln_mlp
+from badmintonlab_game.be2e_v2.obs_2b import (
+    INTERCEPT_HEIGHTS_2B,
+    STAGE2B_ACTION_DIM,
+    STAGE2B_ACTOR_DIM,
+    build_stage2b_actor_obs,
+    decode_stage2b_offset,
+    pack_multi_height_intercepts,
+)
+from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM, build_stage2a_actor_obs, compute_ready_gate
+from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, READY_ROOT_Z, V2ActionContract
+from badmintonlab_game.be2e_v2.stage4_v2_policy import (
+    RAW_V2_FIELDS,
+    RAW_V2_OBS_DIM,
+    RuleTacticalActorV2,
+    Stage4V2HierarchicalPolicy,
+    _v2_rk4_ball_bundle,
+)
+from badmintonlab_game.skill.contract import NUM_JOINTS, SOLE_OFFSET, wrap_to_pi
+
+
+def _make_raw_obs(side: int = 0, *, ball_pos=(1.5, -0.4, 1.9), ball_vel=(-7.0, 0.2, 1.5), reset: bool = True) -> torch.Tensor:
+    raw = torch.zeros((1, RAW_V2_OBS_DIM), dtype=torch.float32)
+    s = 1.0 if side == 0 else -1.0
+    raw[0, 0] = float(side)
+    raw[0, 1:4] = torch.tensor((-3.1 * s, -0.3 * s, READY_ROOT_Z))
+    raw[0, 4:7] = torch.tensor((0.2 * s, -0.1 * s, 0.0))
+    raw[0, 7:11] = torch.tensor((1.0, 0.0, 0.0, 0.0) if side == 0 else (0.0, 0.0, 0.0, 1.0))
+    raw[0, 11:14] = torch.tensor((0.0, 0.0, -1.0))
+    raw[0, 63:66] = raw[0, 1:4]
+    raw[0, 66:69] = raw[0, 4:7]
+    raw[0, 69:73] = raw[0, 7:11]
+    raw[0, 73:76] = raw[0, 1:4] + torch.tensor((0.0, 0.14 * s, -0.62))
+    raw[0, 76:79] = raw[0, 1:4] + torch.tensor((0.0, -0.14 * s, -0.62))
+    raw[0, 85:88] = raw[0, 1:4] + torch.tensor((0.35 * s, -0.25 * s, 0.35))
+    raw[0, 91:95] = raw[0, 7:11]
+    raw[0, 95:98] = torch.tensor((3.3 * s, 0.4 * s, READY_ROOT_Z))
+    raw[0, 101:105] = torch.tensor((0.0, 0.0, 0.0, 1.0) if side == 0 else (1.0, 0.0, 0.0, 0.0))
+    raw[0, 105:108] = torch.tensor((0.0, 0.0, -1.0))
+    raw[0, 108:111] = torch.tensor((ball_pos[0] * s, ball_pos[1] * s, ball_pos[2]))
+    raw[0, 111:114] = torch.tensor((ball_vel[0] * s, ball_vel[1] * s, ball_vel[2]))
+    raw[0, 114] = 1.0 if reset else 0.0
+    return raw
+
+
+def test_stage4_v2_torchscript_parity_and_symmetry(tmp_path: Path):
+    torch.manual_seed(7)
+    s2a = build_ln_mlp(STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, (64, 64)).eval()
+    s2b = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, (64, 64)).eval()
+    hl = build_ln_mlp(OL.HL_DIM, OL.HL_ACT_DIM, (64, 64)).eval()
+    contract = V2ActionContract()
+
+    eager = Stage4V2HierarchicalPolicy(s2a, s2b, hl, contract=contract, high_level_period=5).eval()
+    scripted = torch.jit.script(eager)
+    save_path = tmp_path / "stage4_v2.pt"
+    scripted.save(str(save_path))
+    loaded = torch.jit.load(str(save_path), map_location="cpu").eval()
+
+    with torch.inference_mode():
+        # Exact 180-deg rotational symmetry: side 0 and mirrored side 1 produce identical actions!
+        r0 = _make_raw_obs(side=0, reset=True)
+        r1 = _make_raw_obs(side=1, reset=True)
+        pair = torch.cat((r0, r1), dim=0)
+        out_eager = eager(pair)
+        out_loaded = loaded(pair)
+        torch.testing.assert_close(out_loaded, out_eager, atol=2e-6, rtol=2e-6)
+        torch.testing.assert_close(out_loaded[0], out_loaded[1], atol=1e-5, rtol=1e-5)
+
+        # Multi-step + partial reset + dynamic batch size (1 -> 3 -> 2)
+        for step in range(1, 5):
+            nxt = torch.cat(
+                (
+                    _make_raw_obs(side=0, ball_pos=(1.5 - 0.2 * step, -0.4, 1.8 - 0.1 * step), reset=(step == 3)),
+                    _make_raw_obs(side=1, ball_pos=(1.5 - 0.2 * step, -0.4, 1.8 - 0.1 * step), reset=False),
+                ),
+                dim=0,
+            )
+            torch.testing.assert_close(loaded(nxt), eager(nxt), atol=2e-6, rtol=2e-6)
+
+        batch3 = torch.cat((r0, r1, r0), dim=0)
+        out3 = loaded(batch3)
+        assert out3.shape == (3, NUM_JOINTS)
+        assert torch.isfinite(out3).all()
+        q_rec = contract.from_official_action(out3)
+        assert (q_rec >= contract.target_lower - 1e-5).all()
+        assert (q_rec <= contract.target_upper + 1e-5).all()
+        # Head locked at 0.0
+        torch.testing.assert_close(q_rec[:, contract.head_idx], torch.zeros(3, 2), atol=1e-6, rtol=1e-6)
+
+
+def test_rule_tactical_actor_v2_scripts_and_runs():
+    torch.manual_seed(11)
+    s2a = build_ln_mlp(STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, (32, 32)).eval()
+    s2b = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, (32, 32)).eval()
+    hl = RuleTacticalActorV2().eval()
+    policy = torch.jit.script(Stage4V2HierarchicalPolicy(s2a, s2b, hl, contract=V2ActionContract()).eval())
+    out = policy(_make_raw_obs(side=0, reset=True))
+    assert out.shape == (1, NUM_JOINTS)
+    assert torch.isfinite(out).all()
+
+
+def test_v2_oob_ball_letgo_and_obs_parity():
+    # Ball flying clearly long behind baseline -> should_hit MUST be False (leave OOB ball!)
+    oob_pos = torch.tensor([[1.0, 0.0, 2.6]], dtype=torch.float32)
+    oob_vel = torch.tensor([[-18.0, 0.0, 4.5]], dtype=torch.float32)
+    _, _, _, _, _, land_xy, _, should_hit, is_serve = _v2_rk4_ball_bundle(oob_pos, oob_vel)
+    assert float(land_xy[0, 0]) < -6.75
+    assert not bool(should_hit[0])
+    assert not bool(is_serve[0])
+
+    # Official static-drop serve (-2.55, 0.0, 2.20, v=0) -> is_serve=True and should_hit=True
+    srv_pos = torch.tensor([[-2.55, 0.0, 2.20]], dtype=torch.float32)
+    srv_vel = torch.zeros((1, 3), dtype=torch.float32)
+    _, _, _, _, _, _, _, should_hit_s, is_serve_s = _v2_rk4_ball_bundle(srv_pos, srv_vel)
+    assert bool(is_serve_s[0])
+    assert bool(should_hit_s[0])
+
+    # Verify Stage4V2HierarchicalPolicy internal 185D / 160D tensors match obs_2b / obs_v2 builders bit-for-bit
+    captured: dict[str, torch.Tensor] = {}
+
+    class Capture2B(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            captured["obs_2b"] = x.clone()
+            return torch.zeros((x.shape[0], STAGE2B_ACTION_DIM), device=x.device, dtype=x.dtype)
+
+    class Capture2A(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            captured["obs_2a"] = x.clone()
+            return torch.zeros((x.shape[0], NUM_LEG_JOINTS), device=x.device, dtype=x.dtype)
+
+    class ZeroHL(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return torch.zeros((x.shape[0], 6), device=x.device, dtype=x.dtype)
+
+    contract = V2ActionContract()
+    pol = Stage4V2HierarchicalPolicy(Capture2A(), Capture2B(), ZeroHL(), contract=contract).eval()
+    raw = _make_raw_obs(side=0, ball_pos=(1.5, -0.4, 1.9), ball_vel=(-7.0, 0.2, 1.5), reset=True)
+    pol(raw)
+
+    p_imp_4h, t_imp_4h, reached_4h, anchor_xy, _, land_xy_b, t_land_b, should_hit_b, is_serve_b = _v2_rk4_ball_bundle(
+        raw[:, 108:111], raw[:, 111:114]
+    )
+    preds = {
+        float(h): {"p_imp": p_imp_4h[:, i], "t_imp": t_imp_4h[:, i], "reached_target": reached_4h[:, i]}
+        for i, h in enumerate(INTERCEPT_HEIGHTS_2B)
+    }
+    pelvis_pos = raw[:, 63:66]
+    pelvis_yaw = torch.zeros(1)
+    q_rel_ready = raw[:, 17:40] + contract.default_q - contract.q_ready
+    home_xy = torch.tensor([[-3.35, 0.0]])
+    i_non_strike = ~should_hit_b
+    g_ready = compute_ready_gate(
+        i_non_strike.float(),
+        (home_xy - pelvis_pos[:, :2]).norm(dim=-1),
+        wrap_to_pi(-pelvis_yaw).abs(),
+        speed=raw[:, 66:68].norm(dim=-1),
+    )
+    ref_2b = build_stage2b_actor_obs(
+        root_z_local=raw[:, 3],
+        gravity_b=raw[:, 11:14],
+        pelvis_lin_vel_w=raw[:, 66:69],
+        pelvis_yaw=pelvis_yaw,
+        ang_vel_b=raw[:, 14:17],
+        q_rel_ready=q_rel_ready,
+        qd=raw[:, 40:63],
+        last_a_2b=torch.zeros(1, STAGE2B_ACTION_DIM),
+        hist1_q_upper=q_rel_ready[:, contract.upper_idx],
+        hist1_a_2b=torch.zeros(1, STAGE2B_ACTION_DIM),
+        hist2_q_upper=q_rel_ready[:, contract.upper_idx],
+        hist2_a_2b=torch.zeros(1, STAGE2B_ACTION_DIM),
+        hist3_q_upper=q_rel_ready[:, contract.upper_idx],
+        hist3_a_2b=torch.zeros(1, STAGE2B_ACTION_DIM),
+        pelvis_pos_local=pelvis_pos,
+        racket_pos_local=raw[:, 85:88],
+        racket_vel_w=raw[:, 88:91],
+        racket_face_x_w=torch.tensor([[1.0, 0.0, 0.0]]),
+        ball_pos_local=raw[:, 108:111],
+        ball_vel_w=raw[:, 111:114],
+        ball_active=should_hit_b,
+        intercepts_4h=pack_multi_height_intercepts(preds, pelvis_pos, pelvis_yaw),
+        ball_land_xy_local=land_xy_b,
+        ball_t_land=t_land_b,
+        target_landing_court=torch.tensor([[3.5, 0.0]]),
+        shot_arc=torch.zeros(1),
+        home_xy_local=home_xy,
+        is_serve=is_serve_b,
+        i_non_strike=i_non_strike,
+        g_ready=g_ready,
+        latched=torch.zeros(1, dtype=torch.bool),
+        has_contact=torch.zeros(1, dtype=torch.bool),
+        required_face=torch.ones(1, dtype=torch.int8),  # anchor_y < 0 -> FH (+1)
+    )
+    torch.testing.assert_close(captured["obs_2b"], ref_2b, atol=1e-5, rtol=1e-5)
+
+    dxy, dyaw, h_t = decode_stage2b_offset(torch.zeros(1, 4), non_strike_mask=i_non_strike)
+    ref_2a = build_stage2a_actor_obs(
+        root_z_local=raw[:, 3],
+        gravity_b=raw[:, 11:14],
+        pelvis_lin_vel_w=raw[:, 66:69],
+        pelvis_yaw=pelvis_yaw,
+        ang_vel_b=raw[:, 14:17],
+        q_rel_ready=q_rel_ready,
+        qd=raw[:, 40:63],
+        last_a_leg=torch.zeros(1, NUM_LEG_JOINTS),
+        hist1_q_leg=q_rel_ready[:, contract.leg_idx],
+        hist1_a_leg=torch.zeros(1, NUM_LEG_JOINTS),
+        hist2_q_leg=q_rel_ready[:, contract.leg_idx],
+        hist2_a_leg=torch.zeros(1, NUM_LEG_JOINTS),
+        hist3_q_leg=q_rel_ready[:, contract.leg_idx],
+        hist3_a_leg=torch.zeros(1, NUM_LEG_JOINTS),
+        pelvis_pos_w=pelvis_pos,
+        left_foot_pos_w=raw[:, 73:76],
+        right_foot_pos_w=raw[:, 76:79],
+        left_foot_z_local=raw[:, 75] - SOLE_OFFSET,
+        right_foot_z_local=raw[:, 78] - SOLE_OFFSET,
+        left_foot_vel_w=raw[:, 79:82],
+        right_foot_vel_w=raw[:, 82:85],
+        target_xy_local=(anchor_xy + dxy).clamp(-6.5, -0.5) if False else torch.stack(((anchor_xy[:, 0] + dxy[:, 0]).clamp(-6.5, -0.5), (anchor_xy[:, 1] + dxy[:, 1]).clamp(-2.55, 2.55)), dim=-1),
+        pelvis_xy_local=pelvis_pos[:, :2],
+        target_pelvis_yaw=wrap_to_pi(dyaw),
+        target_h=h_t,
+        i_non_strike=i_non_strike.float(),
+        g_ready=g_ready,
+    )
+    torch.testing.assert_close(captured["obs_2a"], ref_2a, atol=1e-5, rtol=1e-5)
+
+
+def test_player_v2_cfg_template_valid_python_and_self_contained():
+    tpl = Path("scripts/be2e_v2/player_v2_cfg.py.template").read_text(encoding="utf-8")
+    assert "badmintonlab_game.be2e_v2" not in tpl
+    assert sum(RAW_V2_FIELDS.values()) == RAW_V2_OBS_DIM == 115
+    for side in (0, 1):
+        code = tpl.replace("__SIDE__", str(side))
+        assert "__SIDE__" not in code
+        compile(code, f"player{side}_cfg.py", "exec")
+        assert math.isclose(READY_ROOT_Z, 0.654816, abs_tol=1e-6)

@@ -338,13 +338,18 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.target_yaw_2a.copy_(wrap_to_pi(delta_yaw))
         self.target_h_2a.copy_(h_target)
 
-        # Run frozen Stage 2A lower-body policy using exact 160D Stage 2A actor observation
+        # Run frozen Stage 2A lower-body policy using exact 160D Stage 2A actor observation.
+        # Push pre-action (q_t, a_leg_{t-1}) AFTER building obs_2a and BEFORE overwriting self.a_leg
+        # so Stage 2A's 3-frame leg history matches stage2a_env.py tick-for-tick (hist1 = t-20 ms).
+        q_leg_pre = self.robot.data.joint_pos[:, self.leg_idx] - self.contract.q_ready[self.leg_idx]
         if self.stage2a_actor is not None:
             obs_2a = self._build_stage2a_obs()
+            self.leg_history.push(q_leg_pre, self.a_leg)
             with torch.no_grad():
                 a_leg = self.stage2a_actor(obs_2a)
             self.a_leg.copy_(a_leg)
         else:
+            self.leg_history.push(q_leg_pre, self.a_leg)
             self.a_leg.zero_()
 
         q_leg = self.contract.leg_action_to_target(self.a_leg)
@@ -641,10 +646,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             self.extras["log"] = self._step_log
             self._step_log = {}
 
-        # Push post-step proprioception + actions to 3-frame ring buffers (matches Stage 2A timing!)
-        q_leg_rel = self.robot.data.joint_pos[:, self.leg_idx] - self.contract.q_ready[self.leg_idx]
+        # Push post-step upper proprioception + actions to 3-frame ring buffer (leg_history pushed in _pre_physics_step)
         q_upper_rel = self.robot.data.joint_pos[:, self.upper_idx] - self.contract.q_ready[self.upper_idx]
-        self.leg_history.push(q_leg_rel, self.a_leg)
         self.upper_history.push(q_upper_rel, self.a_2b)
 
         self._last_obs_cache = obs
