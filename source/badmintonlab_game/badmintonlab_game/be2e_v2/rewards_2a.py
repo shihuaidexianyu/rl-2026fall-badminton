@@ -41,8 +41,8 @@ class Stage2ARewardWeights:
     arrive_bonus: float = 3.0
     arrive_speed_bonus: float = 6.0
     sprint_air_time: float = 6.0
-    pelvis_yaw_narrow: float = 1.4
-    pelvis_yaw_wide: float = 0.4
+    pelvis_yaw_narrow: float = 2.2
+    pelvis_yaw_wide: float = 0.8
     height_track: float = 1.6
     height_track_lunge_bonus: float = 4.4
     height_sigma: float = 0.06
@@ -150,11 +150,9 @@ def compute_stage2a_rewards(
 
     yaw_err = wrap_to_pi(target_pelvis_yaw - pelvis_yaw)
     yaw_err_sq = yaw_err.square()
-    yaw_scale = 0.25 + 0.75 * RW.gauss(dist.square(), 1.0)
     t_yaw = (
         dt
         * upright_gate
-        * yaw_scale
         * (w.pelvis_yaw_narrow * RW.gauss(yaw_err_sq, 0.25) + w.pelvis_yaw_wide * RW.gauss(yaw_err_sq, 0.80))
     )
 
@@ -183,7 +181,9 @@ def compute_stage2a_rewards(
     else:
         t_arrive = (w.arrive_bonus + w.arrive_speed_bonus) * arrived_event.float() * (~fallen).float()
     if air_time_on_land is not None:
-        sprint_stride_gate = ((dist > 0.80) & (v_along > 1.20) & active_move & (~fallen)).float()
+        sprint_stride_gate = (
+            (dist > 0.80) & (v_along > 1.20) & (yaw_err.abs() < 0.60) & active_move & (~fallen)
+        ).float()
         t_stride = (
             w.sprint_air_time
             * sprint_stride_gate

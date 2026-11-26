@@ -39,7 +39,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
     READY_ROOT_Z,
 )
 from badmintonlab_game.be2e_v2.upper_disturbance import MODE_EXPLOSIVE_SWING, MODE_READY  # noqa: E402
-from badmintonlab_game.skill.contract import wrap_to_pi, yaw_from_quat  # noqa: E402
+from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi, yaw_from_quat  # noqa: E402
 from isaaclab.utils.math import quat_from_euler_xyz  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
@@ -211,11 +211,25 @@ def main(env_cfg, _agent_cfg):
         env_u.g_ready.zero_()
         fallen_ever.zero_()
         peak_spd = torch.zeros(n, device=dev)
+        sprint_yaw_sum = torch.zeros(n, device=dev)
+        sprint_yaw_cnt = torch.zeros(n, device=dev)
+        sprint_yaw_max = torch.zeros(n, device=dev)
+        body_vx_sum = torch.zeros(n, device=dev)
         for _ in range(225):
             f = _step_frozen(env_u, actor)
             fallen_ever |= f
-            spd = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
+            pxy = env_u.robot.data.body_link_pos_w[:, env_u.waist_id, :2] - env_u.scene.env_origins[:, :2]
+            vel_w = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id]
+            spd = vel_w[:, :2].norm(dim=-1)
             peak_spd = torch.where(~fallen_ever, torch.maximum(peak_spd, spd), peak_spd)
+            moving = ((pxy - targets).norm(dim=-1) > 0.40) & (~fallen_ever)
+            pyaw = yaw_from_quat(env_u.robot.data.body_link_quat_w[:, env_u.waist_id])
+            yerr = wrap_to_pi(pyaw - y0).abs()
+            vel_p = world_to_heading(vel_w, pyaw)
+            sprint_yaw_sum += torch.where(moving, yerr, torch.zeros_like(yerr))
+            sprint_yaw_cnt += moving.float()
+            sprint_yaw_max = torch.where(moving, torch.maximum(sprint_yaw_max, yerr), sprint_yaw_max)
+            body_vx_sum += torch.where(moving, vel_p[:, 0], torch.zeros_like(yerr))
         final_pxy = env_u.robot.data.body_link_pos_w[:, env_u.waist_id, :2] - env_u.scene.env_origins[:, :2]
         final_err = (final_pxy - targets).norm(dim=-1)
         final_spd = env_u.robot.data.body_com_lin_vel_w[:, env_u.waist_id, :2].norm(dim=-1)
@@ -233,6 +247,16 @@ def main(env_cfg, _agent_cfg):
             "peak_speed_fwd_mps": float(peak_spd[fwd_mask].mean().item()),
             "peak_speed_lat_mps": float(peak_spd[lat_mask].mean().item()),
             "peak_speed_back_mps": float(peak_spd[back_mask].mean().item()),
+            "sprint_mean_yaw_err_deg": float(
+                math.degrees(1.0) * (sprint_yaw_sum / sprint_yaw_cnt.clamp_min(1.0)).mean().item()
+            ),
+            "sprint_max_yaw_err_deg": float(math.degrees(1.0) * sprint_yaw_max.mean().item()),
+            "fwd_sprint_mean_yaw_err_deg": float(
+                math.degrees(1.0) * (sprint_yaw_sum[fwd_mask] / sprint_yaw_cnt[fwd_mask].clamp_min(1.0)).mean().item()
+            ),
+            "fwd_sprint_mean_body_vx_mps": float(
+                (body_vx_sum[fwd_mask] / sprint_yaw_cnt[fwd_mask].clamp_min(1.0)).mean().item()
+            ),
             "arrive_within_25cm_rate": float(((final_err < 0.25) & (~fallen_ever)).float().mean().item()),
             "mean_final_pos_err_cm": float(100.0 * final_err[~fallen_ever].mean().item()) if (~fallen_ever).any() else -1.0,
             "mean_final_speed_mps": float(final_spd[~fallen_ever].mean().item()) if (~fallen_ever).any() else -1.0,

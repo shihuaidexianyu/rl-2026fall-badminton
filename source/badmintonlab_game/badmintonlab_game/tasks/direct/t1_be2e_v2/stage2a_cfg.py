@@ -85,8 +85,8 @@ class Stage2ATaskCfg:
     """Task mix, unconstrained pure-sim speeds, lunge height band, and upper-body disturbance."""
 
     subtask_weights: tuple[float, float, float] = (0.55, 0.22, 0.23)
-    # Pure-sim unconstrained speeds (fwd, lat, back) m/s
-    speed_caps: tuple[float, float, float] = (4.5, 3.6, 3.3)
+    # Isotropic pure-sim speed cap (fwd, lat, back) m/s to prevent backward-turn vel_track reward hacking
+    speed_caps: tuple[float, float, float] = (3.5, 3.5, 3.5)
     sprint_bounds: tuple[float, float, float, float] = (-7.5, -0.6, -3.5, 3.5)
     sprint_dist_range: tuple[float, float] = (1.0, 6.5)
     face_net_prob: float = 0.50

@@ -527,18 +527,55 @@ def test_rewards_2a_gating_stats_and_upper_disturbance():
     )
     assert float(arr_terms["task_arrive"][0]) > float(arr_terms["task_arrive"][1])
 
-    # Sprint touchdown air-time reward fires only for dist > 0.80 & v_along > 1.20
-    stride_vel = torch.zeros(3, 3)
-    stride_vel[:, 0] = torch.tensor([2.0, 2.0, 0.5])
-    stride_epos = torch.zeros(3, 2)
-    stride_epos[:, 0] = torch.tensor([2.0, 0.2, 2.0])
+    # Sprint touchdown air-time reward fires only for dist > 0.80, v_along > 1.20, and |yaw_err| < 0.60
+    stride_vel = torch.zeros(4, 3)
+    stride_vel[:, 0] = torch.tensor([2.0, 2.0, 0.5, 2.0])
+    stride_epos = torch.zeros(4, 2)
+    stride_epos[:, 0] = torch.tensor([2.0, 0.2, 2.0, 2.0])
     _, _, stride_terms, _ = compute_stage2a_rewards(
         w=w,
         dt=0.02,
         pelvis_vel_p=stride_vel,
         e_pos_p=stride_epos,
-        speed_caps=torch.tensor([[4.5, 3.6, 3.3]] * 3),
-        pelvis_yaw=torch.zeros(3),
+        speed_caps=torch.tensor([[3.5, 3.5, 3.5]] * 4),
+        pelvis_yaw=torch.tensor([0.0, 0.0, 0.0, 1.5]),
+        target_pelvis_yaw=torch.zeros(4),
+        root_z_local=torch.full((4,), 0.654816),
+        target_h=torch.full((4,), 0.654816),
+        root_ang_vel_w=torch.zeros(4, 3),
+        tilt_rad=torch.full((4,), READY_PITCH_RAD),
+        trunk_pitch_rad=torch.full((4,), READY_PITCH_RAD),
+        trunk_roll_rad=torch.zeros(4),
+        q_leg_actual=q_leg_ready.unsqueeze(0).expand(4, -1),
+        q_leg_ready=q_leg_ready,
+        qd_leg=torch.zeros(4, NUM_LEG_JOINTS),
+        hard_limit_excess_leg=torch.zeros(4, NUM_LEG_JOINTS),
+        a_leg=torch.zeros(4, NUM_LEG_JOINTS),
+        prev_a_leg=torch.zeros(4, NUM_LEG_JOINTS),
+        left_sole_z=torch.zeros(4),
+        right_sole_z=torch.zeros(4),
+        g_ready=torch.zeros(4),
+        active_move=torch.ones(4, dtype=torch.bool),
+        min_dist_so_far=stride_epos[:, 0].clone(),
+        arrived_event=torch.zeros(4, dtype=torch.bool),
+        fallen=torch.zeros(4, dtype=torch.bool),
+        air_time_on_land=torch.tensor([[0.20, 0.0], [0.20, 0.0], [0.20, 0.0], [0.20, 0.0]]),
+    )
+    assert float(stride_terms["task_stride"][0]) > 0.0
+    assert float(stride_terms["task_stride"][1]) == 0.0
+    assert float(stride_terms["task_stride"][2]) == 0.0
+    assert float(stride_terms["task_stride"][3]) == 0.0
+
+    # Pelvis yaw tracking stays full-strength at all distances and strictly prefers forward over 180-deg backward sprint
+    yaw_epos = torch.tensor([[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0]])
+    yaw_vel = torch.tensor([[0.0, 0.0, 0.0], [2.2, 0.0, 0.0], [-2.2, 0.0, 0.0]])
+    yaw_tot, _, yaw_terms, _ = compute_stage2a_rewards(
+        w=w,
+        dt=0.02,
+        pelvis_vel_p=yaw_vel,
+        e_pos_p=yaw_epos,
+        speed_caps=torch.tensor([[3.5, 3.5, 3.5]] * 3),
+        pelvis_yaw=torch.tensor([0.0, 0.0, math.pi]),
         target_pelvis_yaw=torch.zeros(3),
         root_z_local=torch.full((3,), 0.654816),
         target_h=torch.full((3,), 0.654816),
@@ -556,46 +593,14 @@ def test_rewards_2a_gating_stats_and_upper_disturbance():
         right_sole_z=torch.zeros(3),
         g_ready=torch.zeros(3),
         active_move=torch.ones(3, dtype=torch.bool),
-        min_dist_so_far=stride_epos[:, 0].clone(),
+        min_dist_so_far=yaw_epos.norm(dim=-1),
         arrived_event=torch.zeros(3, dtype=torch.bool),
         fallen=torch.zeros(3, dtype=torch.bool),
-        air_time_on_land=torch.tensor([[0.20, 0.0], [0.20, 0.0], [0.20, 0.0]]),
+        air_time_on_land=torch.tensor([[0.0, 0.0], [0.20, 0.0], [0.20, 0.0]]),
     )
-    assert float(stride_terms["task_stride"][0]) > 0.0
-    assert float(stride_terms["task_stride"][1]) == 0.0
-    assert float(stride_terms["task_stride"][2]) == 0.0
-
-    # Pelvis yaw tracking relaxes during far sprints and tightens near arrival
-    yaw_epos = torch.tensor([[0.0, 0.0], [2.5, 0.0]])
-    _, _, yaw_terms, _ = compute_stage2a_rewards(
-        w=w,
-        dt=0.02,
-        pelvis_vel_p=torch.zeros(2, 3),
-        e_pos_p=yaw_epos,
-        speed_caps=torch.tensor([[4.5, 3.6, 3.3]] * 2),
-        pelvis_yaw=torch.zeros(2),
-        target_pelvis_yaw=torch.zeros(2),
-        root_z_local=torch.full((2,), 0.654816),
-        target_h=torch.full((2,), 0.654816),
-        root_ang_vel_w=torch.zeros(2, 3),
-        tilt_rad=torch.full((2,), READY_PITCH_RAD),
-        trunk_pitch_rad=torch.full((2,), READY_PITCH_RAD),
-        trunk_roll_rad=torch.zeros(2),
-        q_leg_actual=q_leg_ready.unsqueeze(0).expand(2, -1),
-        q_leg_ready=q_leg_ready,
-        qd_leg=torch.zeros(2, NUM_LEG_JOINTS),
-        hard_limit_excess_leg=torch.zeros(2, NUM_LEG_JOINTS),
-        a_leg=torch.zeros(2, NUM_LEG_JOINTS),
-        prev_a_leg=torch.zeros(2, NUM_LEG_JOINTS),
-        left_sole_z=torch.zeros(2),
-        right_sole_z=torch.zeros(2),
-        g_ready=torch.zeros(2),
-        active_move=torch.ones(2, dtype=torch.bool),
-        min_dist_so_far=yaw_epos[:, 0].clone(),
-        arrived_event=torch.zeros(2, dtype=torch.bool),
-        fallen=torch.zeros(2, dtype=torch.bool),
-    )
-    assert float(yaw_terms["task_yaw"][0]) > 3.0 * float(yaw_terms["task_yaw"][1])
+    torch.testing.assert_close(yaw_terms["task_yaw"][0], yaw_terms["task_yaw"][1])
+    torch.testing.assert_close(yaw_terms["task_vel"][1], yaw_terms["task_vel"][2])
+    assert float(yaw_tot[1]) > float(yaw_tot[2])
 
     # RewardStatsTracker exact mean & std
     tracker = RewardStatsTracker(tuple(terms.keys()), ("task", "attractor", "reg"), "cpu")
