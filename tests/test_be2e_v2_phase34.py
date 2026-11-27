@@ -8,7 +8,11 @@ from pathlib import Path
 import torch
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import build_ln_mlp
-from badmintonlab_game.be2e_v2.ballistic_solver import predict_multi_height_intercepts
+from badmintonlab_game.be2e_v2.ballistic_solver import (
+    predict_multi_height_intercepts,
+    solve_shuttle_decision,
+    solve_shuttle_decision_fast,
+)
 from badmintonlab_game.be2e_v2.obs_2b import (
     DEFAULT_LEG_RESIDUAL_SCALE,
     DEFAULT_OFFSET_RESIDUAL_SCALE,
@@ -450,3 +454,12 @@ def test_v2_rk4_ball_bundle_matches_predict_multi_height_below_heights():
     torch.testing.assert_close(packed_s4, packed_ref, atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(land_xy, preds[0.75]["land_p"][:, :2], atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(t_land, preds[0.75]["t_land"], atol=1e-4, rtol=1e-4)
+
+    # Also verify solve_shuttle_decision_fast matches solve_shuttle_decision across all trajectories
+    ref_dec = solve_shuttle_decision(bp, bv, dt=0.02, max_steps=125)
+    fast_dec = solve_shuttle_decision_fast(bp, bv, dt=0.02, max_steps=125)
+    assert torch.equal(fast_dec["should_hit"], ref_dec["should_hit"])
+    assert torch.equal(fast_dec["is_serve"], ref_dec["is_serve"])
+    assert torch.equal(fast_dec["incoming"], ref_dec["incoming"])
+    torch.testing.assert_close(fast_dec["land_xy"], ref_dec["land_xy"], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(fast_dec["t_land"], ref_dec["t_land"], atol=1e-4, rtol=1e-4)

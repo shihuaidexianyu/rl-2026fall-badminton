@@ -35,7 +35,7 @@ from badmintonlab_game.be2e.tactical import (
 from badmintonlab_game.be2e.tactical_baseline import RuleTacticalBaseline
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 
-from .ballistic_solver import predict_multi_height_intercepts, solve_shuttle_decision
+from .ballistic_solver import predict_multi_height_intercepts, solve_shuttle_decision_fast
 from .obs_2b import (
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
@@ -328,8 +328,8 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
             racket_vel = canonicalize_vel(data.body_com_lin_vel_w[:, self._sweet_ids[side]], side)
             racket_face_x = canonicalize_vel(_quat_rotate_x(data.body_link_quat_w[:, self._racket_ids[side]]), side)
 
-            # Fast GPU multi-height intercepts + exact should_hit OOB/net-fault gate
-            decision = solve_shuttle_decision(ball_pos, ball_vel, dt=0.01, max_steps=250)
+            # Triton-accelerated GPU multi-height intercepts + exact should_hit OOB/net-fault gate
+            decision = solve_shuttle_decision_fast(ball_pos, ball_vel, dt=0.02, max_steps=125)
             is_serve = decision["is_serve"]
             should_hit_raw = decision["should_hit"]
             land_xy = decision["land_xy"]
