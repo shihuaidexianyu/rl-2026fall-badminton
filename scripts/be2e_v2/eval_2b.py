@@ -37,7 +37,13 @@ from badmintonlab_game.be2e import rewards as RW  # noqa: E402
 from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: E402
 from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM  # noqa: E402
 from badmintonlab_game.be2e_v2.obs_v2 import compute_ready_gate  # noqa: E402
-from badmintonlab_game.be2e_v2.ready_anchor import READY_PITCH_RAD, READY_ROOT_Z  # noqa: E402
+from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
+    READY_PITCH_RAD,
+    READY_ROOT_Z,
+    V2_SERVE_SPAWN_X,
+    V2_SERVE_SPAWN_Y,
+    V2_SERVE_SPAWN_YAW,
+)
 from badmintonlab_game.skill.contract import wrap_to_pi  # noqa: E402
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import (  # noqa: E402
     SUBTASK_2B_RALLY,
@@ -179,7 +185,22 @@ def main(env_cfg, _agent_cfg):
         }
 
         # 1. Official Static-Drop Serve Legality (Gate: >98% legal, 0 high_serve_fault, 0 double_hit)
-        s_xy, s_yaw = BF.sample_serve_spawn(n, dev, jitter_xy=0.10, jitter_yaw=0.06, generator=gen)
+        sx = (
+            V2_SERVE_SPAWN_X[0]
+            + torch.rand(n, device=dev, generator=gen) * (V2_SERVE_SPAWN_X[1] - V2_SERVE_SPAWN_X[0])
+            + (torch.rand(n, device=dev, generator=gen) * 2.0 - 1.0) * 0.10
+        )
+        sy = (
+            V2_SERVE_SPAWN_Y[0]
+            + torch.rand(n, device=dev, generator=gen) * (V2_SERVE_SPAWN_Y[1] - V2_SERVE_SPAWN_Y[0])
+            + (torch.rand(n, device=dev, generator=gen) * 2.0 - 1.0) * 0.10
+        )
+        s_xy = torch.stack((sx, sy), dim=-1)
+        s_yaw = (
+            V2_SERVE_SPAWN_YAW[0]
+            + torch.rand(n, device=dev, generator=gen) * (V2_SERVE_SPAWN_YAW[1] - V2_SERVE_SPAWN_YAW[0])
+            + (torch.rand(n, device=dev, generator=gen) * 2.0 - 1.0) * 0.06
+        )
         _reset_robot_clean(env_u, s_xy, s_yaw, SUBTASK_2B_SERVE)
         env_u._start_serve_shot(all_ids)
         env_u._refresh_ball_predictions()

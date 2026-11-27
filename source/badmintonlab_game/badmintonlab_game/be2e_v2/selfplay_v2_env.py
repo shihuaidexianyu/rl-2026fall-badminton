@@ -361,15 +361,19 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                     vh = ph["reached_target"]
                     anc = torch.where(vh.unsqueeze(-1), ph["p_imp"][:, :2], anc)
                     at = torch.where(vh, ph["t_imp"], at)
+                srv_075 = is_serve[ids] & preds_4h[0.75]["reached_target"]
+                if srv_075.any():
+                    anc = torch.where(srv_075.unsqueeze(-1), preds_4h[0.75]["p_imp"][:, :2], anc)
+                    at = torch.where(srv_075, preds_4h[0.75]["t_imp"], at)
                 anchor_xy[ids] = anc
                 anchor_t[ids] = at
 
-            # Required face (+1 FH, -1 BH, 0 serve)
+            # Required face (+1 FH, -1 BH; serves use +1 FH to match stage2b_env.py)
             newly_active = should_hit & (~self._shot_was_active[side])
             if newly_active.any():
                 rel_p = world_to_heading(anchor_xy - pelvis_pos[:, :2], pelvis_yaw)
                 face_auto = torch.where(rel_p[:, 1] <= 0.0, 1, -1).to(torch.int8)
-                face_new = torch.where(is_serve, torch.zeros_like(face_auto), face_auto)
+                face_new = torch.where(is_serve, torch.ones_like(face_auto), face_auto)
                 self._shot_req_face[side] = torch.where(newly_active, face_new, self._shot_req_face[side])
             self._shot_req_face[side] = torch.where(
                 i_non_strike, torch.zeros_like(self._shot_req_face[side]), self._shot_req_face[side]

@@ -250,7 +250,9 @@ def _v2_rk4_ball_bundle(
     incoming = in_air & (~is_serve) & ((ball_vel[:, 0] < -0.15) | ((ball_pos[:, 0] < 0.0) & (ball_vel[:, 0] < 0.35)))
     should_hit = is_serve | (incoming & (~will_net_fault) & (~will_out_fault) & in_my_half_court)
 
-    # Priority anchor matches stage2b_env.py: 1.05 m -> 1.40 m -> 0.75 m -> land_p
+    # Priority anchor matches stage2b_env.py:
+    # - Receive/rally: 1.05 m -> 1.40 m -> 0.75 m -> land_p
+    # - Serve: prefer 0.75 m crossing so swing timing stays cleanly below 1.15 m limit
     anchor_xy = land_xy.clone()
     anchor_t = t_land.clone()
     anchor_xy = torch.where(hit_0.unsqueeze(-1), p_imp_0[:, :2], anchor_xy)
@@ -259,6 +261,9 @@ def _v2_rk4_ball_bundle(
     anchor_t = torch.where(hit_2, t_imp_2, anchor_t)
     anchor_xy = torch.where(hit_1.unsqueeze(-1), p_imp_1[:, :2], anchor_xy)
     anchor_t = torch.where(hit_1, t_imp_1, anchor_t)
+    srv_075 = is_serve & hit_0
+    anchor_xy = torch.where(srv_075.unsqueeze(-1), p_imp_0[:, :2], anchor_xy)
+    anchor_t = torch.where(srv_075, t_imp_0, anchor_t)
 
     p_imp_4h = torch.stack((p_imp_0, p_imp_1, p_imp_2, p_imp_3), dim=1)
     t_imp_4h = torch.stack((t_imp_0, t_imp_1, t_imp_2, t_imp_3), dim=1)
@@ -536,7 +541,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         should_hit = should_hit_raw & (~self.shot_has_contact)
         i_non_strike = ~should_hit
 
-        # Assign required FH/BH face once on start of each new non-serve incoming shot (matches stage2b_env.py)
+        # Assign required FH/BH face once on start of each new shot (serve -> FOREHAND +1, matches stage2b_env.py)
         newly_active = should_hit & (~self.shot_was_active)
         anchor_rel_p = world_to_heading(anchor_xy - pelvis_pos[:, :2], pelvis_yaw)
         face_auto = torch.where(
@@ -544,7 +549,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
             torch.ones((n,), dtype=torch.int8),
             -torch.ones((n,), dtype=torch.int8),
         )
-        face_new = torch.where(is_serve, torch.zeros((n,), dtype=torch.int8), face_auto)
+        face_new = torch.where(is_serve, torch.ones((n,), dtype=torch.int8), face_auto)
         self.shot_req_face = torch.where(newly_active, face_new, self.shot_req_face)
         self.shot_req_face = torch.where(i_non_strike, torch.zeros_like(self.shot_req_face), self.shot_req_face)
 

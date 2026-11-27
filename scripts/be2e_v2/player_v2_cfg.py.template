@@ -37,7 +37,7 @@ OPPONENT = 1 - SIDE
 _READY_ROOT_Z = 0.654816
 _READY_PITCH_RAD = math.radians(5.0)
 _SPAWN_X = (-2.95, -2.75) if SIDE == 0 else (2.75, 2.95)
-_SPAWN_Y = (-0.65, -0.45) if SIDE == 0 else (0.45, 0.65)
+_SPAWN_Y = (0.20, 0.45) if SIDE == 0 else (-0.45, -0.20)
 _SPAWN_YAW = (-0.08, 0.08) if SIDE == 0 else (math.pi - 0.08, math.pi + 0.08)
 
 _Q_READY_DICT: dict[str, float] = {

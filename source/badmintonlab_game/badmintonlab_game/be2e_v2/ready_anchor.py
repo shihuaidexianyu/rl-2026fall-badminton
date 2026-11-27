@@ -58,6 +58,12 @@ READY_PITCH_RAD: float = math.radians(5.0)
 DEFAULT_ROOT_Z: float = 0.70
 """Official URDF/BOOSTER_T1_CFG fallback spawn height."""
 
+# Calibrated forehand-serve spawn zone for right-handed Booster T1 (shuttle drops at (-2.55, 0.0, 2.20)).
+# Spawning pelvis at y in [+0.20, +0.45] places y=0 directly inside the right-hand forehand sweet zone (-0.32 m).
+V2_SERVE_SPAWN_X: tuple[float, float] = (-2.95, -2.75)
+V2_SERVE_SPAWN_Y: tuple[float, float] = (0.20, 0.45)
+V2_SERVE_SPAWN_YAW: tuple[float, float] = (-0.08, 0.08)
+
 DEFAULT_Q_DICT: dict[str, float] = {
     "AAHead_yaw": 0.0,
     "Head_pitch": 0.0,

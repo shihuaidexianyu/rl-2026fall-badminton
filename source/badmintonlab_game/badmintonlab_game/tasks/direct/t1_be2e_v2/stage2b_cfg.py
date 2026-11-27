@@ -60,7 +60,7 @@ class T1Be2eV2Stage2BSceneCfg(T1Be2eV2SceneCfg):
 class Stage2BTaskCfg:
     """Task mix (15% serve, 60% receive, 25% multi-rally), symmetric FH/BH drills, and latch rules."""
 
-    subtask_weights: tuple[float, float, float] = (0.15, 0.60, 0.25)
+    subtask_weights: tuple[float, float, float] = (0.25, 0.50, 0.25)
 
     # Receive feed distance curriculum (m): starts close for symmetric FH/BH contact, expands full-court
     receive_dist_init: float = 0.75

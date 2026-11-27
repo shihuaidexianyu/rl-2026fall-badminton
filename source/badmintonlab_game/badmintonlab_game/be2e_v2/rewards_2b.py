@@ -68,8 +68,9 @@ class Stage2BRewardWeights:
     chase_progress_per_m: float = 1.8
     chase_radius_floor: float = 0.35
 
-    miss_penalty: float = -3.0
-    fault_penalty: float = -5.0
+    miss_penalty: float = -4.5
+    fault_penalty: float = -4.0
+    serve_legal_contact_bonus: float = 2.5
     serve_warn_z: float = 1.08
     serve_limit_z: float = 1.15
     serve_warn_max: float = 2.0
@@ -166,6 +167,7 @@ def compute_stage2b_rewards(
 
     c_base = torch.where(sweet_hit, w.contact_sweet, w.contact_frame)
     t_contact = legal_contact_new.float() * contact_face_mult * c_base
+    t_contact = t_contact + (legal_contact_new & is_serve).float() * w.serve_legal_contact_bonus
     new_rec_hit = legal_contact_new & (~is_serve)
     wrong_hit = new_rec_hit & (~contact_face_match)
     t_contact = t_contact + w.wrong_face_hit_penalty * wrong_hit.float()
@@ -173,7 +175,7 @@ def compute_stage2b_rewards(
     t_hit_quality = RW.hit_quality_bonus(
         contact_local_yz,
         contact_face_score,
-        new_rec_hit & contact_face_match,
+        legal_contact_new & contact_face_match,
         center_weight=w.hit_center_bonus,
         normal_weight=w.hit_normal_bonus,
         half_y=w.collider_half_y,

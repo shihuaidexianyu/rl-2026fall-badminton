@@ -47,6 +47,9 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
     OFFICIAL_T1_JOINT_NAMES,
     READY_PITCH_RAD,
     READY_ROOT_Z,
+    V2_SERVE_SPAWN_X,
+    V2_SERVE_SPAWN_Y,
+    V2_SERVE_SPAWN_YAW,
     V2ActionContract,
 )
 from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
@@ -288,7 +291,9 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             self.ball_land_xy_local[ids] = base_pred["land_p"][:, :2]
             self.ball_t_land[ids] = base_pred["t_land"]
 
-            # Preferred anchor for Stage 2A base target: 1.05 m intercept -> 1.40 m -> 0.75 m -> landing xy
+            # Preferred anchor for Stage 2A base target:
+            # - Receive/rally: 1.05 m -> 1.40 m -> 0.75 m -> landing xy
+            # - Official serve: prefer 0.75 m crossing so swing timing sits cleanly below 1.15 m limit
             anchor = base_pred["land_p"][:, :2].clone()
             t_imp = base_pred["t_land"].clone()
             for h in (0.75, 1.40, 1.05):
@@ -296,22 +301,42 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
                 v_h = p_h["reached_target"]
                 anchor = torch.where(v_h.unsqueeze(-1), p_h["p_imp"][:, :2], anchor)
                 t_imp = torch.where(v_h, p_h["t_imp"], t_imp)
+            srv_a = self.is_serve_shot[ids] & preds_4h[0.75]["reached_target"]
+            if srv_a.any():
+                anchor = torch.where(srv_a.unsqueeze(-1), preds_4h[0.75]["p_imp"][:, :2], anchor)
+                t_imp = torch.where(srv_a, preds_4h[0.75]["t_imp"], t_imp)
             self.intercept_anchor_xy[ids] = anchor
             self.intercept_t_imp[ids] = t_imp
 
-            # Zero inactive envs cleanly
+            # Zero inactive envs cleanly (keep serve_pending anchored at serve drop point, NOT home_xy!)
             inactive = ~active
             if inactive.any():
-                self.intercept_anchor_xy[inactive] = self.home_xy[inactive]
-                self.intercept_t_imp[inactive] = 2.5
-                self.ball_land_xy_local[inactive] = self.home_xy[inactive]
-                self.ball_t_land[inactive] = 2.5
+                pend = inactive & self.serve_pending
+                non_pend = inactive & (~self.serve_pending)
+                if non_pend.any():
+                    self.intercept_anchor_xy[non_pend] = self.home_xy[non_pend]
+                    self.intercept_t_imp[non_pend] = 2.5
+                    self.ball_land_xy_local[non_pend] = self.home_xy[non_pend]
+                    self.ball_t_land[non_pend] = 2.5
+                if pend.any():
+                    self.intercept_anchor_xy[pend] = self._serve_release_local[:2]
+                    self.intercept_t_imp[pend] = 0.55
+                    self.ball_land_xy_local[pend] = self._serve_release_local[:2]
+                    self.ball_t_land[pend] = 0.72
         else:
             self._intercepts_4h_feat.zero_()
-            self.intercept_anchor_xy.copy_(self.home_xy)
-            self.intercept_t_imp.fill_(2.5)
-            self.ball_land_xy_local.copy_(self.home_xy)
-            self.ball_t_land.fill_(2.5)
+            pend = self.serve_pending
+            non_pend = ~pend
+            if non_pend.any():
+                self.intercept_anchor_xy[non_pend] = self.home_xy[non_pend]
+                self.intercept_t_imp[non_pend] = 2.5
+                self.ball_land_xy_local[non_pend] = self.home_xy[non_pend]
+                self.ball_t_land[non_pend] = 2.5
+            if pend.any():
+                self.intercept_anchor_xy[pend] = self._serve_release_local[:2]
+                self.intercept_t_imp[pend] = 0.55
+                self.ball_land_xy_local[pend] = self._serve_release_local[:2]
+                self.ball_t_land[pend] = 0.72
 
     # ================================================================== DirectRLEnv hooks
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
@@ -729,13 +754,16 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         data = self.robot.data
         n, dev = self.num_envs, self.device
 
-        # Approach score over 1 ms substeps (mirror-symmetric FH/BH)
+        # Approach score over 1 ms substeps (mirror-symmetric FH/BH; serves wait until z <= 1.55 m to avoid >1.15 m fault)
+        ball_z_now = self.shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        serve_height_ready = (~self.is_serve_shot) | (ball_z_now <= 1.55)
         in_win = (
             self.ball_active
             & (~self.has_contact)
             & (~self.has_landed)
             & (~self.i_non_strike)
             & (self.intercept_t_imp <= tcfg.approach_window_s)
+            & serve_height_ready
         )
         step_min_d = self._sub_rb_dist.amin(dim=0)
         self.min_rb_dist.copy_(torch.where(in_win, torch.minimum(self.min_rb_dist, step_min_d), self.min_rb_dist))
@@ -1039,7 +1067,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         tcfg = self.cfg.task
         self._clear_shot(ids)
         self.is_serve_shot[ids] = True
-        self.required_face[ids] = 0
+        self.required_face[ids] = RW.FOREHAND
         self.ep_shots_total[ids] += 1.0
 
         tgt, arc = BF.sample_target_command(k, dev, tcfg.target_x_range, tcfg.target_y_abs_max, tcfg.arc_range)
@@ -1120,8 +1148,23 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.subtask[ids] = sub
         is_serve = sub == SUBTASK_2B_SERVE
 
-        # Sample spawn poses: serve uses eval-play golden zone; receive/rally uses half-court bounds
-        s_xy, s_yaw = BF.sample_serve_spawn(k, dev, tcfg.serve_jitter_xy, tcfg.serve_jitter_yaw)
+        # Sample spawn poses: serve uses calibrated right-hand forehand golden zone; receive/rally uses half-court bounds
+        sx = (
+            V2_SERVE_SPAWN_X[0]
+            + torch.rand(k, device=dev) * (V2_SERVE_SPAWN_X[1] - V2_SERVE_SPAWN_X[0])
+            + (torch.rand(k, device=dev) * 2.0 - 1.0) * tcfg.serve_jitter_xy
+        ).clamp(-6.4, -0.8)
+        sy = (
+            V2_SERVE_SPAWN_Y[0]
+            + torch.rand(k, device=dev) * (V2_SERVE_SPAWN_Y[1] - V2_SERVE_SPAWN_Y[0])
+            + (torch.rand(k, device=dev) * 2.0 - 1.0) * tcfg.serve_jitter_xy
+        ).clamp(-2.35, 2.35)
+        s_xy = torch.stack((sx, sy), dim=-1)
+        s_yaw = (
+            V2_SERVE_SPAWN_YAW[0]
+            + torch.rand(k, device=dev) * (V2_SERVE_SPAWN_YAW[1] - V2_SERVE_SPAWN_YAW[0])
+            + (torch.rand(k, device=dev) * 2.0 - 1.0) * tcfg.serve_jitter_yaw
+        )
         x_lo, x_hi, y_lo, y_hi = tcfg.receive_spawn_bounds
         r_xy = torch.stack(
             (x_lo + torch.rand(k, device=dev) * (x_hi - x_lo), y_lo + torch.rand(k, device=dev) * (y_hi - y_lo)),

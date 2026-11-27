@@ -11,11 +11,13 @@ from isaaclab.managers import SceneEntityCfg
 from isaaclab.utils import configclass
 from isaaclab.utils.math import quat_from_euler_xyz
 
-from badmintonlab_game.be2e.ball_feeder import EVENTS_CFG_SPAWN_X, EVENTS_CFG_SPAWN_Y, EVENTS_CFG_SPAWN_YAW
 from badmintonlab_game.be2e_v2.ready_anchor import (
     Q_READY_DICT,
     READY_PITCH_RAD,
     READY_ROOT_Z,
+    V2_SERVE_SPAWN_X,
+    V2_SERVE_SPAWN_Y,
+    V2_SERVE_SPAWN_YAW,
     ordered_joint_tensor,
 )
 from badmintonlab_game.tasks.direct.t1_be2e.selfplay_cfg import (
@@ -38,10 +40,10 @@ def reset_v2_ready_robot(
     k = len(env_ids)
     dev = robot.device
 
-    x_lo, x_hi = EVENTS_CFG_SPAWN_X if side == 0 else (-EVENTS_CFG_SPAWN_X[1], -EVENTS_CFG_SPAWN_X[0])
-    y_lo, y_hi = EVENTS_CFG_SPAWN_Y if side == 0 else (-EVENTS_CFG_SPAWN_Y[1], -EVENTS_CFG_SPAWN_Y[0])
+    x_lo, x_hi = V2_SERVE_SPAWN_X if side == 0 else (-V2_SERVE_SPAWN_X[1], -V2_SERVE_SPAWN_X[0])
+    y_lo, y_hi = V2_SERVE_SPAWN_Y if side == 0 else (-V2_SERVE_SPAWN_Y[1], -V2_SERVE_SPAWN_Y[0])
     yaw_lo, yaw_hi = (
-        EVENTS_CFG_SPAWN_YAW if side == 0 else (math.pi + EVENTS_CFG_SPAWN_YAW[0], math.pi + EVENTS_CFG_SPAWN_YAW[1])
+        V2_SERVE_SPAWN_YAW if side == 0 else (math.pi + V2_SERVE_SPAWN_YAW[0], math.pi + V2_SERVE_SPAWN_YAW[1])
     )
     x = x_lo + torch.rand(k, device=dev) * (x_hi - x_lo)
     y = y_lo + torch.rand(k, device=dev) * (y_hi - y_lo)
