@@ -623,6 +623,9 @@ class Stage4V2HierarchicalPolicy(nn.Module):
             ).reshape(n, 20)
             * act_3
         )
+        # On official serves (<= 1.15 m), mask illegal 1.40 m & 1.65 m intercept slots (dims 10:20) to 0
+        srv_mask_hi = (~is_serve).to(dtype=raw_cpu.dtype).unsqueeze(-1)
+        intercepts_4h = torch.cat((intercepts_4h[:, :10], intercepts_4h[:, 10:] * srv_mask_hi), dim=-1)
 
         land_rel_xy = world_to_heading(land_xy - pelvis_pos[:, :2], pelvis_yaw) * act_3
         ball_land_p = torch.cat((land_rel_xy / 3.0, (t_land.clamp(0.0, 2.5) / 1.5 * act_f).unsqueeze(-1)), dim=-1)
@@ -687,9 +690,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         delta_yaw = delta_yaw * act_f
         h_target = self.ready_root_z + (h_target - self.ready_root_z) * act_f
 
-        serve_offset = torch.tensor((-0.28, 0.34), device=anchor_xy.device, dtype=anchor_xy.dtype)
-        strike_base_xy = torch.where(is_serve.unsqueeze(-1), anchor_xy + serve_offset, anchor_xy)
-        base_xy = torch.where(i_non_strike.unsqueeze(-1), home_xy, strike_base_xy)
+        base_xy = torch.where(i_non_strike.unsqueeze(-1), home_xy, anchor_xy)
         tgt_xy_raw = base_xy + delta_xy
         target_xy_2a = torch.stack((tgt_xy_raw[:, 0].clamp(-6.50, -0.50), tgt_xy_raw[:, 1].clamp(-2.55, 2.55)), dim=-1)
         target_yaw_2a = wrap_to_pi(delta_yaw)

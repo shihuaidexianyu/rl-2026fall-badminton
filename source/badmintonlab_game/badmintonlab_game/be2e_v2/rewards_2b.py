@@ -128,8 +128,9 @@ def compute_stage2b_rewards(
     # Faults, misses, falls
     miss_event: torch.Tensor,
     fault_new: torch.Tensor,
-    fallen: torch.Tensor,
-    shot_paid: torch.Tensor,
+    high_serve_fault_new: torch.Tensor | None = None,
+    fallen: torch.Tensor = None,
+    shot_paid: torch.Tensor = None,
     # Ready attractor & regularization
     g_ready: torch.Tensor,
     q_upper_actual: torch.Tensor,
@@ -244,7 +245,16 @@ def compute_stage2b_rewards(
         w.serve_limit_z,
         w.serve_warn_max,
     )
-    t_fault = w.miss_penalty * miss_event.float() + w.fault_penalty * fault_new.float() + serve_warn
+    if high_serve_fault_new is not None:
+        # Smooth height-lowering gradient for >1.15 m serve touches (-1.0 at 1.15 m down to -3.8 at 1.43 m),
+        # strictly less harsh than miss (-4.5) so RL lowers z_c smoothly into <=1.15 m instead of avoiding contact.
+        hi_f = high_serve_fault_new.bool()
+        other_fault_new = fault_new & (~hi_f)
+        overshoot = (contact_z_w - w.serve_limit_z).clamp(0.0, 0.30)
+        hi_pen = -(1.0 + 9.0 * overshoot) * hi_f.float()
+        t_fault = w.miss_penalty * miss_event.float() + w.fault_penalty * other_fault_new.float() + hi_pen + serve_warn
+    else:
+        t_fault = w.miss_penalty * miss_event.float() + w.fault_penalty * fault_new.float() + serve_warn
 
     newly_paid_shot = (
         t_approach + t_contact + t_hit_quality + t_out_prog + t_land_acc + t_arc + t_net_land

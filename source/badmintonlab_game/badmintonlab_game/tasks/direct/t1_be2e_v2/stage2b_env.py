@@ -47,7 +47,6 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
     OFFICIAL_T1_JOINT_NAMES,
     READY_PITCH_RAD,
     READY_ROOT_Z,
-    V2_SERVE_PELVIS_OFFSET_XY,
     V2_SERVE_SPAWN_X,
     V2_SERVE_SPAWN_Y,
     V2_SERVE_SPAWN_YAW,
@@ -152,7 +151,6 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self._zero_shuttle_t = torch.zeros((n, 1, 3), device=dev)
         self._park_local = torch.tensor(self.cfg.shuttle_park_local, device=dev, dtype=torch.float32)
         self._serve_release_local = torch.tensor(BF.SERVE_RELEASE_LOCAL, device=dev, dtype=torch.float32)
-        self._serve_pelvis_offset = torch.tensor(V2_SERVE_PELVIS_OFFSET_XY, device=dev, dtype=torch.float32)
 
         # Substep recorders (20 substeps + 1 final state = 21 samples)
         s_len = self.cfg.decimation + 1
@@ -357,13 +355,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             non_strike_mask=self.i_non_strike,
         )
 
-        # For static-drop serves, offset pelvis target beside/behind drop point so robot doesn't walk under the ball!
-        strike_base_xy = torch.where(
-            self.is_serve_shot.unsqueeze(-1),
-            self.intercept_anchor_xy + self._serve_pelvis_offset,
-            self.intercept_anchor_xy,
-        )
-        base_xy = torch.where(self.i_non_strike.unsqueeze(-1), self.home_xy, strike_base_xy)
+        base_xy = torch.where(self.i_non_strike.unsqueeze(-1), self.home_xy, self.intercept_anchor_xy)
         tgt_xy = base_xy + delta_xy
         tgt_xy[:, 0] = tgt_xy[:, 0].clamp(-6.50, -0.50)
         tgt_xy[:, 1] = tgt_xy[:, 1].clamp(-2.55, 2.55)
@@ -762,16 +754,13 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         data = self.robot.data
         n, dev = self.num_envs, self.device
 
-        # Approach score over 1 ms substeps (mirror-symmetric FH/BH; serves wait until z <= 1.55 m to avoid >1.15 m fault)
-        ball_z_now = self.shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
-        serve_height_ready = (~self.is_serve_shot) | (ball_z_now <= 1.55)
+        # Approach score over 1 ms substeps (mirror-symmetric FH/BH)
         in_win = (
             self.ball_active
             & (~self.has_contact)
             & (~self.has_landed)
             & (~self.i_non_strike)
             & (self.intercept_t_imp <= tcfg.approach_window_s)
-            & serve_height_ready
         )
         step_min_d = self._sub_rb_dist.amin(dim=0)
         self.min_rb_dist.copy_(torch.where(in_win, torch.minimum(self.min_rb_dist, step_min_d), self.min_rb_dist))
@@ -844,12 +833,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         fault_new = self.fault & (~self.prev_fault)
 
         pelvis_xy = self._pelvis_pos_local()[:, :2]
-        chase_target_xy = torch.where(
-            self.is_serve_shot.unsqueeze(-1),
-            self.intercept_anchor_xy + self._serve_pelvis_offset,
-            self.intercept_anchor_xy,
-        )
-        chase_dist = (chase_target_xy - pelvis_xy).norm(dim=-1)
+        chase_dist = (self.intercept_anchor_xy - pelvis_xy).norm(dim=-1)
         chase_active = self.ball_active & (~self.has_contact) & (~self.has_landed) & (~self.i_non_strike)
 
         q_upper = data.joint_pos[:, self.upper_idx]
@@ -893,6 +877,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             chase_active=chase_active,
             miss_event=self.miss_event,
             fault_new=fault_new,
+            high_serve_fault_new=self.contact_new & self.high_serve_fault,
             fallen=self.fallen,
             shot_paid=self.shot_paid,
             g_ready=self.g_ready,
@@ -1105,8 +1090,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         net_z = RW.arc_net_height(arc, tempo=True)
         self._plan_target_normal(ids, hit_est, v_in, net_z)
         self.intercept_anchor_xy[ids] = hit_est[:, :2]
-        serve_pelvis_xy = hit_est[:, :2] + self._serve_pelvis_offset
-        self.min_chase_dist[ids] = (serve_pelvis_xy - self._pelvis_pos_local()[ids, :2]).norm(dim=-1)
+        self.min_chase_dist[ids] = (hit_est[:, :2] - self._pelvis_pos_local()[ids, :2]).norm(dim=-1)
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         k, dev = len(ids), self.device

@@ -59,13 +59,10 @@ DEFAULT_ROOT_Z: float = 0.70
 """Official URDF/BOOSTER_T1_CFG fallback spawn height."""
 
 # Calibrated forehand-serve spawn zone for right-handed Booster T1 (shuttle drops at (-2.55, 0.0, 2.20)).
-# Spawning pelvis at y in [+0.20, +0.45] places y=0 directly inside the right-hand forehand sweet zone (-0.32 m).
-V2_SERVE_SPAWN_X: tuple[float, float] = (-2.95, -2.75)
-V2_SERVE_SPAWN_Y: tuple[float, float] = (0.20, 0.45)
+# Empirically verified 8/8 (100%) forehand contact/net-clear zone around pelvis=(-2.75, +0.58).
+V2_SERVE_SPAWN_X: tuple[float, float] = (-2.90, -2.65)
+V2_SERVE_SPAWN_Y: tuple[float, float] = (0.45, 0.70)
 V2_SERVE_SPAWN_YAW: tuple[float, float] = (-0.08, 0.08)
-# Pelvis offset from shuttle drop XY (-2.55, 0.0) so torso/head stay 44 cm clear of the vertical drop line
-# while the right-hand forehand sweet zone sits directly on (-2.55, 0.0).
-V2_SERVE_PELVIS_OFFSET_XY: tuple[float, float] = (-0.28, 0.34)
 
 DEFAULT_Q_DICT: dict[str, float] = {
     "AAHead_yaw": 0.0,

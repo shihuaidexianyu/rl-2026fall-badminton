@@ -317,7 +317,7 @@ def main() -> None:
 
     try:
         # 1. Official static-drop serve (calibrated right-hand forehand serve stance)
-        _reset_scene(env_u, (-2.85, 0.32), 0.0, SUBTASK_2B_SERVE)
+        _reset_scene(env_u, (-2.75, 0.58), 0.0, SUBTASK_2B_SERVE)
         env_u._start_serve_shot(torch.zeros(1, dtype=torch.long, device=dev))
         env_u._refresh_ball_predictions()
         summary.append(_run_shot_clip("1/4 官方静态落体发球（<= 1.15 m + 击后收拍）", 145))

@@ -44,6 +44,11 @@ parser.add_argument(
     default=None,
     help="Load Stage 2B Actor weights only (fresh 3-head Critic & SplitOptimizer).",
 )
+parser.add_argument(
+    "--reset_is_serve_weights",
+    action="store_true",
+    help="Zero actor first-layer column for is_serve when warm-starting from a checkpoint with serve-avoidance weights.",
+)
 parser.add_argument("--std_profile", choices=("default", "polish", "explore"), default=None)
 parser.add_argument("--keep_checkpoints", type=int, default=5)
 cli_args.add_rsl_rl_args(parser)
@@ -60,7 +65,7 @@ import torch  # noqa: E402
 from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv  # noqa: E402
 from badmintonlab_game.be2e_v2.multi_critic_ppo import install_v2_ppo_classes  # noqa: E402
-from badmintonlab_game.be2e_v2.obs_2b import per_stage2b_std_bounds  # noqa: E402
+from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTOR_SLICES, per_stage2b_std_bounds  # noqa: E402
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
 from isaaclab_tasks.utils import get_checkpoint_path  # noqa: E402
@@ -181,6 +186,10 @@ def main(env_cfg, agent_cfg):
         elif args_cli.init_checkpoint:
             payload = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
             _load_actor_weights_only(runner.alg.policy, payload["model_state_dict"])
+            if args_cli.reset_is_serve_weights:
+                with torch.no_grad():
+                    runner.alg.policy.actor[0].weight[:, STAGE2B_ACTOR_SLICES["is_serve"]].zero_()
+                print("[v2-2B] Zeroed actor first-layer is_serve column to transfer FH swing prior to serves", flush=True)
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
             runner.current_learning_iteration = 0
             print(f"[v2-2B] Loaded Actor weights from {args_cli.init_checkpoint} with std_profile={std_profile}", flush=True)

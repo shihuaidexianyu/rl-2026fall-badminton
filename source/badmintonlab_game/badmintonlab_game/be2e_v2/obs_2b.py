@@ -252,6 +252,10 @@ def build_stage2b_actor_obs(
     ball_pos_p = world_to_heading(ball_pos_local - pelvis_pos_local, pelvis_yaw) * act_f.unsqueeze(-1)
     ball_vel_p = world_to_heading(ball_vel_w, pelvis_yaw) * act_f.unsqueeze(-1)
     intercepts_4h_eff = intercepts_4h * act_f.unsqueeze(-1)
+    # On official serves (<= 1.15 m legal height), mask the illegal 1.40 m & 1.65 m intercept slots (dims 10:20) to 0
+    # so the policy aims strictly at legal 0.75 m / 1.05 m contact heights.
+    srv_mask_hi = (~is_serve.bool()).to(dtype=pelvis_pos_local.dtype).unsqueeze(-1)
+    intercepts_4h_eff = torch.cat((intercepts_4h_eff[:, :10], intercepts_4h_eff[:, 10:] * srv_mask_hi), dim=-1)
 
     land_rel_xy = world_to_heading(ball_land_xy_local - pelvis_pos_local[:, :2], pelvis_yaw) * act_f.unsqueeze(-1)
     ball_land_p = torch.cat(
