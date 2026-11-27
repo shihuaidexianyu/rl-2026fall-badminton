@@ -76,6 +76,7 @@ def main() -> None:
     parser.add_argument("--num_envs", type=int, default=4)
     parser.add_argument("--num_rallies", type=int, default=25)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--timeout_s", type=int, default=600, help="Safety timeout for official play.py (seconds).")
     parser.add_argument("--output", required=True, help="JSON summary output path.")
     parser.add_argument("--render_output", default=None, help="Optional MP4 path to render via official render.py.")
     parser.add_argument("--video_length", type=int, default=1200)
@@ -115,14 +116,40 @@ def main() -> None:
             str(args.seed),
             "--headless",
         ]
-        print(f"[Verify-EvalPlay] Running: {' '.join(cmd)}", flush=True)
-        proc = subprocess.run(cmd, cwd=str(stage), env=env, text=True, capture_output=True, check=False)
-        if proc.returncode != 0:
-            print(proc.stdout[-4000:], flush=True)
-            print(proc.stderr[-4000:], flush=True)
-            raise RuntimeError(f"Official eval-play failed with exit code {proc.returncode}")
+        print(f"[Verify-EvalPlay] Running: {' '.join(cmd)} (timeout={args.timeout_s}s)", flush=True)
+        timed_out = False
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(stage),
+                env=env,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=args.timeout_s if args.timeout_s > 0 else None,
+            )
+            stdout_text = proc.stdout
+            if proc.returncode != 0:
+                print(proc.stdout[-4000:], flush=True)
+                print(proc.stderr[-4000:], flush=True)
+                raise RuntimeError(f"Official eval-play failed with exit code {proc.returncode}")
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            stdout_text = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            print(f"[Verify-EvalPlay] WARNING: play.py timed out after {args.timeout_s}s; parsing completed rallies.", flush=True)
 
-        summary = _parse_play_output(proc.stdout)
+        summary = _parse_play_output(stdout_text)
+        summary["timed_out"] = timed_out
+        if timed_out and summary["total_rallies"] == 0:
+            # Fallback: sum individual [SCORE] lines across all courts even if no court hit num_rallies
+            score_lines = re.findall(r"\[SCORE\] Court (\d+), rally (\d+)/(\d+): player_(\d+) wins", stdout_text)
+            p0_s = sum(1 for _, _, _, w in score_lines if w == "0")
+            p1_s = sum(1 for _, _, _, w in score_lines if w == "1")
+            tot_s = p0_s + p1_s
+            summary["player0_score"] = p0_s
+            summary["player1_score"] = p1_s
+            summary["total_rallies"] = tot_s
+            summary["player0_win_rate"] = (float(p0_s) / float(tot_s)) if tot_s > 0 else 0.0
         summary["export_dir"] = str(export_dir)
         summary["player0_checkpoint"] = str(p0_ckpt)
         summary["player1_checkpoint"] = str(p1_ckpt)

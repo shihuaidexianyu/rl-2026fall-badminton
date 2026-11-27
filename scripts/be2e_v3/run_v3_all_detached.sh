@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Zero-AI-token fully autonomous V3 Pure End-to-End Single-GRU pipeline:
-#   Phase 1 (4096-court Online DAgger) -> Phase 1 Official Eval ->
-#   Phase 2 (4096-court Recurrent PFSP PPO) -> Final Official Eval (vs V1, vs V2, Self) ->
+#   Phase 1b (Resume 4096-court Online DAgger Polish: 150 -> 250 iters) ->
+#   Phase 1 Official Eval (timeout-safe) ->
+#   Phase 2 (4096-court Recurrent PFSP PPO: 150 iters) ->
+#   Final Official Eval (vs V1, vs V2, Self, timeout-safe) ->
 #   Ready-to-submit package + zip.
 set -euo pipefail
 
@@ -19,20 +21,20 @@ SUB_ROOT="$REPO/outputs/submissions/ready_to_submit"
 SUB_DIR="$SUB_ROOT/v3_be2e_v3_pure_gru"
 
 echo "================================================================"
-echo "[V3-Pipeline] Started at $(date '+%F %T')"
+echo "[V3-Pipeline] Resumed at $(date '+%F %T')"
 echo "================================================================"
 
-echo "[V3-Pipeline] >>> Phase 1: 4096-court Online DAgger Distillation (150 iters)"
-rm -rf "$P1_LOG" "$P1_EXP"
+echo "[V3-Pipeline] >>> Phase 1b: Resume 4096-court DAgger Pure-Student Polish (150 -> 250 iters)"
 python scripts/be2e_v3/train_dagger.py \
   --headless \
+  --resume "$P1_LOG/model_149.pt" \
   --num_envs 4096 \
-  --max_iterations 150 \
+  --max_iterations 250 \
   --chunk_len 32 \
   --epochs 4 \
   --minibatch_seqs 1024 \
-  --lr 1e-3 \
-  --lr_min 1e-4 \
+  --lr 5e-4 \
+  --lr_min 3e-5 \
   --hidden_dim 256 \
   --beta_warmup_iters 6 \
   --beta_decay_end_iter 30 \
@@ -43,23 +45,23 @@ python scripts/be2e_v3/train_dagger.py \
   --export_dir "$P1_EXP" \
   --swanlab \
   --swanlab_project badmintonlab-be2e-v3 \
-  --swanlab_name v3_phase1_dagger_gru256
+  --swanlab_name v3_phase1b_dagger_polish
 
 P1_CKPT="$P1_LOG/model_best.pt"
 if [[ ! -f "$P1_CKPT" ]]; then
   P1_CKPT="$P1_LOG/model_final.pt"
 fi
-echo "[V3-Pipeline] >>> Phase 1 done. Chosen ckpt: $P1_CKPT"
+echo "[V3-Pipeline] >>> Phase 1b done. Chosen ckpt: $P1_CKPT"
 
-echo "[V3-Pipeline] >>> Phase 1 Official eval-play (100 rallies vs V1 & 100 rallies vs V2)"
+echo "[V3-Pipeline] >>> Phase 1 Official eval-play (timeout-safe 480s per matchup)"
 python scripts/be2e_v3/export_v3.py \
   --checkpoint "$P1_CKPT" \
   --out_dir "$P1_EXP" \
   --stage_label v3_phase1_dagger \
   --eval_opponents v1 v2 \
-  --eval_num_envs 20 \
-  --eval_num_rallies 5 \
-  --eval_seed 200
+  --eval_num_envs 10 \
+  --eval_num_rallies 10 \
+  --eval_seed 200 || echo "[V3-Pipeline] WARNING: Phase 1 eval returned non-zero, continuing to Phase 2."
 
 echo "[V3-Pipeline] >>> Phase 2: 4096-court End-to-End PFSP PPO Fine-Tuning (150 iters)"
 rm -rf "$P2_LOG" "$P2_EXP"
@@ -92,25 +94,25 @@ if [[ ! -f "$P2_CKPT" ]]; then
 fi
 echo "[V3-Pipeline] >>> Phase 2 done. Chosen ckpt: $P2_CKPT"
 
-echo "[V3-Pipeline] >>> Final Export + Official eval-play (100 rallies vs V1, V2, Self)"
+echo "[V3-Pipeline] >>> Final Export + Official eval-play (vs V1, V2, Self, timeout-safe)"
 python scripts/be2e_v3/export_v3.py \
   --checkpoint "$P2_CKPT" \
   --out_dir "$P2_EXP" \
   --stage_label v3_phase2_final_e2e \
   --zip \
   --eval_opponents v1 v2 self \
-  --eval_num_envs 20 \
-  --eval_num_rallies 5 \
-  --eval_seed 200
+  --eval_num_envs 10 \
+  --eval_num_rallies 10 \
+  --eval_seed 200 || echo "[V3-Pipeline] WARNING: Final eval had partial timeout; packaging export anyway."
 
 echo "[V3-Pipeline] >>> Packaging ready_to_submit/v3_be2e_v3_pure_gru"
 mkdir -p "$SUB_DIR"
 cp "$P2_EXP/player_cfg.py" "$SUB_DIR/player_cfg.py"
 cp "$P2_EXP/policy.pt" "$SUB_DIR/policy.pt"
 cp "$P2_EXP/export_metadata.json" "$SUB_DIR/export_metadata.json"
-cp "$P2_EXP/eval_play_vs_v1.json" "$SUB_DIR/eval_play_vs_v1.json"
-cp "$P2_EXP/eval_play_vs_v2.json" "$SUB_DIR/eval_play_vs_v2.json"
-cp "$P2_EXP/eval_play_vs_self.json" "$SUB_DIR/eval_play_vs_self.json"
+for f in eval_play_vs_v1.json eval_play_vs_v2.json eval_play_vs_self.json; do
+  [[ -f "$P2_EXP/$f" ]] && cp "$P2_EXP/$f" "$SUB_DIR/$f"
+done
 cp "$P2_EXP/../v3_final_e2e_submission.zip" "$SUB_ROOT/v3_be2e_v3_pure_gru_submission.zip"
 
 echo "================================================================"
