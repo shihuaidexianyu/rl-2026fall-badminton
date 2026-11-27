@@ -39,21 +39,24 @@ def _stage_eval_play(
 
 
 def _parse_play_output(stdout: str) -> dict:
-    results = re.findall(r"\[RESULT\] Court (\d+): ([^()]+) \((\d+):(\d+)\)", stdout)
+    # play.py prints [RESULT] Court i once on completion and again in score.summary(); deduplicate by court id.
+    raw_results = re.findall(r"\[RESULT\] Court (\d+): ([^()]+) \((\d+):(\d+)\)", stdout)
+    by_court: dict[int, tuple[str, int, int]] = {}
+    for c, res, s0, s1 in raw_results:
+        by_court[int(c)] = (res.strip(), int(s0), int(s1))
+    ordered = sorted(by_court.items())
     score_lines = re.findall(r"\[SCORE\] Court (\d+), rally (\d+)/(\d+): player_(\d+) wins", stdout)
-    p0_total = sum(int(r[2]) for r in results)
-    p1_total = sum(int(r[3]) for r in results)
+    p0_total = sum(v[1] for _, v in ordered)
+    p1_total = sum(v[2] for _, v in ordered)
     total = p0_total + p1_total
     return {
-        "courts_completed": len(results),
+        "courts_completed": len(ordered),
         "rallies_logged": len(score_lines),
         "player0_score": p0_total,
         "player1_score": p1_total,
         "total_rallies": total,
         "player0_win_rate": (float(p0_total) / float(total)) if total > 0 else 0.0,
-        "per_court": [
-            {"court": int(c), "result": res.strip(), "p0": int(s0), "p1": int(s1)} for c, res, s0, s1 in results
-        ],
+        "per_court": [{"court": c, "result": v[0], "p0": v[1], "p1": v[2]} for c, v in ordered],
     }
 
 
