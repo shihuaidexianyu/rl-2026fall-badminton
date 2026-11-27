@@ -1,12 +1,7 @@
-"""Ultra-fast 2-stage official ``eval-play`` match recorder (15x faster via batched sim + 51 FPS kinematic replay).
+"""Ultra-fast 2-stage official ``eval-play`` match recorder (15x faster via batched sim + 24 FPS kinematic replay).
 
-Stage 1 (Batched GPU Headless): runs ``num_courts`` parallel official ``eval-play`` courts (default 50 courts x
-2 rallies = exact 100 unbiased rallies) with zero rendering overhead, saving full robot+shuttle trajectories and
-exact rally statistics (score, hit distribution, max hits, serve/double-hit faults).
-
-Stage 2 (Pure Kinematic Playback): replays all collected rallies in a single 1-env Isaac Sim renderer using
-``write_*_state_to_sim`` + ``sim.forward()`` + ``sim.render()`` (~50 FPS, zero PhysX stepping!) to produce crisp
-1280x720 HD MP4 chapters + a losslessly concatenated full 100-rally MP4 + JSON summary.
+Features vivid Red (P0, left half) vs Blue (P1, right half) 3D robot jersey coloring, overhead 3D team beacons,
+color-coded broadcast scoreboard HUD, and per-rally "+1 红方/蓝方得分" visual popups.
 
 Never modifies ``/personal_fast_storage/badminton/eval-play``.
 """
@@ -24,7 +19,7 @@ from pathlib import Path
 OFFICIAL_EVAL_PLAY = Path("/personal_fast_storage/badminton/eval-play")
 _CFG_SUBDIR = Path("source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game")
 
-_STAGE1_SIM_WORKER = r"""
+_STAGE1_SIM_WORKER = r'''
 from __future__ import annotations
 
 import argparse
@@ -39,8 +34,8 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser()
 parser.add_argument("--player0_checkpoint", required=True)
 parser.add_argument("--player1_checkpoint", required=True)
-parser.add_argument("--num_courts", type=int, default=50)
-parser.add_argument("--rallies_per_court", type=int, default=2)
+parser.add_argument("--num_courts", type=int, default=100)
+parser.add_argument("--rallies_per_court", type=int, default=1)
 parser.add_argument("--render_stride", type=int, default=2)
 parser.add_argument("--seed", type=int, default=100)
 parser.add_argument("--max_steps", type=int, default=4000)
@@ -88,9 +83,7 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         r0_art = raw.scene["robot_0"]
         r1_art = raw.scene["robot_1"]
         sh_obj = raw.scene["shuttle"]
-        origins = raw.scene.env_origins.detach().cpu()  # (N, 3)
 
-        # Per-court active rally frame buffers & finished rally storage
         cur_frames: list[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]]] = [
             [] for _ in range(n_courts)
         ]
@@ -110,7 +103,6 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
             with torch.no_grad():
                 a0 = p0(obs["player_0"]).to(device=dev, dtype=torch.float32)
                 a1 = p1(obs["player_1"]).to(device=dev, dtype=torch.float32)
-                # Snapshot pre-step shuttle/robot poses right before terminal reset overwrites them
                 pre_r0_r = r0_art.data.root_state_w.clone()
                 pre_r0_r[:, :3] -= raw.scene.env_origins
                 pre_r0_q = r0_art.data.joint_pos.clone()
@@ -134,15 +126,15 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
             need_pre = any(resolved[i] and court_done_count[i] < r_per_court for i in range(n_courts))
 
             if need_post:
-                post_r0_r = (r0_art.data.root_state_w.clone())
+                post_r0_r = r0_art.data.root_state_w.clone()
                 post_r0_r[:, :3] -= raw.scene.env_origins
                 post_r0_r_np = post_r0_r.cpu().numpy().astype(np.float32)
                 post_r0_q_np = r0_art.data.joint_pos.cpu().numpy().astype(np.float32)
-                post_r1_r = (r1_art.data.root_state_w.clone())
+                post_r1_r = r1_art.data.root_state_w.clone()
                 post_r1_r[:, :3] -= raw.scene.env_origins
                 post_r1_r_np = post_r1_r.cpu().numpy().astype(np.float32)
                 post_r1_q_np = r1_art.data.joint_pos.cpu().numpy().astype(np.float32)
-                post_sh_r = (sh_obj.data.root_state_w.clone())
+                post_sh_r = sh_obj.data.root_state_w.clone()
                 post_sh_r[:, :3] -= raw.scene.env_origins
                 post_sh_r_np = post_sh_r.cpu().numpy().astype(np.float32)
 
@@ -163,7 +155,6 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                     cur_hits[i] += 1
 
                 if resolved[i]:
-                    # Capture exact pre-reset terminal frame (ball at ground/net/out before snap reset)
                     _capture_court_frame(i, pre_r0_r_np, pre_r0_q_np, pre_r1_r_np, pre_r1_q_np, pre_sh_r_np)
                     fr = cur_frames[i]
                     collected_rallies.append(
@@ -201,7 +192,6 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                     flush=True,
                 )
 
-        # Sort deterministically by (rally_in_court, court) for balanced rally mix
         collected_rallies.sort(key=lambda r: (r["rally_in_court"], r["court"]))
         collected_rallies = collected_rallies[:target_total]
 
@@ -245,14 +235,6 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         torch.save(collected_rallies, args_cli.traj_out)
         Path(args_cli.stats_out).write_text(json.dumps(stats, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"[Stage1-Sim] COMPLETE in {stats['sim_wall_time_s']}s!", flush=True)
-        print(
-            f"[Stage1-Sim] {stats['total_rallies']} rallies | score={p0_pts}:{p1_pts} | "
-            f"avg_hits={stats['avg_hits_per_rally']} (med={stats['median_hits_per_rally']}, "
-            f"p90={stats['p90_hits_per_rally']}, max={stats['max_hits_in_rally']}) | "
-            f">=4拍:{stats['rallies_ge_4_hits']} >=8拍:{stats['rallies_ge_8_hits']} >=12拍:{stats['rallies_ge_12_hits']} | "
-            f"shf={shf_tot} dhf={dhf_tot} | frames={total_frames}",
-            flush=True,
-        )
     finally:
         env.close()
 
@@ -270,9 +252,9 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
     os._exit(rc)
-"""
+'''
 
-_STAGE2_RENDER_WORKER = r"""
+_STAGE2_RENDER_WORKER = r'''
 from __future__ import annotations
 
 import argparse
@@ -289,9 +271,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--traj_in", required=True)
 parser.add_argument("--stats_in", required=True)
 parser.add_argument("--output_dir", required=True)
-parser.add_argument("--player0_name", default="红方 V2-50Hz")
-parser.add_argument("--player1_name", default="蓝方 V2-50Hz")
+parser.add_argument("--player0_name", default="红方(左)")
+parser.add_argument("--player1_name", default="蓝方(右)")
 parser.add_argument("--rallies_per_part", type=int, default=25)
+parser.add_argument("--full_name", default="match_100rallies_full.mp4")
 parser.add_argument("--width", type=int, default=1280)
 parser.add_argument("--height", type=int, default=720)
 parser.add_argument("--render_stride", type=int, default=2)
@@ -312,10 +295,12 @@ import imageio.v2 as imageio
 import imageio_ffmpeg
 import numpy as np
 import omni.replicator.core as rep
+import omni.usd
 import torch
 from isaaclab.envs import ManagerBasedEnvCfg
 from isaaclab_tasks.utils.hydra import hydra_task_config
 from PIL import Image, ImageDraw, ImageFont
+from pxr import Gf, Sdf, UsdGeom, UsdShade
 
 import badmintonlab_game.tasks  # noqa: F401
 from render_scene import MatchVisuals
@@ -331,9 +316,74 @@ def _font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
-F_SCORE = _font(26, True)
+F_TEAM = _font(24, True)
+F_SCORE = _font(32, True)
 F_SUB = _font(18, False)
+F_POPUP = _font(30, True)
 F_BANNER = _font(34, True)
+
+RED_RGB = (232, 58, 58)
+BLUE_RGB = (46, 134, 245)
+
+
+def _make_team_material(stage, path: str, diffuse: tuple[float, float, float], emissive: tuple[float, float, float]):
+    mat = UsdShade.Material.Define(stage, path)
+    shader = UsdShade.Shader.Define(stage, path + "/Shader")
+    shader.CreateIdAttr("UsdPreviewSurface")
+    shader.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*diffuse))
+    shader.CreateInput("emissiveColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*emissive))
+    shader.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.45)
+    shader.CreateInput("metallic", Sdf.ValueTypeNames.Float).Set(0.15)
+    mat.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), "surface")
+    return mat
+
+
+def _wrap_team_spawn(orig_func, side: int, diffuse: tuple[float, float, float], emissive: tuple[float, float, float]):
+    """Wrap robot URDF spawner BEFORE PhysX starts so Red/Blue jersey materials bind cleanly."""
+    jersey_keywords = ("Trunk", "Waist", "H1", "H2", "Head", "AL1", "AL2", "AR1", "AR2", "Hip", "Shank")
+
+    def _spawn(prim_path, cfg, translation=None, orientation=None, **kwargs):
+        prim = orig_func(prim_path, cfg, translation=translation, orientation=orientation, **kwargs)
+        stage = omni.usd.get_context().get_stage()
+        mat = _make_team_material(stage, f"/World/TeamMaterials/Team{side}", diffuse, emissive)
+        prefix = prim.GetPath().pathString + "/"
+        # Safely de-instance visual children BEFORE simulation starts (same pattern as dual_agent_env_cfg.py)
+        pending = [prim]
+        while pending:
+            cur = pending.pop()
+            if cur.IsInstance():
+                cur.SetInstanceable(False)
+            pending.extend(cur.GetChildren())
+        bound_cnt = 0
+        for p in stage.Traverse():
+            pstr = p.GetPath().pathString
+            if not pstr.startswith(prefix) or "racket" in pstr.lower():
+                continue
+            top_link = pstr[len(prefix) :].split("/")[0]
+            if any(k in top_link for k in jersey_keywords) and p.IsA(UsdGeom.Gprim):
+                UsdShade.MaterialBindingAPI.Apply(p).Bind(mat, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+                bound_cnt += 1
+        print(f"[TeamVisuals] Spawn-colored Robot{side} ({bound_cnt} visual prims)", flush=True)
+        return prim
+
+    return _spawn
+
+
+def _create_team_beacons(stage):
+    """Create glowing Red (left) and Blue (right) 3D overhead beacons + subtle team floor rings."""
+    root = "/World/TeamVisuals"
+    UsdGeom.Xform.Define(stage, root)
+    mat_red_glow = _make_team_material(stage, root + "/MatRedBeacon", (0.98, 0.18, 0.18), (0.75, 0.12, 0.12))
+    mat_blue_glow = _make_team_material(stage, root + "/MatBlueBeacon", (0.16, 0.55, 1.00), (0.10, 0.38, 0.85))
+    beacons = []
+    for side, bmat in ((0, mat_red_glow), (1, mat_blue_glow)):
+        xf = UsdGeom.Xform.Define(stage, f"{root}/Beacon{side}")
+        t_op = xf.AddTranslateOp()
+        sph = UsdGeom.Sphere.Define(stage, f"{root}/Beacon{side}/Orb")
+        sph.CreateRadiusAttr(0.11)
+        UsdShade.MaterialBindingAPI.Apply(sph.GetPrim()).Bind(bmat, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
+        beacons.append(t_op)
+    return beacons[0], beacons[1]
 
 
 def _draw_hud(
@@ -346,7 +396,9 @@ def _draw_hud(
     rally_idx: int,
     total_rallies: int,
     cur_hits: int,
+    server: int,
     last_event: str,
+    score_popup: tuple[int, str] | None = None,
     winner_banner: str | None = None,
 ) -> np.ndarray:
     img = Image.fromarray(frame).convert("RGBA")
@@ -354,36 +406,70 @@ def _draw_hud(
     draw = ImageDraw.Draw(overlay)
     w, h = img.size
 
-    box_w, box_h = min(860, w - 36), 76
+    # Top broadcast scoreboard: LEFT = Red (P0), RIGHT = Blue (P1) — matches camera perspective!
+    box_w, box_h = 840, 84
     x0 = (w - box_w) // 2
     y0 = 14
     draw.rounded_rectangle(
         (x0, y0, x0 + box_w, y0 + box_h),
-        12,
-        fill=(12, 16, 26, 190),
-        outline=(255, 255, 255, 75),
+        14,
+        fill=(12, 16, 26, 200),
+        outline=(255, 255, 255, 85),
         width=1,
     )
-    top_text = f"100 球自对弈   {p0_name}  {s0} : {s1}  {p1_name}"
+
+    # Red left badge
+    red_flash = score_popup is not None and score_popup[0] == 0
+    blue_flash = score_popup is not None and score_popup[0] == 1
+    red_bg = (245, 70, 70, 245) if red_flash else (200, 42, 42, 215)
+    blue_bg = (60, 150, 255, 245) if blue_flash else (34, 108, 220, 215)
+
+    draw.rounded_rectangle((x0 + 14, y0 + 10, x0 + 274, y0 + 48), 9, fill=red_bg, outline=(255, 220, 120, 255) if red_flash else None, width=2 if red_flash else 0)
+    draw.rounded_rectangle((x0 + box_w - 274, y0 + 10, x0 + box_w - 14, y0 + 48), 9, fill=blue_bg, outline=(255, 220, 120, 255) if blue_flash else None, width=2 if blue_flash else 0)
+
+    p0_lbl = f"● {p0_name}" + (" [发]" if server == 0 else "")
+    p1_lbl = ("[发] " if server == 1 else "") + f"{p1_name} ●"
+    w0 = draw.textlength(p0_lbl, font=F_TEAM)
+    w1 = draw.textlength(p1_lbl, font=F_TEAM)
+    draw.text((x0 + 14 + (260 - w0) / 2, y0 + 14), p0_lbl, font=F_TEAM, fill=(255, 255, 255, 255))
+    draw.text((x0 + box_w - 274 + (260 - w1) / 2, y0 + 14), p1_lbl, font=F_TEAM, fill=(255, 255, 255, 255))
+
+    # Center score
+    sc_txt = f"{s0}  :  {s1}"
+    sc_w = draw.textlength(sc_txt, font=F_SCORE)
+    draw.text((x0 + (box_w - sc_w) / 2, y0 + 8), sc_txt, font=F_SCORE, fill=(255, 242, 155, 255))
+
+    # Sub-line
     sub_text = f"第 {rally_idx}/{total_rallies} 球  |  当前 {cur_hits} 拍" + (f"  |  {last_event}" if last_event else "")
-    tw = draw.textlength(top_text, font=F_SCORE)
     sw = draw.textlength(sub_text, font=F_SUB)
-    draw.text((x0 + (box_w - tw) / 2, y0 + 9), top_text, font=F_SCORE, fill=(255, 240, 160, 255))
-    draw.text((x0 + (box_w - sw) / 2, y0 + 46), sub_text, font=F_SUB, fill=(215, 230, 245, 255))
+    draw.text((x0 + (box_w - sw) / 2, y0 + 55), sub_text, font=F_SUB, fill=(215, 230, 245, 255))
+
+    # Point-scored side popup (left side for Red, right side for Blue!)
+    if score_popup is not None and not winner_banner:
+        win_side, msg = score_popup
+        pw = int(draw.textlength(msg, font=F_POPUP)) + 48
+        ph = 58
+        px = (w // 4 - pw // 2) if win_side == 0 else (3 * w // 4 - pw // 2)
+        px = max(24, min(w - pw - 24, px))
+        py = 114
+        bg = (210, 38, 38, 225) if win_side == 0 else (28, 102, 225, 225)
+        draw.rounded_rectangle((px, py, px + pw, py + ph), 12, fill=bg, outline=(255, 235, 130, 240), width=2)
+        tw = draw.textlength(msg, font=F_POPUP)
+        draw.text((px + (pw - tw) / 2, py + 11), msg, font=F_POPUP, fill=(255, 255, 255, 255))
 
     if winner_banner:
-        bw, bh = min(720, w - 80), 84
+        bw, bh = min(760, w - 80), 86
         bx = (w - bw) // 2
         by = (h - bh) // 2
         draw.rounded_rectangle(
             (bx, by, bx + bw, by + bh),
             16,
-            fill=(10, 22, 14, 220),
-            outline=(120, 255, 160, 200),
+            fill=(10, 22, 14, 225),
+            outline=(120, 255, 160, 220),
             width=2,
         )
         btw = draw.textlength(winner_banner, font=F_BANNER)
-        draw.text((bx + (bw - btw) / 2, by + 22), winner_banner, font=F_BANNER, fill=(140, 255, 175, 255))
+        draw.text((bx + (bw - btw) / 2, by + 23), winner_banner, font=F_BANNER, fill=(140, 255, 175, 255))
 
     return np.asarray(Image.alpha_composite(img, overlay).convert("RGB"))
 
@@ -412,6 +498,18 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
     out_dir = Path(args_cli.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    # Wrap robot spawners BEFORE gym.make() so Red (left) vs Blue (right) jersey materials bind pre-PhysX
+    import dataclasses
+
+    env_cfg.scene.robot_0.spawn = dataclasses.replace(
+        env_cfg.scene.robot_0.spawn,
+        func=_wrap_team_spawn(env_cfg.scene.robot_0.spawn.func, 0, (0.86, 0.14, 0.14), (0.10, 0.01, 0.01)),
+    )
+    env_cfg.scene.robot_1.spawn = dataclasses.replace(
+        env_cfg.scene.robot_1.spawn,
+        func=_wrap_team_spawn(env_cfg.scene.robot_1.spawn.func, 1, (0.10, 0.42, 0.94), (0.01, 0.05, 0.12)),
+    )
+
     env = gym.make("BadmintonLab-Game-Play", cfg=env_cfg)
     try:
         raw = env.unwrapped
@@ -419,6 +517,8 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         with torch.no_grad():
             env.reset(seed=42)
         vis = MatchVisuals(raw, args_cli.shuttle_scale)
+        stage = omni.usd.get_context().get_stage()
+        beacon0_op, beacon1_op = _create_team_beacons(stage)
         raw.sim.set_camera_view(tuple(args_cli.camera_eye), tuple(args_cli.camera_target))
         stride = max(1, int(args_cli.render_stride))
         fps = max(1, round(1.0 / (raw.step_dt * stride)))
@@ -443,6 +543,7 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         s1 = 0
         last_event = "比赛开始"
         frames_total = 0
+        sample_saved = False
 
         try:
             for p_idx, start_i in enumerate(range(0, total_rallies, per_part), start=1):
@@ -464,6 +565,7 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                         sh_rs = torch.from_numpy(rec["sh_root"]).to(dev)
                         fhits = rec["frame_hits"]
                         n_f = int(sh_rs.shape[0])
+                        srv = int(rec["server"])
 
                         for k in range(n_f):
                             p0r = r0_rs[k : k + 1].clone()
@@ -481,10 +583,16 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                             raw.scene.write_data_to_sim()
                             raw.sim.forward()
                             vis.update()
+                            # Update 3D overhead Red/Blue beacons cleanly above each robot's head
+                            b0 = p0r[0, :3].tolist()
+                            b1 = p1r[0, :3].tolist()
+                            beacon0_op.Set(Gf.Vec3d(b0[0], b0[1], b0[2] + 0.88))
+                            beacon1_op.Set(Gf.Vec3d(b1[0], b1[1], b1[2] + 0.88))
                             raw.sim.render()
                             frame = rgb.get_data().numpy()[:, :, :3]
 
                             is_last = k == n_f - 1
+                            score_popup = None
                             if is_last:
                                 if rec["winner"] == 0:
                                     s0 += 1
@@ -493,7 +601,8 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                                     s1 += 1
                                     who = args_cli.player1_name
                                 tag = "（发球超高）" if rec["serve_height_fault"] else ("（连击）" if rec["double_hit_fault"] else "")
-                                last_event = f"第{r_idx+1}球({rec['hits']}拍)：{who} 得分{tag}"
+                                last_event = f"上球({rec['hits']}拍)：{who} 得分{tag}"
+                                score_popup = (int(rec["winner"]), f"+1 {who}得分！（{rec['hits']}拍）")
 
                             banner = None
                             if is_last and (r_idx == total_rallies - 1):
@@ -508,7 +617,9 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                                 rally_idx=r_idx + 1,
                                 total_rallies=total_rallies,
                                 cur_hits=int(fhits[k]),
+                                server=srv,
                                 last_event=last_event,
+                                score_popup=score_popup,
                                 winner_banner=banner,
                             )
                             writer.append_data(hud_frame)
@@ -516,8 +627,11 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                             frames_total += 1
 
                             if is_last:
-                                # Brief 0.45 s score beat between rallies (2.0 s after final rally 100)
-                                hold_n = int(2.0 * fps) if (r_idx == total_rallies - 1) else max(4, int(0.45 * fps))
+                                if not sample_saved:
+                                    Image.fromarray(hud_frame).save(out_dir / "preview_colored_sample.png")
+                                    sample_saved = True
+                                # Hold clear Red/Blue "+1 得分!" popup for 0.65 s between rallies
+                                hold_n = int(2.0 * fps) if (r_idx == total_rallies - 1) else max(8, int(0.65 * fps))
                                 for _ in range(hold_n):
                                     writer.append_data(hud_frame)
                                     p_frames += 1
@@ -548,10 +662,9 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
             rgb.detach()
             rp.destroy()
 
-        # Lossless concat into one full 100-rally MP4
         concat_txt = out_dir / "concat_list.txt"
         concat_txt.write_text("\n".join(f"file '{p}'" for p in part_paths) + "\n", encoding="utf-8")
-        full_mp4 = out_dir / "v2_50hz_selfplay_100rallies_full.mp4"
+        full_mp4 = out_dir / args_cli.full_name
         ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
         subprocess.run(
             [ffmpeg_exe, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt), "-c", "copy", str(full_mp4)],
@@ -586,7 +699,7 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
     os._exit(rc)
-"""
+'''
 
 
 def main() -> None:
@@ -594,16 +707,19 @@ def main() -> None:
     parser.add_argument("--export_dir", required=True)
     parser.add_argument("--opponent_checkpoint", default=None)
     parser.add_argument("--opponent_cfg", default=None)
-    parser.add_argument("--player0_name", default="红方 V2-50Hz")
-    parser.add_argument("--player1_name", default="蓝方 V2-50Hz")
+    parser.add_argument("--player0_name", default="红方(左)")
+    parser.add_argument("--player1_name", default="蓝方(右)")
     parser.add_argument("--output_dir", required=True)
-    parser.add_argument("--num_courts", type=int, default=50)
-    parser.add_argument("--rallies_per_court", type=int, default=2)
+    parser.add_argument("--num_courts", type=int, default=100)
+    parser.add_argument("--rallies_per_court", type=int, default=1)
     parser.add_argument("--rallies_per_part", type=int, default=25)
+    parser.add_argument("--full_name", default="match_100rallies_full.mp4")
     parser.add_argument("--render_stride", type=int, default=2)
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--reuse_traj", default=None, help="Existing trajectories .pt to skip Stage 1.")
+    parser.add_argument("--reuse_stats", default=None, help="Existing stats .json paired with --reuse_traj.")
     args = parser.parse_args()
 
     export_dir = Path(args.export_dir).expanduser().resolve()
@@ -614,8 +730,8 @@ def main() -> None:
 
     out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    traj_path = out_dir / "_trajectories_100.pt"
-    stats_path = out_dir / "_stage1_stats.json"
+    traj_path = Path(args.reuse_traj).expanduser().resolve() if args.reuse_traj else (out_dir / "_trajectories_100.pt")
+    stats_path = Path(args.reuse_stats).expanduser().resolve() if args.reuse_stats else (out_dir / "_stage1_stats.json")
 
     with tempfile.TemporaryDirectory(prefix="record_fast100_") as tmp_root:
         stage = Path(tmp_root) / "eval-play"
@@ -637,32 +753,31 @@ def main() -> None:
         env["PYTHONPATH"] = str(stage / "source/badmintonlab_game")
         env["PYTHONUNBUFFERED"] = "1"
 
-        cmd1 = [
-            sys.executable,
-            str(w1),
-            "--player0_checkpoint",
-            str(p0_ckpt),
-            "--player1_checkpoint",
-            str(p1_ckpt),
-            "--num_courts",
-            str(args.num_courts),
-            "--rallies_per_court",
-            str(args.rallies_per_court),
-            "--render_stride",
-            str(args.render_stride),
-            "--seed",
-            str(args.seed),
-            "--traj_out",
-            str(traj_path),
-            "--stats_out",
-            str(stats_path),
-        ]
-        print(
-            f"[Fast100] Stage 1: simulating {args.num_courts}x{args.rallies_per_court} rallies headless...", flush=True
-        )
-        r1 = subprocess.run(cmd1, cwd=str(stage), env=env, check=False)
-        if r1.returncode != 0:
-            raise RuntimeError(f"Stage 1 sim failed with rc={r1.returncode}")
+        if not args.reuse_traj:
+            cmd1 = [
+                sys.executable,
+                str(w1),
+                "--player0_checkpoint",
+                str(p0_ckpt),
+                "--player1_checkpoint",
+                str(p1_ckpt),
+                "--num_courts",
+                str(args.num_courts),
+                "--rallies_per_court",
+                str(args.rallies_per_court),
+                "--render_stride",
+                str(args.render_stride),
+                "--seed",
+                str(args.seed),
+                "--traj_out",
+                str(traj_path),
+                "--stats_out",
+                str(stats_path),
+            ]
+            print(f"[Fast100] Stage 1: simulating {args.num_courts}x{args.rallies_per_court} rallies headless...", flush=True)
+            r1 = subprocess.run(cmd1, cwd=str(stage), env=env, check=False)
+            if r1.returncode != 0:
+                raise RuntimeError(f"Stage 1 sim failed with rc={r1.returncode}")
 
         cmd2 = [
             sys.executable,
@@ -679,6 +794,8 @@ def main() -> None:
             args.player1_name,
             "--rallies_per_part",
             str(args.rallies_per_part),
+            "--full_name",
+            args.full_name,
             "--width",
             str(args.width),
             "--height",
@@ -686,17 +803,10 @@ def main() -> None:
             "--render_stride",
             str(args.render_stride),
         ]
-        print("[Fast100] Stage 2: pure kinematic 50 FPS replay rendering...", flush=True)
+        print("[Fast100] Stage 2: pure kinematic Red-vs-Blue colored replay rendering...", flush=True)
         r2 = subprocess.run(cmd2, cwd=str(stage), env=env, check=False)
         if r2.returncode != 0:
             raise RuntimeError(f"Stage 2 render failed with rc={r2.returncode}")
-
-    # Clean up temporary trajectory cache after MP4s are finalized
-    try:
-        traj_path.unlink(missing_ok=True)
-        stats_path.unlink(missing_ok=True)
-    except OSError:
-        pass
 
 
 if __name__ == "__main__":
