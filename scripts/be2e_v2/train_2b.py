@@ -35,6 +35,11 @@ from swanlab_cli import add_swanlab_args, apply_swanlab_args  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2eV2-Stage2B-v0")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Frozen verified Stage 2A checkpoint (.pt).")
+parser.add_argument(
+    "--stage2b_base_checkpoint",
+    default=None,
+    help="Frozen verified Stage 2B checkpoint (.pt) for dual-frozen Stage 2C whole-body residual adapter mode.",
+)
 parser.add_argument("--log_dir", default=None, help="Explicit output directory.")
 parser.add_argument("--num_envs", type=int, default=None)
 parser.add_argument("--seed", type=int, default=None)
@@ -50,13 +55,17 @@ parser.add_argument(
     help="Zero actor first-layer column for is_serve when warm-starting from a checkpoint with serve-avoidance weights.",
 )
 parser.add_argument(
-    "--std_profile", choices=("default", "polish", "explore", "residual", "residual_polish"), default=None
+    "--std_profile",
+    choices=("default", "polish", "explore", "residual", "residual_polish", "dual_residual"),
+    default=None,
 )
+parser.add_argument("--upper_residual_scale", type=float, default=None)
+parser.add_argument("--offset_residual_scale", type=float, default=None)
 parser.add_argument(
     "--leg_residual_scale",
     type=float,
     default=None,
-    help="Optional override for Stage 2C bounded leg residual scale (e.g. 0.30).",
+    help="Optional override for Stage 2C bounded leg residual scale (e.g. 0.25).",
 )
 parser.add_argument("--keep_checkpoints", type=int, default=5)
 cli_args.add_rsl_rl_args(parser)
@@ -79,6 +88,7 @@ from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
     expand_stage2b_actor_to_2c,
     infer_stage2b_actor_out_dim,
     per_stage2b_std_bounds,
+    zero_init_actor_output,
 )
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
@@ -150,9 +160,18 @@ def main(env_cfg, agent_cfg):
     env_cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
     if not os.path.isfile(env_cfg.stage2a_checkpoint):
         raise FileNotFoundError(f"Frozen Stage 2A checkpoint not found: {env_cfg.stage2a_checkpoint}")
+    if args_cli.stage2b_base_checkpoint:
+        env_cfg.stage2b_base_checkpoint = os.path.abspath(args_cli.stage2b_base_checkpoint)
+        if not os.path.isfile(env_cfg.stage2b_base_checkpoint):
+            raise FileNotFoundError(f"Frozen Stage 2B base checkpoint not found: {env_cfg.stage2b_base_checkpoint}")
+    if args_cli.upper_residual_scale is not None:
+        env_cfg.upper_residual_scale = float(args_cli.upper_residual_scale)
+    if args_cli.offset_residual_scale is not None:
+        env_cfg.offset_residual_scale = float(args_cli.offset_residual_scale)
     if args_cli.leg_residual_scale is not None:
         env_cfg.leg_residual_scale = float(args_cli.leg_residual_scale)
-    use_leg_res = float(getattr(env_cfg, "leg_residual_scale", 0.0)) > 0.0
+    use_dual_res = bool(getattr(env_cfg, "stage2b_base_checkpoint", ""))
+    use_leg_res = use_dual_res or (float(getattr(env_cfg, "leg_residual_scale", 0.0)) > 0.0)
     if use_leg_res:
         env_cfg.action_space = STAGE2C_ACTION_DIM
 
@@ -173,11 +192,13 @@ def main(env_cfg, agent_cfg):
     run_name = os.path.basename(log_dir)
     env_cfg.log_dir = log_dir
 
-    stage_tag = "v2-2C" if use_leg_res else "v2-2B"
+    stage_tag = "v2-2C-DualRes" if use_dual_res else ("v2-2C" if use_leg_res else "v2-2B")
     print(
         f"[{stage_tag}] task={args_cli.task} envs={env_cfg.scene.num_envs} "
         f"dt={env_cfg.sim.dt}x{env_cfg.decimation} delay={env_cfg.delay_s} "
-        f"leg_res_scale={env_cfg.leg_residual_scale} stage2a={env_cfg.stage2a_checkpoint} log_dir={log_dir}",
+        f"res_scales=({env_cfg.upper_residual_scale},{env_cfg.offset_residual_scale},{env_cfg.leg_residual_scale}) "
+        f"stage2a={env_cfg.stage2a_checkpoint} stage2b_base={env_cfg.stage2b_base_checkpoint or 'none'} "
+        f"log_dir={log_dir}",
         flush=True,
     )
 
@@ -195,6 +216,9 @@ def main(env_cfg, agent_cfg):
                 "sim_dt": env_cfg.sim.dt,
                 "decimation": env_cfg.decimation,
                 "stage2a_checkpoint": env_cfg.stage2a_checkpoint,
+                "stage2b_base_checkpoint": env_cfg.stage2b_base_checkpoint,
+                "upper_residual_scale": float(env_cfg.upper_residual_scale),
+                "offset_residual_scale": float(env_cfg.offset_residual_scale),
                 "leg_residual_scale": float(env_cfg.leg_residual_scale),
             },
         )
@@ -204,7 +228,11 @@ def main(env_cfg, agent_cfg):
         runner = V2OnPolicyRunner(vec_env, runner_cfg, log_dir=log_dir, device=agent_cfg.device)
         runner.add_git_repo_to_log(__file__)
 
-        default_prof = "residual" if use_leg_res else ("polish" if args_cli.init_checkpoint else "default")
+        default_prof = (
+            "dual_residual"
+            if use_dual_res
+            else ("residual" if use_leg_res else ("polish" if args_cli.init_checkpoint else "default"))
+        )
         std_profile = args_cli.std_profile or default_prof
         init_s, min_s, max_s = per_stage2b_std_bounds(std_profile, include_leg_residual=use_leg_res)
         if not agent_cfg.resume:
@@ -233,11 +261,22 @@ def main(env_cfg, agent_cfg):
                 f"with std_profile={std_profile}",
                 flush=True,
             )
+        elif use_dual_res:
+            zero_init_actor_output(runner.alg.policy.actor)
+            print(
+                f"[{stage_tag}] Zero-initialized 25-D dual-frozen residual adapter output layer "
+                f"(exact Iter-0 parity with frozen Stage 2A + Stage 2B, std_profile={std_profile})",
+                flush=True,
+            )
 
         orig_save = runner.save
 
         def save_and_prune(path: str, infos=None):
             merged_infos = dict(infos) if isinstance(infos, dict) else {}
+            merged_infos["residual_mode"] = "dual_frozen" if use_dual_res else ("leg_only" if use_leg_res else "none")
+            merged_infos["stage2b_base_checkpoint"] = env_cfg.stage2b_base_checkpoint
+            merged_infos["upper_residual_scale"] = float(env_cfg.upper_residual_scale)
+            merged_infos["offset_residual_scale"] = float(env_cfg.offset_residual_scale)
             merged_infos["leg_residual_scale"] = float(env_cfg.leg_residual_scale)
             orig_save(path, infos=merged_infos)
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)

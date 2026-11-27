@@ -110,27 +110,37 @@ class V2Stage2BPPORunnerCfg(V2Stage2AFastPPORunnerCfg):
 
 
 @configclass
-class V2Stage2CAlgorithmCfg(V2Stage2BAlgorithmCfg):
-    """Conservative trust-region Multi-Critic PPO for Stage 2C whole-body leg-residual co-adaptation."""
+class V2Stage2CActorCriticCfg(V2MultiCriticActorCriticCfg):
+    """Compact 25-D residual adapter actor + high-capacity 3-head critic for dual-frozen Stage 2C."""
 
-    head_adv_weights: tuple[float, ...] = (1.0, 0.40, 0.08)
+    actor_hidden_dims: list[int] = (256, 256)
+    critic_hidden_dims: list[int] = (512, 256, 256)
+    init_noise_std: float = 0.25
+
+
+@configclass
+class V2Stage2CAlgorithmCfg(V2Stage2BAlgorithmCfg):
+    """Task-prioritized Multi-Critic PPO for Stage 2C dual-frozen whole-body residual co-adaptation."""
+
+    head_adv_weights: tuple[float, ...] = (1.0, 0.15, 0.03)
     num_learning_epochs: int = 4
     num_mini_batches: int = 16
-    entropy_coef: float = 0.0010
-    learning_rate: float = 1.0e-4
+    entropy_coef: float = 0.0005
+    learning_rate: float = 1.5e-4
     critic_learning_rate: float = 5.0e-4
     desired_kl: float = 0.015
-    max_kl: float = 0.035
+    max_kl: float = 0.04
     min_actor_lr: float = 1.0e-5
     max_actor_lr: float = 3.0e-4
     critic_warmup_max_iterations: int = 10
-    actor_warmup_iterations: int = 6
+    actor_warmup_iterations: int = 5
 
 
 @configclass
 class V2Stage2CPPORunnerCfg(V2Stage2BPPORunnerCfg):
     num_steps_per_env = 24
-    max_iterations = 350
+    max_iterations = 250
     save_interval = 50
     experiment_name = "t1_be2e_v2_s2c"
+    policy = V2Stage2CActorCriticCfg()
     algorithm = V2Stage2CAlgorithmCfg()

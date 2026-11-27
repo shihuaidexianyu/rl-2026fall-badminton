@@ -167,23 +167,50 @@ def main(env_cfg, agent_cfg):
     stage2a_actor, _, _ = _load_frozen_ln_actor(
         args_cli.stage2a_checkpoint, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, agent_cfg.device
     )
-    stage2b_actor, s2b_out_dim, s2b_infos = _load_frozen_ln_actor(
+    loaded_2b, s2b_out_dim, s2b_infos = _load_frozen_ln_actor(
         args_cli.stage2b_checkpoint, STAGE2B_ACTOR_DIM, None, agent_cfg.device
     )
     if s2b_out_dim not in (STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM):
         raise ValueError(f"Unsupported Stage 2B/2C actor out_dim={s2b_out_dim} in {args_cli.stage2b_checkpoint}")
-    if args_cli.leg_residual_scale is not None:
-        leg_res_scale = float(args_cli.leg_residual_scale)
-    elif "leg_residual_scale" in s2b_infos:
-        leg_res_scale = float(s2b_infos["leg_residual_scale"])
+    residual_actor = None
+    res_mode = str(s2b_infos.get("residual_mode", "none"))
+    if res_mode == "dual_frozen":
+        base_2b_ckpt = str(s2b_infos.get("stage2b_base_checkpoint", ""))
+        if not base_2b_ckpt or not os.path.isfile(base_2b_ckpt):
+            raise FileNotFoundError(f"Stage 2C dual_frozen base checkpoint missing: {base_2b_ckpt!r}")
+        stage2b_actor, _, _ = _load_frozen_ln_actor(
+            base_2b_ckpt, STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, agent_cfg.device
+        )
+        residual_actor = loaded_2b
+        env_cfg.selfplay.upper_residual_scale = float(s2b_infos.get("upper_residual_scale", 0.25))
+        env_cfg.selfplay.offset_residual_scale = float(s2b_infos.get("offset_residual_scale", 0.25))
+        env_cfg.selfplay.leg_residual_scale = float(
+            args_cli.leg_residual_scale
+            if args_cli.leg_residual_scale is not None
+            else s2b_infos.get("leg_residual_scale", DEFAULT_LEG_RESIDUAL_SCALE)
+        )
+        print(
+            f"[Stage3-V2] Loaded dual-frozen Stage 2C adapter ({args_cli.stage2b_checkpoint}) over base "
+            f"{base_2b_ckpt} | scales=({env_cfg.selfplay.upper_residual_scale},"
+            f"{env_cfg.selfplay.offset_residual_scale},{env_cfg.selfplay.leg_residual_scale})",
+            flush=True,
+        )
     else:
-        leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
-    env_cfg.selfplay.leg_residual_scale = leg_res_scale
-    print(f"[Stage3-V2] Loaded Stage 2B/2C actor out_dim={s2b_out_dim}, leg_residual_scale={leg_res_scale}", flush=True)
+        stage2b_actor = loaded_2b
+        if args_cli.leg_residual_scale is not None:
+            leg_res_scale = float(args_cli.leg_residual_scale)
+        elif "leg_residual_scale" in s2b_infos:
+            leg_res_scale = float(s2b_infos["leg_residual_scale"])
+        else:
+            leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
+        env_cfg.selfplay.leg_residual_scale = leg_res_scale
+        print(f"[Stage3-V2] Loaded Stage 2B/2C actor out_dim={s2b_out_dim}, leg_residual_scale={leg_res_scale}", flush=True)
 
     raw_env = gym.make(args_cli.task, cfg=env_cfg)
     try:
-        vec_env = V2SelfPlayHierarchicalVecEnv(raw_env, stage2a_actor, stage2b_actor, selfplay_cfg=env_cfg.selfplay)
+        vec_env = V2SelfPlayHierarchicalVecEnv(
+            raw_env, stage2a_actor, stage2b_actor, residual_actor=residual_actor, selfplay_cfg=env_cfg.selfplay
+        )
         runner_cfg = apply_swanlab_args(
             agent_cfg.to_dict(),
             args_cli,

@@ -303,8 +303,15 @@ class RuleTacticalActorV2(nn.Module):
         return torch.atanh(torch.stack((u0, u1, u2, u3, u4, u5), dim=-1))
 
 
+class ZeroResidualActorV2(nn.Module):
+    """TorchScriptable no-op residual adapter used when Stage 2C dual-frozen residual is disabled."""
+
+    def forward(self, obs_2b: torch.Tensor) -> torch.Tensor:
+        return torch.zeros((obs_2b.shape[0], 25), device=obs_2b.device, dtype=obs_2b.dtype)
+
+
 class Stage4V2HierarchicalPolicy(nn.Module):
-    """Single-file TorchScript ``be2e_v2`` policy (Stage 3 + ballistic_solver + Stage 2B + Stage 2A)."""
+    """Single-file TorchScript ``be2e_v2`` policy (Stage 3 + ballistic_solver + Stage 2B [+ 2C residual] + Stage 2A)."""
 
     def __init__(
         self,
@@ -313,12 +320,15 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         high_level_actor: nn.Module,
         *,
         contract: V2ActionContract,
+        residual_actor: nn.Module | None = None,
         high_level_period: int = 10,
         latch_time_s: float = 0.28,
         offset_max_xy: float = 0.65,
         offset_max_yaw: float = 1.25,
         offset_h_min: float = 0.54,
         offset_h_max: float = 0.70,
+        upper_residual_scale: float = 0.0,
+        offset_residual_scale: float = 0.0,
         leg_residual_scale: float = 0.0,
         out_margin_m: float = 0.025,
         net_margin_m: float = 0.015,
@@ -329,12 +339,16 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         self.stage2a_actor = stage2a_actor
         self.stage2b_actor = stage2b_actor
         self.high_level_actor = high_level_actor
+        self.use_dual_residual = residual_actor is not None
+        self.residual_actor: nn.Module = residual_actor if residual_actor is not None else ZeroResidualActorV2()
         self.high_level_period = int(high_level_period)
         self.latch_time_s = float(latch_time_s)
         self.offset_max_xy = float(offset_max_xy)
         self.offset_max_yaw = float(offset_max_yaw)
         self.offset_h_min = float(offset_h_min)
         self.offset_h_max = float(offset_h_max)
+        self.upper_residual_scale = float(upper_residual_scale)
+        self.offset_residual_scale = float(offset_residual_scale)
         self.leg_residual_scale = float(leg_residual_scale)
         self.out_margin_m = float(out_margin_m)
         self.net_margin_m = float(net_margin_m)
@@ -662,7 +676,16 @@ class Stage4V2HierarchicalPolicy(nn.Module):
             dim=-1,
         ).clamp(-5.0, 5.0)
 
-        a_2b_dev = self.stage2b_actor(obs_2b.to(inference_device))
+        obs_2b_dev = obs_2b.to(inference_device)
+        a_2b_dev = self.stage2b_actor(obs_2b_dev)
+        delta_leg_dual = torch.zeros((n, 12), device=inference_device, dtype=a_2b_dev.dtype)
+        if self.use_dual_residual:
+            res_dev = self.residual_actor(obs_2b_dev)
+            act_dev = act_3.to(inference_device)
+            delta_up = torch.tanh(res_dev[:, 0:9]) * self.upper_residual_scale * act_dev
+            delta_off = torch.tanh(res_dev[:, 9:13]) * self.offset_residual_scale * act_dev
+            delta_leg_dual = torch.tanh(res_dev[:, 13:25]) * self.leg_residual_scale * act_dev
+            a_2b_dev = a_2b_dev + torch.cat((delta_up, delta_off), dim=-1)
         a_2b_cpu = a_2b_dev.cpu()
 
         # Push pre-action (q_upper_t, a_2b_{t-1}) for next tick -> exact stage2b_env.py timing
@@ -733,7 +756,9 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         ).clamp(-5.0, 5.0)
 
         a_leg_dev = self.stage2a_actor(obs_2a.to(inference_device))
-        if self.leg_residual_scale > 0.0 and a_2b_dev.shape[1] >= 25:
+        if self.use_dual_residual:
+            a_leg_dev = a_leg_dev + delta_leg_dual
+        elif self.leg_residual_scale > 0.0 and a_2b_dev.shape[1] >= 25:
             delta_a_leg_dev = torch.tanh(a_2b_dev[:, 13:25]) * self.leg_residual_scale * act_3.to(inference_device)
             a_leg_dev = a_leg_dev + delta_a_leg_dev
         a_leg_cpu = a_leg_dev.cpu()

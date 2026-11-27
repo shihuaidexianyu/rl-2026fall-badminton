@@ -19,10 +19,15 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--checkpoint", required=True, help="Trained Stage 2B (13-D) or Stage 2C (25-D) checkpoint .pt.")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Frozen Stage 2A checkpoint .pt.")
 parser.add_argument(
+    "--stage2b_base_checkpoint",
+    default=None,
+    help="Optional override for frozen Stage 2B base checkpoint (auto-read from Stage 2C dual_frozen checkpoint).",
+)
+parser.add_argument(
     "--leg_residual_scale",
     type=float,
     default=None,
-    help="Override Stage 2C leg residual scale (auto-detected from checkpoint infos or 0.30 for 25-D).",
+    help="Override Stage 2C leg residual scale (auto-detected from checkpoint infos or 0.25 for 25-D).",
 )
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--seed", type=int, default=42)
@@ -65,7 +70,7 @@ from isaaclab.utils.math import quat_from_euler_xyz  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 
-def _load_deterministic_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, float]:
+def _load_deterministic_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, dict]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = ckpt["model_state_dict"]
     out_dim = infer_stage2b_actor_out_dim(sd)
@@ -75,14 +80,21 @@ def _load_deterministic_actor_2b(ckpt_path: str, device: torch.device) -> tuple[
     actor.load_state_dict(actor_sd, strict=True)
     actor.eval()
     infos = ckpt.get("infos") if isinstance(ckpt.get("infos"), dict) else {}
-    saved_scale = infos.get("leg_residual_scale")
-    if args_cli.leg_residual_scale is not None:
-        leg_scale = float(args_cli.leg_residual_scale)
-    elif saved_scale is not None:
-        leg_scale = float(saved_scale)
-    else:
-        leg_scale = DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0
-    return actor, out_dim, leg_scale
+    res_mode = str(infos.get("residual_mode", "leg_only" if out_dim >= STAGE2C_ACTION_DIM else "none"))
+    base_ckpt = args_cli.stage2b_base_checkpoint or str(infos.get("stage2b_base_checkpoint", ""))
+    leg_scale = (
+        float(args_cli.leg_residual_scale)
+        if args_cli.leg_residual_scale is not None
+        else float(infos.get("leg_residual_scale", DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0))
+    )
+    meta = {
+        "residual_mode": res_mode,
+        "stage2b_base_checkpoint": base_ckpt,
+        "upper_residual_scale": float(infos.get("upper_residual_scale", 0.0)),
+        "offset_residual_scale": float(infos.get("offset_residual_scale", 0.0)),
+        "leg_residual_scale": leg_scale,
+    }
+    return actor, out_dim, meta
 
 
 def _reset_robot_clean(env_u, xy: torch.Tensor, yaw: torch.Tensor, subtask: int) -> None:
@@ -111,6 +123,8 @@ def _reset_robot_clean(env_u, xy: torch.Tensor, yaw: torch.Tensor, subtask: int)
     env_u.episode_length_buf.zero_()
     env_u.a_2b.zero_()
     env_u.prev_a_2b.zero_()
+    env_u.delta_a_2b.zero_()
+    env_u.prev_delta_a_2b.zero_()
     env_u.delta_a_leg.zero_()
     env_u.prev_delta_a_leg.zero_()
     env_u.a_leg.zero_()
@@ -183,13 +197,18 @@ def _step_frozen(env_u, actor_2b: torch.nn.Module) -> torch.Tensor:
 
 @hydra_task_config("T1-Be2eV2-Stage2B-v0", "rsl_rl_cfg_entry_point")
 def main(env_cfg, _agent_cfg):
-    probe_actor, out_dim, leg_scale = _load_deterministic_actor_2b(args_cli.checkpoint, torch.device("cpu"))
+    probe_actor, out_dim, meta = _load_deterministic_actor_2b(args_cli.checkpoint, torch.device("cpu"))
     del probe_actor
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.episode_length_s = 20.0
     env_cfg.seed = args_cli.seed
     env_cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
-    env_cfg.leg_residual_scale = leg_scale
+    env_cfg.stage2b_base_checkpoint = (
+        os.path.abspath(meta["stage2b_base_checkpoint"]) if meta["stage2b_base_checkpoint"] else ""
+    )
+    env_cfg.upper_residual_scale = meta["upper_residual_scale"]
+    env_cfg.offset_residual_scale = meta["offset_residual_scale"]
+    env_cfg.leg_residual_scale = meta["leg_residual_scale"]
     if out_dim >= STAGE2C_ACTION_DIM:
         env_cfg.action_space = STAGE2C_ACTION_DIM
     if args_cli.device is not None:
@@ -201,14 +220,14 @@ def main(env_cfg, _agent_cfg):
         env_u = env.unwrapped
         n, dev = env_u.num_envs, env_u.device
         all_ids = torch.arange(n, device=dev, dtype=torch.long)
-        actor_2b, out_dim, leg_scale = _load_deterministic_actor_2b(args_cli.checkpoint, dev)
+        actor_2b, out_dim, meta = _load_deterministic_actor_2b(args_cli.checkpoint, dev)
         gen = torch.Generator(device=dev).manual_seed(args_cli.seed)
 
         results: dict = {
             "checkpoint": str(args_cli.checkpoint),
             "stage2a_checkpoint": str(args_cli.stage2a_checkpoint),
             "action_dim": out_dim,
-            "leg_residual_scale": leg_scale,
+            **meta,
             "num_envs": n,
             "dt": env_u.physics_dt,
         }

@@ -10,17 +10,21 @@ from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import build_ln_mlp
 from badmintonlab_game.be2e_v2.obs_2b import (
     DEFAULT_LEG_RESIDUAL_SCALE,
+    DEFAULT_OFFSET_RESIDUAL_SCALE,
+    DEFAULT_UPPER_RESIDUAL_SCALE,
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
     STAGE2B_ACTOR_DIM,
     STAGE2C_ACTION_DIM,
     build_stage2b_actor_obs,
+    decode_dual_residual,
     decode_leg_residual,
     decode_stage2b_offset,
     expand_stage2b_actor_to_2c,
     infer_stage2b_actor_out_dim,
     pack_multi_height_intercepts,
     per_stage2b_std_bounds,
+    zero_init_actor_output,
 )
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM, build_stage2a_actor_obs, compute_ready_gate
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, READY_ROOT_Z, V2ActionContract
@@ -319,3 +323,76 @@ def test_stage2c_leg_residual_expansion_bounds_and_torchscript_symmetry(tmp_path
         # During OOB non-strike (should_hit=False), leg residual is gated to exact 0.0 -> matches pure Stage 2A!
         oob_raw = _make_raw_obs(side=0, ball_pos=(1.0, 0.0, 2.6), ball_vel=(-18.0, 0.0, 4.5), reset=True)
         torch.testing.assert_close(loaded_2c(oob_raw), eager_2c_nores(oob_raw), atol=2e-6, rtol=2e-6)
+
+
+def test_stage2c_dual_frozen_residual_adapter_torchscript_parity_and_gating(tmp_path: Path):
+    torch.manual_seed(31)
+
+    # 1. Decode bounds + non-strike gating for dual residual
+    raw_25 = torch.cat((torch.full((2, STAGE2B_ACTION_DIM), 50.0), torch.full((2, NUM_LEG_JOINTS), -50.0)), dim=-1)
+    d2b, dleg = decode_dual_residual(
+        raw_25,
+        upper_scale=DEFAULT_UPPER_RESIDUAL_SCALE,
+        offset_scale=DEFAULT_OFFSET_RESIDUAL_SCALE,
+        leg_scale=DEFAULT_LEG_RESIDUAL_SCALE,
+        non_strike_mask=torch.tensor([False, True]),
+    )
+    torch.testing.assert_close(d2b[0, :9], torch.full((9,), DEFAULT_UPPER_RESIDUAL_SCALE), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(d2b[0, 9:13], torch.full((4,), DEFAULT_OFFSET_RESIDUAL_SCALE), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dleg[0], torch.full((NUM_LEG_JOINTS,), -DEFAULT_LEG_RESIDUAL_SCALE), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(d2b[1], torch.zeros(STAGE2B_ACTION_DIM), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dleg[1], torch.zeros(NUM_LEG_JOINTS), atol=1e-6, rtol=1e-6)
+
+    # 2. Zero-init Iter-0 exact parity with pure frozen Stage 2A + Stage 2B
+    s2a = build_ln_mlp(STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, (64, 64)).eval()
+    s2b = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, (64, 64)).eval()
+    res_zero = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2C_ACTION_DIM, (64, 64)).eval()
+    zero_init_actor_output(res_zero)
+    hl = RuleTacticalActorV2().eval()
+    contract = V2ActionContract()
+
+    pol_base = Stage4V2HierarchicalPolicy(s2a, s2b, hl, contract=contract).eval()
+    pol_iter0 = Stage4V2HierarchicalPolicy(
+        s2a,
+        s2b,
+        hl,
+        contract=contract,
+        residual_actor=res_zero,
+        upper_residual_scale=DEFAULT_UPPER_RESIDUAL_SCALE,
+        offset_residual_scale=DEFAULT_OFFSET_RESIDUAL_SCALE,
+        leg_residual_scale=DEFAULT_LEG_RESIDUAL_SCALE,
+    ).eval()
+    with torch.inference_mode():
+        raw_in = _make_raw_obs(side=0, reset=True)
+        torch.testing.assert_close(pol_iter0(raw_in), pol_base(raw_in), atol=1e-6, rtol=1e-6)
+
+    # 3. Non-zero dual residual adapter: TorchScript parity, 180-deg symmetry, upper+lower active, OOB exact 0
+    res_active = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2C_ACTION_DIM, (64, 64)).eval()
+    eager_dual = Stage4V2HierarchicalPolicy(
+        s2a,
+        s2b,
+        hl,
+        contract=contract,
+        residual_actor=res_active,
+        upper_residual_scale=DEFAULT_UPPER_RESIDUAL_SCALE,
+        offset_residual_scale=DEFAULT_OFFSET_RESIDUAL_SCALE,
+        leg_residual_scale=DEFAULT_LEG_RESIDUAL_SCALE,
+    ).eval()
+    scripted_dual = torch.jit.script(eager_dual)
+    save_path = tmp_path / "stage4_v2_dual_res.pt"
+    scripted_dual.save(str(save_path))
+    loaded_dual = torch.jit.load(str(save_path), map_location="cpu").eval()
+
+    with torch.inference_mode():
+        pair = torch.cat((_make_raw_obs(side=0, reset=True), _make_raw_obs(side=1, reset=True)), dim=0)
+        out_e = eager_dual(pair)
+        out_l = loaded_dual(pair)
+        out_b = pol_base(pair)
+        torch.testing.assert_close(out_l, out_e, atol=2e-6, rtol=2e-6)
+        torch.testing.assert_close(out_l[0], out_l[1], atol=1e-5, rtol=1e-5)
+        # Both upper and lower joints actively co-adapt during strike
+        assert float((out_e[:, contract.upper_idx] - out_b[:, contract.upper_idx]).abs().max()) > 1e-3
+        assert float((out_e[:, contract.leg_idx] - out_b[:, contract.leg_idx]).abs().max()) > 1e-3
+        # During OOB let-go (should_hit=False), ALL 25 residuals gate to 0 -> matches frozen base bit-for-bit!
+        oob_raw = _make_raw_obs(side=0, ball_pos=(1.0, 0.0, 2.6), ball_vel=(-18.0, 0.0, 4.5), reset=True)
+        torch.testing.assert_close(loaded_dual(oob_raw), pol_base(oob_raw), atol=2e-6, rtol=2e-6)

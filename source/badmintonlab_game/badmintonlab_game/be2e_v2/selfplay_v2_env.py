@@ -42,6 +42,7 @@ from .obs_2b import (
     STAGE2C_ACTION_DIM,
     UpperHistoryBuffer,
     build_stage2b_actor_obs,
+    decode_dual_residual,
     decode_leg_residual,
     decode_stage2b_offset,
     pack_multi_height_intercepts,
@@ -69,6 +70,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         stage2a_actor: nn.Module,
         stage2b_actor: nn.Module,
         *,
+        residual_actor: nn.Module | None = None,
         selfplay_cfg: Any | None = None,
         baseline: RuleTacticalBaseline | None = None,
         pool: PFSPOpponentPool | None = None,
@@ -100,6 +102,8 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         self.offset_max_yaw = float(getattr(sp, "offset_max_yaw", 1.25))
         self.offset_h_min = float(getattr(sp, "offset_h_min", 0.54))
         self.offset_h_max = float(getattr(sp, "offset_h_max", 0.70))
+        self.upper_residual_scale = float(getattr(sp, "upper_residual_scale", 0.0))
+        self.offset_residual_scale = float(getattr(sp, "offset_residual_scale", 0.0))
         self.leg_residual_scale = float(getattr(sp, "leg_residual_scale", 0.0))
         self.action_target_overshoot_scale = float(getattr(sp, "v2_action_target_overshoot_scale", 2.2))
 
@@ -107,10 +111,14 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
 
         self.stage2a_actor = stage2a_actor.to(self.device).eval()
         self.stage2b_actor = stage2b_actor.to(self.device).eval()
+        self.residual_actor = residual_actor.to(self.device).eval() if residual_actor is not None else None
         for p in self.stage2a_actor.parameters():
             p.requires_grad_(False)
         for p in self.stage2b_actor.parameters():
             p.requires_grad_(False)
+        if self.residual_actor is not None:
+            for p in self.residual_actor.parameters():
+                p.requires_grad_(False)
         self.baseline = (baseline or RuleTacticalBaseline()).to(self.device).eval()
         self.live_policy = live_policy
 
@@ -446,8 +454,27 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                 }
             )
 
-        # Batched Stage 2B inference for both sides
-        a_2b_both = self.stage2b_actor(torch.cat(obs_2b_sides, dim=0)).split(self.court_count, dim=0)
+        # Batched Stage 2B (+ optional dual-frozen Stage 2C residual adapter) inference for both sides
+        obs_2b_cat = torch.cat(obs_2b_sides, dim=0)
+        a_2b_raw_both = self.stage2b_actor(obs_2b_cat).split(self.court_count, dim=0)
+        if self.residual_actor is not None:
+            res_both = self.residual_actor(obs_2b_cat).split(self.court_count, dim=0)
+            a_2b_both_list: list[torch.Tensor] = []
+            d_leg_dual_both: list[torch.Tensor] = []
+            for side in (0, 1):
+                d_2b, d_leg = decode_dual_residual(
+                    res_both[side],
+                    upper_scale=self.upper_residual_scale,
+                    offset_scale=self.offset_residual_scale,
+                    leg_scale=self.leg_residual_scale,
+                    non_strike_mask=side_cache[side]["i_non_strike"],
+                )
+                a_2b_both_list.append(a_2b_raw_both[side] + d_2b)
+                d_leg_dual_both.append(d_leg)
+            a_2b_both = (a_2b_both_list[0], a_2b_both_list[1])
+        else:
+            a_2b_both = a_2b_raw_both
+            d_leg_dual_both = []
 
         obs_2a_sides: list[torch.Tensor] = []
         for side in (0, 1):
@@ -515,7 +542,9 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         for side in (0, 1):
             self._leg_hist[side].push(side_cache[side]["q_rel_ready"][:, self.leg_idx], self._a_leg[side])
             a_leg_side = a_leg_both[side]
-            if self.leg_residual_scale > 0.0 and a_2b_both[side].shape[1] >= STAGE2C_ACTION_DIM:
+            if self.residual_actor is not None:
+                a_leg_side = a_leg_side + d_leg_dual_both[side]
+            elif self.leg_residual_scale > 0.0 and a_2b_both[side].shape[1] >= STAGE2C_ACTION_DIM:
                 a_leg_side = a_leg_side + decode_leg_residual(
                     a_2b_both[side][:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM],
                     max_residual=self.leg_residual_scale,

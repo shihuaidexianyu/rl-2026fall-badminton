@@ -28,10 +28,12 @@ from badmintonlab_game.be2e_v2.ballistic_solver import predict_multi_height_inte
 from badmintonlab_game.be2e_v2.obs_2b import (
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
+    STAGE2B_ACTOR_DIM,
     STAGE2C_ACTION_DIM,
     UpperHistoryBuffer,
     build_stage2b_actor_obs,
     build_stage2b_critic_obs,
+    decode_dual_residual,
     decode_leg_residual,
     decode_stage2b_offset,
     pack_multi_height_intercepts,
@@ -94,6 +96,21 @@ def _load_frozen_stage2a_actor(ckpt_path: str, device: torch.device) -> torch.nn
     return actor
 
 
+def _load_frozen_stage2b_actor(ckpt_path: str, device: torch.device) -> torch.nn.Module | None:
+    if not ckpt_path:
+        return None
+    ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+    sd = ckpt["model_state_dict"]
+    hdims = infer_ln_mlp_hidden_dims(sd, "actor.")
+    actor = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, hdims).to(device)
+    actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
+    actor.load_state_dict(actor_sd, strict=True)
+    actor.eval()
+    for p in actor.parameters():
+        p.requires_grad_(False)
+    return actor
+
+
 class T1Be2eV2Stage2BEnv(DirectRLEnv):
     """Stage 2B 1 ms x 20 upper-body hitting & 4D lower-offset environment with frozen Stage 2A chassis."""
 
@@ -140,16 +157,22 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.robot_weight = float(robot.root_physx_view.get_masses()[0].sum()) * abs(self.cfg.gravity_z)
 
         self.stage2a_actor = _load_frozen_stage2a_actor(self.cfg.stage2a_checkpoint, dev)
+        self.stage2b_base_actor = _load_frozen_stage2b_actor(self.cfg.stage2b_base_checkpoint, dev)
         self.rew_weights = Stage2BRewardWeights()
         self.reward_stats = RewardStatsTracker(STAGE2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self.leg_history = LegHistoryBuffer(n, dev)
         self.upper_history = UpperHistoryBuffer(n, dev)
 
-        # Action & target buffers (13-D Stage 2B obs history + optional 12-D Stage 2C leg residual)
+        # Action & target buffers (13-D Stage 2B obs history + optional Stage 2C dual/leg residual)
+        self.upper_residual_scale = float(self.cfg.upper_residual_scale)
+        self.offset_residual_scale = float(self.cfg.offset_residual_scale)
         self.leg_residual_scale = float(self.cfg.leg_residual_scale)
-        self.use_leg_residual = self.leg_residual_scale > 0.0
+        self.use_dual_residual = self.stage2b_base_actor is not None
+        self.use_leg_residual = self.use_dual_residual or (self.leg_residual_scale > 0.0)
         self.a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
         self.prev_a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
+        self.delta_a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
+        self.prev_delta_a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
         self.delta_a_leg = torch.zeros((n, NUM_LEG_JOINTS), device=dev)
         self.prev_delta_a_leg = torch.zeros((n, NUM_LEG_JOINTS), device=dev)
         self.a_leg = torch.zeros((n, len(LEG_JOINT_INDICES)), device=dev)
@@ -264,6 +287,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.ep_ready_upper_rms_cnt = torch.zeros(n, device=dev)
         self.ep_leg_res_rms_sum = torch.zeros(n, device=dev)
         self.ep_leg_res_rms_cnt = torch.zeros(n, device=dev)
+        self.ep_up_res_rms_sum = torch.zeros(n, device=dev)
+        self.ep_up_res_rms_cnt = torch.zeros(n, device=dev)
         self._last_obs_cache: dict | None = None
         self._step_log: dict = {}
 
@@ -343,7 +368,24 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
     # ================================================================== DirectRLEnv hooks
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.prev_a_2b.copy_(self.a_2b)
-        self.a_2b.copy_(actions[:, :STAGE2B_ACTION_DIM])
+        if self.use_dual_residual:
+            obs_cache = self._last_obs_cache if self._last_obs_cache is not None else self._compute_obs_idx(None)
+            with torch.no_grad():
+                a_2b_base = self.stage2b_base_actor(obs_cache["policy"])
+            d_2b, d_leg = decode_dual_residual(
+                actions,
+                upper_scale=self.upper_residual_scale,
+                offset_scale=self.offset_residual_scale,
+                leg_scale=self.leg_residual_scale,
+                non_strike_mask=self.i_non_strike,
+            )
+            self.prev_delta_a_2b.copy_(self.delta_a_2b)
+            self.delta_a_2b.copy_(d_2b)
+            self.prev_delta_a_leg.copy_(self.delta_a_leg)
+            self.delta_a_leg.copy_(d_leg)
+            self.a_2b.copy_(a_2b_base + d_2b)
+        else:
+            self.a_2b.copy_(actions[:, :STAGE2B_ACTION_DIM])
         a_upper = self.a_2b[:, :9]
         a_offset = self.a_2b[:, 9:13]
 
@@ -378,7 +420,9 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             self.leg_history.push(q_leg_pre, self.a_leg)
             a_leg_base = torch.zeros_like(self.a_leg)
 
-        if self.use_leg_residual and actions.shape[1] >= STAGE2C_ACTION_DIM:
+        if self.use_dual_residual:
+            a_leg_total = a_leg_base + self.delta_a_leg
+        elif self.use_leg_residual and actions.shape[1] >= STAGE2C_ACTION_DIM:
             self.prev_delta_a_leg.copy_(self.delta_a_leg)
             self.delta_a_leg.copy_(
                 decode_leg_residual(
@@ -866,6 +910,16 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             else None
         )
 
+        if self.use_dual_residual:
+            res_cur = torch.cat((self.delta_a_2b, self.delta_a_leg), dim=-1)
+            res_prev = torch.cat((self.prev_delta_a_2b, self.prev_delta_a_leg), dim=-1)
+        elif self.use_leg_residual:
+            res_cur = self.delta_a_leg
+            res_prev = self.prev_delta_a_leg
+        else:
+            res_cur = None
+            res_prev = None
+
         total_rew, reward_groups, terms, new_best_app, new_min_chase, newly_paid = compute_stage2b_rewards(
             w=w,
             dt=self.step_dt,
@@ -911,8 +965,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             prev_a_2b=self.prev_a_2b,
             hard_limit_excess_upper=hard_exc_upper,
             bridge_scale=self.bridge_scale,
-            delta_a_leg=self.delta_a_leg if self.use_leg_residual else None,
-            prev_delta_a_leg=self.prev_delta_a_leg if self.use_leg_residual else None,
+            delta_a_leg=res_cur,
+            prev_delta_a_leg=res_prev,
             hard_limit_excess_leg=hard_exc_leg,
         )
         self.best_approach_kern.copy_(new_best_app)
@@ -931,6 +985,10 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
                 lr_rms = self.delta_a_leg.square().mean(dim=-1).sqrt()
                 self.ep_leg_res_rms_sum += torch.where(strike_mask, lr_rms, torch.zeros_like(lr_rms))
                 self.ep_leg_res_rms_cnt += strike_mask.float()
+                if self.use_dual_residual:
+                    ur_rms = self.delta_a_2b.square().mean(dim=-1).sqrt()
+                    self.ep_up_res_rms_sum += torch.where(strike_mask, ur_rms, torch.zeros_like(ur_rms))
+                    self.ep_up_res_rms_cnt += strike_mask.float()
 
         return total_rew, reward_groups
 
@@ -938,7 +996,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
     def _get_observations(self) -> dict[str, torch.Tensor]:
         if self._last_obs_cache is not None:
             return self._last_obs_cache
-        return self._compute_obs_idx(None)
+        self._last_obs_cache = self._compute_obs_idx(None)
+        return self._last_obs_cache
 
     def _compute_obs_idx(self, env_ids: torch.Tensor | None) -> dict[str, torch.Tensor]:
         data = self.robot.data
@@ -1232,6 +1291,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.clock[ids] = 0.0
         self.a_2b[ids] = 0.0
         self.prev_a_2b[ids] = 0.0
+        self.delta_a_2b[ids] = 0.0
+        self.prev_delta_a_2b[ids] = 0.0
         self.delta_a_leg[ids] = 0.0
         self.prev_delta_a_leg[ids] = 0.0
         self.a_leg[ids] = 0.0
@@ -1254,6 +1315,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.ep_ready_upper_rms_cnt[ids] = 0.0
         self.ep_leg_res_rms_sum[ids] = 0.0
         self.ep_leg_res_rms_cnt[ids] = 0.0
+        self.ep_up_res_rms_sum[ids] = 0.0
+        self.ep_up_res_rms_cnt[ids] = 0.0
 
         self.leg_history.reset(ids, q0[:, self.leg_idx] - self.contract.q_ready[self.leg_idx])
         self.upper_history.reset(ids, q0[:, self.upper_idx] - self.contract.q_ready[self.upper_idx])
@@ -1331,6 +1394,9 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         if self.use_leg_residual and (self.ep_leg_res_rms_cnt[ids] > 0).any():
             ml = self.ep_leg_res_rms_cnt[ids] > 0
             log["Task/leg_res_rms"] = (self.ep_leg_res_rms_sum[ids][ml] / self.ep_leg_res_rms_cnt[ids][ml]).mean()
+        if self.use_dual_residual and (self.ep_up_res_rms_cnt[ids] > 0).any():
+            mu = self.ep_up_res_rms_cnt[ids] > 0
+            log["Task/up_res_rms"] = (self.ep_up_res_rms_sum[ids][mu] / self.ep_up_res_rms_cnt[ids][mu]).mean()
 
         log["Curriculum/receive_dist_m"] = torch.tensor(self.cur_receive_dist, device=self.device)
         log["Curriculum/bridge_scale"] = torch.tensor(self.bridge_scale, device=self.device)

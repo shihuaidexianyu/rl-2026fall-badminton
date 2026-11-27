@@ -145,15 +145,32 @@ def main() -> None:
     s2a_path = Path(args.stage2a_checkpoint).expanduser().resolve()
     s2b_path = Path(args.stage2b_checkpoint).expanduser().resolve()
     s2a_actor, _, _ = _load_actor_cpu(s2a_path, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS)
-    s2b_actor, s2b_out_dim, s2b_infos = _load_actor_cpu(
+    loaded_2b, s2b_out_dim, s2b_infos = _load_actor_cpu(
         s2b_path, STAGE2B_ACTOR_DIM, (STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM)
     )
-    if args.leg_residual_scale is not None:
-        leg_res_scale = float(args.leg_residual_scale)
-    elif "leg_residual_scale" in s2b_infos:
-        leg_res_scale = float(s2b_infos["leg_residual_scale"])
+    residual_actor: torch.nn.Module | None = None
+    s2b_base_path: Path | None = None
+    upper_res_scale = 0.0
+    offset_res_scale = 0.0
+    if str(s2b_infos.get("residual_mode", "none")) == "dual_frozen":
+        s2b_base_path = Path(str(s2b_infos["stage2b_base_checkpoint"])).expanduser().resolve()
+        s2b_actor, _, _ = _load_actor_cpu(s2b_base_path, STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM)
+        residual_actor = loaded_2b
+        upper_res_scale = float(s2b_infos.get("upper_residual_scale", 0.25))
+        offset_res_scale = float(s2b_infos.get("offset_residual_scale", 0.25))
+        leg_res_scale = float(
+            args.leg_residual_scale
+            if args.leg_residual_scale is not None
+            else s2b_infos.get("leg_residual_scale", DEFAULT_LEG_RESIDUAL_SCALE)
+        )
     else:
-        leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
+        s2b_actor = loaded_2b
+        if args.leg_residual_scale is not None:
+            leg_res_scale = float(args.leg_residual_scale)
+        elif "leg_residual_scale" in s2b_infos:
+            leg_res_scale = float(s2b_infos["leg_residual_scale"])
+        else:
+            leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
 
     s3_path: Path | None = None
     if args.use_rule_tactical:
@@ -170,7 +187,10 @@ def main() -> None:
         s2b_actor,
         hl_actor,
         contract=contract,
+        residual_actor=residual_actor,
         high_level_period=args.high_level_period,
+        upper_residual_scale=upper_res_scale,
+        offset_residual_scale=offset_res_scale,
         leg_residual_scale=leg_res_scale,
     ).eval()
 
@@ -231,7 +251,11 @@ def main() -> None:
         "stage2a_sha256": _sha256(s2a_path),
         "stage2b_checkpoint": str(s2b_path),
         "stage2b_sha256": _sha256(s2b_path),
+        "stage2b_base_checkpoint": str(s2b_base_path) if s2b_base_path is not None else None,
         "stage2b_action_dim": s2b_out_dim,
+        "residual_mode": "dual_frozen" if residual_actor is not None else ("leg_only" if leg_res_scale > 0 else "none"),
+        "upper_residual_scale": upper_res_scale,
+        "offset_residual_scale": offset_res_scale,
         "leg_residual_scale": leg_res_scale,
         "stage3_checkpoint": str(s3_path) if s3_path is not None else None,
         "stage3_sha256": _sha256(s3_path) if s3_path is not None else None,

@@ -24,6 +24,7 @@ if _REPO_SRC not in sys.path:
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--checkpoint", required=True, help="Path to Stage 2B (13-D) or Stage 2C (25-D) model_*.pt.")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Path to frozen Stage 2A model_*.pt checkpoint.")
+parser.add_argument("--stage2b_base_checkpoint", default=None, help="Optional override for dual-frozen Stage 2B base.")
 parser.add_argument("--leg_residual_scale", type=float, default=None, help="Optional override for Stage 2C residual.")
 parser.add_argument("--output", default="outputs/videos/be2e_v2_s2b_demo.mp4", help="Output MP4 path.")
 parser.add_argument("--tag", default="be2e_v2_2B", help="Short label shown in the HUD.")
@@ -94,7 +95,7 @@ def _compose(frame: np.ndarray, lines: list[tuple[str, object, tuple[int, int, i
     return np.asarray(Image.alpha_composite(image, layer).convert("RGB"))
 
 
-def _load_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, float]:
+def _load_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, dict]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = ckpt["model_state_dict"]
     out_dim = infer_stage2b_actor_out_dim(sd)
@@ -104,14 +105,18 @@ def _load_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Modul
     actor.load_state_dict(actor_sd, strict=True)
     actor.eval()
     infos = ckpt.get("infos") if isinstance(ckpt.get("infos"), dict) else {}
-    saved_scale = infos.get("leg_residual_scale")
-    if args_cli.leg_residual_scale is not None:
-        leg_scale = float(args_cli.leg_residual_scale)
-    elif saved_scale is not None:
-        leg_scale = float(saved_scale)
-    else:
-        leg_scale = DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0
-    return actor, out_dim, leg_scale
+    leg_scale = (
+        float(args_cli.leg_residual_scale)
+        if args_cli.leg_residual_scale is not None
+        else float(infos.get("leg_residual_scale", DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0))
+    )
+    meta = {
+        "stage2b_base_checkpoint": args_cli.stage2b_base_checkpoint or str(infos.get("stage2b_base_checkpoint", "")),
+        "upper_residual_scale": float(infos.get("upper_residual_scale", 0.0)),
+        "offset_residual_scale": float(infos.get("offset_residual_scale", 0.0)),
+        "leg_residual_scale": leg_scale,
+    }
+    return actor, out_dim, meta
 
 
 def _reset_scene(env_u, xy: tuple[float, float], yaw: float, subtask: int) -> None:
@@ -139,6 +144,8 @@ def _reset_scene(env_u, xy: tuple[float, float], yaw: float, subtask: int) -> No
     env_u.episode_length_buf.zero_()
     env_u.a_2b.zero_()
     env_u.prev_a_2b.zero_()
+    env_u.delta_a_2b.zero_()
+    env_u.prev_delta_a_2b.zero_()
     env_u.delta_a_leg.zero_()
     env_u.prev_delta_a_leg.zero_()
     env_u.a_leg.zero_()
@@ -232,14 +239,19 @@ def _launch_deterministic_receive(
 
 
 def main() -> None:
-    probe_actor, out_dim, leg_scale = _load_actor_2b(args_cli.checkpoint, torch.device("cpu"))
+    probe_actor, out_dim, meta = _load_actor_2b(args_cli.checkpoint, torch.device("cpu"))
     del probe_actor
     cfg = T1Be2eV2Stage2BEnvCfg()
     cfg.scene.num_envs = 1
     cfg.episode_length_s = 60.0
     cfg.seed = args_cli.seed
     cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
-    cfg.leg_residual_scale = leg_scale
+    cfg.stage2b_base_checkpoint = (
+        os.path.abspath(meta["stage2b_base_checkpoint"]) if meta["stage2b_base_checkpoint"] else ""
+    )
+    cfg.upper_residual_scale = meta["upper_residual_scale"]
+    cfg.offset_residual_scale = meta["offset_residual_scale"]
+    cfg.leg_residual_scale = meta["leg_residual_scale"]
     if out_dim >= STAGE2C_ACTION_DIM:
         cfg.action_space = STAGE2C_ACTION_DIM
     if args_cli.device is not None:
@@ -249,7 +261,7 @@ def main() -> None:
     raw_env.reset()
     env_u = raw_env.unwrapped
     dev = env_u.device
-    actor_2b, out_dim, leg_scale = _load_actor_2b(args_cli.checkpoint, dev)
+    actor_2b, out_dim, meta = _load_actor_2b(args_cli.checkpoint, dev)
 
     markers = VisualizationMarkers(
         VisualizationMarkersCfg(

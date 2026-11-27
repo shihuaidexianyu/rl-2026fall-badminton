@@ -17,7 +17,9 @@ from .ready_anchor import NUM_LEG_JOINTS, NUM_UPPER_JOINTS, READY_ROOT_Z, UPPER_
 NUM_OFFSET_DIMS: int = 4  # (delta_x_court, delta_y_court, delta_yaw, h_offset)
 STAGE2B_ACTION_DIM: int = NUM_UPPER_JOINTS + NUM_OFFSET_DIMS  # 9 upper + 4 lower-body offsets = 13
 STAGE2C_ACTION_DIM: int = STAGE2B_ACTION_DIM + NUM_LEG_JOINTS  # 9 upper + 4 offsets + 12 leg residuals = 25
-DEFAULT_LEG_RESIDUAL_SCALE: float = 0.30  # bounded tanh residual (~±10–20 deg per leg joint over frozen Stage 2A)
+DEFAULT_UPPER_RESIDUAL_SCALE: float = 0.25  # bounded upper residual (~±12 deg per arm/waist joint over frozen Stage 2B)
+DEFAULT_OFFSET_RESIDUAL_SCALE: float = 0.25  # bounded 4D offset residual over frozen Stage 2B
+DEFAULT_LEG_RESIDUAL_SCALE: float = 0.25  # bounded leg residual (~±8-17 deg per leg joint over frozen Stage 2A)
 INTERCEPT_HEIGHTS_2B: tuple[float, ...] = (0.75, 1.05, 1.40, 1.65)
 NUM_INTERCEPT_HEIGHTS: int = len(INTERCEPT_HEIGHTS_2B)
 
@@ -129,6 +131,12 @@ def per_stage2b_std_bounds(
             "offset": (0.08, 0.02, 0.30),
             "leg_res": (0.10, 0.02, 0.30),
         },
+        "dual_residual": {
+            "waist": (0.25, 0.02, 0.60),
+            "arm": (0.28, 0.02, 0.65),
+            "offset": (0.22, 0.02, 0.55),
+            "leg_res": (0.28, 0.02, 0.65),
+        },
     }
     if profile not in profiles:
         raise ValueError(f"Unknown Stage 2B std profile {profile!r}; expected one of {sorted(profiles)}")
@@ -173,6 +181,46 @@ def decode_leg_residual(
         active = (~non_strike_mask.bool()).to(dtype=delta_a_leg.dtype)
         delta_a_leg = delta_a_leg * active.unsqueeze(-1)
     return delta_a_leg
+
+
+def decode_dual_residual(
+    raw_residual: torch.Tensor,
+    *,
+    upper_scale: float = DEFAULT_UPPER_RESIDUAL_SCALE,
+    offset_scale: float = DEFAULT_OFFSET_RESIDUAL_SCALE,
+    leg_scale: float = DEFAULT_LEG_RESIDUAL_SCALE,
+    non_strike_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Decode a 25-D dual-frozen residual adapter output into ``(delta_a_2b (N, 13), delta_a_leg (N, 12))``.
+
+    Both upper+offset residuals (over frozen Stage 2B) and leg residuals (over frozen Stage 2A) are
+    smoothly bounded by ``tanh`` and gated to exact ``0.0`` during ``non_strike_mask`` so ready stance,
+    OOB let-go, and recovery sprints stay 100% controlled by the verified frozen policies.
+    """
+    sq = torch.tanh(raw_residual)
+    d_upper = sq[..., 0:NUM_UPPER_JOINTS] * float(max(upper_scale, 0.0))
+    d_offset = sq[..., NUM_UPPER_JOINTS:STAGE2B_ACTION_DIM] * float(max(offset_scale, 0.0))
+    d_leg = sq[..., STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM] * float(max(leg_scale, 0.0))
+    d_2b = torch.cat((d_upper, d_offset), dim=-1)
+    if non_strike_mask is not None:
+        active = (~non_strike_mask.bool()).to(dtype=sq.dtype).unsqueeze(-1)
+        d_2b = d_2b * active
+        d_leg = d_leg * active
+    return d_2b, d_leg
+
+
+def zero_init_actor_output(actor: torch.nn.Module) -> None:
+    """Zero-initialize the final linear layer of a residual adapter so Iteration-0 residual is exact 0.0."""
+    last_linear: torch.nn.Linear | None = None
+    for mod in actor.modules():
+        if isinstance(mod, torch.nn.Linear):
+            last_linear = mod
+    if last_linear is None:
+        raise ValueError("Actor module has no nn.Linear layers")
+    with torch.no_grad():
+        last_linear.weight.zero_()
+        if last_linear.bias is not None:
+            last_linear.bias.zero_()
 
 
 def infer_stage2b_actor_out_dim(model_sd: dict[str, torch.Tensor]) -> int:

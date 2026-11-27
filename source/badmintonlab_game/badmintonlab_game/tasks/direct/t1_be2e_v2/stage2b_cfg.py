@@ -14,6 +14,8 @@ from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e.actuator_delay import apply_delay_bounds
 from badmintonlab_game.be2e_v2.obs_2b import (
     DEFAULT_LEG_RESIDUAL_SCALE,
+    DEFAULT_OFFSET_RESIDUAL_SCALE,
+    DEFAULT_UPPER_RESIDUAL_SCALE,
     STAGE2B_ACTION_DIM,
     STAGE2B_ACTOR_DIM,
     STAGE2B_CRITIC_DIM,
@@ -142,7 +144,11 @@ class T1Be2eV2Stage2BEnvCfg(DirectRLEnvCfg):
 
     # Path to verified frozen Stage 2A checkpoint (.pt). Empty string uses zero leg actions (unit-test fallback).
     stage2a_checkpoint: str = ""
-    # Stage 2C bounded leg residual scale (>0 enables 25-D action = 9 upper + 4 offset + 12 leg residual).
+    # Optional frozen Stage 2B checkpoint (.pt) for Stage 2C dual-frozen residual adapter mode.
+    stage2b_base_checkpoint: str = ""
+    # Stage 2C bounded residual scales (>0 enables 25-D residual actions over frozen 2A and/or frozen 2B).
+    upper_residual_scale: float = 0.0
+    offset_residual_scale: float = 0.0
     leg_residual_scale: float = 0.0
 
     action_target_overshoot_scale: float = 2.2
@@ -174,14 +180,17 @@ class T1Be2eV2Stage2BEnvCfg(DirectRLEnvCfg):
 
 @configclass
 class T1Be2eV2Stage2CEnvCfg(T1Be2eV2Stage2BEnvCfg):
-    """Stage 2C whole-body residual co-adaptation (frozen Stage 2A + bounded 12-D ball-aware leg residual)."""
+    """Stage 2C dual-frozen whole-body residual co-adaptation (frozen Stage 2A + frozen Stage 2B + 25-D adapter)."""
 
     action_space = STAGE2C_ACTION_DIM
+    upper_residual_scale: float = DEFAULT_UPPER_RESIDUAL_SCALE
+    offset_residual_scale: float = DEFAULT_OFFSET_RESIDUAL_SCALE
     leg_residual_scale: float = DEFAULT_LEG_RESIDUAL_SCALE
 
     def __post_init__(self):
         super().__post_init__()
-        # Start directly at full-court difficulty with mature post-bridge rewards when fine-tuning from Stage 2B.
+        # Start directly at full-court 3.2 m range with smooth bridge anneal (preserves 97%+ contact/clear!).
         self.task.receive_dist_init = self.task.receive_dist_max
-        self.task.bridge_init = self.task.bridge_min
-        self.task.bridge_anneal_steps = 0
+        self.task.bridge_init = 0.75
+        self.task.bridge_min = 0.35
+        self.task.bridge_anneal_steps = 15_000
