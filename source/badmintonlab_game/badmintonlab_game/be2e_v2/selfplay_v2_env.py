@@ -888,8 +888,15 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
             base.sim.forward()
             self._reset_wrapper_buffers(done_ids)
 
-        log.update(self.pool.telemetry())
-        log["SP/macro_steps"] = float(n_sub)
+        log["SP/phase_selfplay"] = torch.tensor(float(self.pool.in_selfplay), device=self.device)
+        log["SP/selfplay_ramp_progress"] = self.pool.selfplay_ramp_progress
+        log["SP/nonbaseline_court_fraction"] = (self.pool.match_type != MATCH_BASE).float().mean()
+        log["SP/win_vs_base"] = torch.tensor(self.pool.ema_win_base, device=self.device)
+        log["SP/win_vs_hist"] = torch.tensor(self.pool.ema_win_hist, device=self.device)
+        log["SP/timeout_ema"] = torch.tensor(self.pool.ema_timeout, device=self.device)
+        log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
+        log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
+        log["SP/macro_steps"] = torch.tensor(float(n_sub), device=self.device)
         extras["log"] = log
         obs = self._refresh_hl_obs()
         return obs, learner_rew, learner_done, extras
