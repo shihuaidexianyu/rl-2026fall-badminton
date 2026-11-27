@@ -49,7 +49,15 @@ parser.add_argument(
     action="store_true",
     help="Zero actor first-layer column for is_serve when warm-starting from a checkpoint with serve-avoidance weights.",
 )
-parser.add_argument("--std_profile", choices=("default", "polish", "explore"), default=None)
+parser.add_argument(
+    "--std_profile", choices=("default", "polish", "explore", "residual", "residual_polish"), default=None
+)
+parser.add_argument(
+    "--leg_residual_scale",
+    type=float,
+    default=None,
+    help="Optional override for Stage 2C bounded leg residual scale (e.g. 0.30).",
+)
 parser.add_argument("--keep_checkpoints", type=int, default=5)
 cli_args.add_rsl_rl_args(parser)
 add_swanlab_args(parser)
@@ -65,7 +73,13 @@ import torch  # noqa: E402
 from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv  # noqa: E402
 from badmintonlab_game.be2e_v2.multi_critic_ppo import install_v2_ppo_classes  # noqa: E402
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTOR_SLICES, per_stage2b_std_bounds  # noqa: E402
+from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
+    STAGE2B_ACTOR_SLICES,
+    STAGE2C_ACTION_DIM,
+    expand_stage2b_actor_to_2c,
+    infer_stage2b_actor_out_dim,
+    per_stage2b_std_bounds,
+)
 from console_runner import ConsoleOnPolicyRunner  # noqa: E402
 from isaaclab.utils.io import dump_yaml  # noqa: E402
 from isaaclab_tasks.utils import get_checkpoint_path  # noqa: E402
@@ -110,11 +124,24 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
             pass
 
 
-def _load_actor_weights_only(policy: torch.nn.Module, model_sd: dict[str, torch.Tensor]) -> None:
+def _load_actor_weights_only(policy: torch.nn.Module, model_sd: dict[str, torch.Tensor]) -> bool:
+    """Load Stage 2B/2C actor weights, auto-expanding 13-D -> 25-D with zero-init leg residual head if needed.
+
+    Returns True when a 13-D -> 25-D expansion was performed.
+    """
+    src_out = infer_stage2b_actor_out_dim(model_sd)
+    dst_sd = policy.actor.state_dict()
+    w_keys = [k for k, v in dst_sd.items() if k.endswith(".weight") and v.ndim == 2]
+    w_keys.sort(key=lambda s: int(s.split(".")[0]))
+    dst_out = int(dst_sd[w_keys[-1]].shape[0])
+    if src_out != dst_out:
+        expand_stage2b_actor_to_2c(model_sd, policy.actor)
+        return True
     actor_sd = {k[len("actor.") :]: v for k, v in model_sd.items() if k.startswith("actor.")}
     if not actor_sd:
         raise KeyError("Checkpoint has no 'actor.*' weights")
     policy.actor.load_state_dict(actor_sd, strict=True)
+    return False
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -123,6 +150,11 @@ def main(env_cfg, agent_cfg):
     env_cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
     if not os.path.isfile(env_cfg.stage2a_checkpoint):
         raise FileNotFoundError(f"Frozen Stage 2A checkpoint not found: {env_cfg.stage2a_checkpoint}")
+    if args_cli.leg_residual_scale is not None:
+        env_cfg.leg_residual_scale = float(args_cli.leg_residual_scale)
+    use_leg_res = float(getattr(env_cfg, "leg_residual_scale", 0.0)) > 0.0
+    if use_leg_res:
+        env_cfg.action_space = STAGE2C_ACTION_DIM
 
     if args_cli.num_envs is not None:
         env_cfg.scene.num_envs = args_cli.num_envs
@@ -141,10 +173,11 @@ def main(env_cfg, agent_cfg):
     run_name = os.path.basename(log_dir)
     env_cfg.log_dir = log_dir
 
+    stage_tag = "v2-2C" if use_leg_res else "v2-2B"
     print(
-        f"[v2-2B] task={args_cli.task} envs={env_cfg.scene.num_envs} "
+        f"[{stage_tag}] task={args_cli.task} envs={env_cfg.scene.num_envs} "
         f"dt={env_cfg.sim.dt}x{env_cfg.decimation} delay={env_cfg.delay_s} "
-        f"stage2a={env_cfg.stage2a_checkpoint} log_dir={log_dir}",
+        f"leg_res_scale={env_cfg.leg_residual_scale} stage2a={env_cfg.stage2a_checkpoint} log_dir={log_dir}",
         flush=True,
     )
 
@@ -162,6 +195,7 @@ def main(env_cfg, agent_cfg):
                 "sim_dt": env_cfg.sim.dt,
                 "decimation": env_cfg.decimation,
                 "stage2a_checkpoint": env_cfg.stage2a_checkpoint,
+                "leg_residual_scale": float(env_cfg.leg_residual_scale),
             },
         )
         if args_cli.swanlab:
@@ -170,8 +204,9 @@ def main(env_cfg, agent_cfg):
         runner = V2OnPolicyRunner(vec_env, runner_cfg, log_dir=log_dir, device=agent_cfg.device)
         runner.add_git_repo_to_log(__file__)
 
-        std_profile = args_cli.std_profile or ("polish" if args_cli.init_checkpoint else "default")
-        init_s, min_s, max_s = per_stage2b_std_bounds(std_profile)
+        default_prof = "residual" if use_leg_res else ("polish" if args_cli.init_checkpoint else "default")
+        std_profile = args_cli.std_profile or default_prof
+        init_s, min_s, max_s = per_stage2b_std_bounds(std_profile, include_leg_residual=use_leg_res)
         if not agent_cfg.resume:
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
 
@@ -179,25 +214,32 @@ def main(env_cfg, agent_cfg):
             ckpt_path = args_cli.checkpoint or get_checkpoint_path(
                 log_root, agent_cfg.load_run, agent_cfg.load_checkpoint
             )
-            print(f"[v2-2B] Resuming full training state from: {ckpt_path}", flush=True)
+            print(f"[{stage_tag}] Resuming full training state from: {ckpt_path}", flush=True)
             runner.load(ckpt_path)
             if args_cli.std_profile is not None:
                 runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
         elif args_cli.init_checkpoint:
             payload = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
-            _load_actor_weights_only(runner.alg.policy, payload["model_state_dict"])
+            expanded = _load_actor_weights_only(runner.alg.policy, payload["model_state_dict"])
             if args_cli.reset_is_serve_weights:
                 with torch.no_grad():
                     runner.alg.policy.actor[0].weight[:, STAGE2B_ACTOR_SLICES["is_serve"]].zero_()
-                print("[v2-2B] Zeroed actor first-layer is_serve column to transfer FH swing prior to serves", flush=True)
+                print(f"[{stage_tag}] Zeroed actor first-layer is_serve column", flush=True)
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
             runner.current_learning_iteration = 0
-            print(f"[v2-2B] Loaded Actor weights from {args_cli.init_checkpoint} with std_profile={std_profile}", flush=True)
+            exp_note = " (expanded 13-D -> 25-D with zero-init leg residual head)" if expanded else ""
+            print(
+                f"[{stage_tag}] Loaded Actor weights from {args_cli.init_checkpoint}{exp_note} "
+                f"with std_profile={std_profile}",
+                flush=True,
+            )
 
         orig_save = runner.save
 
         def save_and_prune(path: str, infos=None):
-            orig_save(path, infos=infos)
+            merged_infos = dict(infos) if isinstance(infos, dict) else {}
+            merged_infos["leg_residual_scale"] = float(env_cfg.leg_residual_scale)
+            orig_save(path, infos=merged_infos)
             _prune_old_checkpoints(log_dir, args_cli.keep_checkpoints)
 
         runner.save = save_and_prune

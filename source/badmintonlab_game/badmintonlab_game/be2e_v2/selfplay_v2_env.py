@@ -39,8 +39,10 @@ from .ballistic_solver import predict_multi_height_intercepts, solve_shuttle_dec
 from .obs_2b import (
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
+    STAGE2C_ACTION_DIM,
     UpperHistoryBuffer,
     build_stage2b_actor_obs,
+    decode_leg_residual,
     decode_stage2b_offset,
     pack_multi_height_intercepts,
 )
@@ -98,6 +100,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         self.offset_max_yaw = float(getattr(sp, "offset_max_yaw", 1.25))
         self.offset_h_min = float(getattr(sp, "offset_h_min", 0.54))
         self.offset_h_max = float(getattr(sp, "offset_h_max", 0.70))
+        self.leg_residual_scale = float(getattr(sp, "leg_residual_scale", 0.0))
         self.action_target_overshoot_scale = float(getattr(sp, "v2_action_target_overshoot_scale", 2.2))
 
         base.defer_reset = True
@@ -452,7 +455,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
             sc = side_cache[side]
             q_rel_ready = sc["q_rel_ready"]
             self._upper_hist[side].push(q_rel_ready[:, self.upper_idx], self._a_2b[side])
-            self._a_2b[side].copy_(a_2b_both[side])
+            self._a_2b[side].copy_(a_2b_both[side][:, :STAGE2B_ACTION_DIM])
 
             delta_xy, delta_yaw, h_target = decode_stage2b_offset(
                 a_2b_both[side][:, 9:13],
@@ -511,9 +514,16 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         a_sent_sides: list[torch.Tensor] = []
         for side in (0, 1):
             self._leg_hist[side].push(side_cache[side]["q_rel_ready"][:, self.leg_idx], self._a_leg[side])
-            self._a_leg[side].copy_(a_leg_both[side])
+            a_leg_side = a_leg_both[side]
+            if self.leg_residual_scale > 0.0 and a_2b_both[side].shape[1] >= STAGE2C_ACTION_DIM:
+                a_leg_side = a_leg_side + decode_leg_residual(
+                    a_2b_both[side][:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM],
+                    max_residual=self.leg_residual_scale,
+                    non_strike_mask=side_cache[side]["i_non_strike"],
+                )
+            self._a_leg[side].copy_(a_leg_side)
             c = self._contracts[side]
-            q_leg = c.leg_action_to_target(a_leg_both[side])
+            q_leg = c.leg_action_to_target(a_leg_side)
             q_up = c.upper_action_to_target(a_2b_both[side][:, :9])
             q_full = c.compose_full_targets(q_leg, q_up)
             a_sent_sides.append(c.to_official_action(q_full))

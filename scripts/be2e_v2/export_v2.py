@@ -23,7 +23,12 @@ from pathlib import Path
 import torch
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM
+from badmintonlab_game.be2e_v2.obs_2b import (
+    DEFAULT_LEG_RESIDUAL_SCALE,
+    STAGE2B_ACTION_DIM,
+    STAGE2B_ACTOR_DIM,
+    STAGE2C_ACTION_DIM,
+)
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, OFFICIAL_T1_JOINT_NAMES, V2ActionContract
 from badmintonlab_game.be2e_v2.stage4_v2_policy import (
@@ -45,9 +50,12 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _load_actor_cpu(ckpt_path: Path, in_dim: int, out_dim: int | None = None) -> torch.nn.Module:
+def _load_actor_cpu(
+    ckpt_path: Path, in_dim: int, out_dim: int | tuple[int, ...] | None = None
+) -> tuple[torch.nn.Module, int, dict]:
     payload = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
+    infos = payload.get("infos") if isinstance(payload, dict) and isinstance(payload.get("infos"), dict) else {}
     hdims = infer_ln_mlp_hidden_dims(sd, "actor.")
     actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
     if not actor_sd:
@@ -55,13 +63,15 @@ def _load_actor_cpu(ckpt_path: Path, in_dim: int, out_dim: int | None = None) ->
     last_w_keys = [k for k in actor_sd if k.endswith(".weight") and actor_sd[k].ndim == 2]
     last_w_keys.sort(key=lambda s: int(s.split(".")[0]))
     inferred_out = int(actor_sd[last_w_keys[-1]].shape[0])
-    if out_dim is not None and inferred_out != out_dim:
-        raise ValueError(f"Expected out_dim={out_dim} in {ckpt_path}, got {inferred_out}")
+    if out_dim is not None:
+        allowed = (out_dim,) if isinstance(out_dim, int) else tuple(out_dim)
+        if inferred_out not in allowed:
+            raise ValueError(f"Expected out_dim in {allowed} in {ckpt_path}, got {inferred_out}")
     actor = build_ln_mlp(in_dim, inferred_out, hdims).eval()
     actor.load_state_dict(actor_sd, strict=True)
     for p in actor.parameters():
         p.requires_grad_(False)
-    return actor
+    return actor, inferred_out, infos
 
 
 def _smoke_raw(batch_size: int, step: int) -> torch.Tensor:
@@ -107,8 +117,14 @@ def _smoke_raw(batch_size: int, step: int) -> torch.Tensor:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--stage2a_checkpoint", required=True)
-    parser.add_argument("--stage2b_checkpoint", required=True)
+    parser.add_argument("--stage2b_checkpoint", required=True, help="Stage 2B (13-D) or Stage 2C (25-D) checkpoint.")
     parser.add_argument("--stage3_checkpoint", default=None, help="Learned Stage 3 actor checkpoint (76D -> 5D/6D).")
+    parser.add_argument(
+        "--leg_residual_scale",
+        type=float,
+        default=None,
+        help="Override Stage 2C leg residual scale (auto-detected from checkpoint infos or 0.30 for 25-D).",
+    )
     parser.add_argument(
         "--use_rule_tactical",
         action="store_true",
@@ -128,8 +144,16 @@ def main() -> None:
 
     s2a_path = Path(args.stage2a_checkpoint).expanduser().resolve()
     s2b_path = Path(args.stage2b_checkpoint).expanduser().resolve()
-    s2a_actor = _load_actor_cpu(s2a_path, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS)
-    s2b_actor = _load_actor_cpu(s2b_path, STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM)
+    s2a_actor, _, _ = _load_actor_cpu(s2a_path, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS)
+    s2b_actor, s2b_out_dim, s2b_infos = _load_actor_cpu(
+        s2b_path, STAGE2B_ACTOR_DIM, (STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM)
+    )
+    if args.leg_residual_scale is not None:
+        leg_res_scale = float(args.leg_residual_scale)
+    elif "leg_residual_scale" in s2b_infos:
+        leg_res_scale = float(s2b_infos["leg_residual_scale"])
+    else:
+        leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
 
     s3_path: Path | None = None
     if args.use_rule_tactical:
@@ -137,7 +161,7 @@ def main() -> None:
         hl_kind = "rule_tactical_v2"
     else:
         s3_path = Path(args.stage3_checkpoint).expanduser().resolve()
-        hl_actor = _load_actor_cpu(s3_path, OL.HL_DIM, out_dim=None)
+        hl_actor, _, _ = _load_actor_cpu(s3_path, OL.HL_DIM, out_dim=None)
         hl_kind = "learned_stage3"
 
     contract = V2ActionContract()
@@ -147,6 +171,7 @@ def main() -> None:
         hl_actor,
         contract=contract,
         high_level_period=args.high_level_period,
+        leg_residual_scale=leg_res_scale,
     ).eval()
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -206,6 +231,8 @@ def main() -> None:
         "stage2a_sha256": _sha256(s2a_path),
         "stage2b_checkpoint": str(s2b_path),
         "stage2b_sha256": _sha256(s2b_path),
+        "stage2b_action_dim": s2b_out_dim,
+        "leg_residual_scale": leg_res_scale,
         "stage3_checkpoint": str(s3_path) if s3_path is not None else None,
         "stage3_sha256": _sha256(s3_path) if s3_path is not None else None,
         "joint_names": list(OFFICIAL_T1_JOINT_NAMES),

@@ -28,9 +28,11 @@ from badmintonlab_game.be2e_v2.ballistic_solver import predict_multi_height_inte
 from badmintonlab_game.be2e_v2.obs_2b import (
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
+    STAGE2C_ACTION_DIM,
     UpperHistoryBuffer,
     build_stage2b_actor_obs,
     build_stage2b_critic_obs,
+    decode_leg_residual,
     decode_stage2b_offset,
     pack_multi_height_intercepts,
 )
@@ -143,9 +145,13 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.leg_history = LegHistoryBuffer(n, dev)
         self.upper_history = UpperHistoryBuffer(n, dev)
 
-        # Action & target buffers
+        # Action & target buffers (13-D Stage 2B obs history + optional 12-D Stage 2C leg residual)
+        self.leg_residual_scale = float(self.cfg.leg_residual_scale)
+        self.use_leg_residual = self.leg_residual_scale > 0.0
         self.a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
         self.prev_a_2b = torch.zeros((n, STAGE2B_ACTION_DIM), device=dev)
+        self.delta_a_leg = torch.zeros((n, NUM_LEG_JOINTS), device=dev)
+        self.prev_delta_a_leg = torch.zeros((n, NUM_LEG_JOINTS), device=dev)
         self.a_leg = torch.zeros((n, len(LEG_JOINT_INDICES)), device=dev)
         self.q_target = self.contract.q_anchor.unsqueeze(0).expand(n, -1).clone()
         self._zero_shuttle_t = torch.zeros((n, 1, 3), device=dev)
@@ -170,7 +176,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.subtask = torch.zeros(n, dtype=torch.long, device=dev)
         self.subtask_weights = torch.tensor(self.cfg.task.subtask_weights, device=dev, dtype=torch.float32)
         self.cur_receive_dist = float(self.cfg.task.receive_dist_init)
-        self.bridge_scale = 1.0
+        self.bridge_scale = float(self.cfg.task.bridge_init)
         self.ema_receive_hit = 0.0
 
         self.ball_active = torch.zeros(n, dtype=torch.bool, device=dev)
@@ -256,6 +262,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.ep_face_matches = torch.zeros(n, device=dev)
         self.ep_ready_upper_rms_sum = torch.zeros(n, device=dev)
         self.ep_ready_upper_rms_cnt = torch.zeros(n, device=dev)
+        self.ep_leg_res_rms_sum = torch.zeros(n, device=dev)
+        self.ep_leg_res_rms_cnt = torch.zeros(n, device=dev)
         self._last_obs_cache: dict | None = None
         self._step_log: dict = {}
 
@@ -335,7 +343,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
     # ================================================================== DirectRLEnv hooks
     def _pre_physics_step(self, actions: torch.Tensor) -> None:
         self.prev_a_2b.copy_(self.a_2b)
-        self.a_2b.copy_(actions)
+        self.a_2b.copy_(actions[:, :STAGE2B_ACTION_DIM])
         a_upper = self.a_2b[:, :9]
         a_offset = self.a_2b[:, 9:13]
 
@@ -365,12 +373,25 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             obs_2a = self._build_stage2a_obs()
             self.leg_history.push(q_leg_pre, self.a_leg)
             with torch.no_grad():
-                a_leg = self.stage2a_actor(obs_2a)
-            self.a_leg.copy_(a_leg)
+                a_leg_base = self.stage2a_actor(obs_2a)
         else:
             self.leg_history.push(q_leg_pre, self.a_leg)
-            self.a_leg.zero_()
+            a_leg_base = torch.zeros_like(self.a_leg)
 
+        if self.use_leg_residual and actions.shape[1] >= STAGE2C_ACTION_DIM:
+            self.prev_delta_a_leg.copy_(self.delta_a_leg)
+            self.delta_a_leg.copy_(
+                decode_leg_residual(
+                    actions[:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM],
+                    max_residual=self.leg_residual_scale,
+                    non_strike_mask=self.i_non_strike,
+                )
+            )
+            a_leg_total = a_leg_base + self.delta_a_leg
+        else:
+            a_leg_total = a_leg_base
+
+        self.a_leg.copy_(a_leg_total)
         q_leg = self.contract.leg_action_to_target(self.a_leg)
         q_upper = self.contract.upper_action_to_target(a_upper)
         self.q_target.copy_(self.contract.compose_full_targets(q_leg, q_upper))
@@ -633,7 +654,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         # Anneal approach/out_progress exploration bridge smoothly
         if self.cfg.task.bridge_anneal_steps > 0:
             frac = min(1.0, float(self.common_step_counter) / float(self.cfg.task.bridge_anneal_steps))
-            self.bridge_scale = 1.0 - frac * (1.0 - float(self.cfg.task.bridge_min))
+            b_init = float(self.cfg.task.bridge_init)
+            self.bridge_scale = b_init - frac * (b_init - float(self.cfg.task.bridge_min))
 
         terminated, time_outs = self._get_dones()
         self.reset_terminated.copy_(terminated)
@@ -836,6 +858,13 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         hard_exc_upper = self.contract.hard_limit_excess(
             q_upper, joint_indices=self.upper_idx, margin_frac=w.hard_limit_margin_frac
         )
+        hard_exc_leg = (
+            self.contract.hard_limit_excess(
+                data.joint_pos[:, self.leg_idx], joint_indices=self.leg_idx, margin_frac=w.hard_limit_margin_frac
+            )
+            if self.use_leg_residual
+            else None
+        )
 
         total_rew, reward_groups, terms, new_best_app, new_min_chase, newly_paid = compute_stage2b_rewards(
             w=w,
@@ -882,6 +911,9 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             prev_a_2b=self.prev_a_2b,
             hard_limit_excess_upper=hard_exc_upper,
             bridge_scale=self.bridge_scale,
+            delta_a_leg=self.delta_a_leg if self.use_leg_residual else None,
+            prev_delta_a_leg=self.prev_delta_a_leg if self.use_leg_residual else None,
+            hard_limit_excess_leg=hard_exc_leg,
         )
         self.best_approach_kern.copy_(new_best_app)
         self.min_chase_dist.copy_(new_min_chase)
@@ -893,6 +925,12 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             u_rms = (q_upper - q_upper_ready).square().mean(dim=-1).sqrt()
             self.ep_ready_upper_rms_sum += torch.where(ready_mask, u_rms, torch.zeros_like(u_rms))
             self.ep_ready_upper_rms_cnt += ready_mask.float()
+        if self.use_leg_residual:
+            strike_mask = (~self.i_non_strike) & (~self.fallen)
+            if strike_mask.any():
+                lr_rms = self.delta_a_leg.square().mean(dim=-1).sqrt()
+                self.ep_leg_res_rms_sum += torch.where(strike_mask, lr_rms, torch.zeros_like(lr_rms))
+                self.ep_leg_res_rms_cnt += strike_mask.float()
 
         return total_rew, reward_groups
 
@@ -1194,6 +1232,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.clock[ids] = 0.0
         self.a_2b[ids] = 0.0
         self.prev_a_2b[ids] = 0.0
+        self.delta_a_leg[ids] = 0.0
+        self.prev_delta_a_leg[ids] = 0.0
         self.a_leg[ids] = 0.0
         self.fallen[ids] = False
         self.non_foot_support[ids] = False
@@ -1212,6 +1252,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.ep_face_matches[ids] = 0.0
         self.ep_ready_upper_rms_sum[ids] = 0.0
         self.ep_ready_upper_rms_cnt[ids] = 0.0
+        self.ep_leg_res_rms_sum[ids] = 0.0
+        self.ep_leg_res_rms_cnt[ids] = 0.0
 
         self.leg_history.reset(ids, q0[:, self.leg_idx] - self.contract.q_ready[self.leg_idx])
         self.upper_history.reset(ids, q0[:, self.upper_idx] - self.contract.q_ready[self.upper_idx])
@@ -1286,6 +1328,9 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         if (self.ep_ready_upper_rms_cnt[ids] > 0).any():
             mr = self.ep_ready_upper_rms_cnt[ids] > 0
             log["Task/ready_upper_rms"] = (self.ep_ready_upper_rms_sum[ids][mr] / self.ep_ready_upper_rms_cnt[ids][mr]).mean()
+        if self.use_leg_residual and (self.ep_leg_res_rms_cnt[ids] > 0).any():
+            ml = self.ep_leg_res_rms_cnt[ids] > 0
+            log["Task/leg_res_rms"] = (self.ep_leg_res_rms_sum[ids][ml] / self.ep_leg_res_rms_cnt[ids][ml]).mean()
 
         log["Curriculum/receive_dist_m"] = torch.tensor(self.cur_receive_dist, device=self.device)
         log["Curriculum/bridge_scale"] = torch.tensor(self.bridge_scale, device=self.device)

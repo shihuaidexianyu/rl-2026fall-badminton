@@ -12,7 +12,13 @@ from isaaclab.utils import configclass
 from badmintonlab_game.assets.court import BadmintonCourtCfg, create_badminton_court
 from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e.actuator_delay import apply_delay_bounds
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM, STAGE2B_CRITIC_DIM
+from badmintonlab_game.be2e_v2.obs_2b import (
+    DEFAULT_LEG_RESIDUAL_SCALE,
+    STAGE2B_ACTION_DIM,
+    STAGE2B_ACTOR_DIM,
+    STAGE2B_CRITIC_DIM,
+    STAGE2C_ACTION_DIM,
+)
 from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, PHYSICS_DT
 from badmintonlab_game.tasks.direct.t1_be2e.contact_sensor import Be2eContactSensor
 
@@ -110,7 +116,8 @@ class Stage2BTaskCfg:
     offset_h_min: float = 0.54
     offset_h_max: float = 0.70
 
-    # Exploration bridge anneal (1.0 -> bridge_min over bridge_anneal_iters)
+    # Exploration bridge anneal (bridge_init -> bridge_min over bridge_anneal_steps)
+    bridge_init: float = 1.0
     bridge_min: float = 0.20
     bridge_anneal_steps: int = 40_000
 
@@ -135,6 +142,8 @@ class T1Be2eV2Stage2BEnvCfg(DirectRLEnvCfg):
 
     # Path to verified frozen Stage 2A checkpoint (.pt). Empty string uses zero leg actions (unit-test fallback).
     stage2a_checkpoint: str = ""
+    # Stage 2C bounded leg residual scale (>0 enables 25-D action = 9 upper + 4 offset + 12 leg residual).
+    leg_residual_scale: float = 0.0
 
     action_target_overshoot_scale: float = 2.2
     delay_s: tuple[float, float] = ACTUATOR_DELAY_S
@@ -161,3 +170,18 @@ class T1Be2eV2Stage2BEnvCfg(DirectRLEnvCfg):
         self.viewer.lookat = (-2.0, 0.0, 1.0)
         for asset_name, asset_cfg in create_badminton_court(self.court).items():
             setattr(self.scene, asset_name, asset_cfg)
+
+
+@configclass
+class T1Be2eV2Stage2CEnvCfg(T1Be2eV2Stage2BEnvCfg):
+    """Stage 2C whole-body residual co-adaptation (frozen Stage 2A + bounded 12-D ball-aware leg residual)."""
+
+    action_space = STAGE2C_ACTION_DIM
+    leg_residual_scale: float = DEFAULT_LEG_RESIDUAL_SCALE
+
+    def __post_init__(self):
+        super().__post_init__()
+        # Start directly at full-court difficulty with mature post-bridge rewards when fine-tuning from Stage 2B.
+        self.task.receive_dist_init = self.task.receive_dist_max
+        self.task.bridge_init = self.task.bridge_min
+        self.task.bridge_anneal_steps = 0

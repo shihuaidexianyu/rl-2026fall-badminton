@@ -24,6 +24,12 @@ _TASKS = (
         "agents:V2Stage2BPPORunnerCfg",
     ),
     (
+        "T1-Be2eV2-Stage2C-v0",
+        "stage2b_env:T1Be2eV2Stage2BEnv",
+        "stage2b_cfg:T1Be2eV2Stage2CEnvCfg",
+        "agents:V2Stage2CPPORunnerCfg",
+    ),
+    (
         "T1-Be2eV2-SelfPlay-v0",
         "badmintonlab_game.tasks.manager_based.badmintonlab_game.dual_agent_env:DualAgentBadmintonEnv",
         "selfplay_v2_cfg:T1Be2eV2SelfPlayEnvCfg",

@@ -9,12 +9,18 @@ import torch
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import build_ln_mlp
 from badmintonlab_game.be2e_v2.obs_2b import (
+    DEFAULT_LEG_RESIDUAL_SCALE,
     INTERCEPT_HEIGHTS_2B,
     STAGE2B_ACTION_DIM,
     STAGE2B_ACTOR_DIM,
+    STAGE2C_ACTION_DIM,
     build_stage2b_actor_obs,
+    decode_leg_residual,
     decode_stage2b_offset,
+    expand_stage2b_actor_to_2c,
+    infer_stage2b_actor_out_dim,
     pack_multi_height_intercepts,
+    per_stage2b_std_bounds,
 )
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM, build_stage2a_actor_obs, compute_ready_gate
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, READY_ROOT_Z, V2ActionContract
@@ -243,3 +249,73 @@ def test_player_v2_cfg_template_valid_python_and_self_contained():
         assert "__SIDE__" not in code
         compile(code, f"player{side}_cfg.py", "exec")
         assert math.isclose(READY_ROOT_Z, 0.654816, abs_tol=1e-6)
+
+
+def test_stage2c_leg_residual_expansion_bounds_and_torchscript_symmetry(tmp_path: Path):
+    torch.manual_seed(23)
+
+    # 1. Decode bounds + non-strike gating
+    raw_res = torch.tensor([[100.0] * NUM_LEG_JOINTS, [-100.0] * NUM_LEG_JOINTS])
+    ns_mask = torch.tensor([False, True])
+    dec = decode_leg_residual(raw_res, max_residual=DEFAULT_LEG_RESIDUAL_SCALE, non_strike_mask=ns_mask)
+    torch.testing.assert_close(dec[0], torch.full((NUM_LEG_JOINTS,), DEFAULT_LEG_RESIDUAL_SCALE), atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(dec[1], torch.zeros(NUM_LEG_JOINTS), atol=1e-6, rtol=1e-6)
+
+    # 2. 25-D std bounds sanity
+    init_s, min_s, max_s = per_stage2b_std_bounds("residual", include_leg_residual=True)
+    assert len(init_s) == len(min_s) == len(max_s) == STAGE2C_ACTION_DIM == 25
+    assert all(lo <= iv <= hi for lo, iv, hi in zip(min_s, init_s, max_s))
+
+    # 3. Exact Iter-0 zero-regression expansion: 13-D Stage 2B -> 25-D Stage 2C
+    s2a = build_ln_mlp(STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, (64, 64)).eval()
+    s2b_13 = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, (64, 64)).eval()
+    s2c_25 = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2C_ACTION_DIM, (64, 64)).eval()
+    sd_13 = {f"actor.{k}": v for k, v in s2b_13.state_dict().items()}
+    assert infer_stage2b_actor_out_dim(sd_13) == STAGE2B_ACTION_DIM
+    expand_stage2b_actor_to_2c(sd_13, s2c_25)
+    assert infer_stage2b_actor_out_dim({f"actor.{k}": v for k, v in s2c_25.state_dict().items()}) == STAGE2C_ACTION_DIM
+
+    x_probe = torch.randn(4, STAGE2B_ACTOR_DIM)
+    with torch.inference_mode():
+        y_13 = s2b_13(x_probe)
+        y_25 = s2c_25(x_probe)
+        torch.testing.assert_close(y_25[:, :STAGE2B_ACTION_DIM], y_13, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(y_25[:, STAGE2B_ACTION_DIM:], torch.zeros(4, NUM_LEG_JOINTS), atol=1e-6, rtol=1e-6)
+
+    contract = V2ActionContract()
+    hl = RuleTacticalActorV2().eval()
+    pol_2b = Stage4V2HierarchicalPolicy(s2a, s2b_13, hl, contract=contract, leg_residual_scale=0.0).eval()
+    pol_2c_iter0 = Stage4V2HierarchicalPolicy(
+        s2a, s2c_25, hl, contract=contract, leg_residual_scale=DEFAULT_LEG_RESIDUAL_SCALE
+    ).eval()
+    with torch.inference_mode():
+        raw_in = _make_raw_obs(side=0, reset=True)
+        torch.testing.assert_close(pol_2c_iter0(raw_in), pol_2b(raw_in), atol=1e-6, rtol=1e-6)
+
+    # 4. Active non-zero Stage 2C leg residual: TorchScript parity, 180-deg symmetry, and OOB gating
+    s2c_active = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2C_ACTION_DIM, (64, 64)).eval()
+    eager_2c = Stage4V2HierarchicalPolicy(
+        s2a, s2c_active, hl, contract=contract, leg_residual_scale=DEFAULT_LEG_RESIDUAL_SCALE
+    ).eval()
+    eager_2c_nores = Stage4V2HierarchicalPolicy(s2a, s2c_active, hl, contract=contract, leg_residual_scale=0.0).eval()
+    scripted_2c = torch.jit.script(eager_2c)
+    save_path = tmp_path / "stage4_v2_2c.pt"
+    scripted_2c.save(str(save_path))
+    loaded_2c = torch.jit.load(str(save_path), map_location="cpu").eval()
+
+    with torch.inference_mode():
+        pair = torch.cat((_make_raw_obs(side=0, reset=True), _make_raw_obs(side=1, reset=True)), dim=0)
+        out_e = eager_2c(pair)
+        out_l = loaded_2c(pair)
+        out_nores = eager_2c_nores(pair)
+        torch.testing.assert_close(out_l, out_e, atol=2e-6, rtol=2e-6)
+        torch.testing.assert_close(out_l[0], out_l[1], atol=1e-5, rtol=1e-5)
+        # During active strike, leg actions genuinely differ from pure Stage 2A while upper actions stay identical
+        assert float((out_e[:, contract.leg_idx] - out_nores[:, contract.leg_idx]).abs().max()) > 1e-3
+        torch.testing.assert_close(
+            out_e[:, contract.upper_idx], out_nores[:, contract.upper_idx], atol=1e-6, rtol=1e-6
+        )
+
+        # During OOB non-strike (should_hit=False), leg residual is gated to exact 0.0 -> matches pure Stage 2A!
+        oob_raw = _make_raw_obs(side=0, ball_pos=(1.0, 0.0, 2.6), ball_vel=(-18.0, 0.0, 4.5), reset=True)
+        torch.testing.assert_close(loaded_2c(oob_raw), eager_2c_nores(oob_raw), atol=2e-6, rtol=2e-6)

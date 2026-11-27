@@ -319,6 +319,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         offset_max_yaw: float = 1.25,
         offset_h_min: float = 0.54,
         offset_h_max: float = 0.70,
+        leg_residual_scale: float = 0.0,
         out_margin_m: float = 0.025,
         net_margin_m: float = 0.015,
     ) -> None:
@@ -334,6 +335,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         self.offset_max_yaw = float(offset_max_yaw)
         self.offset_h_min = float(offset_h_min)
         self.offset_h_max = float(offset_h_max)
+        self.leg_residual_scale = float(leg_residual_scale)
         self.out_margin_m = float(out_margin_m)
         self.net_margin_m = float(net_margin_m)
         self.ready_root_z = float(READY_ROOT_Z)
@@ -666,7 +668,7 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         # Push pre-action (q_upper_t, a_2b_{t-1}) for next tick -> exact stage2b_env.py timing
         self.upper_q_hist = torch.cat((q_upper_rel.unsqueeze(0), self.upper_q_hist[0:2]), dim=0)
         self.upper_a_hist = torch.cat((self.last_a_2b.unsqueeze(0), self.upper_a_hist[0:2]), dim=0)
-        self.last_a_2b = a_2b_cpu
+        self.last_a_2b = a_2b_cpu[:, :13]
 
         # 6. Decode Stage 2B 4D lower-body synergy offsets -> Stage 2A target commands
         squashed = torch.tanh(a_2b_cpu[:, 9:13])
@@ -731,6 +733,9 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         ).clamp(-5.0, 5.0)
 
         a_leg_dev = self.stage2a_actor(obs_2a.to(inference_device))
+        if self.leg_residual_scale > 0.0 and a_2b_dev.shape[1] >= 25:
+            delta_a_leg_dev = torch.tanh(a_2b_dev[:, 13:25]) * self.leg_residual_scale * act_3.to(inference_device)
+            a_leg_dev = a_leg_dev + delta_a_leg_dev
         a_leg_cpu = a_leg_dev.cpu()
 
         # Push pre-action (q_leg_t, a_leg_{t-1}) for next tick -> exact stage2a_env.py timing

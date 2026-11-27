@@ -22,8 +22,9 @@ if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--checkpoint", required=True, help="Path to Stage 2B model_*.pt checkpoint.")
+parser.add_argument("--checkpoint", required=True, help="Path to Stage 2B (13-D) or Stage 2C (25-D) model_*.pt.")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Path to frozen Stage 2A model_*.pt checkpoint.")
+parser.add_argument("--leg_residual_scale", type=float, default=None, help="Optional override for Stage 2C residual.")
 parser.add_argument("--output", default="outputs/videos/be2e_v2_s2b_demo.mp4", help="Output MP4 path.")
 parser.add_argument("--tag", default="be2e_v2_2B", help="Short label shown in the HUD.")
 parser.add_argument("--seed", type=int, default=42)
@@ -45,7 +46,12 @@ from badmintonlab_game.be2e import ball_feeder as BF  # noqa: E402
 from badmintonlab_game.be2e import ball_state as BS  # noqa: E402
 from badmintonlab_game.be2e import rewards as RW  # noqa: E402
 from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: E402
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM  # noqa: E402
+from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
+    DEFAULT_LEG_RESIDUAL_SCALE,
+    STAGE2B_ACTOR_DIM,
+    STAGE2C_ACTION_DIM,
+    infer_stage2b_actor_out_dim,
+)
 from badmintonlab_game.be2e_v2.obs_v2 import compute_ready_gate  # noqa: E402
 from badmintonlab_game.be2e_v2.ready_anchor import READY_PITCH_RAD, READY_ROOT_Z  # noqa: E402
 from badmintonlab_game.skill.contract import wrap_to_pi  # noqa: E402
@@ -88,15 +94,24 @@ def _compose(frame: np.ndarray, lines: list[tuple[str, object, tuple[int, int, i
     return np.asarray(Image.alpha_composite(image, layer).convert("RGB"))
 
 
-def _load_actor_2b(ckpt_path: str, device: torch.device) -> torch.nn.Module:
+def _load_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, float]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = ckpt["model_state_dict"]
+    out_dim = infer_stage2b_actor_out_dim(sd)
     hdims = infer_ln_mlp_hidden_dims(sd, "actor.")
-    actor = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, hdims).to(device)
+    actor = build_ln_mlp(STAGE2B_ACTOR_DIM, out_dim, hdims).to(device)
     actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
     actor.load_state_dict(actor_sd, strict=True)
     actor.eval()
-    return actor
+    infos = ckpt.get("infos") if isinstance(ckpt.get("infos"), dict) else {}
+    saved_scale = infos.get("leg_residual_scale")
+    if args_cli.leg_residual_scale is not None:
+        leg_scale = float(args_cli.leg_residual_scale)
+    elif saved_scale is not None:
+        leg_scale = float(saved_scale)
+    else:
+        leg_scale = DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0
+    return actor, out_dim, leg_scale
 
 
 def _reset_scene(env_u, xy: tuple[float, float], yaw: float, subtask: int) -> None:
@@ -124,6 +139,8 @@ def _reset_scene(env_u, xy: tuple[float, float], yaw: float, subtask: int) -> No
     env_u.episode_length_buf.zero_()
     env_u.a_2b.zero_()
     env_u.prev_a_2b.zero_()
+    env_u.delta_a_leg.zero_()
+    env_u.prev_delta_a_leg.zero_()
     env_u.a_leg.zero_()
     env_u.fallen.zero_()
     env_u.home_xy[:, 0] = -3.6
@@ -215,11 +232,16 @@ def _launch_deterministic_receive(
 
 
 def main() -> None:
+    probe_actor, out_dim, leg_scale = _load_actor_2b(args_cli.checkpoint, torch.device("cpu"))
+    del probe_actor
     cfg = T1Be2eV2Stage2BEnvCfg()
     cfg.scene.num_envs = 1
     cfg.episode_length_s = 60.0
     cfg.seed = args_cli.seed
     cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
+    cfg.leg_residual_scale = leg_scale
+    if out_dim >= STAGE2C_ACTION_DIM:
+        cfg.action_space = STAGE2C_ACTION_DIM
     if args_cli.device is not None:
         cfg.sim.device = args_cli.device
 
@@ -227,7 +249,7 @@ def main() -> None:
     raw_env.reset()
     env_u = raw_env.unwrapped
     dev = env_u.device
-    actor_2b = _load_actor_2b(args_cli.checkpoint, dev)
+    actor_2b, out_dim, leg_scale = _load_actor_2b(args_cli.checkpoint, dev)
 
     markers = VisualizationMarkers(
         VisualizationMarkersCfg(

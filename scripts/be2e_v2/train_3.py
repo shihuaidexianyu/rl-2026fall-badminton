@@ -26,7 +26,17 @@ from swanlab_cli import add_swanlab_args, apply_swanlab_args  # noqa: E402
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--task", default="T1-Be2eV2-SelfPlay-v0")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Frozen Stage 2A 12-DoF leg checkpoint.")
-parser.add_argument("--stage2b_checkpoint", required=True, help="Frozen Stage 2B 13-D upper+offset checkpoint.")
+parser.add_argument(
+    "--stage2b_checkpoint",
+    required=True,
+    help="Frozen Stage 2B (13-D) or Stage 2C (25-D leg-residual) checkpoint.",
+)
+parser.add_argument(
+    "--leg_residual_scale",
+    type=float,
+    default=None,
+    help="Override Stage 2C leg residual scale (auto-read from checkpoint infos or 0.30 for 25-D checkpoints).",
+)
 parser.add_argument("--log_dir", default=None)
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--seed", type=int, default=42)
@@ -66,7 +76,13 @@ from badmintonlab_game.be2e.stage3_schedule import (  # noqa: E402
     scheduled_macro_steps,
 )
 from badmintonlab_game.be2e.tactical import HL_INIT_STD, HL_MAX_STD, HL_MIN_STD  # noqa: E402
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM  # noqa: E402
+from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
+    DEFAULT_LEG_RESIDUAL_SCALE,
+    STAGE2B_ACTION_DIM,
+    STAGE2B_ACTOR_DIM,
+    STAGE2C_ACTION_DIM,
+    infer_stage2b_actor_out_dim,
+)
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM  # noqa: E402
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS  # noqa: E402
 from badmintonlab_game.be2e_v2.selfplay_v2_env import V2SelfPlayHierarchicalVecEnv  # noqa: E402
@@ -79,17 +95,21 @@ torch.backends.cudnn.allow_tf32 = True
 install_be2e_ppo_classes()
 
 
-def _load_frozen_ln_actor(ckpt_path: str, in_dim: int, out_dim: int, device: str) -> torch.nn.Module:
+def _load_frozen_ln_actor(
+    ckpt_path: str, in_dim: int, out_dim: int | None, device: str
+) -> tuple[torch.nn.Module, int, dict]:
     payload = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = payload["model_state_dict"] if "model_state_dict" in payload else payload
+    infos = payload.get("infos") if isinstance(payload, dict) and isinstance(payload.get("infos"), dict) else {}
+    inferred_out = infer_stage2b_actor_out_dim(sd) if out_dim is None else int(out_dim)
     hdims = infer_ln_mlp_hidden_dims(sd, "actor.")
-    actor = build_ln_mlp(in_dim, out_dim, hdims).to(device)
+    actor = build_ln_mlp(in_dim, inferred_out, hdims).to(device)
     actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
     actor.load_state_dict(actor_sd, strict=True)
     actor.eval()
     for p in actor.parameters():
         p.requires_grad_(False)
-    return actor
+    return actor, inferred_out, infos
 
 
 def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
@@ -144,8 +164,22 @@ def main(env_cfg, agent_cfg):
         flush=True,
     )
 
-    stage2a_actor = _load_frozen_ln_actor(args_cli.stage2a_checkpoint, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, agent_cfg.device)
-    stage2b_actor = _load_frozen_ln_actor(args_cli.stage2b_checkpoint, STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, agent_cfg.device)
+    stage2a_actor, _, _ = _load_frozen_ln_actor(
+        args_cli.stage2a_checkpoint, STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, agent_cfg.device
+    )
+    stage2b_actor, s2b_out_dim, s2b_infos = _load_frozen_ln_actor(
+        args_cli.stage2b_checkpoint, STAGE2B_ACTOR_DIM, None, agent_cfg.device
+    )
+    if s2b_out_dim not in (STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM):
+        raise ValueError(f"Unsupported Stage 2B/2C actor out_dim={s2b_out_dim} in {args_cli.stage2b_checkpoint}")
+    if args_cli.leg_residual_scale is not None:
+        leg_res_scale = float(args_cli.leg_residual_scale)
+    elif "leg_residual_scale" in s2b_infos:
+        leg_res_scale = float(s2b_infos["leg_residual_scale"])
+    else:
+        leg_res_scale = DEFAULT_LEG_RESIDUAL_SCALE if s2b_out_dim >= STAGE2C_ACTION_DIM else 0.0
+    env_cfg.selfplay.leg_residual_scale = leg_res_scale
+    print(f"[Stage3-V2] Loaded Stage 2B/2C actor out_dim={s2b_out_dim}, leg_residual_scale={leg_res_scale}", flush=True)
 
     raw_env = gym.make(args_cli.task, cfg=env_cfg)
     try:

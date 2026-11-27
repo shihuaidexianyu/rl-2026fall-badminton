@@ -30,6 +30,7 @@ STAGE2B_TERM_NAMES: tuple[str, ...] = (
     "attr_offset_zero",
     "reg_action_rate",
     "reg_hard_limit",
+    "reg_leg_res",
 )
 
 
@@ -87,6 +88,8 @@ class Stage2BRewardWeights:
     action_rate: float = -0.02
     hard_limit_q: float = -0.30
     hard_limit_margin_frac: float = 0.04
+    leg_residual_l2: float = -0.35
+    leg_residual_rate: float = -0.08
 
 
 def compute_stage2b_rewards(
@@ -140,6 +143,9 @@ def compute_stage2b_rewards(
     prev_a_2b: torch.Tensor,
     hard_limit_excess_upper: torch.Tensor,
     bridge_scale: float = 1.0,
+    delta_a_leg: torch.Tensor | None = None,
+    prev_delta_a_leg: torch.Tensor | None = None,
+    hard_limit_excess_leg: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute scalar sum, ``(N, 3)`` Multi-Critic head rewards, term dict, updated trackers & newly paid shot credit.
 
@@ -276,7 +282,18 @@ def compute_stage2b_rewards(
 
     # --- Group 2: Light Regularization ---
     r_rate = dt * w.action_rate * (a_2b - prev_a_2b).square().mean(dim=-1)
-    r_hard = dt * w.hard_limit_q * hard_limit_excess_upper.square().sum(dim=-1)
+    hard_sq = hard_limit_excess_upper.square().sum(dim=-1)
+    if hard_limit_excess_leg is not None:
+        hard_sq = hard_sq + hard_limit_excess_leg.square().sum(dim=-1)
+    r_hard = dt * w.hard_limit_q * hard_sq
+    if delta_a_leg is not None:
+        prev_res = prev_delta_a_leg if prev_delta_a_leg is not None else torch.zeros_like(delta_a_leg)
+        r_leg_res = dt * (
+            w.leg_residual_l2 * delta_a_leg.square().mean(dim=-1)
+            + w.leg_residual_rate * (delta_a_leg - prev_res).square().mean(dim=-1)
+        )
+    else:
+        r_leg_res = torch.zeros_like(r_rate)
 
     g_task = (
         t_approach
@@ -292,7 +309,7 @@ def compute_stage2b_rewards(
         + t_fall
     )
     g_attr = a_upper_pose + a_upper_still + a_offset_zero
-    g_reg = r_rate + r_hard
+    g_reg = r_rate + r_hard + r_leg_res
 
     reward_groups = torch.stack((g_task, g_attr, g_reg), dim=-1)
     total_reward = g_task + g_attr + g_reg
@@ -313,5 +330,6 @@ def compute_stage2b_rewards(
         "attr_offset_zero": a_offset_zero,
         "reg_action_rate": r_rate,
         "reg_hard_limit": r_hard,
+        "reg_leg_res": r_leg_res,
     }
     return total_reward, reward_groups, terms, new_best_app, new_min_chase, newly_paid_shot

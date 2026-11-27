@@ -107,3 +107,30 @@ class V2Stage2BPPORunnerCfg(V2Stage2AFastPPORunnerCfg):
     save_interval = 100
     experiment_name = "t1_be2e_v2_s2b"
     algorithm = V2Stage2BAlgorithmCfg()
+
+
+@configclass
+class V2Stage2CAlgorithmCfg(V2Stage2BAlgorithmCfg):
+    """Conservative trust-region Multi-Critic PPO for Stage 2C whole-body leg-residual co-adaptation."""
+
+    head_adv_weights: tuple[float, ...] = (1.0, 0.40, 0.08)
+    num_learning_epochs: int = 4
+    num_mini_batches: int = 16
+    entropy_coef: float = 0.0010
+    learning_rate: float = 1.0e-4
+    critic_learning_rate: float = 5.0e-4
+    desired_kl: float = 0.015
+    max_kl: float = 0.035
+    min_actor_lr: float = 1.0e-5
+    max_actor_lr: float = 3.0e-4
+    critic_warmup_max_iterations: int = 10
+    actor_warmup_iterations: int = 6
+
+
+@configclass
+class V2Stage2CPPORunnerCfg(V2Stage2BPPORunnerCfg):
+    num_steps_per_env = 24
+    max_iterations = 350
+    save_interval = 50
+    experiment_name = "t1_be2e_v2_s2c"
+    algorithm = V2Stage2CAlgorithmCfg()

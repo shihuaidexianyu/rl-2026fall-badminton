@@ -12,14 +12,17 @@ import torch
 from badmintonlab_game.be2e.obs_layout import pack_clamped
 from badmintonlab_game.skill.contract import NUM_JOINTS, world_to_heading
 
-from .ready_anchor import NUM_UPPER_JOINTS, READY_ROOT_Z, UPPER_JOINT_NAMES
+from .ready_anchor import NUM_LEG_JOINTS, NUM_UPPER_JOINTS, READY_ROOT_Z, UPPER_JOINT_NAMES
 
 NUM_OFFSET_DIMS: int = 4  # (delta_x_court, delta_y_court, delta_yaw, h_offset)
 STAGE2B_ACTION_DIM: int = NUM_UPPER_JOINTS + NUM_OFFSET_DIMS  # 9 upper + 4 lower-body offsets = 13
+STAGE2C_ACTION_DIM: int = STAGE2B_ACTION_DIM + NUM_LEG_JOINTS  # 9 upper + 4 offsets + 12 leg residuals = 25
+DEFAULT_LEG_RESIDUAL_SCALE: float = 0.30  # bounded tanh residual (~±10–20 deg per leg joint over frozen Stage 2A)
 INTERCEPT_HEIGHTS_2B: tuple[float, ...] = (0.75, 1.05, 1.40, 1.65)
 NUM_INTERCEPT_HEIGHTS: int = len(INTERCEPT_HEIGHTS_2B)
 
 assert STAGE2B_ACTION_DIM == 13, STAGE2B_ACTION_DIM
+assert STAGE2C_ACTION_DIM == 25, STAGE2C_ACTION_DIM
 
 STAGE2B_ACTOR_FIELDS: OrderedDict[str, int] = OrderedDict(
     [
@@ -89,12 +92,43 @@ STAGE2B_ACTOR_SLICES = _slices(STAGE2B_ACTOR_FIELDS)
 STAGE2B_CRITIC_SLICES = {**STAGE2B_ACTOR_SLICES, **_slices(STAGE2B_CRITIC_EXTRA_FIELDS, STAGE2B_ACTOR_DIM)}
 
 
-def per_stage2b_std_bounds(profile: str = "default") -> tuple[list[float], list[float], list[float]]:
-    """Return ``(init_std, min_std, max_std)`` lists in Stage 2B 13-D action order (9 upper + 4 offset)."""
+def per_stage2b_std_bounds(
+    profile: str = "default",
+    *,
+    include_leg_residual: bool = False,
+) -> tuple[list[float], list[float], list[float]]:
+    """Return ``(init_std, min_std, max_std)`` lists in Stage 2B (13-D) or Stage 2C (25-D) action order."""
     profiles = {
-        "default": {"waist": (0.35, 0.03, 0.70), "arm": (0.45, 0.03, 0.85), "offset": (0.30, 0.02, 0.65)},
-        "polish": {"waist": (0.20, 0.03, 0.50), "arm": (0.25, 0.03, 0.60), "offset": (0.16, 0.02, 0.45)},
-        "explore": {"waist": (0.45, 0.04, 0.80), "arm": (0.55, 0.04, 0.95), "offset": (0.35, 0.03, 0.75)},
+        "default": {
+            "waist": (0.35, 0.03, 0.70),
+            "arm": (0.45, 0.03, 0.85),
+            "offset": (0.30, 0.02, 0.65),
+            "leg_res": (0.18, 0.02, 0.45),
+        },
+        "polish": {
+            "waist": (0.20, 0.03, 0.50),
+            "arm": (0.25, 0.03, 0.60),
+            "offset": (0.16, 0.02, 0.45),
+            "leg_res": (0.14, 0.02, 0.38),
+        },
+        "explore": {
+            "waist": (0.45, 0.04, 0.80),
+            "arm": (0.55, 0.04, 0.95),
+            "offset": (0.35, 0.03, 0.75),
+            "leg_res": (0.22, 0.02, 0.55),
+        },
+        "residual": {
+            "waist": (0.14, 0.02, 0.45),
+            "arm": (0.18, 0.02, 0.55),
+            "offset": (0.12, 0.02, 0.40),
+            "leg_res": (0.18, 0.02, 0.45),
+        },
+        "residual_polish": {
+            "waist": (0.10, 0.02, 0.35),
+            "arm": (0.12, 0.02, 0.40),
+            "offset": (0.08, 0.02, 0.30),
+            "leg_res": (0.10, 0.02, 0.30),
+        },
     }
     if profile not in profiles:
         raise ValueError(f"Unknown Stage 2B std profile {profile!r}; expected one of {sorted(profiles)}")
@@ -112,7 +146,79 @@ def per_stage2b_std_bounds(profile: str = "default") -> tuple[list[float], list[
         init_s.append(i_val)
         min_s.append(lo_val)
         max_s.append(hi_val)
+    if include_leg_residual:
+        for _ in range(NUM_LEG_JOINTS):
+            i_val, lo_val, hi_val = cfg["leg_res"]
+            init_s.append(i_val)
+            min_s.append(lo_val)
+            max_s.append(hi_val)
     return init_s, min_s, max_s
+
+
+def decode_leg_residual(
+    a_leg_res: torch.Tensor,
+    *,
+    max_residual: float = DEFAULT_LEG_RESIDUAL_SCALE,
+    non_strike_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Decode Stage 2C's 12-D bounded ball-aware leg residual over frozen Stage 2A.
+
+    Strictly bounded via ``tanh(a) * max_residual`` and gated to ``0.0`` during ``non_strike_mask``
+    (recovery / OOB let-go / standing ready) so frozen Stage 2A preserves exact quiet-ready & sprint stability.
+    """
+    if max_residual <= 0.0:
+        return torch.zeros_like(a_leg_res)
+    delta_a_leg = torch.tanh(a_leg_res) * float(max_residual)
+    if non_strike_mask is not None:
+        active = (~non_strike_mask.bool()).to(dtype=delta_a_leg.dtype)
+        delta_a_leg = delta_a_leg * active.unsqueeze(-1)
+    return delta_a_leg
+
+
+def infer_stage2b_actor_out_dim(model_sd: dict[str, torch.Tensor]) -> int:
+    """Infer Stage 2B (13-D) vs Stage 2C (25-D) output dimension from a checkpoint ``model_state_dict``."""
+    w_keys = [k for k, v in model_sd.items() if k.startswith("actor.") and k.endswith(".weight") and v.ndim == 2]
+    if not w_keys:
+        raise KeyError("Checkpoint has no 2-D 'actor.*.weight' tensors")
+    w_keys.sort(key=lambda s: int(s.split(".")[1]))
+    return int(model_sd[w_keys[-1]].shape[0])
+
+
+def expand_stage2b_actor_to_2c(model_sd: dict[str, torch.Tensor], target_actor: torch.nn.Module) -> None:
+    """Load a 13-D Stage 2B (or 25-D Stage 2C) actor into a 25-D Stage 2C actor with zero-init leg residual head.
+
+    Guarantees bit-for-bit identical Iteration-0 deterministic actions (``delta_a_leg == 0``) relative to Stage 2B.
+    """
+    src_sd = {k[len("actor.") :]: v for k, v in model_sd.items() if k.startswith("actor.")}
+    if not src_sd:
+        raise KeyError("Checkpoint has no 'actor.*' weights")
+    dst_sd = target_actor.state_dict()
+    w_keys = [k for k, v in dst_sd.items() if k.endswith(".weight") and v.ndim == 2]
+    w_keys.sort(key=lambda s: int(s.split(".")[0]))
+    last_w = w_keys[-1]
+    last_b = last_w[: -len(".weight")] + ".bias"
+
+    src_out = int(src_sd[last_w].shape[0])
+    dst_out = int(dst_sd[last_w].shape[0])
+    if src_out == dst_out:
+        target_actor.load_state_dict(src_sd, strict=True)
+        return
+    if src_out != STAGE2B_ACTION_DIM or dst_out != STAGE2C_ACTION_DIM:
+        raise ValueError(f"Unsupported actor expansion from {src_out} -> {dst_out}")
+
+    merged: dict[str, torch.Tensor] = {}
+    for k, dst_t in dst_sd.items():
+        if k == last_w:
+            w = torch.zeros_like(dst_t)
+            w[:STAGE2B_ACTION_DIM].copy_(src_sd[k].to(device=dst_t.device, dtype=dst_t.dtype))
+            merged[k] = w
+        elif k == last_b:
+            b = torch.zeros_like(dst_t)
+            b[:STAGE2B_ACTION_DIM].copy_(src_sd[k].to(device=dst_t.device, dtype=dst_t.dtype))
+            merged[k] = b
+        else:
+            merged[k] = src_sd[k].to(device=dst_t.device, dtype=dst_t.dtype)
+    target_actor.load_state_dict(merged, strict=True)
 
 
 def decode_stage2b_offset(

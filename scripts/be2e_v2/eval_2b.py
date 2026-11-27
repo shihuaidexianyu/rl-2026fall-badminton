@@ -16,8 +16,14 @@ if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--checkpoint", required=True, help="Trained Stage 2B MultiCritic checkpoint .pt.")
+parser.add_argument("--checkpoint", required=True, help="Trained Stage 2B (13-D) or Stage 2C (25-D) checkpoint .pt.")
 parser.add_argument("--stage2a_checkpoint", required=True, help="Frozen Stage 2A checkpoint .pt.")
+parser.add_argument(
+    "--leg_residual_scale",
+    type=float,
+    default=None,
+    help="Override Stage 2C leg residual scale (auto-detected from checkpoint infos or 0.30 for 25-D).",
+)
 parser.add_argument("--num_envs", type=int, default=64)
 parser.add_argument("--seed", type=int, default=42)
 parser.add_argument("--output", type=Path, default=Path("logs/phase2/stage2b_eval.json"))
@@ -35,7 +41,12 @@ from badmintonlab_game.be2e import ball_feeder as BF  # noqa: E402
 from badmintonlab_game.be2e import ball_state as BS  # noqa: E402
 from badmintonlab_game.be2e import rewards as RW  # noqa: E402
 from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: E402
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2B_ACTOR_DIM  # noqa: E402
+from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
+    DEFAULT_LEG_RESIDUAL_SCALE,
+    STAGE2B_ACTOR_DIM,
+    STAGE2C_ACTION_DIM,
+    infer_stage2b_actor_out_dim,
+)
 from badmintonlab_game.be2e_v2.obs_v2 import compute_ready_gate  # noqa: E402
 from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
     READY_PITCH_RAD,
@@ -54,15 +65,24 @@ from isaaclab.utils.math import quat_from_euler_xyz  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 
-def _load_deterministic_actor_2b(ckpt_path: str, device: torch.device) -> torch.nn.Module:
+def _load_deterministic_actor_2b(ckpt_path: str, device: torch.device) -> tuple[torch.nn.Module, int, float]:
     ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
     sd = ckpt["model_state_dict"]
+    out_dim = infer_stage2b_actor_out_dim(sd)
     hdims = infer_ln_mlp_hidden_dims(sd, "actor.")
-    actor = build_ln_mlp(STAGE2B_ACTOR_DIM, STAGE2B_ACTION_DIM, hdims).to(device)
+    actor = build_ln_mlp(STAGE2B_ACTOR_DIM, out_dim, hdims).to(device)
     actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
     actor.load_state_dict(actor_sd, strict=True)
     actor.eval()
-    return actor
+    infos = ckpt.get("infos") if isinstance(ckpt.get("infos"), dict) else {}
+    saved_scale = infos.get("leg_residual_scale")
+    if args_cli.leg_residual_scale is not None:
+        leg_scale = float(args_cli.leg_residual_scale)
+    elif saved_scale is not None:
+        leg_scale = float(saved_scale)
+    else:
+        leg_scale = DEFAULT_LEG_RESIDUAL_SCALE if out_dim >= STAGE2C_ACTION_DIM else 0.0
+    return actor, out_dim, leg_scale
 
 
 def _reset_robot_clean(env_u, xy: torch.Tensor, yaw: torch.Tensor, subtask: int) -> None:
@@ -91,6 +111,8 @@ def _reset_robot_clean(env_u, xy: torch.Tensor, yaw: torch.Tensor, subtask: int)
     env_u.episode_length_buf.zero_()
     env_u.a_2b.zero_()
     env_u.prev_a_2b.zero_()
+    env_u.delta_a_leg.zero_()
+    env_u.prev_delta_a_leg.zero_()
     env_u.a_leg.zero_()
     env_u.fallen.zero_()
     env_u.home_xy[:, 0] = -3.6
@@ -161,10 +183,15 @@ def _step_frozen(env_u, actor_2b: torch.nn.Module) -> torch.Tensor:
 
 @hydra_task_config("T1-Be2eV2-Stage2B-v0", "rsl_rl_cfg_entry_point")
 def main(env_cfg, _agent_cfg):
+    probe_actor, out_dim, leg_scale = _load_deterministic_actor_2b(args_cli.checkpoint, torch.device("cpu"))
+    del probe_actor
     env_cfg.scene.num_envs = args_cli.num_envs
     env_cfg.episode_length_s = 20.0
     env_cfg.seed = args_cli.seed
     env_cfg.stage2a_checkpoint = os.path.abspath(args_cli.stage2a_checkpoint)
+    env_cfg.leg_residual_scale = leg_scale
+    if out_dim >= STAGE2C_ACTION_DIM:
+        env_cfg.action_space = STAGE2C_ACTION_DIM
     if args_cli.device is not None:
         env_cfg.sim.device = args_cli.device
 
@@ -174,12 +201,14 @@ def main(env_cfg, _agent_cfg):
         env_u = env.unwrapped
         n, dev = env_u.num_envs, env_u.device
         all_ids = torch.arange(n, device=dev, dtype=torch.long)
-        actor_2b = _load_deterministic_actor_2b(args_cli.checkpoint, dev)
+        actor_2b, out_dim, leg_scale = _load_deterministic_actor_2b(args_cli.checkpoint, dev)
         gen = torch.Generator(device=dev).manual_seed(args_cli.seed)
 
         results: dict = {
             "checkpoint": str(args_cli.checkpoint),
             "stage2a_checkpoint": str(args_cli.stage2a_checkpoint),
+            "action_dim": out_dim,
+            "leg_residual_scale": leg_scale,
             "num_envs": n,
             "dt": env_u.physics_dt,
         }
