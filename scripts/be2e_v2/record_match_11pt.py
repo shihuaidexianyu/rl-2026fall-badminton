@@ -1,8 +1,7 @@
-"""Record N independent first-to-K-point badminton games as separate MP4 videos in isolated official ``eval-play``.
+"""Record official ``eval-play`` badminton matches as MP4 videos (first-to-K-point or fixed-rally chunks).
 
 Never modifies ``/personal_fast_storage/badminton/eval-play``: copies it into a temporary staging directory,
-launches Isaac Sim once, and records ``num_games`` distinct matches (each running until either player reaches
-``target_score`` points, default 11) with a live scoreboard HUD into ``game_01.mp4 .. game_NN.mp4`` + ``summary.json``.
+launches Isaac Sim once, and records crisp real-time MP4 video(s) with a Chinese scoreboard HUD + JSON summary.
 """
 
 from __future__ import annotations
@@ -18,13 +17,14 @@ from pathlib import Path
 OFFICIAL_EVAL_PLAY = Path("/personal_fast_storage/badminton/eval-play")
 _CFG_SUBDIR = Path("source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game")
 
-_WORKER_SCRIPT = r'''
+_WORKER_SCRIPT = r"""
 from __future__ import annotations
 
 import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from isaaclab.app import AppLauncher
@@ -32,18 +32,23 @@ from isaaclab.app import AppLauncher
 parser = argparse.ArgumentParser()
 parser.add_argument("--player0_checkpoint", required=True)
 parser.add_argument("--player1_checkpoint", required=True)
-parser.add_argument("--player0_name", default="V2-Player0")
-parser.add_argument("--player1_name", default="V2-Player1")
+parser.add_argument("--player0_name", default="V2-50Hz 红方(P0)")
+parser.add_argument("--player1_name", default="V2-50Hz 蓝方(P1)")
 parser.add_argument("--output_dir", required=True)
-parser.add_argument("--num_games", type=int, default=10)
+parser.add_argument("--file_prefix", default="game")
+parser.add_argument("--num_games", type=int, default=1)
 parser.add_argument("--target_score", type=int, default=11)
+parser.add_argument("--fixed_rallies", type=int, default=0, help="If >0, play exactly this many rallies per video.")
+parser.add_argument("--rally_offset", type=int, default=0, help="Starting rally index offset for HUD display.")
+parser.add_argument("--total_rallies_label", type=int, default=0, help="Optional total rallies across chunks for HUD.")
 parser.add_argument("--seed", type=int, default=100)
-parser.add_argument("--max_steps_per_game", type=int, default=9000)
+parser.add_argument("--max_steps_per_game", type=int, default=20000)
 parser.add_argument("--width", type=int, default=1280)
 parser.add_argument("--height", type=int, default=720)
-parser.add_argument("--shuttle_scale", type=float, default=1.8)
-parser.add_argument("--camera_eye", type=float, nargs=3, default=(8.5, -11.0, 7.0))
-parser.add_argument("--camera_target", type=float, nargs=3, default=(0.0, 0.0, 0.2))
+parser.add_argument("--render_stride", type=int, default=2, help="Render 1 frame every N 50Hz steps (2 -> 25 FPS 1x).")
+parser.add_argument("--shuttle_scale", type=float, default=1.9)
+parser.add_argument("--camera_eye", type=float, nargs=3, default=(8.5, -10.8, 6.8))
+parser.add_argument("--camera_target", type=float, nargs=3, default=(0.0, 0.0, 0.35))
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 args_cli.headless = True
@@ -76,22 +81,21 @@ def _font(size: int, bold: bool = False):
         return ImageFont.load_default()
 
 
-F_SCORE = _font(28, True)
-F_SUB = _font(19, False)
-F_BANNER = _font(36, True)
+F_SCORE = _font(26, True)
+F_SUB = _font(18, False)
+F_BANNER = _font(34, True)
 
 
 def _draw_hud(
     frame: np.ndarray,
     *,
-    game_idx: int,
-    num_games: int,
-    target_score: int,
+    header_tag: str,
     p0_name: str,
     p1_name: str,
     s0: int,
     s1: int,
-    rally_num: int,
+    rally_label: str,
+    cur_hits: int,
     last_event: str,
     winner_banner: str | None = None,
 ) -> np.ndarray:
@@ -100,24 +104,36 @@ def _draw_hud(
     draw = ImageDraw.Draw(overlay)
     w, h = img.size
 
-    box_w, box_h = min(760, w - 40), 78
+    box_w, box_h = min(840, w - 36), 76
     x0 = (w - box_w) // 2
-    y0 = 16
-    draw.rounded_rectangle((x0, y0, x0 + box_w, y0 + box_h), 12, fill=(12, 16, 26, 185), outline=(255, 255, 255, 70), width=1)
-    top_text = f"第 {game_idx}/{num_games} 局（抢 {target_score} 分）   {p0_name}  {s0} : {s1}  {p1_name}"
-    sub_text = f"第 {rally_num} 回合" + (f"  |  {last_event}" if last_event else "")
+    y0 = 14
+    draw.rounded_rectangle(
+        (x0, y0, x0 + box_w, y0 + box_h),
+        12,
+        fill=(12, 16, 26, 190),
+        outline=(255, 255, 255, 75),
+        width=1,
+    )
+    top_text = f"{header_tag}   {p0_name}  {s0} : {s1}  {p1_name}"
+    sub_text = f"{rally_label}  |  当前 {cur_hits} 拍" + (f"  |  {last_event}" if last_event else "")
     tw = draw.textlength(top_text, font=F_SCORE)
     sw = draw.textlength(sub_text, font=F_SUB)
-    draw.text((x0 + (box_w - tw) / 2, y0 + 10), top_text, font=F_SCORE, fill=(255, 240, 160, 255))
-    draw.text((x0 + (box_w - sw) / 2, y0 + 47), sub_text, font=F_SUB, fill=(215, 230, 245, 255))
+    draw.text((x0 + (box_w - tw) / 2, y0 + 9), top_text, font=F_SCORE, fill=(255, 240, 160, 255))
+    draw.text((x0 + (box_w - sw) / 2, y0 + 46), sub_text, font=F_SUB, fill=(215, 230, 245, 255))
 
     if winner_banner:
-        bw, bh = min(640, w - 80), 84
+        bw, bh = min(680, w - 80), 82
         bx = (w - bw) // 2
         by = (h - bh) // 2
-        draw.rounded_rectangle((bx, by, bx + bw, by + bh), 16, fill=(10, 22, 14, 215), outline=(120, 255, 160, 200), width=2)
+        draw.rounded_rectangle(
+            (bx, by, bx + bw, by + bh),
+            16,
+            fill=(10, 22, 14, 220),
+            outline=(120, 255, 160, 200),
+            width=2,
+        )
         btw = draw.textlength(winner_banner, font=F_BANNER)
-        draw.text((bx + (bw - btw) / 2, by + 22), winner_banner, font=F_BANNER, fill=(140, 255, 175, 255))
+        draw.text((bx + (bw - btw) / 2, by + 21), winner_banner, font=F_BANNER, fill=(140, 255, 175, 255))
 
     return np.asarray(Image.alpha_composite(img, overlay).convert("RGB"))
 
@@ -129,9 +145,9 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
     if args_cli.device is not None:
         env_cfg.sim.device = args_cli.device
     env_cfg.sim.render_interval = env_cfg.decimation
-    env_cfg.sim.render.antialiasing_mode = "DLAA"
+    env_cfg.sim.render.antialiasing_mode = "FXAA"
     env_cfg.sim.render.enable_shadows = True
-    env_cfg.sim.render.enable_ambient_occlusion = True
+    env_cfg.sim.render.enable_ambient_occlusion = False
     env_cfg.viewer.origin_type = "env"
     env_cfg.viewer.env_index = 0
     env_cfg.viewer.eye = tuple(args_cli.camera_eye)
@@ -147,52 +163,82 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         device = raw.device
         p0_policy = torch.jit.load(args_cli.player0_checkpoint, map_location=device).eval()
         p1_policy = torch.jit.load(args_cli.player1_checkpoint, map_location=device).eval()
-        obs, _ = env.reset(seed=args_cli.seed)
+        with torch.no_grad():
+            obs, _ = env.reset(seed=args_cli.seed)
         visuals = MatchVisuals(raw, args_cli.shuttle_scale)
-        fps = round(1.0 / raw.step_dt)
+        stride = max(1, int(args_cli.render_stride))
+        fps = max(1, round(1.0 / (raw.step_dt * stride)))
 
         render_product = rep.create.render_product(env_cfg.viewer.cam_prim_path, env_cfg.viewer.resolution)
-        rgb = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
+        rgb = rep.AnnotatorRegistry.get_annotator("rgb", device="cuda")
         rgb.attach([render_product])
 
-        for _ in range(10):
+        for _ in range(8):
             raw.sim.render()
+
+        def grab_rgb() -> np.ndarray:
+            data = rgb.get_data()
+            if hasattr(data, "numpy"):
+                arr = data.numpy()
+            elif isinstance(data, np.ndarray):
+                arr = data
+            else:
+                arr = torch.as_tensor(data, device="cuda").cpu().numpy()
+            return arr[:, :, :3]
 
         games_summary: list[dict] = []
         try:
             for g in range(1, args_cli.num_games + 1):
-                # Fresh game reset with distinct seed; unmodified official eval-play handles server selection.
+                t_game0 = time.perf_counter()
                 game_seed = args_cli.seed + g - 1
                 torch.manual_seed(game_seed)
-                obs, _ = env.reset(seed=game_seed)
+                with torch.no_grad():
+                    obs, _ = env.reset(seed=game_seed)
                 visuals.update()
 
                 s0 = 0
                 s1 = 0
-                rally_num = 1
+                rallies_done = 0
+                cur_hits = 0
+                total_hits = 0
+                max_hits = 0
                 serve_faults = 0
                 double_hits = 0
                 init_srv = int(raw.next_hitter[0].item())
                 last_event = f"先发球：{args_cli.player0_name if init_srv == 0 else args_cli.player1_name}"
-                mp4_path = out_dir / f"game_{g:02d}.mp4"
+                mp4_name = (
+                    f"{args_cli.file_prefix}.mp4"
+                    if args_cli.num_games == 1
+                    else f"{args_cli.file_prefix}_{g:02d}.mp4"
+                )
+                mp4_path = out_dir / mp4_name
                 frames = 0
-                last_rgb = None
+
+                fixed_n = int(args_cli.fixed_rallies)
+                if fixed_n > 0:
+                    r_lo = args_cli.rally_offset + 1
+                    r_hi = args_cli.rally_offset + fixed_n
+                    header_tag = f"第 {r_lo}-{r_hi} 球"
+                else:
+                    header_tag = f"第 {g}/{args_cli.num_games} 局（抢 {args_cli.target_score} 分）"
 
                 with imageio.get_writer(
                     mp4_path, fps=fps, codec="libx264", quality=7, pixelformat="yuv420p", macro_block_size=2
                 ) as writer:
-                    for _ in range(args_cli.max_steps_per_game):
+                    for step_i in range(1, args_cli.max_steps_per_game + 1):
                         if not simulation_app.is_running():
                             break
-                        with torch.inference_mode():
+                        with torch.no_grad():
                             a0 = p0_policy(obs["player_0"]).to(device=device, dtype=torch.float32)
                             a1 = p1_policy(obs["player_1"]).to(device=device, dtype=torch.float32)
                             obs, info = env.step(torch.cat((a0, a1), dim=-1))
                         visuals.update()
-                        raw.sim.render()
-                        last_rgb = rgb.get_data()[:, :, :3]
 
-                        if bool(info["rally_resolved"][0].item()):
+                        hit_inc = int(bool(raw.just_hit[0, 0])) + int(bool(raw.just_hit[0, 1]))
+                        cur_hits += hit_inc
+
+                        resolved = bool(info["rally_resolved"][0].item())
+                        if resolved:
                             w_id = int(info["rally_winner"][0].item())
                             shf = bool(info["serve_height_fault"][0].item())
                             dhf = bool(info["double_hit_fault"][0].item())
@@ -206,82 +252,111 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                             else:
                                 s1 += 1
                                 who = args_cli.player1_name
-                            tag = "（发球超高违例）" if shf else ("（连击违例）" if dhf else "")
-                            last_event = f"{who} 得分{tag}"
-                            rally_num += 1
+                            rallies_done += 1
+                            total_hits += cur_hits
+                            max_hits = max(max_hits, cur_hits)
+                            tag = "（发球超高）" if shf else ("（连击）" if dhf else "")
+                            last_event = f"上球({cur_hits}拍)：{who} 得分{tag}"
+                            cur_hits = 0
+                            if rallies_done % 5 == 0:
+                                elapsed = time.perf_counter() - t_game0
+                                print(
+                                    f"[Record:{args_cli.file_prefix}] {rallies_done}/{fixed_n or args_cli.target_score} "
+                                    f"score={s0}:{s1} avg_hits={total_hits/rallies_done:.1f} shf={serve_faults} "
+                                    f"dhf={double_hits} elapsed={elapsed:.0f}s",
+                                    flush=True,
+                                )
 
-                        done_game = (s0 >= args_cli.target_score) or (s1 >= args_cli.target_score)
-                        banner = None
-                        if done_game:
-                            win_name = args_cli.player0_name if s0 > s1 else args_cli.player1_name
-                            banner = f"{win_name} 获胜！ {s0} : {s1}"
-                        frame_hud = _draw_hud(
-                            last_rgb,
-                            game_idx=g,
-                            num_games=args_cli.num_games,
-                            target_score=args_cli.target_score,
-                            p0_name=args_cli.player0_name,
-                            p1_name=args_cli.player1_name,
-                            s0=s0,
-                            s1=s1,
-                            rally_num=min(rally_num, s0 + s1 + 1),
-                            last_event=last_event,
-                            winner_banner=banner,
+                        done_game = (
+                            (rallies_done >= fixed_n)
+                            if fixed_n > 0
+                            else ((s0 >= args_cli.target_score) or (s1 >= args_cli.target_score))
                         )
-                        writer.append_data(frame_hud)
-                        frames += 1
 
-                        if done_game:
-                            # Hold final winner banner cleanly for 1.5 s
-                            for _ in range(int(1.5 * fps)):
-                                writer.append_data(frame_hud)
-                                frames += 1
-                            break
+                        if (step_i % stride == 0) or resolved or done_game:
+                            raw.sim.render()
+                            last_rgb = grab_rgb()
+                            banner = None
+                            if done_game:
+                                if s0 > s1:
+                                    banner = f"本段结束：{args_cli.player0_name} 领先 {s0} : {s1}"
+                                elif s1 > s0:
+                                    banner = f"本段结束：{args_cli.player1_name} 领先 {s0} : {s1}"
+                                else:
+                                    banner = f"本段结束：双方战平 {s0} : {s1}"
+
+                            global_r = args_cli.rally_offset + min(rallies_done + 1, fixed_n if fixed_n > 0 else rallies_done + 1)
+                            tot_lbl = args_cli.total_rallies_label if args_cli.total_rallies_label > 0 else (fixed_n or 0)
+                            rally_label = f"第 {global_r}/{tot_lbl} 球" if tot_lbl > 0 else f"第 {rallies_done + 1} 回合"
+
+                            frame_hud = _draw_hud(
+                                last_rgb,
+                                header_tag=header_tag,
+                                p0_name=args_cli.player0_name,
+                                p1_name=args_cli.player1_name,
+                                s0=s0,
+                                s1=s1,
+                                rally_label=rally_label,
+                                cur_hits=cur_hits,
+                                last_event=last_event,
+                                winner_banner=banner,
+                            )
+                            writer.append_data(frame_hud)
+                            frames += 1
+
+                            if done_game:
+                                for _ in range(int(1.5 * fps)):
+                                    writer.append_data(frame_hud)
+                                    frames += 1
+                                break
 
                 winner = 0 if s0 > s1 else (1 if s1 > s0 else -1)
                 rec = {
                     "game": g,
+                    "prefix": args_cli.file_prefix,
                     "seed": game_seed,
                     "video": str(mp4_path),
                     "p0_score": s0,
                     "p1_score": s1,
                     "winner": f"player_{winner}" if winner >= 0 else "draw",
-                    "rallies": s0 + s1,
+                    "rallies": rallies_done,
+                    "avg_hits_per_rally": round(total_hits / max(rallies_done, 1), 2),
+                    "max_hits_in_rally": max_hits,
                     "serve_height_faults": serve_faults,
                     "double_hit_faults": double_hits,
                     "frames": frames,
+                    "fps": fps,
                     "duration_s": round(frames / float(fps), 2),
                 }
                 games_summary.append(rec)
                 print(
-                    f"[Match11] Game {g:02d}/{args_cli.num_games}: {s0}:{s1} ({rec['winner']}, "
-                    f"{rec['duration_s']:.1f}s, shf={serve_faults}, dhf={double_hits}) -> {mp4_path}",
+                    f"[Record:{args_cli.file_prefix}] DONE {s0}:{s1} ({rallies_done} rallies, "
+                    f"avg_hits={rec['avg_hits_per_rally']}, max_hits={max_hits}, shf={serve_faults}, "
+                    f"dhf={double_hits}, {rec['duration_s']:.1f}s) -> {mp4_path}",
                     flush=True,
                 )
         finally:
             rgb.detach()
             render_product.destroy()
 
-        p0_wins = sum(1 for r in games_summary if r["winner"] == "player_0")
-        p1_wins = sum(1 for r in games_summary if r["winner"] == "player_1")
+        summary_name = f"{args_cli.file_prefix}_summary.json" if args_cli.num_games == 1 else "summary.json"
+        summary_path = out_dir / summary_name
         summary = {
             "player0_checkpoint": args_cli.player0_checkpoint,
             "player1_checkpoint": args_cli.player1_checkpoint,
             "player0_name": args_cli.player0_name,
             "player1_name": args_cli.player1_name,
             "target_score": args_cli.target_score,
+            "fixed_rallies": args_cli.fixed_rallies,
             "num_games": args_cli.num_games,
-            "p0_game_wins": p0_wins,
-            "p1_game_wins": p1_wins,
             "p0_total_points": sum(r["p0_score"] for r in games_summary),
             "p1_total_points": sum(r["p1_score"] for r in games_summary),
+            "total_rallies": sum(r["rallies"] for r in games_summary),
             "total_serve_height_faults": sum(r["serve_height_faults"] for r in games_summary),
             "total_double_hit_faults": sum(r["double_hit_faults"] for r in games_summary),
             "games": games_summary,
         }
-        summary_path = out_dir / "summary.json"
         summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-        print(f"[Match11] All {args_cli.num_games} games saved -> {summary_path}", flush=True)
     finally:
         env.close()
 
@@ -299,22 +374,29 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
     os._exit(exit_code)
-'''
+"""
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--export_dir", required=True, help="Export directory containing stage4_v2.pt & player*_cfg.py.")
+    parser.add_argument(
+        "--export_dir", required=True, help="Export directory containing stage4_v2.pt & player*_cfg.py."
+    )
     parser.add_argument("--opponent_checkpoint", default=None, help="Optional opponent .pt (default: self-vs-self).")
     parser.add_argument("--opponent_cfg", default=None, help="Optional opponent player1_cfg.py.")
-    parser.add_argument("--player0_name", default="V2-红方(P0)")
-    parser.add_argument("--player1_name", default="V2-蓝方(P1)")
-    parser.add_argument("--output_dir", required=True, help="Directory for game_01.mp4..game_NN.mp4 & summary.json.")
-    parser.add_argument("--num_games", type=int, default=10)
+    parser.add_argument("--player0_name", default="V2-50Hz 红方(P0)")
+    parser.add_argument("--player1_name", default="V2-50Hz 蓝方(P1)")
+    parser.add_argument("--output_dir", required=True, help="Output directory for MP4s & summary JSON.")
+    parser.add_argument("--file_prefix", default="game")
+    parser.add_argument("--num_games", type=int, default=1)
     parser.add_argument("--target_score", type=int, default=11)
+    parser.add_argument("--fixed_rallies", type=int, default=0)
+    parser.add_argument("--rally_offset", type=int, default=0)
+    parser.add_argument("--total_rallies_label", type=int, default=0)
     parser.add_argument("--seed", type=int, default=100)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--render_stride", type=int, default=2)
     args = parser.parse_args()
 
     export_dir = Path(args.export_dir).expanduser().resolve()
@@ -333,7 +415,7 @@ def main() -> None:
     out_dir = Path(args.output_dir).expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(prefix="record_11pt_") as tmp_root:
+    with tempfile.TemporaryDirectory(prefix="record_match_") as tmp_root:
         stage = Path(tmp_root) / "eval-play"
         shutil.copytree(
             OFFICIAL_EVAL_PLAY,
@@ -345,7 +427,7 @@ def main() -> None:
         if p1_cfg is not None:
             shutil.copy2(p1_cfg, cfg_dir / "player1_cfg.py")
 
-        worker_path = stage / "scripts/rsl_rl/_record_match_11pt_worker.py"
+        worker_path = stage / "scripts/rsl_rl/_record_match_worker.py"
         worker_path.write_text(_WORKER_SCRIPT, encoding="utf-8")
 
         env = os.environ.copy()
@@ -365,21 +447,30 @@ def main() -> None:
             args.player1_name,
             "--output_dir",
             str(out_dir),
+            "--file_prefix",
+            args.file_prefix,
             "--num_games",
             str(args.num_games),
             "--target_score",
             str(args.target_score),
+            "--fixed_rallies",
+            str(args.fixed_rallies),
+            "--rally_offset",
+            str(args.rally_offset),
+            "--total_rallies_label",
+            str(args.total_rallies_label),
             "--seed",
             str(args.seed),
             "--width",
             str(args.width),
             "--height",
             str(args.height),
+            "--render_stride",
+            str(args.render_stride),
         ]
-        print(f"[Record11] Launching official eval-play 10x11pt recorder -> {out_dir}", flush=True)
         proc = subprocess.run(cmd, cwd=str(stage), env=env, check=False)
         if proc.returncode != 0:
-            raise RuntimeError(f"11-pt match recorder exited with code {proc.returncode}")
+            raise RuntimeError(f"Match recorder exited with code {proc.returncode}")
 
 
 if __name__ == "__main__":
