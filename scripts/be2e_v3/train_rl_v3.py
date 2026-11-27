@@ -38,17 +38,19 @@ parser.add_argument("--epochs", type=int, default=4)
 parser.add_argument("--minibatch_seqs", type=int, default=1024)
 parser.add_argument("--gamma", type=float, default=0.996)
 parser.add_argument("--lam", type=float, default=0.97)
-parser.add_argument("--clip_param", type=float, default=0.15)
-parser.add_argument("--lr_actor", type=float, default=8e-5)
-parser.add_argument("--lr_actor_min", type=float, default=2e-5)
+parser.add_argument("--clip_param", type=float, default=0.12)
+parser.add_argument("--lr_actor", type=float, default=2e-5)
+parser.add_argument("--lr_actor_min", type=float, default=5e-6)
 parser.add_argument("--lr_critic", type=float, default=5e-4)
-parser.add_argument("--init_std", type=float, default=0.12)
-parser.add_argument("--min_std", type=float, default=0.03)
-parser.add_argument("--max_std", type=float, default=0.28)
-parser.add_argument("--entropy_coef", type=float, default=0.0015)
-parser.add_argument("--kl_anchor_start", type=float, default=0.04)
-parser.add_argument("--kl_anchor_end", type=float, default=0.008)
-parser.add_argument("--target_kl", type=float, default=0.025)
+parser.add_argument("--init_std_leg", type=float, default=0.025)
+parser.add_argument("--init_std_upper", type=float, default=0.060)
+parser.add_argument("--init_std_head", type=float, default=0.005)
+parser.add_argument("--entropy_coef", type=float, default=0.0005)
+parser.add_argument("--kl_anchor_leg_start", type=float, default=0.15)
+parser.add_argument("--kl_anchor_leg_end", type=float, default=0.025)
+parser.add_argument("--kl_anchor_upper_start", type=float, default=0.05)
+parser.add_argument("--kl_anchor_upper_end", type=float, default=0.004)
+parser.add_argument("--target_kl", type=float, default=0.012)
 parser.add_argument("--win_reward", type=float, default=1.0)
 parser.add_argument("--fault_penalty", type=float, default=-0.50)
 parser.add_argument("--out_penalty", type=float, default=-0.12)
@@ -77,6 +79,11 @@ simulation_app = app_launcher.app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
+    HEAD_JOINT_INDICES,
+    LEG_JOINT_INDICES,
+    UPPER_JOINT_INDICES,
+)
 from badmintonlab_game.be2e_v3 import (  # noqa: E402
     E2E_ACTION_DIM,
     E2E_FEAT_DIM,
@@ -210,8 +217,10 @@ def main(env_cfg, _agent_cfg):
             "chunk_len": args_cli.chunk_len,
             "max_iterations": args_cli.max_iterations,
             "lr_actor": args_cli.lr_actor,
-            "kl_anchor_start": args_cli.kl_anchor_start,
-            "kl_anchor_end": args_cli.kl_anchor_end,
+            "init_std_leg": args_cli.init_std_leg,
+            "init_std_upper": args_cli.init_std_upper,
+            "kl_anchor_leg_start": args_cli.kl_anchor_leg_start,
+            "kl_anchor_upper_start": args_cli.kl_anchor_upper_start,
             "init_checkpoint": args_cli.init_checkpoint,
         },
     )
@@ -229,13 +238,31 @@ def main(env_cfg, _agent_cfg):
             feat_dim=E2E_FEAT_DIM,
             hidden_dim=hidden_dim,
             action_dim=E2E_ACTION_DIM,
-            init_std=args_cli.init_std,
-            min_std=args_cli.min_std,
-            max_std=args_cli.max_std,
         ).to(dev)
         student.load_state_dict(init_ck["student_state_dict"], strict=True)
+
+        # Per-joint exploration std bounds: gentle legs (balance), wider upper body (flat drives / lobs)
+        leg_idx_t = torch.tensor(LEG_JOINT_INDICES, dtype=torch.long, device=dev)
+        upper_idx_t = torch.tensor(UPPER_JOINT_INDICES, dtype=torch.long, device=dev)
+        head_idx_t = torch.tensor(HEAD_JOINT_INDICES, dtype=torch.long, device=dev)
+
+        init_std_vec = torch.full((E2E_ACTION_DIM,), args_cli.init_std_leg, device=dev)
+        init_std_vec[upper_idx_t] = args_cli.init_std_upper
+        init_std_vec[head_idx_t] = args_cli.init_std_head
+
+        min_log_std_vec = torch.full((E2E_ACTION_DIM,), math.log(0.010), device=dev)
+        min_log_std_vec[upper_idx_t] = math.log(0.020)
+        min_log_std_vec[head_idx_t] = math.log(0.002)
+
+        max_log_std_vec = torch.full((E2E_ACTION_DIM,), math.log(0.055), device=dev)
+        max_log_std_vec[upper_idx_t] = math.log(0.160)
+        max_log_std_vec[head_idx_t] = math.log(0.010)
+
         with torch.no_grad():
-            student.log_std.fill_(math.log(float(args_cli.init_std)))
+            student.log_std.copy_(torch.log(init_std_vec))
+
+        def _get_std() -> torch.Tensor:
+            return torch.exp(student.log_std.clamp(min_log_std_vec, max_log_std_vec))
 
         # Frozen Phase-1 reference actor for smooth behavior KL anchoring (zero RK4 overhead!)
         ref_actor = _clone_frozen_actor(student, dev)
@@ -369,19 +396,29 @@ def main(env_cfg, _agent_cfg):
             lr_act_now = _cosine_sched(
                 it, args_cli.critic_warmup_iters, args_cli.max_iterations, args_cli.lr_actor, args_cli.lr_actor_min
             )
-            kl_coef = _cosine_sched(
+            kl_leg = _cosine_sched(
                 it,
                 args_cli.critic_warmup_iters,
                 args_cli.max_iterations,
-                args_cli.kl_anchor_start,
-                args_cli.kl_anchor_end,
+                args_cli.kl_anchor_leg_start,
+                args_cli.kl_anchor_leg_end,
             )
+            kl_upper = _cosine_sched(
+                it,
+                args_cli.critic_warmup_iters,
+                args_cli.max_iterations,
+                args_cli.kl_anchor_upper_start,
+                args_cli.kl_anchor_upper_end,
+            )
+            kl_vec = torch.full((E2E_ACTION_DIM,), kl_leg, device=dev)
+            kl_vec[upper_idx_t] = kl_upper
+            kl_vec[head_idx_t] = 0.20
             for pg in actor_opt.param_groups:
                 pg["lr"] = lr_act_now
 
             student.eval()
             critic.eval()
-            std_now = student.action_std()
+            std_now = _get_std()
 
             tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
             ep_rallies = 0
@@ -412,10 +449,8 @@ def main(env_cfg, _agent_cfg):
                     val = critic(student.obs_norm(feats), h_next_norm, priv)
                     ref_mu, ref_h_next, _ = ref_actor.step_features(feats, ref_h, court_reset)
 
-                    if in_warmup:
-                        act = mu.clone()
-                    else:
-                        act = (mu + std_now * torch.randn_like(mu)).clamp(-6.0, 6.0)
+                    # Sample with exact exploration std EVEN during critic warmup (prevents iter-10 distribution shock!)
+                    act = (mu + std_now * torch.randn_like(mu)).clamp(-6.0, 6.0)
                     logp = _gaussian_log_prob(act, mu, std_now)
 
                     # Opponents: self (0..c_self_end), hist (c_self_end..c_hist_end), V2, V1
@@ -671,7 +706,7 @@ def main(env_cfg, _agent_cfg):
                     critic_opt.step()
 
                     if not in_warmup:
-                        std_mb = student.action_std()
+                        std_mb = _get_std()
                         new_lp = _gaussian_log_prob(a_mb, mu_mb, std_mb)
                         log_ratio = (new_lp - old_lp_mb).clamp(-10.0, 10.0)
                         ratio = torch.exp(log_ratio)
@@ -685,9 +720,11 @@ def main(env_cfg, _agent_cfg):
                         surr2 = adv_mb * ratio.clamp(1.0 - args_cli.clip_param, 1.0 + args_cli.clip_param)
                         pi_loss = -torch.minimum(surr1, surr2).mean()
                         ent = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_mb)).sum()
-                        kl_anc = (mu_mb - ref_mb).square().mean()
+                        diff_sq = (mu_mb - ref_mb).square()
+                        kl_anc_weighted = (diff_sq * kl_vec).mean()
+                        kl_anc = diff_sq.mean()
 
-                        total_pi = pi_loss + kl_coef * kl_anc - args_cli.entropy_coef * ent
+                        total_pi = pi_loss + kl_anc_weighted - args_cli.entropy_coef * ent
                         actor_opt.zero_grad(set_to_none=True)
                         total_pi.backward()
                         torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
@@ -719,8 +756,9 @@ def main(env_cfg, _agent_cfg):
                 ema_out = 0.85 * ema_out + 0.15 * (ep_out / ep_rallies)
                 ema_hits = 0.85 * ema_hits + 0.15 * (ep_hits / ep_rallies)
 
-            # Archive PFSP historical snapshot when beating pool or on interval
-            if (not in_warmup) and (
+            # Archive PFSP historical snapshot ONLY when healthy (prevents polluting pool with broken weights)
+            healthy_for_pool = (ema_fall < 0.05) and (ema_shf < 0.02) and (ema_win_v2 >= 0.38)
+            if (not in_warmup) and healthy_for_pool and (
                 (it - last_archive_it >= args_cli.archive_interval)
                 or (it - last_archive_it >= 6 and ema_win_hist >= 0.60)
             ):
@@ -756,12 +794,15 @@ def main(env_cfg, _agent_cfg):
                 "RL/double_hit_rate": ema_dhf,
                 "RL/out_fault_rate": ema_out,
                 "RL/mean_rally_hits": ema_hits,
-                "RL/mean_std": float(student.action_std().mean().item()),
+                "RL/mean_std": float(_get_std().mean().item()),
+                "RL/std_leg": float(_get_std()[leg_idx_t].mean().item()),
+                "RL/std_upper": float(_get_std()[upper_idx_t].mean().item()),
                 "RL/pi_loss": pi_loss_sum / max(1, n_upd),
                 "RL/vf_loss": vf_loss_sum / max(1, n_upd),
                 "RL/explained_var": ev,
                 "RL/kl_anchor": kl_anc_sum / max(1, n_upd),
-                "RL/kl_coef": kl_coef,
+                "RL/kl_leg": kl_leg,
+                "RL/kl_upper": kl_upper,
                 "RL/approx_kl": approx_kl_sum / max(1, n_upd),
                 "RL/pool_size": float(len(hist_snapshots)),
                 "Perf/iter_sec": dt_it,

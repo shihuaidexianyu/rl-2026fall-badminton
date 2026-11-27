@@ -433,27 +433,31 @@ class V3EndToEndGRUPolicyExport(nn.Module):
     def forward(self, raw: torch.Tensor) -> torch.Tensor:
         if raw.ndim != 2 or raw.shape[1] != 115:
             raise ValueError("Expected V3 raw observations with shape (N, 115)")
-        n = raw.shape[0]
-        dev = raw.device
-        dt = raw.dtype
+        inference_device = raw.device
+        # Run lightweight SE(2) coordinate preprocessing on CPU to avoid TorchScript CUDA fuser hangs on Blackwell
+        # and eliminate per-op CUDA launch overhead on small eval-play batches; run the neural backbone on device.
+        raw_cpu = raw.cpu()
+        n = raw_cpu.shape[0]
+        dt = raw_cpu.dtype
 
-        fresh = (n != self.h.shape[0]) or (self.h.device != dev)
+        fresh = n != self.last_a.shape[0]
         if fresh:
-            h_cur = torch.zeros((n, self.hidden_dim), device=dev, dtype=dt)
-            last_a_cur = torch.zeros((n, self.action_dim), device=dev, dtype=dt)
-            reset = torch.ones((n,), device=dev, dtype=torch.bool)
+            h_cur = torch.zeros((n, self.hidden_dim), device=inference_device, dtype=dt)
+            last_a_cur = torch.zeros((n, self.action_dim), dtype=dt)
+            reset_cpu = torch.ones((n,), dtype=torch.bool)
         else:
-            h_cur = self.h
-            last_a_cur = self.last_a
-            reset = raw[:, 114] > 0.5
+            h_cur = self.h.to(inference_device)
+            last_a_cur = self.last_a.cpu()
+            reset_cpu = raw_cpu[:, 114] > 0.5
 
-        reset_col = reset.unsqueeze(-1)
-        h_prev = torch.where(reset_col, torch.zeros_like(h_cur), h_cur)
-        last_a_prev = torch.where(reset_col, torch.zeros_like(last_a_cur), last_a_cur)
+        last_a_prev = torch.where(reset_cpu.unsqueeze(-1), torch.zeros_like(last_a_cur), last_a_cur)
+        feats_cpu, _ = preprocess_raw_115_to_140(raw_cpu, last_a_prev)
 
-        feats, _ = preprocess_raw_115_to_140(raw, last_a_prev)
+        feats = feats_cpu.to(inference_device)
+        reset = reset_cpu.to(inference_device)
+        h_prev = torch.where(reset.unsqueeze(-1), torch.zeros_like(h_cur), h_cur)
+
         x = ((feats - self.obs_mean) * self.obs_inv_std).clamp(-self.clip_val, self.clip_val)
-
         z_fast = self.fast_encoder(x)
         z_temp = self.temp_encoder(x)
         h_new = self.gru_cell(z_temp, h_prev)
@@ -462,7 +466,7 @@ class V3EndToEndGRUPolicyExport(nn.Module):
 
         # Non-inplace buffer updates (safe under torch.inference_mode() in official eval-play)
         self.h = h_new.detach()
-        self.last_a = action.detach()
+        self.last_a = action.detach().cpu()
         return action
 
 

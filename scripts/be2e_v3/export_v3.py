@@ -95,26 +95,29 @@ def export_checkpoint_to_dir(
         if forbidden in code_str.lower():
             raise RuntimeError(f"Exported TorchScript unexpectedly contains {forbidden!r}")
 
-    # Isolated python -I verification (zero repo imports!)
+    # Isolated python -I verification on CPU and CUDA (zero repo imports, catches CUDA fuser hangs!)
     probe = "\n".join(
         [
             "import torch",
-            f"m = torch.jit.load({str(pt_path)!r}, map_location='cpu').eval()",
-            "assert isinstance(m, torch.jit.RecursiveScriptModule)",
-            "params = sum(p.numel() for p in m.parameters())",
-            "for n in (1, 2, 4, 17):",
-            "    x = torch.zeros(n, 115)",
-            "    x[:, -1] = 1.0",
-            "    with torch.inference_mode():",
-            "        y1 = m(x)",
-            "        x[:, -1] = 0.0",
-            "        y2 = m(x)",
-            "    assert y1.shape == (n, 23) and y2.shape == (n, 23)",
-            "    assert torch.isfinite(y1).all() and torch.isfinite(y2).all()",
-            "print(f'ISOLATED_OK params={params}')",
+            "devs = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])",
+            "for dev in devs:",
+            f"    m = torch.jit.load({str(pt_path)!r}, map_location=dev).eval()",
+            "    assert isinstance(m, torch.jit.RecursiveScriptModule)",
+            "    params = sum(p.numel() for p in m.parameters())",
+            "    for n in (1, 2, 4, 17):",
+            "        x = torch.zeros(n, 115, device=dev)",
+            "        x[:, -1] = 1.0",
+            "        with torch.inference_mode():",
+            "            y1 = m(x)",
+            "            x[:, -1] = 0.0",
+            "            for _ in range(5):",
+            "                y2 = m(x)",
+            "        assert y1.shape == (n, 23) and y2.shape == (n, 23)",
+            "        assert torch.isfinite(y1).all() and torch.isfinite(y2).all()",
+            "print(f'ISOLATED_OK params={params} devs={devs}')",
         ]
     )
-    proc = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=False)
+    proc = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=False, timeout=60)
     if proc.returncode != 0 or "ISOLATED_OK" not in proc.stdout:
         raise RuntimeError(f"Isolated verification failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
 
