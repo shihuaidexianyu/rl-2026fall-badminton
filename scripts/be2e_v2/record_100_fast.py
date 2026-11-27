@@ -19,7 +19,7 @@ from pathlib import Path
 OFFICIAL_EVAL_PLAY = Path("/personal_fast_storage/badminton/eval-play")
 _CFG_SUBDIR = Path("source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game")
 
-_STAGE1_SIM_WORKER = r'''
+_STAGE1_SIM_WORKER = r"""
 from __future__ import annotations
 
 import argparse
@@ -252,7 +252,7 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
     os._exit(rc)
-'''
+"""
 
 _STAGE2_RENDER_WORKER = r'''
 from __future__ import annotations
@@ -303,6 +303,7 @@ from PIL import Image, ImageDraw, ImageFont
 from pxr import Gf, Sdf, UsdGeom, UsdShade
 
 import badmintonlab_game.tasks  # noqa: F401
+from badmintonlab_game.assets.court import BadmintonCourtCfg, is_net_fault, is_out_of_bounds
 from render_scene import MatchVisuals
 
 FONT_PATH = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
@@ -319,8 +320,66 @@ def _font(size: int, bold: bool = False):
 F_TEAM = _font(24, True)
 F_SCORE = _font(32, True)
 F_SUB = _font(18, False)
-F_POPUP = _font(30, True)
+F_POPUP = _font(28, True)
+F_POPUP_SUB = _font(21, True)
 F_BANNER = _font(34, True)
+
+_COURT_CFG = BadmintonCourtCfg()
+
+
+def _classify_rally_reason(rec: dict) -> str:
+    """Classify the official eval-play scoring reason in Chinese from rally metadata + final 1ms shuttle physics."""
+    if rec.get("reason"):
+        return str(rec["reason"])
+    if rec.get("serve_height_fault"):
+        return "对手发球超高 (>1.15m)"
+    if rec.get("double_hit_fault"):
+        return "对手二次连击违例"
+    hits = int(rec.get("hits", 0))
+    if hits == 0:
+        return "对手发球漏接"
+
+    winner = int(rec["winner"])
+    loser = 1 - winner
+    server = int(rec.get("server", 0))
+    last_hitter = server if (hits % 2 == 1) else (1 - server)
+
+    sh_arr = rec.get("sh_root")
+    if sh_arr is not None and len(sh_arr) > 0:
+        last_sh = sh_arr[-1]
+        p = torch.tensor(last_sh[:3], dtype=torch.float32).unsqueeze(0)
+        v = torch.tensor(last_sh[7:10], dtype=torch.float32).unsqueeze(0)
+        m = 0.00519
+        k_drag = 0.00110
+        g_vec = torch.tensor([[0.0, 0.0, -9.81]], dtype=torch.float32)
+        dt = 0.001
+        # Check current pre-step state and integrate up to 25ms (1 decimation step + small margin)
+        if bool(is_out_of_bounds(p, _COURT_CFG).item()):
+            return "对手打底线出界" if abs(float(p[0, 0])) > _COURT_CFG.half_length else "对手打边线出界"
+        for _ in range(25):
+            p_prev = p.clone()
+            speed = torch.linalg.norm(v, dim=-1, keepdim=True)
+            acc = (-k_drag * speed * v) / m + g_vec
+            v = v + acc * dt
+            p = p + v * dt
+            if bool(is_net_fault(p_prev, p, _COURT_CFG).item()):
+                return "对手下网失误"
+            if bool(is_out_of_bounds(p, _COURT_CFG).item()):
+                return "对手打底线出界" if abs(float(p[0, 0])) > _COURT_CFG.half_length else "对手打边线出界"
+            if float(p[0, 2]) <= 0.03:
+                return "对手回球未过网" if last_hitter == loser else "界内落地得分"
+        # Extended check up to 60ms in case the final hit occurred just inside the last 20ms step
+        if last_hitter == winner:
+            return "界内落地得分"
+        if abs(float(p[0, 0])) < 1.5 and float(p[0, 2]) < 1.65:
+            return "对手下网失误"
+        if abs(float(p[0, 0])) > _COURT_CFG.half_length - 0.6:
+            return "对手打底线出界"
+        if abs(float(p[0, 1])) > _COURT_CFG.singles_half_width - 0.5:
+            return "对手打边线出界"
+        return "对手回球未过网"
+
+    return "界内落地得分" if last_hitter == winner else "对手失误送分"
 
 RED_RGB = (232, 58, 58)
 BLUE_RGB = (46, 134, 245)
@@ -398,7 +457,7 @@ def _draw_hud(
     cur_hits: int,
     server: int,
     last_event: str,
-    score_popup: tuple[int, str] | None = None,
+    score_popup: tuple[int, str, str] | None = None,
     winner_banner: str | None = None,
 ) -> np.ndarray:
     img = Image.fromarray(frame).convert("RGBA")
@@ -444,18 +503,21 @@ def _draw_hud(
     sw = draw.textlength(sub_text, font=F_SUB)
     draw.text((x0 + (box_w - sw) / 2, y0 + 55), sub_text, font=F_SUB, fill=(215, 230, 245, 255))
 
-    # Point-scored side popup (left side for Red, right side for Blue!)
+    # Point-scored side popup (left side for Red, right side for Blue!) with explicit scoring reason
     if score_popup is not None and not winner_banner:
-        win_side, msg = score_popup
-        pw = int(draw.textlength(msg, font=F_POPUP)) + 48
-        ph = 58
+        win_side, msg, reason_txt = score_popup
+        r_line = f"得分原因：{reason_txt}"
+        pw = int(max(draw.textlength(msg, font=F_POPUP), draw.textlength(r_line, font=F_POPUP_SUB))) + 52
+        ph = 92
         px = (w // 4 - pw // 2) if win_side == 0 else (3 * w // 4 - pw // 2)
         px = max(24, min(w - pw - 24, px))
-        py = 114
-        bg = (210, 38, 38, 225) if win_side == 0 else (28, 102, 225, 225)
-        draw.rounded_rectangle((px, py, px + pw, py + ph), 12, fill=bg, outline=(255, 235, 130, 240), width=2)
+        py = 112
+        bg = (210, 38, 38, 232) if win_side == 0 else (28, 102, 225, 232)
+        draw.rounded_rectangle((px, py, px + pw, py + ph), 12, fill=bg, outline=(255, 235, 130, 245), width=2)
         tw = draw.textlength(msg, font=F_POPUP)
+        rw = draw.textlength(r_line, font=F_POPUP_SUB)
         draw.text((px + (pw - tw) / 2, py + 11), msg, font=F_POPUP, fill=(255, 255, 255, 255))
+        draw.text((px + (pw - rw) / 2, py + 52), r_line, font=F_POPUP_SUB, fill=(255, 244, 165, 255))
 
     if winner_banner:
         bw, bh = min(760, w - 80), 86
@@ -544,6 +606,13 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         last_event = "比赛开始"
         frames_total = 0
         sample_saved = False
+        reason_counts: dict[str, int] = {}
+        rally_reasons: list[str] = [_classify_rally_reason(r) for r in rallies]
+        for r_txt in rally_reasons:
+            reason_counts[r_txt] = reason_counts.get(r_txt, 0) + 1
+        if "per_rally" in stats and len(stats["per_rally"]) == len(rally_reasons):
+            for item, r_txt in zip(stats["per_rally"], rally_reasons):
+                item["reason"] = r_txt
 
         try:
             for p_idx, start_i in enumerate(range(0, total_rallies, per_part), start=1):
@@ -600,13 +669,13 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                                 else:
                                     s1 += 1
                                     who = args_cli.player1_name
-                                tag = "（发球超高）" if rec["serve_height_fault"] else ("（连击）" if rec["double_hit_fault"] else "")
-                                last_event = f"上球({rec['hits']}拍)：{who} 得分{tag}"
-                                score_popup = (int(rec["winner"]), f"+1 {who}得分！（{rec['hits']}拍）")
+                                reason_txt = rally_reasons[r_idx]
+                                last_event = f"上球({rec['hits']}拍)：{who}得分 · {reason_txt}"
+                                score_popup = (int(rec["winner"]), f"+1 {who}得分！（{rec['hits']}拍）", reason_txt)
 
                             banner = None
                             if is_last and (r_idx == total_rallies - 1):
-                                banner = f"100 球完赛！ {args_cli.player0_name} {s0} : {s1} {args_cli.player1_name}"
+                                banner = f"{total_rallies} 球完赛！ {args_cli.player0_name} {s0} : {s1} {args_cli.player1_name}"
 
                             hud_frame = _draw_hud(
                                 frame,
@@ -630,8 +699,8 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
                                 if not sample_saved:
                                     Image.fromarray(hud_frame).save(out_dir / "preview_colored_sample.png")
                                     sample_saved = True
-                                # Hold clear Red/Blue "+1 得分!" popup for 0.65 s between rallies
-                                hold_n = int(2.0 * fps) if (r_idx == total_rallies - 1) else max(8, int(0.65 * fps))
+                                # Hold clear Red/Blue "+1 得分! + 得分原因" popup for 0.90 s between rallies
+                                hold_n = int(2.2 * fps) if (r_idx == total_rallies - 1) else max(10, int(0.90 * fps))
                                 for _ in range(hold_n):
                                     writer.append_data(hud_frame)
                                     p_frames += 1
@@ -677,6 +746,7 @@ def main(env_cfg: ManagerBasedEnvCfg, _agent_cfg):
         stats["video_fps"] = fps
         stats["total_video_frames"] = frames_total
         stats["total_video_duration_s"] = round(frames_total / float(fps), 2)
+        stats["reason_counts"] = reason_counts
         stats["full_video"] = str(full_mp4)
         stats["parts"] = part_metas
         summary_path = out_dir / "summary.json"
@@ -716,6 +786,7 @@ def main() -> None:
     parser.add_argument("--full_name", default="match_100rallies_full.mp4")
     parser.add_argument("--render_stride", type=int, default=2)
     parser.add_argument("--seed", type=int, default=100)
+    parser.add_argument("--max_steps", type=int, default=4000)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--reuse_traj", default=None, help="Existing trajectories .pt to skip Stage 1.")
@@ -769,12 +840,17 @@ def main() -> None:
                 str(args.render_stride),
                 "--seed",
                 str(args.seed),
+                "--max_steps",
+                str(args.max_steps),
                 "--traj_out",
                 str(traj_path),
                 "--stats_out",
                 str(stats_path),
             ]
-            print(f"[Fast100] Stage 1: simulating {args.num_courts}x{args.rallies_per_court} rallies headless...", flush=True)
+            print(
+                f"[Fast100] Stage 1: simulating {args.num_courts}x{args.rallies_per_court} rallies headless...",
+                flush=True,
+            )
             r1 = subprocess.run(cmd1, cwd=str(stage), env=env, check=False)
             if r1.returncode != 0:
                 raise RuntimeError(f"Stage 1 sim failed with rc={r1.returncode}")
