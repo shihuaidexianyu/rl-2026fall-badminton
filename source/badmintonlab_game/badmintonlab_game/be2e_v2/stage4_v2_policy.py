@@ -120,8 +120,8 @@ def _v2_rk4_ball_bundle(
     n = ball_pos.shape[0]
     dev = ball_pos.device
     dtype = ball_pos.dtype
-    dt = 0.01
-    max_steps = 250
+    dt = 0.02
+    max_steps = 125
     landing_z = 0.03
     half_len = 6.70
     singles_w = 2.59
@@ -139,7 +139,7 @@ def _v2_rk4_ball_bundle(
     )
     net_checked = torch.zeros((n,), dtype=torch.bool, device=dev)
 
-    # 4 intercept heights: 0.75, 1.05, 1.40, 1.65 m
+    # 4 intercept heights: 0.75, 1.05, 1.40, 1.65 m (already_below matches ball_state.predict_intercept_at_height!)
     h0, h1, h2, h3 = 0.75, 1.05, 1.40, 1.65
     p_imp_0 = p.clone()
     p_imp_1 = p.clone()
@@ -149,14 +149,15 @@ def _v2_rk4_ball_bundle(
     t_imp_1 = torch.zeros((n,), device=dev, dtype=dtype)
     t_imp_2 = torch.zeros((n,), device=dev, dtype=dtype)
     t_imp_3 = torch.zeros((n,), device=dev, dtype=dtype)
-    hit_0 = torch.zeros((n,), dtype=torch.bool, device=dev)
-    hit_1 = torch.zeros((n,), dtype=torch.bool, device=dev)
-    hit_2 = torch.zeros((n,), dtype=torch.bool, device=dev)
-    hit_3 = torch.zeros((n,), dtype=torch.bool, device=dev)
+    descending_0 = v[:, 2] <= 0.0
+    hit_0 = (p[:, 2] <= h0) & descending_0
+    hit_1 = (p[:, 2] <= h1) & descending_0
+    hit_2 = (p[:, 2] <= h2) & descending_0
+    hit_3 = (p[:, 2] <= h3) & descending_0
 
     t_now = 0.0
     for step_idx in range(max_steps):
-        if step_idx % 8 == 0 and bool(landed.all()):
+        if step_idx % 4 == 0 and bool(landed.all()):
             break
         live = ~landed
         p_new, v_new = _rk4_step_ts(p, v, dt)
@@ -172,31 +173,32 @@ def _v2_rk4_ball_bundle(
             will_net_fault = will_net_fault | (cross_in & (y_c.abs() <= doubles_w) & (z_c < net_h - net_margin_m))
             net_checked = net_checked | cross_in
 
-        # Descending height crossings (exact linear interpolation within 10 ms step)
+        # Descending height crossings (exact linear interpolation matching ball_state.predict_intercept_at_height)
         dz_down = (p[:, 2] - p_new[:, 2]).clamp_min(1e-9)
+        desc_new = v_new[:, 2] <= 0.0
 
-        c0 = live & (~hit_0) & (p[:, 2] >= h0) & (p_new[:, 2] <= h0)
+        c0 = live & (~hit_0) & (p[:, 2] >= h0) & (p_new[:, 2] <= h0) & desc_new
         if bool(c0.any()):
             f0 = ((p[:, 2] - h0) / dz_down).clamp(0.0, 1.0)
             p_imp_0 = torch.where(c0.unsqueeze(-1), p + f0.unsqueeze(-1) * (p_new - p), p_imp_0)
             t_imp_0 = torch.where(c0, t_now + f0 * dt, t_imp_0)
             hit_0 = hit_0 | c0
 
-        c1 = live & (~hit_1) & (p[:, 2] >= h1) & (p_new[:, 2] <= h1)
+        c1 = live & (~hit_1) & (p[:, 2] >= h1) & (p_new[:, 2] <= h1) & desc_new
         if bool(c1.any()):
             f1 = ((p[:, 2] - h1) / dz_down).clamp(0.0, 1.0)
             p_imp_1 = torch.where(c1.unsqueeze(-1), p + f1.unsqueeze(-1) * (p_new - p), p_imp_1)
             t_imp_1 = torch.where(c1, t_now + f1 * dt, t_imp_1)
             hit_1 = hit_1 | c1
 
-        c2 = live & (~hit_2) & (p[:, 2] >= h2) & (p_new[:, 2] <= h2)
+        c2 = live & (~hit_2) & (p[:, 2] >= h2) & (p_new[:, 2] <= h2) & desc_new
         if bool(c2.any()):
             f2 = ((p[:, 2] - h2) / dz_down).clamp(0.0, 1.0)
             p_imp_2 = torch.where(c2.unsqueeze(-1), p + f2.unsqueeze(-1) * (p_new - p), p_imp_2)
             t_imp_2 = torch.where(c2, t_now + f2 * dt, t_imp_2)
             hit_2 = hit_2 | c2
 
-        c3 = live & (~hit_3) & (p[:, 2] >= h3) & (p_new[:, 2] <= h3)
+        c3 = live & (~hit_3) & (p[:, 2] >= h3) & (p_new[:, 2] <= h3) & desc_new
         if bool(c3.any()):
             f3 = ((p[:, 2] - h3) / dz_down).clamp(0.0, 1.0)
             p_imp_3 = torch.where(c3.unsqueeze(-1), p + f3.unsqueeze(-1) * (p_new - p), p_imp_3)

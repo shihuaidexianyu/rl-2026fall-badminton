@@ -8,6 +8,7 @@ from pathlib import Path
 import torch
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.network import build_ln_mlp
+from badmintonlab_game.be2e_v2.ballistic_solver import predict_multi_height_intercepts
 from badmintonlab_game.be2e_v2.obs_2b import (
     DEFAULT_LEG_RESIDUAL_SCALE,
     DEFAULT_OFFSET_RESIDUAL_SCALE,
@@ -396,3 +397,56 @@ def test_stage2c_dual_frozen_residual_adapter_torchscript_parity_and_gating(tmp_
         # During OOB let-go (should_hit=False), ALL 25 residuals gate to 0 -> matches frozen base bit-for-bit!
         oob_raw = _make_raw_obs(side=0, ball_pos=(1.0, 0.0, 2.6), ball_vel=(-18.0, 0.0, 4.5), reset=True)
         torch.testing.assert_close(loaded_dual(oob_raw), pol_base(oob_raw), atol=2e-6, rtol=2e-6)
+
+
+def test_v2_rk4_ball_bundle_matches_predict_multi_height_below_heights():
+    """Regression: descending balls already below 1.65/1.40/1.05/0.75 m must match predict_multi_height_intercepts."""
+    bp = torch.tensor(
+        [
+            [-2.55, 0.0, 2.20],  # top of serve drop
+            [-2.55, 0.0, 1.66],  # just above 1.65 m
+            [-2.55, 0.0, 1.55],  # below 1.65 m (already_below for h3)
+            [-2.55, 0.0, 1.25],  # below 1.40 m (already_below for h2, h3)
+            [-2.55, 0.0, 0.98],  # below 1.05 m (already_below for h1, h2, h3)
+            [-2.55, 0.0, 0.70],  # below 0.75 m (already_below for all 4)
+            [1.50, -0.4, 1.10],  # rising receive ball that exceeds 1.65 m then descends
+            [1.00, 0.3, 1.00],   # low-apex drive that never reaches 1.65 m or 1.40 m
+        ],
+        dtype=torch.float32,
+    )
+    bv = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, -3.1],
+            [0.0, 0.0, -3.4],
+            [0.0, 0.0, -4.1],
+            [0.0, 0.0, -4.7],
+            [0.0, 0.0, -5.2],
+            [-7.0, 0.2, 4.0],
+            [-9.0, -0.3, 1.5],
+        ],
+        dtype=torch.float32,
+    )
+    preds = predict_multi_height_intercepts(bp, bv, heights=INTERCEPT_HEIGHTS_2B, dt=0.02, steps=125)
+    p4, t4, r4, anc_xy, anc_t, land_xy, t_land, _, _ = _v2_rk4_ball_bundle(bp, bv)
+
+    for j, h in enumerate(INTERCEPT_HEIGHTS_2B):
+        ref = preds[h]
+        assert torch.equal(r4[:, j], ref["reached_target"]), f"reached mismatch at h={h}"
+        valid = r4[:, j]
+        if valid.any():
+            torch.testing.assert_close(p4[valid, j], ref["p_imp"][valid], atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(t4[valid, j], ref["t_imp"][valid], atol=1e-4, rtol=1e-4)
+
+    # Also confirm packed 20-D intercept feature tensor matches bit-for-bit!
+    pelvis_pos = torch.tensor([[-2.8, 0.5, READY_ROOT_Z]], dtype=torch.float32).expand(len(bp), 3)
+    pelvis_yaw = torch.zeros(len(bp), dtype=torch.float32)
+    packed_ref = pack_multi_height_intercepts(preds, pelvis_pos, pelvis_yaw, heights=INTERCEPT_HEIGHTS_2B)
+    preds_s4 = {
+        float(h): {"p_imp": p4[:, j], "t_imp": t4[:, j], "reached_target": r4[:, j]}
+        for j, h in enumerate(INTERCEPT_HEIGHTS_2B)
+    }
+    packed_s4 = pack_multi_height_intercepts(preds_s4, pelvis_pos, pelvis_yaw, heights=INTERCEPT_HEIGHTS_2B)
+    torch.testing.assert_close(packed_s4, packed_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(land_xy, preds[0.75]["land_p"][:, :2], atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(t_land, preds[0.75]["t_land"], atol=1e-4, rtol=1e-4)
