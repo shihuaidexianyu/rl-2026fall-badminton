@@ -188,9 +188,8 @@ def _step_visual(env_u, actor_2b: torch.nn.Module) -> bool:
         env_u.g_ready.copy_(compute_ready_gate(env_u.i_non_strike.float(), pos_err, yaw_err, speed=speed))
 
         env_u._last_obs_cache = env_u._compute_obs_idx(None)
-        q_leg_rel = env_u.robot.data.joint_pos[:, env_u.leg_idx] - env_u.contract.q_ready[env_u.leg_idx]
+        # Note: env_u._pre_physics_step already pushed leg_history; push only upper_history here.
         q_up_rel = env_u.robot.data.joint_pos[:, env_u.upper_idx] - env_u.contract.q_ready[env_u.upper_idx]
-        env_u.leg_history.push(q_leg_rel, env_u.a_leg)
         env_u.upper_history.push(q_up_rel, env_u.a_2b)
     return bool(fallen[0].item())
 
