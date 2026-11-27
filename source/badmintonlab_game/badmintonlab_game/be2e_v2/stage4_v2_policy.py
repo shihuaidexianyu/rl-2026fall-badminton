@@ -250,9 +250,7 @@ def _v2_rk4_ball_bundle(
     incoming = in_air & (~is_serve) & ((ball_vel[:, 0] < -0.15) | ((ball_pos[:, 0] < 0.0) & (ball_vel[:, 0] < 0.35)))
     should_hit = is_serve | (incoming & (~will_net_fault) & (~will_out_fault) & in_my_half_court)
 
-    # Priority anchor matches stage2b_env.py:
-    # - Receive/rally: 1.05 m -> 1.40 m -> 0.75 m -> land_p
-    # - Serve: prefer 0.75 m crossing so swing timing stays cleanly below 1.15 m limit
+    # Priority anchor matches stage2b_env.py: 1.05 m -> 1.40 m -> 0.75 m -> land_p
     anchor_xy = land_xy.clone()
     anchor_t = t_land.clone()
     anchor_xy = torch.where(hit_0.unsqueeze(-1), p_imp_0[:, :2], anchor_xy)
@@ -261,9 +259,6 @@ def _v2_rk4_ball_bundle(
     anchor_t = torch.where(hit_2, t_imp_2, anchor_t)
     anchor_xy = torch.where(hit_1.unsqueeze(-1), p_imp_1[:, :2], anchor_xy)
     anchor_t = torch.where(hit_1, t_imp_1, anchor_t)
-    srv_075 = is_serve & hit_0
-    anchor_xy = torch.where(srv_075.unsqueeze(-1), p_imp_0[:, :2], anchor_xy)
-    anchor_t = torch.where(srv_075, t_imp_0, anchor_t)
 
     p_imp_4h = torch.stack((p_imp_0, p_imp_1, p_imp_2, p_imp_3), dim=1)
     t_imp_4h = torch.stack((t_imp_0, t_imp_1, t_imp_2, t_imp_3), dim=1)
@@ -623,9 +618,6 @@ class Stage4V2HierarchicalPolicy(nn.Module):
             ).reshape(n, 20)
             * act_3
         )
-        # On official serves (<= 1.15 m), mask illegal 1.40 m & 1.65 m intercept slots (dims 10:20) to 0
-        srv_mask_hi = (~is_serve).to(dtype=raw_cpu.dtype).unsqueeze(-1)
-        intercepts_4h = torch.cat((intercepts_4h[:, :10], intercepts_4h[:, 10:] * srv_mask_hi), dim=-1)
 
         land_rel_xy = world_to_heading(land_xy - pelvis_pos[:, :2], pelvis_yaw) * act_3
         ball_land_p = torch.cat((land_rel_xy / 3.0, (t_land.clamp(0.0, 2.5) / 1.5 * act_f).unsqueeze(-1)), dim=-1)

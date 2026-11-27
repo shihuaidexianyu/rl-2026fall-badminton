@@ -291,9 +291,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             self.ball_land_xy_local[ids] = base_pred["land_p"][:, :2]
             self.ball_t_land[ids] = base_pred["t_land"]
 
-            # Preferred anchor for Stage 2A base target:
-            # - Receive/rally: 1.05 m -> 1.40 m -> 0.75 m -> landing xy
-            # - Official serve: prefer 0.75 m crossing so swing timing sits cleanly below 1.15 m limit
+            # Preferred anchor for Stage 2A base target: 1.05 m -> 1.40 m -> 0.75 m -> landing xy
             anchor = base_pred["land_p"][:, :2].clone()
             t_imp = base_pred["t_land"].clone()
             for h in (0.75, 1.40, 1.05):
@@ -301,10 +299,6 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
                 v_h = p_h["reached_target"]
                 anchor = torch.where(v_h.unsqueeze(-1), p_h["p_imp"][:, :2], anchor)
                 t_imp = torch.where(v_h, p_h["t_imp"], t_imp)
-            srv_a = self.is_serve_shot[ids] & preds_4h[0.75]["reached_target"]
-            if srv_a.any():
-                anchor = torch.where(srv_a.unsqueeze(-1), preds_4h[0.75]["p_imp"][:, :2], anchor)
-                t_imp = torch.where(srv_a, preds_4h[0.75]["t_imp"], t_imp)
             self.intercept_anchor_xy[ids] = anchor
             self.intercept_t_imp[ids] = t_imp
 

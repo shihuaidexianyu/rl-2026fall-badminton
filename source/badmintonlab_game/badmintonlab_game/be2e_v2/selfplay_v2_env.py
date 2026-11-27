@@ -361,10 +361,6 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                     vh = ph["reached_target"]
                     anc = torch.where(vh.unsqueeze(-1), ph["p_imp"][:, :2], anc)
                     at = torch.where(vh, ph["t_imp"], at)
-                srv_075 = is_serve[ids] & preds_4h[0.75]["reached_target"]
-                if srv_075.any():
-                    anc = torch.where(srv_075.unsqueeze(-1), preds_4h[0.75]["p_imp"][:, :2], anc)
-                    at = torch.where(srv_075, preds_4h[0.75]["t_imp"], at)
                 anchor_xy[ids] = anc
                 anchor_t[ids] = at
 
