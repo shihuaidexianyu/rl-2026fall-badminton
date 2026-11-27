@@ -621,12 +621,12 @@ def build_privileged_critic_feats(
     pelvis_yaw_c: torch.Tensor,
     self_root_z: torch.Tensor,
     self_grav_b: torch.Tensor,
-    opp_root_z: torch.Tensor,
+    opp_pos_c: torch.Tensor,
     opp_grav_b: torch.Tensor,
     *,
     decision: dict[str, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Build 24-D training-only privileged critic features (NEVER used by Actor or exported)."""
+    """Build 24-D training-only privileged critic features for instant 20 ms credit assignment (NEVER exported)."""
     if decision is None:
         decision = solve_shuttle_decision_fast(ball_pos_c, ball_vel_c, dt=0.02, max_steps=125)
     land_xy = decision["land_xy"]
@@ -634,6 +634,17 @@ def build_privileged_critic_feats(
     should_hit = decision["should_hit"]
     is_serve = decision["is_serve"]
     incoming = decision["incoming"]
+
+    # Instant credit-assignment signals for BOTH incoming and outgoing shots (20 ms post-contact!)
+    pv_out = BS.preview_ball_trajectory_fast(ball_pos_c, ball_vel_c, dt=0.02, steps=125)
+    out_net_fault = (
+        pv_out["crossed_out"]
+        & (pv_out["net_y_out"].abs() <= BS.DOUBLES_HALF_W)
+        & (pv_out["net_z_out"] < BS.net_height_at_y(pv_out["net_y_out"]))
+    )
+    any_will_net = (decision["will_net_fault"] | out_net_fault).float()
+    any_will_out = ((land_xy[:, 0].abs() > BS.COURT_HALF_LEN) | (land_xy[:, 1].abs() > BS.SINGLES_HALF_W)).float()
+    opp_dist_to_land = ((land_xy - opp_pos_c[:, :2]).norm(dim=-1) / 5.0).clamp(0.0, 2.5)
 
     rel_land_h = world_to_heading(land_xy - pelvis_pos_c[:, :2], pelvis_yaw_c)
     dist_land = rel_land_h.norm(dim=-1)
@@ -647,6 +658,7 @@ def build_privileged_critic_feats(
         0.0, 1.0
     )
 
+    opp_root_z = opp_pos_c[:, 2]
     self_tilt = torch.acos((-self_grav_b[:, 2]).clamp(-1.0, 1.0))
     opp_tilt = torch.acos((-opp_grav_b[:, 2]).clamp(-1.0, 1.0))
     self_low = ((self_root_z < 0.45) | (self_tilt > 1.25)).float()
@@ -673,9 +685,9 @@ def build_privileged_critic_feats(
             ((opp_root_z - READY_ROOT_Z) / 0.25).clamp(-3.0, 3.0).unsqueeze(-1),  # 1
             (opp_tilt / 1.5).clamp(0.0, 2.0).unsqueeze(-1),  # 1
             opp_low.unsqueeze(-1),  # 1
-            (ball_pos_c[:, 2] / 3.0).clamp(0.0, 3.0).unsqueeze(-1),  # 1
-            (ball_vel_c.norm(dim=-1) / 20.0).clamp(0.0, 2.0).unsqueeze(-1),  # 1
-            (ball_pos_c[:, 0] / 6.7).clamp(-2.0, 2.0).unsqueeze(-1),  # 1
+            any_will_out.unsqueeze(-1),  # 1 (instant out-fault credit!)
+            any_will_net.unsqueeze(-1),  # 1 (instant net-fault credit!)
+            opp_dist_to_land.unsqueeze(-1),  # 1 (instant shot lethality / winner credit!)
         ),
         dim=-1,
     )

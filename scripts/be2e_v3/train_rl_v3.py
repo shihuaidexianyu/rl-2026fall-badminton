@@ -36,8 +36,8 @@ parser.add_argument("--horizon", type=int, default=64, help="Rollout steps per i
 parser.add_argument("--chunk_len", type=int, default=32)
 parser.add_argument("--epochs", type=int, default=4)
 parser.add_argument("--minibatch_seqs", type=int, default=1024)
-parser.add_argument("--gamma", type=float, default=0.995)
-parser.add_argument("--lam", type=float, default=0.95)
+parser.add_argument("--gamma", type=float, default=0.996)
+parser.add_argument("--lam", type=float, default=0.97)
 parser.add_argument("--clip_param", type=float, default=0.15)
 parser.add_argument("--lr_actor", type=float, default=8e-5)
 parser.add_argument("--lr_actor_min", type=float, default=2e-5)
@@ -325,7 +325,7 @@ def main(env_cfg, _agent_cfg):
             pelvis_yaw_c = torch.atan2(feats[:, 21], feats[:, 20])
             self_root_z = feats[:, 2]
             self_grav_b = feats[:, 8:11]
-            opp_root_z = feats[:, 114]
+            opp_pos_c = feats[:, 112:115]
             opp_grav_b = feats[:, 122:125]
             priv = build_privileged_critic_feats(
                 base,
@@ -337,7 +337,7 @@ def main(env_cfg, _agent_cfg):
                 pelvis_yaw_c,
                 self_root_z,
                 self_grav_b,
-                opp_root_z,
+                opp_pos_c,
                 opp_grav_b,
             )
             return raw_both, l_raw, feats, priv
