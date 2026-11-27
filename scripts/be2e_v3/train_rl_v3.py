@@ -30,33 +30,38 @@ parser.add_argument("--task", default="T1-Be2eV2-SelfPlay-v0")
 parser.add_argument("--init_checkpoint", required=True, help="Phase 1 DAgger checkpoint (.pt).")
 parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--seed", type=int, default=142)
-parser.add_argument("--max_iterations", type=int, default=140)
-parser.add_argument("--critic_warmup_iters", type=int, default=10)
-parser.add_argument("--horizon", type=int, default=64, help="Rollout steps per iter (must be multiple of chunk_len).")
+parser.add_argument("--max_iterations", type=int, default=120)
+parser.add_argument("--critic_warmup_iters", type=int, default=8)
+parser.add_argument("--horizon", type=int, default=128, help="Rollout steps per iter (must be multiple of chunk_len).")
 parser.add_argument("--chunk_len", type=int, default=32)
 parser.add_argument("--epochs", type=int, default=4)
-parser.add_argument("--minibatch_seqs", type=int, default=1024)
+parser.add_argument("--minibatch_seqs", type=int, default=2048)
 parser.add_argument("--gamma", type=float, default=0.996)
 parser.add_argument("--lam", type=float, default=0.97)
 parser.add_argument("--clip_param", type=float, default=0.12)
-parser.add_argument("--lr_actor", type=float, default=2e-5)
-parser.add_argument("--lr_actor_min", type=float, default=5e-6)
+parser.add_argument("--lr_actor", type=float, default=5e-6)
+parser.add_argument("--lr_actor_min", type=float, default=1e-6)
+parser.add_argument("--lr_actor_max", type=float, default=1.5e-5)
 parser.add_argument("--lr_critic", type=float, default=5e-4)
-parser.add_argument("--init_std_leg", type=float, default=0.025)
-parser.add_argument("--init_std_upper", type=float, default=0.060)
-parser.add_argument("--init_std_head", type=float, default=0.005)
+parser.add_argument("--init_std_leg", type=float, default=0.032)
+parser.add_argument("--init_std_upper", type=float, default=0.055)
+parser.add_argument("--init_std_head", type=float, default=0.0, help="Unused: head joints are deterministic & excluded from PPO.")
 parser.add_argument("--entropy_coef", type=float, default=0.0005)
-parser.add_argument("--kl_anchor_leg_start", type=float, default=0.15)
-parser.add_argument("--kl_anchor_leg_end", type=float, default=0.025)
-parser.add_argument("--kl_anchor_upper_start", type=float, default=0.05)
-parser.add_argument("--kl_anchor_upper_end", type=float, default=0.004)
+parser.add_argument("--kl_anchor_leg_start", type=float, default=0.015)
+parser.add_argument("--kl_anchor_leg_end", type=float, default=0.004)
+parser.add_argument("--kl_anchor_upper_start", type=float, default=0.005)
+parser.add_argument("--kl_anchor_upper_end", type=float, default=0.0005)
+parser.add_argument("--head_anchor_coef", type=float, default=2.0)
 parser.add_argument("--target_kl", type=float, default=0.012)
 parser.add_argument("--win_reward", type=float, default=1.0)
 parser.add_argument("--fault_penalty", type=float, default=-0.50)
 parser.add_argument("--out_penalty", type=float, default=-0.12)
 parser.add_argument("--net_penalty", type=float, default=-0.05)
 parser.add_argument("--fall_penalty", type=float, default=-0.25)
-parser.add_argument("--smooth_coef", type=float, default=-0.0005)
+parser.add_argument("--smooth_coef", type=float, default=-0.0001)
+parser.add_argument("--pre_rollout_steps", type=int, default=150, help="Steady-state desync steps before iter 0.")
+parser.add_argument("--det_eval_interval", type=int, default=15, help="Periodic zero-noise eval interval (0 to disable).")
+parser.add_argument("--det_eval_steps", type=int, default=200, help="Steps per zero-noise deterministic evaluation.")
 parser.add_argument("--max_snapshots", type=int, default=12)
 parser.add_argument("--archive_interval", type=int, default=15)
 parser.add_argument("--save_interval", type=int, default=20)
@@ -241,21 +246,26 @@ def main(env_cfg, _agent_cfg):
         ).to(dev)
         student.load_state_dict(init_ck["student_state_dict"], strict=True)
 
-        # Per-joint exploration std bounds: gentle legs (balance), wider upper body (flat drives / lobs)
+        # Active 21-DoF body subspace for PPO (2 head joints are deterministic & excluded from log_prob
+        # to eliminate 1/std^2 gradient amplification and KL explosion on useless head DOFs).
         leg_idx_t = torch.tensor(LEG_JOINT_INDICES, dtype=torch.long, device=dev)
         upper_idx_t = torch.tensor(UPPER_JOINT_INDICES, dtype=torch.long, device=dev)
         head_idx_t = torch.tensor(HEAD_JOINT_INDICES, dtype=torch.long, device=dev)
+        active_idx_t = torch.tensor(
+            sorted(list(LEG_JOINT_INDICES) + list(UPPER_JOINT_INDICES)), dtype=torch.long, device=dev
+        )
+        assert len(active_idx_t) + len(head_idx_t) == E2E_ACTION_DIM
 
         init_std_vec = torch.full((E2E_ACTION_DIM,), args_cli.init_std_leg, device=dev)
         init_std_vec[upper_idx_t] = args_cli.init_std_upper
-        init_std_vec[head_idx_t] = args_cli.init_std_head
+        init_std_vec[head_idx_t] = 0.005  # unused in PPO sampling/log_prob
 
-        min_log_std_vec = torch.full((E2E_ACTION_DIM,), math.log(0.010), device=dev)
-        min_log_std_vec[upper_idx_t] = math.log(0.020)
+        min_log_std_vec = torch.full((E2E_ACTION_DIM,), math.log(0.015), device=dev)
+        min_log_std_vec[upper_idx_t] = math.log(0.025)
         min_log_std_vec[head_idx_t] = math.log(0.002)
 
         max_log_std_vec = torch.full((E2E_ACTION_DIM,), math.log(0.055), device=dev)
-        max_log_std_vec[upper_idx_t] = math.log(0.160)
+        max_log_std_vec[upper_idx_t] = math.log(0.120)
         max_log_std_vec[head_idx_t] = math.log(0.010)
 
         with torch.no_grad():
@@ -278,21 +288,33 @@ def main(env_cfg, _agent_cfg):
             priv_dim=PRIV_CRITIC_EXTRA_DIM,
         ).to(dev)
 
-        actor_params = [p for n, p in student.named_parameters() if not n.startswith("aux_head.")]
-        actor_opt = torch.optim.AdamW(actor_params, lr=args_cli.lr_actor, weight_decay=1e-5)
+        actor_net_params = [
+            p for n, p in student.named_parameters() if (not n.startswith("aux_head.")) and (n != "log_std")
+        ]
+        actor_params = actor_net_params + [student.log_std]
+        actor_opt = torch.optim.AdamW(
+            [
+                {"params": actor_net_params, "weight_decay": 1e-5},
+                {"params": [student.log_std], "weight_decay": 0.0},
+            ],
+            lr=args_cli.lr_actor,
+        )
         critic_opt = torch.optim.AdamW(critic.parameters(), lr=args_cli.lr_critic, weight_decay=1e-4)
 
         start_iter = 0
         best_score = -1e9
+        best_det_score = -1e9
+        lr_act_now = float(args_cli.lr_actor)
         if args_cli.resume and os.path.isfile(args_cli.resume):
             ck = torch.load(args_cli.resume, map_location=dev, weights_only=False)
             student.load_state_dict(ck["student_state_dict"], strict=True)
             critic.load_state_dict(ck["critic_state_dict"], strict=True)
             actor_opt.load_state_dict(ck["actor_opt_state_dict"])
             critic_opt.load_state_dict(ck["critic_opt_state_dict"])
+            lr_act_now = float(actor_opt.param_groups[0]["lr"])
             self_opp_actor = _clone_frozen_actor(student, dev)
             start_iter = int(ck.get("iteration", 0)) + 1
-            print(f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter}", flush=True)
+            print(f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter} (lr={lr_act_now:.2e})", flush=True)
 
         extractor = CourtRawObsExtractor(base)
         v2_opp = V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0])
@@ -333,6 +355,7 @@ def main(env_cfg, _agent_cfg):
         buf_priv = torch.empty((h_steps, n_courts, PRIV_CRITIC_EXTRA_DIM), device=dev)
         buf_resets = torch.empty((h_steps, n_courts), dtype=torch.bool, device=dev)
         buf_actions = torch.empty((h_steps, n_courts, E2E_ACTION_DIM), device=dev)
+        buf_old_mu = torch.empty((h_steps, n_courts, E2E_ACTION_DIM), device=dev)
         buf_logp = torch.empty((h_steps, n_courts), device=dev)
         buf_values = torch.empty((h_steps, n_courts), device=dev)
         buf_rewards = torch.empty((h_steps, n_courts), device=dev)
@@ -378,6 +401,184 @@ def main(env_cfg, _agent_cfg):
             probs = weights / weights.sum()
             return torch.multinomial(probs, num_samples=k, replacement=True)
 
+        def _run_det_eval(n_steps: int, *, record: bool = True) -> dict[str, float]:
+            """Advance all 4,096 courts deterministically (zero exploration noise) while preserving live state."""
+            nonlocal court_reset, learner_h, learner_last_a, ref_h, v3_opp_h, v3_opp_last_a, v1_last_a
+            student.eval()
+            d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
+            d_rallies = 0
+            d_falls = 0
+            d_shf = 0
+            d_dhf = 0
+            d_out = 0
+            d_hits = 0.0
+            with torch.no_grad():
+                for _ in range(int(n_steps)):
+                    raw0 = extractor.build_raw_115(0, court_reset)
+                    raw1 = extractor.build_raw_115(1, court_reset)
+                    raw_both, _, feats, _ = _extract_learner_inputs(raw0, raw1, court_reset)
+
+                    if court_reset.any():
+                        learner_h = torch.where(court_reset.unsqueeze(-1), torch.zeros_like(learner_h), learner_h)
+                        learner_last_a = torch.where(
+                            court_reset.unsqueeze(-1), torch.zeros_like(learner_last_a), learner_last_a
+                        )
+                        ref_h = torch.where(court_reset.unsqueeze(-1), torch.zeros_like(ref_h), ref_h)
+
+                    mu, h_next, _ = student.step_features(feats, learner_h, court_reset)
+                    _, ref_h_next, _ = ref_actor.step_features(feats, ref_h, court_reset)
+                    act = mu.clamp(-6.0, 6.0)
+
+                    opp_side = 1 - learner_side
+                    opp_rst_v3 = court_reset[:c_hist_end]
+                    if opp_rst_v3.any():
+                        v3_opp_h = torch.where(opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_h), v3_opp_h)
+                        v3_opp_last_a = torch.where(
+                            opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_last_a), v3_opp_last_a
+                        )
+                    opp_raw_v3 = raw_both[all_courts[:c_hist_end], opp_side[:c_hist_end]]
+                    opp_feats_v3, _ = preprocess_raw_115_to_140(opp_raw_v3, v3_opp_last_a)
+
+                    a_opp_self, h_opp_self, _ = self_opp_actor.step_features(
+                        opp_feats_v3[:c_self_end], v3_opp_h[:c_self_end], opp_rst_v3[:c_self_end]
+                    )
+                    a_opp_hist = torch.empty((n_hist, E2E_ACTION_DIM), device=dev)
+                    h_opp_hist = torch.empty((n_hist, hidden_dim), device=dev)
+                    for k_idx, snap in enumerate(hist_snapshots):
+                        m_k = hist_assign == k_idx
+                        if m_k.any():
+                            ak, hk, _ = snap.step_features(
+                                opp_feats_v3[c_self_end:][m_k],
+                                v3_opp_h[c_self_end:][m_k],
+                                opp_rst_v3[c_self_end:][m_k],
+                            )
+                            a_opp_hist[m_k] = ak
+                            h_opp_hist[m_k] = hk
+                    v3_opp_h = torch.cat((h_opp_self, h_opp_hist), dim=0).detach()
+                    v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
+
+                    opp_raw_v2 = raw_both[v2_courts, opp_side[v2_courts]]
+                    a_opp_v2, _, _ = v2_opp.step_raw_115(opp_raw_v2)
+
+                    v1_rst = court_reset[v1_courts]
+                    if v1_rst.any():
+                        v1_last_a = torch.where(v1_rst.unsqueeze(-1), torch.zeros_like(v1_last_a), v1_last_a)
+                    v1_s = opp_side[v1_courts]
+                    r116_0 = extractor.build_raw_116_v1(0, v1_last_a, court_reset, v1_courts)
+                    r116_1 = extractor.build_raw_116_v1(1, v1_last_a, court_reset, v1_courts)
+                    r116 = torch.where((v1_s == 0).unsqueeze(-1), r116_0, r116_1)
+                    with torch.inference_mode():
+                        a_opp_v1 = v1_opp(r116).to(device=dev, dtype=torch.float32)
+                    v1_last_a = a_opp_v1.clone()
+
+                    act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
+                    act_both[all_courts, learner_side] = act
+                    act_both[self_courts, opp_side[self_courts]] = a_opp_self
+                    act_both[hist_courts, opp_side[hist_courts]] = a_opp_hist
+                    act_both[v2_courts, opp_side[v2_courts]] = a_opp_v2
+                    act_both[v1_courts, opp_side[v1_courts]] = a_opp_v1
+
+                    _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
+
+                    origins = base.scene.env_origins
+                    for s in (0, 1):
+                        rd = base._robots[s].data
+                        h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
+                        tilt = torch.acos((-rd.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+                        court_fell[:, s] |= (h_rel < 0.45) | (tilt > 1.25)
+
+                    term_mask = base.rally_resolved | terminated
+                    tout_mask = (~term_mask) & truncated
+                    done_mask = term_mask | tout_mask
+
+                    learner_h = h_next.detach()
+                    learner_last_a = act.detach()
+                    ref_h = ref_h_next.detach()
+                    court_reset = done_mask.clone()
+
+                    if done_mask.any():
+                        done_ids = done_mask.nonzero(as_tuple=False).squeeze(-1)
+                        if record:
+                            loser = base.rally_loser[done_ids]
+                            valid = (loser >= 0) & (loser <= 1) & (~tout_mask[done_ids])
+                            if valid.any():
+                                v_ids = done_ids[valid]
+                                v_ls = learner_side[v_ids]
+                                v_won = loser[valid] != v_ls
+                                d_rallies += len(v_ids)
+                                d_falls += int(court_fell[v_ids, v_ls].sum().item())
+                                d_shf += int(base.serve_height_fault[v_ids].sum().item())
+                                d_dhf += int(base.double_hit_fault[v_ids].sum().item())
+                                d_out += int(base.out_fault[v_ids].sum().item())
+                                d_hits += float(base.hit_count[v_ids].sum(dim=-1).float().sum().item())
+                                for key, lo, hi in (
+                                    ("self", 0, c_self_end),
+                                    ("hist", c_self_end, c_hist_end),
+                                    ("v2", c_hist_end, c_v2_end),
+                                    ("v1", c_v2_end, n_courts),
+                                ):
+                                    m_g = (v_ids >= lo) & (v_ids < hi)
+                                    if m_g.any():
+                                        d_tally[key][0] += int(v_won[m_g].sum().item())
+                                        d_tally[key][1] += int(m_g.sum().item())
+
+                        base._reset_idx(done_ids)
+                        court_fell[done_ids] = False
+                        learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
+
+                        in_hist = (done_ids >= c_self_end) & (done_ids < c_hist_end)
+                        if in_hist.any():
+                            h_loc_all = done_ids[in_hist] - c_self_end
+                            hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
+
+                        in_v1 = done_ids >= c_v2_end
+                        if in_v1.any():
+                            v1_d_all = done_ids[in_v1]
+                            new_v1_side = 1 - learner_side[v1_d_all]
+                            for s in (0, 1):
+                                m = new_v1_side == s
+                                if m.any():
+                                    reset_v1_side_pose(base, v1_d_all[m], s)
+
+                        base.scene.write_data_to_sim()
+                        base.sim.forward()
+
+            return {
+                "rallies": float(d_rallies),
+                "win_v1": d_tally["v1"][0] / max(1, d_tally["v1"][1]),
+                "win_v2": d_tally["v2"][0] / max(1, d_tally["v2"][1]),
+                "win_hist": d_tally["hist"][0] / max(1, d_tally["hist"][1]),
+                "win_self": d_tally["self"][0] / max(1, d_tally["self"][1]),
+                "fall": d_falls / max(1, d_rallies),
+                "shf": d_shf / max(1, d_rallies),
+                "dhf": d_dhf / max(1, d_rallies),
+                "out": d_out / max(1, d_rallies),
+                "hits": d_hits / max(1, d_rallies),
+            }
+
+        # Desynchronize all 4,096 courts into steady-state multi-hit play before iter 0
+        if args_cli.pre_rollout_steps > 0:
+            _run_det_eval(args_cli.pre_rollout_steps, record=False)
+
+        # Measure exact zero-noise Phase 1 baseline on identical steady-state courts
+        if args_cli.det_eval_interval > 0 and start_iter == 0:
+            det0 = _run_det_eval(args_cli.det_eval_steps, record=True)
+            best_det_score = (
+                0.50 * det0["win_v1"]
+                + 0.50 * det0["win_v2"]
+                - 3.0 * (det0["shf"] + det0["dhf"])
+                - 1.5 * det0["fall"]
+            )
+            print(
+                f"[RL-V3 DET-EVAL] baseline(Phase1) | rallies={int(det0['rallies'])} "
+                f"winV1={100*det0['win_v1']:.1f}% winV2={100*det0['win_v2']:.1f}% "
+                f"winH={100*det0['win_hist']:.1f}% winS={100*det0['win_self']:.1f}% | "
+                f"fall={100*det0['fall']:.2f}% shf={100*det0['shf']:.2f}% dhf={100*det0['dhf']:.2f}% "
+                f"out={100*det0['out']:.1f}% hits={det0['hits']:.2f} | score={best_det_score:.4f}",
+                flush=True,
+            )
+
+        ema_initialized = False
         ema_win_self = 0.5
         ema_win_hist = 0.5
         ema_win_v2 = 0.5
@@ -393,9 +594,6 @@ def main(env_cfg, _agent_cfg):
         for it in range(start_iter, args_cli.max_iterations):
             t_it0 = time.time()
             in_warmup = it < args_cli.critic_warmup_iters
-            lr_act_now = _cosine_sched(
-                it, args_cli.critic_warmup_iters, args_cli.max_iterations, args_cli.lr_actor, args_cli.lr_actor_min
-            )
             kl_leg = _cosine_sched(
                 it,
                 args_cli.critic_warmup_iters,
@@ -410,15 +608,13 @@ def main(env_cfg, _agent_cfg):
                 args_cli.kl_anchor_upper_start,
                 args_cli.kl_anchor_upper_end,
             )
-            kl_vec = torch.full((E2E_ACTION_DIM,), kl_leg, device=dev)
-            kl_vec[upper_idx_t] = kl_upper
-            kl_vec[head_idx_t] = 0.20
             for pg in actor_opt.param_groups:
                 pg["lr"] = lr_act_now
 
             student.eval()
             critic.eval()
             std_now = _get_std()
+            old_std_active = std_now[active_idx_t].detach()
 
             tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
             ep_rallies = 0
@@ -449,9 +645,13 @@ def main(env_cfg, _agent_cfg):
                     val = critic(student.obs_norm(feats), h_next_norm, priv)
                     ref_mu, ref_h_next, _ = ref_actor.step_features(feats, ref_h, court_reset)
 
-                    # Sample with exact exploration std EVEN during critic warmup (prevents iter-10 distribution shock!)
-                    act = (mu + std_now * torch.randn_like(mu)).clamp(-6.0, 6.0)
-                    logp = _gaussian_log_prob(act, mu, std_now)
+                    # Sample ONLY on 21 active body joints (head joints are deterministic & excluded from PPO)
+                    noise = torch.zeros_like(mu)
+                    noise[:, active_idx_t] = old_std_active * torch.randn(
+                        (n_courts, len(active_idx_t)), device=dev
+                    )
+                    act = (mu + noise).clamp(-6.0, 6.0)
+                    logp = _gaussian_log_prob(act[:, active_idx_t], mu[:, active_idx_t], old_std_active)
 
                     # Opponents: self (0..c_self_end), hist (c_self_end..c_hist_end), V2, V1
                     opp_side = 1 - learner_side
@@ -544,6 +744,7 @@ def main(env_cfg, _agent_cfg):
                     buf_priv[step] = priv
                     buf_resets[step] = court_reset
                     buf_actions[step] = act
+                    buf_old_mu[step] = mu
                     buf_logp[step] = logp
                     buf_values[step] = val
                     buf_dones[step] = done_mask
@@ -658,6 +859,7 @@ def main(env_cfg, _agent_cfg):
             c_priv = _chunkify(buf_priv)
             c_resets = _chunkify(buf_resets)
             c_actions = _chunkify(buf_actions)
+            c_old_mu = _chunkify(buf_old_mu)
             c_old_logp = _chunkify(buf_logp)
             c_adv = _chunkify(adv_norm)
             c_ret = _chunkify(returns)
@@ -670,15 +872,22 @@ def main(env_cfg, _agent_cfg):
             pi_loss_sum = 0.0
             vf_loss_sum = 0.0
             kl_anc_sum = 0.0
+            leg_kl_ref_sum = 0.0
+            up_kl_ref_sum = 0.0
             approx_kl_sum = 0.0
+            clip_frac_sum = 0.0
             ent_sum = 0.0
             n_upd = 0
+            n_actor_upd = 0
+            n_kl_samples = 0
             early_stop = False
 
             mb = min(args_cli.minibatch_seqs, n_seqs)
-            for _ in range(args_cli.epochs):
+            for _ep in range(args_cli.epochs):
                 if early_stop:
                     break
+                ep_kl_sum = 0.0
+                ep_kl_cnt = 0
                 perm = torch.randperm(n_seqs, device=dev)
                 for start in range(0, n_seqs, mb):
                     idx = perm[start : start + mb]
@@ -686,6 +895,7 @@ def main(env_cfg, _agent_cfg):
                     p_mb = c_priv[:, idx]
                     r_mb = c_resets[:, idx]
                     a_mb = c_actions[:, idx]
+                    old_mu_mb = c_old_mu[:, idx]
                     old_lp_mb = c_old_logp[:, idx]
                     adv_mb = c_adv[:, idx]
                     ret_mb = c_ret[:, idx]
@@ -707,22 +917,53 @@ def main(env_cfg, _agent_cfg):
 
                     if not in_warmup:
                         std_mb = _get_std()
-                        new_lp = _gaussian_log_prob(a_mb, mu_mb, std_mb)
+                        std_act = std_mb[active_idx_t]
+                        mu_act = mu_mb[..., active_idx_t]
+                        old_mu_act = old_mu_mb[..., active_idx_t]
+                        a_act = a_mb[..., active_idx_t]
+
+                        new_lp = _gaussian_log_prob(a_act, mu_act, std_act)
                         log_ratio = (new_lp - old_lp_mb).clamp(-10.0, 10.0)
                         ratio = torch.exp(log_ratio)
+
+                        # Exact analytical Gaussian KL over 21 active body joints (zero MC variance)
                         with torch.no_grad():
-                            approx_kl = ((ratio - 1.0) - log_ratio).mean()
-                        if float(approx_kl.item()) > args_cli.target_kl:
+                            kl_exact = (
+                                torch.log(std_act / old_std_active.clamp_min(1e-6))
+                                + (old_std_active.square() + (old_mu_act - mu_act).square())
+                                / (2.0 * std_act.square().clamp_min(1e-8))
+                                - 0.5
+                            ).sum(dim=-1).mean()
+                            kl_val = float(kl_exact.item())
+                            clip_frac = float(((ratio - 1.0).abs() > args_cli.clip_param).float().mean().item())
+
+                        # Emergency per-minibatch LR pullback on large KL spike; hard stop only on severe 5x blowup
+                        if n_actor_upd > 0 and kl_val > args_cli.target_kl * 2.5:
+                            lr_act_now = max(args_cli.lr_actor_min, lr_act_now / 1.5)
+                            for pg in actor_opt.param_groups:
+                                pg["lr"] = lr_act_now
+                        if kl_val > args_cli.target_kl * 5.0:
                             early_stop = True
                             break
 
                         surr1 = adv_mb * ratio
                         surr2 = adv_mb * ratio.clamp(1.0 - args_cli.clip_param, 1.0 + args_cli.clip_param)
                         pi_loss = -torch.minimum(surr1, surr2).mean()
-                        ent = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_mb)).sum()
+                        ent = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_act)).sum()
+
+                        # Dimensionally consistent KL-to-Phase1 anchor (leg steadier, upper freed, head locked by MSE)
                         diff_sq = (mu_mb - ref_mb).square()
-                        kl_anc_weighted = (diff_sq * kl_vec).mean()
-                        kl_anc = diff_sq.mean()
+                        leg_kl_ref = (
+                            0.5 * diff_sq[..., leg_idx_t] / std_mb[leg_idx_t].detach().square().clamp_min(1e-6)
+                        ).sum(dim=-1).mean()
+                        up_kl_ref = (
+                            0.5 * diff_sq[..., upper_idx_t] / std_mb[upper_idx_t].detach().square().clamp_min(1e-6)
+                        ).sum(dim=-1).mean()
+                        head_mse_ref = diff_sq[..., head_idx_t].sum(dim=-1).mean()
+                        kl_anc_weighted = (
+                            kl_leg * leg_kl_ref + kl_upper * up_kl_ref + args_cli.head_anchor_coef * head_mse_ref
+                        )
+                        kl_anc = diff_sq[..., active_idx_t].mean()
 
                         total_pi = pi_loss + kl_anc_weighted - args_cli.entropy_coef * ent
                         actor_opt.zero_grad(set_to_none=True)
@@ -732,32 +973,52 @@ def main(env_cfg, _agent_cfg):
 
                         pi_loss_sum += float(pi_loss.item())
                         kl_anc_sum += float(kl_anc.item())
-                        approx_kl_sum += float(approx_kl.item())
+                        leg_kl_ref_sum += float(leg_kl_ref.item())
+                        up_kl_ref_sum += float(up_kl_ref.item())
+                        clip_frac_sum += clip_frac
                         ent_sum += float(ent.item())
+                        if n_actor_upd > 0:
+                            approx_kl_sum += kl_val
+                            ep_kl_sum += kl_val
+                            ep_kl_cnt += 1
+                            n_kl_samples += 1
+                        n_actor_upd += 1
                     vf_loss_sum += float(vf_loss.item())
                     n_upd += 1
+
+                # Per-epoch RSL-RL Adaptive KL learning rate controller
+                if (not in_warmup) and (not early_stop) and ep_kl_cnt > 0:
+                    ep_kl_mean = ep_kl_sum / ep_kl_cnt
+                    if ep_kl_mean > args_cli.target_kl * 1.5:
+                        lr_act_now = max(args_cli.lr_actor_min, lr_act_now / 1.4)
+                    elif ep_kl_mean < args_cli.target_kl * 0.5:
+                        lr_act_now = min(args_cli.lr_actor_max, lr_act_now * 1.25)
+                    for pg in actor_opt.param_groups:
+                        pg["lr"] = lr_act_now
 
             # Sync latest self-play opponent every iteration
             self_opp_actor = _clone_frozen_actor(student, dev)
 
-            # Update EMAs
+            # Update EMAs (initialize from actual steady-state iter 0 instead of artificial 0.5/0.0)
+            alpha_ema = 1.0 if not ema_initialized else 0.15
             if tally["self"][1] > 0:
-                ema_win_self = 0.85 * ema_win_self + 0.15 * (tally["self"][0] / tally["self"][1])
+                ema_win_self = (1.0 - alpha_ema) * ema_win_self + alpha_ema * (tally["self"][0] / tally["self"][1])
             if tally["hist"][1] > 0:
-                ema_win_hist = 0.85 * ema_win_hist + 0.15 * (tally["hist"][0] / tally["hist"][1])
+                ema_win_hist = (1.0 - alpha_ema) * ema_win_hist + alpha_ema * (tally["hist"][0] / tally["hist"][1])
             if tally["v2"][1] > 0:
-                ema_win_v2 = 0.85 * ema_win_v2 + 0.15 * (tally["v2"][0] / tally["v2"][1])
+                ema_win_v2 = (1.0 - alpha_ema) * ema_win_v2 + alpha_ema * (tally["v2"][0] / tally["v2"][1])
             if tally["v1"][1] > 0:
-                ema_win_v1 = 0.85 * ema_win_v1 + 0.15 * (tally["v1"][0] / tally["v1"][1])
+                ema_win_v1 = (1.0 - alpha_ema) * ema_win_v1 + alpha_ema * (tally["v1"][0] / tally["v1"][1])
             if ep_rallies > 0:
-                ema_fall = 0.85 * ema_fall + 0.15 * (ep_falls / ep_rallies)
-                ema_shf = 0.85 * ema_shf + 0.15 * (ep_shf / ep_rallies)
-                ema_dhf = 0.85 * ema_dhf + 0.15 * (ep_dhf / ep_rallies)
-                ema_out = 0.85 * ema_out + 0.15 * (ep_out / ep_rallies)
-                ema_hits = 0.85 * ema_hits + 0.15 * (ep_hits / ep_rallies)
+                ema_fall = (1.0 - alpha_ema) * ema_fall + alpha_ema * (ep_falls / ep_rallies)
+                ema_shf = (1.0 - alpha_ema) * ema_shf + alpha_ema * (ep_shf / ep_rallies)
+                ema_dhf = (1.0 - alpha_ema) * ema_dhf + alpha_ema * (ep_dhf / ep_rallies)
+                ema_out = (1.0 - alpha_ema) * ema_out + alpha_ema * (ep_out / ep_rallies)
+                ema_hits = (1.0 - alpha_ema) * ema_hits + alpha_ema * (ep_hits / ep_rallies)
+                ema_initialized = True
 
             # Archive PFSP historical snapshot ONLY when healthy (prevents polluting pool with broken weights)
-            healthy_for_pool = (ema_fall < 0.05) and (ema_shf < 0.02) and (ema_win_v2 >= 0.38)
+            healthy_for_pool = (ema_fall < 0.04) and (ema_shf < 0.015) and (ema_win_v2 >= 0.36)
             if (not in_warmup) and healthy_for_pool and (
                 (it - last_archive_it >= args_cli.archive_interval)
                 or (it - last_archive_it >= 6 and ema_win_hist >= 0.60)
@@ -784,6 +1045,7 @@ def main(env_cfg, _agent_cfg):
                 ev = float((1.0 - (returns - buf_values).var() / ret_var).item())
 
             dt_it = time.time() - t_it0
+            std_cur = _get_std()
             metrics = {
                 "RL/win_vs_v1": ema_win_v1,
                 "RL/win_vs_v2": ema_win_v2,
@@ -794,19 +1056,67 @@ def main(env_cfg, _agent_cfg):
                 "RL/double_hit_rate": ema_dhf,
                 "RL/out_fault_rate": ema_out,
                 "RL/mean_rally_hits": ema_hits,
-                "RL/mean_std": float(_get_std().mean().item()),
-                "RL/std_leg": float(_get_std()[leg_idx_t].mean().item()),
-                "RL/std_upper": float(_get_std()[upper_idx_t].mean().item()),
-                "RL/pi_loss": pi_loss_sum / max(1, n_upd),
+                "RL/mean_std": float(std_cur[active_idx_t].mean().item()),
+                "RL/std_leg": float(std_cur[leg_idx_t].mean().item()),
+                "RL/std_upper": float(std_cur[upper_idx_t].mean().item()),
+                "RL/pi_loss": pi_loss_sum / max(1, n_actor_upd),
                 "RL/vf_loss": vf_loss_sum / max(1, n_upd),
                 "RL/explained_var": ev,
-                "RL/kl_anchor": kl_anc_sum / max(1, n_upd),
+                "RL/kl_anchor": kl_anc_sum / max(1, n_actor_upd),
+                "RL/leg_kl_ref": leg_kl_ref_sum / max(1, n_actor_upd),
+                "RL/up_kl_ref": up_kl_ref_sum / max(1, n_actor_upd),
                 "RL/kl_leg": kl_leg,
                 "RL/kl_upper": kl_upper,
-                "RL/approx_kl": approx_kl_sum / max(1, n_upd),
+                "RL/approx_kl": approx_kl_sum / max(1, n_kl_samples),
+                "RL/clip_frac": clip_frac_sum / max(1, n_actor_upd),
+                "RL/n_actor_updates": float(n_actor_upd),
+                "RL/lr_actor": lr_act_now,
                 "RL/pool_size": float(len(hist_snapshots)),
                 "Perf/iter_sec": dt_it,
             }
+
+            # Periodic zero-noise deterministic evaluation on all 4,096 steady-state courts
+            run_det_now = (
+                args_cli.det_eval_interval > 0
+                and (not in_warmup)
+                and (((it + 1) % args_cli.det_eval_interval == 0) or (it == args_cli.max_iterations - 1))
+            )
+            if run_det_now:
+                det_m = _run_det_eval(args_cli.det_eval_steps, record=True)
+                det_score = (
+                    0.50 * det_m["win_v1"]
+                    + 0.50 * det_m["win_v2"]
+                    - 3.0 * (det_m["shf"] + det_m["dhf"])
+                    - 1.5 * det_m["fall"]
+                )
+                metrics.update(
+                    {
+                        "DetEval/win_vs_v1": det_m["win_v1"],
+                        "DetEval/win_vs_v2": det_m["win_v2"],
+                        "DetEval/win_vs_hist": det_m["win_hist"],
+                        "DetEval/win_vs_self": det_m["win_self"],
+                        "DetEval/fall_rate": det_m["fall"],
+                        "DetEval/serve_height_fault_rate": det_m["shf"],
+                        "DetEval/double_hit_rate": det_m["dhf"],
+                        "DetEval/out_fault_rate": det_m["out"],
+                        "DetEval/mean_rally_hits": det_m["hits"],
+                        "DetEval/score": det_score,
+                    }
+                )
+                improved_tag = ""
+                if det_score > best_det_score:
+                    best_det_score = det_score
+                    _save_rl_ckpt(log_dir / "model_best.pt", student, critic, actor_opt, critic_opt, it, metrics)
+                    improved_tag = " [NEW BEST]"
+                print(
+                    f"[RL-V3 DET-EVAL] iter {it:03d}/{args_cli.max_iterations} | rallies={int(det_m['rallies'])} "
+                    f"winV1={100*det_m['win_v1']:.1f}% winV2={100*det_m['win_v2']:.1f}% "
+                    f"winH={100*det_m['win_hist']:.1f}% winS={100*det_m['win_self']:.1f}% | "
+                    f"fall={100*det_m['fall']:.2f}% shf={100*det_m['shf']:.2f}% dhf={100*det_m['dhf']:.2f}% "
+                    f"out={100*det_m['out']:.1f}% hits={det_m['hits']:.2f} | score={det_score:.4f}{improved_tag}",
+                    flush=True,
+                )
+
             if sw_run is not None:
                 try:
                     sw_run.log(metrics, step=it)
@@ -820,8 +1130,9 @@ def main(env_cfg, _agent_cfg):
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
                     f"winV1={100*ema_win_v1:.1f}% winV2={100*ema_win_v2:.1f}% winH={100*ema_win_hist:.1f}% | "
                     f"fall={100*ema_fall:.2f}% shf={100*ema_shf:.2f}% dhf={100*ema_dhf:.2f}% out={100*ema_out:.1f}% | "
-                    f"hits={ema_hits:.2f} ev={ev:.2f} std={metrics['RL/mean_std']:.3f} "
-                    f"anc={metrics['RL/kl_anchor']:.4f} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
+                    f"clip={100*metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 
@@ -831,12 +1142,13 @@ def main(env_cfg, _agent_cfg):
                 score = 0.50 * ema_win_v1 + 0.50 * ema_win_v2 - 3.0 * (ema_shf + ema_dhf) - 1.5 * ema_fall
                 if score > best_score:
                     best_score = score
-                    _save_rl_ckpt(log_dir / "model_best.pt", student, critic, actor_opt, critic_opt, it, metrics)
+                    _save_rl_ckpt(log_dir / "model_best_rl.pt", student, critic, actor_opt, critic_opt, it, metrics)
 
         final_ckpt = log_dir / "model_final.pt"
         _save_rl_ckpt(final_ckpt, student, critic, actor_opt, critic_opt, args_cli.max_iterations - 1, metrics)
         best_ckpt = log_dir / "model_best.pt"
-        chosen = best_ckpt if best_ckpt.is_file() else final_ckpt
+        best_rl_ckpt = log_dir / "model_best_rl.pt"
+        chosen = best_ckpt if best_ckpt.is_file() else (best_rl_ckpt if best_rl_ckpt.is_file() else final_ckpt)
         meta = export_checkpoint_to_dir(chosen, export_dir, stage_label="v3_phase2_final_e2e", write_zip=True)
         (log_dir / "phase2_summary.json").write_text(
             json.dumps({"chosen_checkpoint": str(chosen), "final_metrics": metrics, "export": meta}, indent=2),
