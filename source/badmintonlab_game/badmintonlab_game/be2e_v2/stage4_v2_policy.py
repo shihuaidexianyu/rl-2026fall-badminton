@@ -687,7 +687,9 @@ class Stage4V2HierarchicalPolicy(nn.Module):
         delta_yaw = delta_yaw * act_f
         h_target = self.ready_root_z + (h_target - self.ready_root_z) * act_f
 
-        base_xy = torch.where(i_non_strike.unsqueeze(-1), home_xy, anchor_xy)
+        serve_offset = torch.tensor((-0.28, 0.34), device=anchor_xy.device, dtype=anchor_xy.dtype)
+        strike_base_xy = torch.where(is_serve.unsqueeze(-1), anchor_xy + serve_offset, anchor_xy)
+        base_xy = torch.where(i_non_strike.unsqueeze(-1), home_xy, strike_base_xy)
         tgt_xy_raw = base_xy + delta_xy
         target_xy_2a = torch.stack((tgt_xy_raw[:, 0].clamp(-6.50, -0.50), tgt_xy_raw[:, 1].clamp(-2.55, 2.55)), dim=-1)
         target_yaw_2a = wrap_to_pi(delta_yaw)

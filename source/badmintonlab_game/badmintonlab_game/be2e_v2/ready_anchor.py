@@ -63,6 +63,9 @@ DEFAULT_ROOT_Z: float = 0.70
 V2_SERVE_SPAWN_X: tuple[float, float] = (-2.95, -2.75)
 V2_SERVE_SPAWN_Y: tuple[float, float] = (0.20, 0.45)
 V2_SERVE_SPAWN_YAW: tuple[float, float] = (-0.08, 0.08)
+# Pelvis offset from shuttle drop XY (-2.55, 0.0) so torso/head stay 44 cm clear of the vertical drop line
+# while the right-hand forehand sweet zone sits directly on (-2.55, 0.0).
+V2_SERVE_PELVIS_OFFSET_XY: tuple[float, float] = (-0.28, 0.34)
 
 DEFAULT_Q_DICT: dict[str, float] = {
     "AAHead_yaw": 0.0,

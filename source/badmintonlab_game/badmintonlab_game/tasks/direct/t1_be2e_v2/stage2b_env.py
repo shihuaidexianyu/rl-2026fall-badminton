@@ -47,6 +47,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
     OFFICIAL_T1_JOINT_NAMES,
     READY_PITCH_RAD,
     READY_ROOT_Z,
+    V2_SERVE_PELVIS_OFFSET_XY,
     V2_SERVE_SPAWN_X,
     V2_SERVE_SPAWN_Y,
     V2_SERVE_SPAWN_YAW,
@@ -151,6 +152,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self._zero_shuttle_t = torch.zeros((n, 1, 3), device=dev)
         self._park_local = torch.tensor(self.cfg.shuttle_park_local, device=dev, dtype=torch.float32)
         self._serve_release_local = torch.tensor(BF.SERVE_RELEASE_LOCAL, device=dev, dtype=torch.float32)
+        self._serve_pelvis_offset = torch.tensor(V2_SERVE_PELVIS_OFFSET_XY, device=dev, dtype=torch.float32)
 
         # Substep recorders (20 substeps + 1 final state = 21 samples)
         s_len = self.cfg.decimation + 1
@@ -355,7 +357,13 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
             non_strike_mask=self.i_non_strike,
         )
 
-        base_xy = torch.where(self.i_non_strike.unsqueeze(-1), self.home_xy, self.intercept_anchor_xy)
+        # For static-drop serves, offset pelvis target beside/behind drop point so robot doesn't walk under the ball!
+        strike_base_xy = torch.where(
+            self.is_serve_shot.unsqueeze(-1),
+            self.intercept_anchor_xy + self._serve_pelvis_offset,
+            self.intercept_anchor_xy,
+        )
+        base_xy = torch.where(self.i_non_strike.unsqueeze(-1), self.home_xy, strike_base_xy)
         tgt_xy = base_xy + delta_xy
         tgt_xy[:, 0] = tgt_xy[:, 0].clamp(-6.50, -0.50)
         tgt_xy[:, 1] = tgt_xy[:, 1].clamp(-2.55, 2.55)
@@ -836,7 +844,12 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         fault_new = self.fault & (~self.prev_fault)
 
         pelvis_xy = self._pelvis_pos_local()[:, :2]
-        chase_dist = (self.intercept_anchor_xy - pelvis_xy).norm(dim=-1)
+        chase_target_xy = torch.where(
+            self.is_serve_shot.unsqueeze(-1),
+            self.intercept_anchor_xy + self._serve_pelvis_offset,
+            self.intercept_anchor_xy,
+        )
+        chase_dist = (chase_target_xy - pelvis_xy).norm(dim=-1)
         chase_active = self.ball_active & (~self.has_contact) & (~self.has_landed) & (~self.i_non_strike)
 
         q_upper = data.joint_pos[:, self.upper_idx]
@@ -1092,7 +1105,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         net_z = RW.arc_net_height(arc, tempo=True)
         self._plan_target_normal(ids, hit_est, v_in, net_z)
         self.intercept_anchor_xy[ids] = hit_est[:, :2]
-        self.min_chase_dist[ids] = (hit_est[:, :2] - self._pelvis_pos_local()[ids, :2]).norm(dim=-1)
+        serve_pelvis_xy = hit_est[:, :2] + self._serve_pelvis_offset
+        self.min_chase_dist[ids] = (serve_pelvis_xy - self._pelvis_pos_local()[ids, :2]).norm(dim=-1)
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         k, dev = len(ids), self.device
@@ -1268,6 +1282,8 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         if is_srv.any():
             s_ids = ids[is_srv]
             srv_legal = (self.ep_land_ins[s_ids] > 0) & (~self.high_serve_fault[s_ids]) & (~self.double_hit_fault[s_ids])
+            log["Serve/contact_rate"] = (self.ep_contacts[s_ids] > 0).float().mean()
+            log["Serve/net_clear_rate"] = (self.ep_net_clears[s_ids] > 0).float().mean()
             log["Serve/legal_rate"] = srv_legal.float().mean()
             log["Serve/high_fault_rate"] = self.high_serve_fault[s_ids].float().mean()
             log["Serve/double_hit_rate"] = self.double_hit_fault[s_ids].float().mean()

@@ -45,7 +45,12 @@ from .obs_2b import (
     pack_multi_height_intercepts,
 )
 from .obs_v2 import LegHistoryBuffer, build_stage2a_actor_obs, compute_ready_gate
-from .ready_anchor import NUM_LEG_JOINTS, OFFICIAL_T1_JOINT_NAMES, V2ActionContract
+from .ready_anchor import (
+    NUM_LEG_JOINTS,
+    OFFICIAL_T1_JOINT_NAMES,
+    V2_SERVE_PELVIS_OFFSET_XY,
+    V2ActionContract,
+)
 
 FEET = ("left_foot_link", "right_foot_link")
 
@@ -441,6 +446,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                     "q_rel_ready": q_rel_ready,
                     "home_xy": home_xy,
                     "anchor_xy": anchor_xy,
+                    "is_serve": is_serve,
                     "i_non_strike": i_non_strike,
                     "g_ready": g_ready,
                 }
@@ -465,7 +471,9 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                 h_max=self.offset_h_max,
                 non_strike_mask=sc["i_non_strike"],
             )
-            base_xy = torch.where(sc["i_non_strike"].unsqueeze(-1), sc["home_xy"], sc["anchor_xy"])
+            serve_off = torch.tensor(V2_SERVE_PELVIS_OFFSET_XY, device=self.device, dtype=sc["anchor_xy"].dtype)
+            strike_base_xy = torch.where(sc["is_serve"].unsqueeze(-1), sc["anchor_xy"] + serve_off, sc["anchor_xy"])
+            base_xy = torch.where(sc["i_non_strike"].unsqueeze(-1), sc["home_xy"], strike_base_xy)
             tgt_xy = base_xy + delta_xy
             tgt_xy[:, 0] = tgt_xy[:, 0].clamp(-6.50, -0.50)
             tgt_xy[:, 1] = tgt_xy[:, 1].clamp(-2.55, 2.55)
