@@ -17,7 +17,14 @@ from badmintonlab_game.be2e_v3 import (
     export_v3_torchscript,
     preprocess_raw_115_to_140,
 )
-from badmintonlab_game.be2e_v3.rewards import own_side_landing_loss
+from badmintonlab_game.be2e_v3.rewards import (
+    compute_ballistic_aux_loss,
+    own_side_landing_loss,
+    partition_opponent_courts,
+    rally_win_loss_reward,
+    serve_height_margin_penalty,
+    stability_margin_penalty,
+)
 
 
 def _quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
@@ -182,6 +189,81 @@ def test_own_side_landing_loss_attribution() -> None:
     assert own_side_landing_loss(landed, loser, last_hitter, has_called_fault).tolist() == [
         True, True, False, False, False, False,
     ]
+
+
+def test_stability_margin_penalty_deadzone_and_fall_mask() -> None:
+    # 0: upright normal lunge (zero), 1: excessive tilt, 2: low height, 3: leaning angvel spike, 4: already fallen
+    h_rel = torch.tensor([0.54, 0.60, 0.45, 0.60, 0.30])
+    tilt = torch.tensor([0.50, 0.95, 0.40, 0.60, 1.40])
+    angvel = torch.tensor([2.0, 1.0, 1.0, 5.5, 8.0])
+    already_fell = torch.tensor([False, False, False, False, True])
+
+    pen = stability_margin_penalty(
+        h_rel,
+        tilt,
+        angvel,
+        already_fell,
+        dt=0.02,
+        tilt_margin_rad=0.65,
+        tilt_coef=-1.0,
+        height_margin_m=0.50,
+        height_coef=-0.6,
+        brake_angvel_coef=-0.08,
+    )
+    assert pen[0].item() == 0.0
+    assert pen[1].item() == pytest.approx(-1.0 * 0.02 * (0.30**2), rel=1e-5)
+    assert pen[2].item() == pytest.approx(-0.6 * 0.02 * (0.5**2), rel=1e-5)
+    assert pen[3].item() == pytest.approx(-0.08 * 0.02 * (2.0**2), rel=1e-5)
+    assert pen[4].item() == 0.0
+
+
+def test_rally_win_loss_reward_void_win_on_fall() -> None:
+    won = torch.tensor([True, True, False, False])
+    lost = torch.tensor([False, False, True, True])
+    fell = torch.tensor([False, True, False, True])
+    default_r = rally_win_loss_reward(won, lost, fell, win_reward=1.0, void_win_on_fall=False)
+    voided_r = rally_win_loss_reward(won, lost, fell, win_reward=1.0, void_win_on_fall=True)
+    assert default_r.tolist() == [1.0, 1.0, -1.0, -1.0]
+    assert voided_r.tolist() == [1.0, 0.0, -1.0, -1.0]
+
+
+def test_serve_height_margin_penalty() -> None:
+    valid_serve = torch.tensor([True, True, False, True])
+    est_z = torch.tensor([1.02, 1.13, 1.14, 1.18])
+    pen = serve_height_margin_penalty(valid_serve, est_z, safe_height=1.08, margin_span=0.10, coef=-0.4)
+    assert pen[0].item() == 0.0
+    assert pen[1].item() == pytest.approx(-0.4 * (0.5**2), rel=1e-5)
+    assert pen[2].item() == 0.0
+    assert pen[3].item() == pytest.approx(-0.4 * (1.0**2), rel=1e-5)
+
+
+def test_compute_ballistic_aux_loss_and_grad_flow() -> None:
+    torch.manual_seed(5)
+    core = V3EndToEndGRUCore()
+    feats = torch.randn(4, 6, E2E_FEAT_DIM)
+    h0 = torch.zeros(6, core.hidden_dim)
+    resets = torch.zeros((4, 6), dtype=torch.bool)
+    _, _, _, aux = core.forward_sequence(feats, h0, resets, return_aux=True)
+    assert aux is not None
+    priv = torch.zeros(4, 6, 24)
+    priv[..., 0:3] = torch.randn(4, 6, 3) * 0.5
+    priv[..., 3] = (torch.rand(4, 6) > 0.5).float()
+    priv[..., 5] = 1.0
+    loss, acc = compute_ballistic_aux_loss(aux, priv)
+    assert torch.isfinite(loss) and loss.item() > 0.0
+    assert 0.0 <= acc.item() <= 1.0
+    loss.backward()
+    assert core.gru_cell.weight_ih.grad is not None and core.gru_cell.weight_ih.grad.abs().sum().item() > 0.0
+    assert core.fusion_head[0].weight.grad is None
+
+
+def test_partition_opponent_courts() -> None:
+    assert partition_opponent_courts(512, 0.35, 0.25, 0.20, 0.20) == (179, 128, 103, 102)
+    assert partition_opponent_courts(512, 0.20, 0.15, 0.45, 0.20) == (102, 77, 231, 102)
+    assert partition_opponent_courts(512, 0.0, 0.0, 1.0, 0.0) == (0, 0, 512, 0)
+    assert sum(partition_opponent_courts(513, 0.20, 0.15, 0.45, 0.20)) == 513
+    with pytest.raises(ValueError):
+        partition_opponent_courts(512, -0.1, 0.5, 0.3, 0.3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton V2TeacherGPU parity check")

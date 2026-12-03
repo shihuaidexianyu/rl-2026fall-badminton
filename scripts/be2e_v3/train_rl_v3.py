@@ -32,6 +32,10 @@ parser.add_argument("--num_envs", type=int, default=4096)
 parser.add_argument("--seed", type=int, default=142)
 parser.add_argument("--max_iterations", type=int, default=120)
 parser.add_argument("--critic_warmup_iters", type=int, default=8)
+parser.add_argument(
+    "--resume_critic_warmup_iters", type=int, default=0,
+    help="Additional critic-only warmup iterations immediately after --resume (useful when changing rewards).",
+)
 parser.add_argument("--horizon", type=int, default=128, help="Rollout steps per iter (must be multiple of chunk_len).")
 parser.add_argument("--chunk_len", type=int, default=32)
 parser.add_argument("--epochs", type=int, default=4)
@@ -46,14 +50,38 @@ parser.add_argument("--lr_critic", type=float, default=5e-4)
 parser.add_argument("--init_std_leg", type=float, default=0.032)
 parser.add_argument("--init_std_upper", type=float, default=0.055)
 parser.add_argument("--init_std_head", type=float, default=0.0, help="Unused: head joints are deterministic & excluded from PPO.")
+parser.add_argument(
+    "--override_std_on_resume", action="store_true",
+    help="Reset student.log_std to init_std_leg/upper after loading --resume.",
+)
+parser.add_argument(
+    "--override_lr_on_resume", action="store_true",
+    help="Reset actor LR to --lr_actor after loading --resume.",
+)
 parser.add_argument("--entropy_coef", type=float, default=0.0005)
 parser.add_argument("--kl_anchor_leg_start", type=float, default=0.015)
 parser.add_argument("--kl_anchor_leg_end", type=float, default=0.004)
 parser.add_argument("--kl_anchor_upper_start", type=float, default=0.005)
 parser.add_argument("--kl_anchor_upper_end", type=float, default=0.0005)
+parser.add_argument(
+    "--ref_anchor_mode", choices=("init", "resume"), default="init",
+    help="Which checkpoint initializes the frozen KL reference anchor: Phase-1 init or resumed checkpoint.",
+)
+parser.add_argument(
+    "--ref_refresh_interval", type=int, default=0,
+    help="If > 0, refresh the KL reference anchor to the live student every N healthy iterations.",
+)
 parser.add_argument("--head_anchor_coef", type=float, default=2.0)
 parser.add_argument("--target_kl", type=float, default=0.012)
+parser.add_argument("--frac_self", type=float, default=0.35, help="Court fraction for latest self-play opponent.")
+parser.add_argument("--frac_hist", type=float, default=0.25, help="Court fraction for PFSP historical snapshots.")
+parser.add_argument("--frac_v2", type=float, default=0.20, help="Court fraction for frozen V2-50Hz opponent.")
+parser.add_argument("--frac_v1", type=float, default=0.20, help="Court fraction for frozen V1 champion opponent.")
 parser.add_argument("--win_reward", type=float, default=1.0)
+parser.add_argument(
+    "--void_win_on_fall", action="store_true",
+    help="Zero out +win_reward on rallies where the learner fell so winning falls never yield positive reward.",
+)
 parser.add_argument("--fault_penalty", type=float, default=-0.50)
 parser.add_argument("--out_penalty", type=float, default=-0.12)
 parser.add_argument("--net_penalty", type=float, default=-0.05)
@@ -61,6 +89,17 @@ parser.add_argument("--fall_penalty", type=float, default=-0.25)
 parser.add_argument(
     "--own_side_landing_penalty", type=float, default=0.0,
     help="Additional loss penalty when the learner's shot lands on its own half without another fault call.",
+)
+parser.add_argument("--tilt_margin_rad", type=float, default=0.65, help="Deadzone trunk tilt (rad) before dense penalty.")
+parser.add_argument("--tilt_margin_coef", type=float, default=0.0, help="Dense pre-fall tilt penalty coef (<= 0).")
+parser.add_argument("--height_margin_m", type=float, default=0.50, help="Deadzone root height (m) before dense penalty.")
+parser.add_argument("--height_margin_coef", type=float, default=0.0, help="Dense pre-fall low-height penalty coef (<= 0).")
+parser.add_argument("--brake_angvel_coef", type=float, default=0.0, help="Dense leaning ang-vel spike penalty coef (<= 0).")
+parser.add_argument("--serve_margin_height", type=float, default=1.08, help="Safe serve contact height (m) before margin penalty.")
+parser.add_argument("--serve_margin_coef", type=float, default=0.0, help="One-shot legal serve near-1.15m penalty coef (<= 0).")
+parser.add_argument(
+    "--aux_ballistic_coef", type=float, default=0.0,
+    help="Weight of training-only 4-D physics aux_head loss (land_xy, t_land, should_hit); dropped at export.",
 )
 parser.add_argument("--smooth_coef", type=float, default=-0.0001)
 parser.add_argument("--pre_rollout_steps", type=int, default=150, help="Steady-state desync steps before iter 0.")
@@ -97,8 +136,23 @@ if len(args_cli.history_checkpoint) >= args_cli.max_snapshots:
     parser.error("--max_snapshots must leave room for the Phase 1 historical opponent")
 if args_cli.eval_resume_only and (not args_cli.resume or args_cli.det_eval_steps <= 0):
     parser.error("--eval_resume_only requires --resume and a positive --det_eval_steps")
-if not math.isfinite(args_cli.own_side_landing_penalty) or args_cli.own_side_landing_penalty > 0:
-    parser.error("--own_side_landing_penalty must be finite and non-positive")
+if args_cli.ref_anchor_mode == "resume" and not args_cli.resume:
+    parser.error("--ref_anchor_mode resume requires --resume")
+for _flag, _val in (
+    ("--own_side_landing_penalty", args_cli.own_side_landing_penalty),
+    ("--tilt_margin_coef", args_cli.tilt_margin_coef),
+    ("--height_margin_coef", args_cli.height_margin_coef),
+    ("--brake_angvel_coef", args_cli.brake_angvel_coef),
+    ("--serve_margin_coef", args_cli.serve_margin_coef),
+):
+    if not math.isfinite(_val) or _val > 0.0:
+        parser.error(f"{_flag} must be finite and non-positive")
+if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
+    parser.error("--aux_ballistic_coef must be finite and non-negative")
+if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
+    args_cli.frac_self + args_cli.frac_hist + args_cli.frac_v2 + args_cli.frac_v1 <= 0.0
+):
+    parser.error("--frac_{self,hist,v2,v1} must be non-negative with positive sum")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -119,7 +173,14 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
     V3PrivilegedCritic,
     preprocess_raw_115_to_140,
 )
-from badmintonlab_game.be2e_v3.rewards import own_side_landing_loss  # noqa: E402
+from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
+    compute_ballistic_aux_loss,
+    own_side_landing_loss,
+    partition_opponent_courts,
+    rally_win_loss_reward,
+    serve_height_margin_penalty,
+    stability_margin_penalty,
+)
 from badmintonlab_game.be2e_v3.v2_teacher_gpu import (  # noqa: E402
     CourtRawObsExtractor,
     V2TeacherGPU,
@@ -218,26 +279,35 @@ def main(env_cfg, _agent_cfg):
     export_dir.mkdir(parents=True, exist_ok=True)
     reward_weights = {
         "win_reward": args_cli.win_reward,
+        "void_win_on_fall": args_cli.void_win_on_fall,
         "fault_penalty": args_cli.fault_penalty,
         "out_penalty": args_cli.out_penalty,
         "net_penalty": args_cli.net_penalty,
         "fall_penalty": args_cli.fall_penalty,
         "own_side_landing_penalty": args_cli.own_side_landing_penalty,
+        "tilt_margin_rad": args_cli.tilt_margin_rad,
+        "tilt_margin_coef": args_cli.tilt_margin_coef,
+        "height_margin_m": args_cli.height_margin_m,
+        "height_margin_coef": args_cli.height_margin_coef,
+        "brake_angvel_coef": args_cli.brake_angvel_coef,
+        "serve_margin_height": args_cli.serve_margin_height,
+        "serve_margin_coef": args_cli.serve_margin_coef,
+        "aux_ballistic_coef": args_cli.aux_ballistic_coef,
         "smooth_coef": args_cli.smooth_coef,
     }
 
-    # 4-way opponent pool partition across n_courts: 35% self, 25% hist, 20% V2-50Hz, 20% V1-champ
-    n_self = int(round(0.35 * n_courts))
-    n_hist = int(round(0.25 * n_courts))
-    n_v2 = int(round(0.20 * n_courts))
-    n_v1 = n_courts - n_self - n_hist - n_v2
+    # 4-way opponent pool partition across n_courts (defaults: 35% self, 25% hist, 20% V2-50Hz, 20% V1-champ)
+    n_self, n_hist, n_v2, n_v1 = partition_opponent_courts(
+        n_courts, args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1
+    )
     c_self_end = n_self
     c_hist_end = c_self_end + n_hist
     c_v2_end = c_hist_end + n_v2
 
     print(
         f"[RL-V3] courts={n_courts} (self={n_self}, hist={n_hist}, v2={n_v2}, v1={n_v1}) | "
-        f"horizon={args_cli.horizon}, chunk={args_cli.chunk_len}, init={args_cli.init_checkpoint}",
+        f"horizon={args_cli.horizon}, chunk={args_cli.chunk_len}, ref={args_cli.ref_anchor_mode}, "
+        f"init={args_cli.init_checkpoint}",
         flush=True,
     )
     if not args_cli.eval_resume_only:
@@ -335,6 +405,11 @@ def main(env_cfg, _agent_cfg):
             lr=args_cli.lr_actor,
         )
         critic_opt = torch.optim.AdamW(critic.parameters(), lr=args_cli.lr_critic, weight_decay=1e-4)
+        aux_opt = (
+            torch.optim.AdamW(student.aux_head.parameters(), lr=1e-4, weight_decay=1e-4)
+            if args_cli.aux_ballistic_coef > 0.0
+            else None
+        )
 
         start_iter = 0
         best_score = -1e9
@@ -346,10 +421,24 @@ def main(env_cfg, _agent_cfg):
             critic.load_state_dict(ck["critic_state_dict"], strict=True)
             actor_opt.load_state_dict(ck["actor_opt_state_dict"])
             critic_opt.load_state_dict(ck["critic_opt_state_dict"])
-            lr_act_now = float(actor_opt.param_groups[0]["lr"])
+            if args_cli.override_std_on_resume:
+                with torch.no_grad():
+                    student.log_std.copy_(torch.log(init_std_vec))
+            lr_act_now = float(args_cli.lr_actor) if args_cli.override_lr_on_resume else float(actor_opt.param_groups[0]["lr"])
+            lr_act_now = min(max(lr_act_now, args_cli.lr_actor_min), args_cli.lr_actor_max)
+            for pg in actor_opt.param_groups:
+                pg["lr"] = lr_act_now
+            if args_cli.ref_anchor_mode == "resume":
+                ref_actor = _clone_frozen_actor(student, dev)
             self_opp_actor = _clone_frozen_actor(student, dev)
             start_iter = int(ck.get("iteration", 0)) + 1
-            print(f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter} (lr={lr_act_now:.2e})", flush=True)
+            std_r = _get_std()
+            print(
+                f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter} "
+                f"(lr={lr_act_now:.2e}, ref={args_cli.ref_anchor_mode}, "
+                f"std={std_r[leg_idx_t].mean().item():.3f}/{std_r[upper_idx_t].mean().item():.3f})",
+                flush=True,
+            )
 
         for path in args_cli.history_checkpoint:
             saved = torch.load(path, map_location="cpu", weights_only=False)
@@ -362,8 +451,8 @@ def main(env_cfg, _agent_cfg):
 
         extractor = CourtRawObsExtractor(base)
         repo_root = Path(__file__).resolve().parents[2]
-        v2_opp = V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0], repo_root=str(repo_root))
-        v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval()
+        v2_opp = V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0], repo_root=str(repo_root)) if n_v2 > 0 else None
+        v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval() if n_v1 > 0 else None
 
         all_courts = torch.arange(n_courts, dtype=torch.long, device=dev)
         self_courts = all_courts[:c_self_end]
@@ -375,11 +464,12 @@ def main(env_cfg, _agent_cfg):
         hist_assign = torch.zeros(n_hist, dtype=torch.long, device=dev)
 
         raw_env.reset()
-        v1_opp_side = 1 - learner_side[v1_courts]
-        for s in (0, 1):
-            m = v1_opp_side == s
-            if m.any():
-                reset_v1_side_pose(base, v1_courts[m], s)
+        if n_v1 > 0:
+            v1_opp_side = 1 - learner_side[v1_courts]
+            for s in (0, 1):
+                m = v1_opp_side == s
+                if m.any():
+                    reset_v1_side_pose(base, v1_courts[m], s)
         base.scene.write_data_to_sim()
         base.sim.forward()
 
@@ -391,6 +481,7 @@ def main(env_cfg, _agent_cfg):
         v3_opp_last_a = torch.zeros((c_hist_end, E2E_ACTION_DIM), device=dev)
         v1_last_a = torch.zeros((n_v1, E2E_ACTION_DIM), device=dev)
         court_fell = torch.zeros((n_courts, 2), dtype=torch.bool, device=dev)
+        first_fall_phase = torch.full((n_courts, 2), -1, dtype=torch.long, device=dev)
 
         # Rollout storage
         h_steps = int(args_cli.horizon)
@@ -446,9 +537,85 @@ def main(env_cfg, _agent_cfg):
             probs = weights / weights.sum()
             return torch.multinomial(probs, num_samples=k, replacement=True)
 
+        def _step_opponents(raw_both: torch.Tensor, opp_side: torch.Tensor, learner_act: torch.Tensor) -> torch.Tensor:
+            nonlocal v3_opp_h, v3_opp_last_a, v1_last_a
+            act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
+            act_both[all_courts, learner_side] = learner_act
+
+            if c_hist_end > 0:
+                opp_rst_v3 = court_reset[:c_hist_end]
+                if opp_rst_v3.any():
+                    v3_opp_h = torch.where(opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_h), v3_opp_h)
+                    v3_opp_last_a = torch.where(
+                        opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_last_a), v3_opp_last_a
+                    )
+                opp_raw_v3 = raw_both[all_courts[:c_hist_end], opp_side[:c_hist_end]]
+                opp_feats_v3, _ = preprocess_raw_115_to_140(opp_raw_v3, v3_opp_last_a)
+
+                if n_self > 0:
+                    a_opp_self, h_opp_self, _ = self_opp_actor.step_features(
+                        opp_feats_v3[:c_self_end], v3_opp_h[:c_self_end], opp_rst_v3[:c_self_end]
+                    )
+                    act_both[self_courts, opp_side[self_courts]] = a_opp_self
+                else:
+                    a_opp_self = torch.empty((0, E2E_ACTION_DIM), device=dev)
+                    h_opp_self = torch.empty((0, hidden_dim), device=dev)
+
+                if n_hist > 0:
+                    a_opp_hist = torch.empty((n_hist, E2E_ACTION_DIM), device=dev)
+                    h_opp_hist = torch.empty((n_hist, hidden_dim), device=dev)
+                    for k_idx, snap in enumerate(hist_snapshots):
+                        m_k = hist_assign == k_idx
+                        if m_k.any():
+                            ak, hk, _ = snap.step_features(
+                                opp_feats_v3[c_self_end:][m_k],
+                                v3_opp_h[c_self_end:][m_k],
+                                opp_rst_v3[c_self_end:][m_k],
+                            )
+                            a_opp_hist[m_k] = ak
+                            h_opp_hist[m_k] = hk
+                    act_both[hist_courts, opp_side[hist_courts]] = a_opp_hist
+                else:
+                    a_opp_hist = torch.empty((0, E2E_ACTION_DIM), device=dev)
+                    h_opp_hist = torch.empty((0, hidden_dim), device=dev)
+
+                v3_opp_h = torch.cat((h_opp_self, h_opp_hist), dim=0).detach()
+                v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
+
+            if n_v2 > 0 and v2_opp is not None:
+                opp_raw_v2 = raw_both[v2_courts, opp_side[v2_courts]]
+                a_opp_v2, _, _ = v2_opp.step_raw_115(opp_raw_v2)
+                act_both[v2_courts, opp_side[v2_courts]] = a_opp_v2
+
+            if n_v1 > 0 and v1_opp is not None:
+                v1_rst = court_reset[v1_courts]
+                if v1_rst.any():
+                    v1_last_a = torch.where(v1_rst.unsqueeze(-1), torch.zeros_like(v1_last_a), v1_last_a)
+                v1_s = opp_side[v1_courts]
+                r116_0 = extractor.build_raw_116_v1(0, v1_last_a, court_reset, v1_courts)
+                r116_1 = extractor.build_raw_116_v1(1, v1_last_a, court_reset, v1_courts)
+                r116 = torch.where((v1_s == 0).unsqueeze(-1), r116_0, r116_1)
+                with torch.inference_mode():
+                    a_opp_v1 = v1_opp(r116).to(device=dev, dtype=torch.float32)
+                v1_last_a = a_opp_v1.clone()
+                act_both[v1_courts, opp_side[v1_courts]] = a_opp_v1
+
+            return act_both
+
+        def _compute_eval_score(win_v1: float, win_v2: float, shf: float, dhf: float, fall: float) -> float:
+            if n_v1 > 0 and n_v2 > 0:
+                win_term = 0.50 * win_v1 + 0.50 * win_v2
+            elif n_v2 > 0:
+                win_term = win_v2
+            elif n_v1 > 0:
+                win_term = win_v1
+            else:
+                win_term = 0.0
+            return win_term - 3.0 * (shf + dhf) - 1.5 * fall
+
         def _run_det_eval(n_steps: int, *, record: bool = True, audit: bool = False) -> dict:
             """Advance the live courts with deterministic actions and optionally tally outcomes."""
-            nonlocal court_reset, learner_h, learner_last_a, ref_h, v3_opp_h, v3_opp_last_a, v1_last_a
+            nonlocal court_reset, learner_h, learner_last_a, ref_h
             student.eval()
             d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
             d_rallies = 0
@@ -462,6 +629,9 @@ def main(env_cfg, _agent_cfg):
                 "losses_without_fall_serve_or_double_hit", "losses_without_fall_out",
                 "losses_without_fall_net", "other_losses_without_fall", "rallies_at_least_four_hits",
                 "learner_falls_in_rallies_at_least_four_hits", "losses_without_fall_own_side_landing",
+                "untouched_opening_landing_loss", "missed_first_return_loss", "missed_later_return_loss",
+                "unclassified_remaining_loss", "fall_before_first_legal_hit",
+                "fall_within_300ms_of_own_hit", "fall_more_than_300ms_after_own_hit",
             )
             counts = torch.zeros((4, len(categories)), dtype=torch.long, device=dev) if audit else None
             group_boundaries = torch.tensor([c_self_end, c_hist_end, c_v2_end], device=dev) if audit else None
@@ -483,53 +653,7 @@ def main(env_cfg, _agent_cfg):
                     act = mu.clamp(-6.0, 6.0)
 
                     opp_side = 1 - learner_side
-                    opp_rst_v3 = court_reset[:c_hist_end]
-                    if opp_rst_v3.any():
-                        v3_opp_h = torch.where(opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_h), v3_opp_h)
-                        v3_opp_last_a = torch.where(
-                            opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_last_a), v3_opp_last_a
-                        )
-                    opp_raw_v3 = raw_both[all_courts[:c_hist_end], opp_side[:c_hist_end]]
-                    opp_feats_v3, _ = preprocess_raw_115_to_140(opp_raw_v3, v3_opp_last_a)
-
-                    a_opp_self, h_opp_self, _ = self_opp_actor.step_features(
-                        opp_feats_v3[:c_self_end], v3_opp_h[:c_self_end], opp_rst_v3[:c_self_end]
-                    )
-                    a_opp_hist = torch.empty((n_hist, E2E_ACTION_DIM), device=dev)
-                    h_opp_hist = torch.empty((n_hist, hidden_dim), device=dev)
-                    for k_idx, snap in enumerate(hist_snapshots):
-                        m_k = hist_assign == k_idx
-                        if m_k.any():
-                            ak, hk, _ = snap.step_features(
-                                opp_feats_v3[c_self_end:][m_k],
-                                v3_opp_h[c_self_end:][m_k],
-                                opp_rst_v3[c_self_end:][m_k],
-                            )
-                            a_opp_hist[m_k] = ak
-                            h_opp_hist[m_k] = hk
-                    v3_opp_h = torch.cat((h_opp_self, h_opp_hist), dim=0).detach()
-                    v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
-
-                    opp_raw_v2 = raw_both[v2_courts, opp_side[v2_courts]]
-                    a_opp_v2, _, _ = v2_opp.step_raw_115(opp_raw_v2)
-
-                    v1_rst = court_reset[v1_courts]
-                    if v1_rst.any():
-                        v1_last_a = torch.where(v1_rst.unsqueeze(-1), torch.zeros_like(v1_last_a), v1_last_a)
-                    v1_s = opp_side[v1_courts]
-                    r116_0 = extractor.build_raw_116_v1(0, v1_last_a, court_reset, v1_courts)
-                    r116_1 = extractor.build_raw_116_v1(1, v1_last_a, court_reset, v1_courts)
-                    r116 = torch.where((v1_s == 0).unsqueeze(-1), r116_0, r116_1)
-                    with torch.inference_mode():
-                        a_opp_v1 = v1_opp(r116).to(device=dev, dtype=torch.float32)
-                    v1_last_a = a_opp_v1.clone()
-
-                    act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
-                    act_both[all_courts, learner_side] = act
-                    act_both[self_courts, opp_side[self_courts]] = a_opp_self
-                    act_both[hist_courts, opp_side[hist_courts]] = a_opp_hist
-                    act_both[v2_courts, opp_side[v2_courts]] = a_opp_v2
-                    act_both[v1_courts, opp_side[v1_courts]] = a_opp_v1
+                    act_both = _step_opponents(raw_both, opp_side, act)
 
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
 
@@ -538,7 +662,14 @@ def main(env_cfg, _agent_cfg):
                         rd = base._robots[s].data
                         h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
                         tilt = torch.acos((-rd.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-                        court_fell[:, s] |= (h_rel < 0.45) | (tilt > 1.25)
+                        fallen_now = (h_rel < 0.45) | (tilt > 1.25)
+                        if audit:
+                            hit_age_steps = base.episode_length_buf - base.outgoing_eval_step[:, s] + 1
+                            phase = torch.where(base.hit_count[:, s] == 0, 0, torch.where(hit_age_steps <= 15, 1, 2))
+                            first_fall_phase[:, s] = torch.where(
+                                fallen_now & ~court_fell[:, s], phase, first_fall_phase[:, s]
+                            )
+                        court_fell[:, s] |= fallen_now
 
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
@@ -572,15 +703,29 @@ def main(env_cfg, _agent_cfg):
                                     out = ~foul & base.out_fault[v_ids]
                                     net = ~foul & ~out & base.net_fault[v_ids]
                                     long_rally = hits >= 4
-                                    # A subset of other_losses_without_fall for comparison with older audits.
                                     own_side_landing = own_side_landing_loss(
                                         base.shuttle_landed[v_ids], loser[valid], base.last_hitter[v_ids], foul | out | net,
                                     )
+                                    ordinary_landing_loss = (
+                                        standing_loss & ~foul & ~out & ~net & base.shuttle_landed[v_ids]
+                                    )
+                                    last_contact = base.last_hitter[v_ids]
+                                    missed = ordinary_landing_loss & (last_contact == 1 - v_ls)
+                                    opened = base.initial_hitter[v_ids] == v_ls
+                                    has_previously_returned = base.hit_count[v_ids, v_ls] > opened.long()
+                                    untouched = ordinary_landing_loss & (last_contact < 0)
+                                    remaining = (
+                                        standing_loss & ~foul & ~out & ~net & ~own_side_landing & ~missed & ~untouched
+                                    )
+                                    fall_phase = first_fall_phase[v_ids, v_ls]
                                     indicators = torch.stack((
                                         torch.ones_like(v_won), v_won, learner_fell, ~v_won & learner_fell,
                                         standing_loss & foul, standing_loss & out, standing_loss & net,
                                         standing_loss & ~foul & ~out & ~net, long_rally, learner_fell & long_rally,
                                         standing_loss & own_side_landing,
+                                        untouched, missed & ~has_previously_returned, missed & has_previously_returned,
+                                        remaining, learner_fell & (fall_phase == 0),
+                                        learner_fell & (fall_phase == 1), learner_fell & (fall_phase == 2),
                                     ), dim=-1)
                                     groups = torch.bucketize(v_ids, group_boundaries, right=True)
                                     counts.index_add_(0, groups, indicators.long())
@@ -597,21 +742,24 @@ def main(env_cfg, _agent_cfg):
 
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
+                        first_fall_phase[done_ids] = -1
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
-                        in_hist = (done_ids >= c_self_end) & (done_ids < c_hist_end)
-                        if in_hist.any():
-                            h_loc_all = done_ids[in_hist] - c_self_end
-                            hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
+                        if n_hist > 0:
+                            in_hist = (done_ids >= c_self_end) & (done_ids < c_hist_end)
+                            if in_hist.any():
+                                h_loc_all = done_ids[in_hist] - c_self_end
+                                hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
 
-                        in_v1 = done_ids >= c_v2_end
-                        if in_v1.any():
-                            v1_d_all = done_ids[in_v1]
-                            new_v1_side = 1 - learner_side[v1_d_all]
-                            for s in (0, 1):
-                                m = new_v1_side == s
-                                if m.any():
-                                    reset_v1_side_pose(base, v1_d_all[m], s)
+                        if n_v1 > 0:
+                            in_v1 = done_ids >= c_v2_end
+                            if in_v1.any():
+                                v1_d_all = done_ids[in_v1]
+                                new_v1_side = 1 - learner_side[v1_d_all]
+                                for s in (0, 1):
+                                    m = new_v1_side == s
+                                    if m.any():
+                                        reset_v1_side_pose(base, v1_d_all[m], s)
 
                         base.scene.write_data_to_sim()
                         base.sim.forward()
@@ -635,7 +783,7 @@ def main(env_cfg, _agent_cfg):
                 }
             return result
 
-        if args_cli.history_checkpoint:
+        if args_cli.history_checkpoint and n_hist > 0:
             hist_assign.copy_(_sample_hist_slots(n_hist))
 
         # Desynchronize the courts into steady-state multi-hit play.
@@ -645,12 +793,7 @@ def main(env_cfg, _agent_cfg):
         # Measure exact zero-noise Phase 1 baseline on identical steady-state courts
         if args_cli.eval_resume_only or (args_cli.det_eval_interval > 0 and (start_iter == 0 or args_cli.eval_resume_baseline)):
             det0 = _run_det_eval(args_cli.det_eval_steps, record=True, audit=args_cli.eval_resume_only)
-            baseline_score = (
-                0.50 * det0["win_v1"]
-                + 0.50 * det0["win_v2"]
-                - 3.0 * (det0["shf"] + det0["dhf"])
-                - 1.5 * det0["fall"]
-            )
+            baseline_score = _compute_eval_score(det0["win_v1"], det0["win_v2"], det0["shf"], det0["dhf"], det0["fall"])
             if start_iter == 0:
                 best_det_score = baseline_score
             baseline_label = "Phase1" if start_iter == 0 else f"resume-{start_iter - 1}"
@@ -685,20 +828,23 @@ def main(env_cfg, _agent_cfg):
         ema_hits = 4.0
         last_archive_it = start_iter if args_cli.history_checkpoint else 0
 
+        sched_start = max(start_iter + args_cli.resume_critic_warmup_iters, args_cli.critic_warmup_iters)
         t_wall0 = time.time()
         for it in range(start_iter, args_cli.max_iterations):
             t_it0 = time.time()
-            in_warmup = it < args_cli.critic_warmup_iters
+            in_warmup = (it < args_cli.critic_warmup_iters) or (
+                start_iter > 0 and it < start_iter + args_cli.resume_critic_warmup_iters
+            )
             kl_leg = _cosine_sched(
                 it,
-                args_cli.critic_warmup_iters,
+                sched_start,
                 args_cli.max_iterations,
                 args_cli.kl_anchor_leg_start,
                 args_cli.kl_anchor_leg_end,
             )
             kl_upper = _cosine_sched(
                 it,
-                args_cli.critic_warmup_iters,
+                sched_start,
                 args_cli.max_iterations,
                 args_cli.kl_anchor_upper_start,
                 args_cli.kl_anchor_upper_end,
@@ -718,6 +864,7 @@ def main(env_cfg, _agent_cfg):
             ep_dhf = 0
             ep_out = 0
             ep_hits = 0.0
+            ep_stab_pen_sum = 0.0
 
             with torch.no_grad():
                 for step in range(h_steps):
@@ -750,62 +897,13 @@ def main(env_cfg, _agent_cfg):
 
                     # Opponents: self (0..c_self_end), hist (c_self_end..c_hist_end), V2, V1
                     opp_side = 1 - learner_side
-                    # 1) Self + Historical V3 opponents
-                    opp_rst_v3 = court_reset[:c_hist_end]
-                    if opp_rst_v3.any():
-                        v3_opp_h = torch.where(opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_h), v3_opp_h)
-                        v3_opp_last_a = torch.where(
-                            opp_rst_v3.unsqueeze(-1), torch.zeros_like(v3_opp_last_a), v3_opp_last_a
-                        )
-                    opp_raw_v3 = raw_both[all_courts[:c_hist_end], opp_side[:c_hist_end]]
-                    opp_feats_v3, _ = preprocess_raw_115_to_140(opp_raw_v3, v3_opp_last_a)
-
-                    a_opp_self, h_opp_self, _ = self_opp_actor.step_features(
-                        opp_feats_v3[:c_self_end], v3_opp_h[:c_self_end], opp_rst_v3[:c_self_end]
-                    )
-                    a_opp_hist = torch.empty((n_hist, E2E_ACTION_DIM), device=dev)
-                    h_opp_hist = torch.empty((n_hist, hidden_dim), device=dev)
-                    for k_idx, snap in enumerate(hist_snapshots):
-                        m_k = hist_assign == k_idx
-                        if m_k.any():
-                            ak, hk, _ = snap.step_features(
-                                opp_feats_v3[c_self_end:][m_k],
-                                v3_opp_h[c_self_end:][m_k],
-                                opp_rst_v3[c_self_end:][m_k],
-                            )
-                            a_opp_hist[m_k] = ak
-                            h_opp_hist[m_k] = hk
-                    v3_opp_h = torch.cat((h_opp_self, h_opp_hist), dim=0).detach()
-                    v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
-
-                    # 2) Frozen V2-50Hz opponent
-                    opp_raw_v2 = raw_both[v2_courts, opp_side[v2_courts]]
-                    a_opp_v2, _, _ = v2_opp.step_raw_115(opp_raw_v2)
-
-                    # 3) Frozen V1 Champion opponent
-                    v1_rst = court_reset[v1_courts]
-                    if v1_rst.any():
-                        v1_last_a = torch.where(v1_rst.unsqueeze(-1), torch.zeros_like(v1_last_a), v1_last_a)
-                    v1_s = opp_side[v1_courts]
-                    r116_0 = extractor.build_raw_116_v1(0, v1_last_a, court_reset, v1_courts)
-                    r116_1 = extractor.build_raw_116_v1(1, v1_last_a, court_reset, v1_courts)
-                    r116 = torch.where((v1_s == 0).unsqueeze(-1), r116_0, r116_1)
-                    with torch.inference_mode():
-                        a_opp_v1 = v1_opp(r116).to(device=dev, dtype=torch.float32)
-                    v1_last_a = a_opp_v1.clone()
-
-                    # Combine all actions
-                    act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
-                    act_both[all_courts, learner_side] = act
-                    act_both[self_courts, opp_side[self_courts]] = a_opp_self
-                    act_both[hist_courts, opp_side[hist_courts]] = a_opp_hist
-                    act_both[v2_courts, opp_side[v2_courts]] = a_opp_v2
-                    act_both[v1_courts, opp_side[v1_courts]] = a_opp_v1
+                    act_both = _step_opponents(raw_both, opp_side, act)
 
                     # Smoothness penalty before updating last_a
                     smooth_rew = (
                         args_cli.smooth_coef * (act - learner_last_a).square().sum(dim=-1) * (~court_reset).float()
                     )
+                    ball_z_before = base._shuttle.data.root_pos_w[:, 2] - base.scene.env_origins[:, 2]
 
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
 
@@ -816,9 +914,49 @@ def main(env_cfg, _agent_cfg):
                         rd = base._robots[s].data
                         h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
                         tilt = torch.acos((-rd.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
-                        newly_fell = (~court_fell[:, s]) & ((h_rel < 0.45) | (tilt > 1.25))
+                        already_fell = court_fell[:, s]
+                        is_learner_s = learner_side == s
+                        if (
+                            args_cli.tilt_margin_coef != 0.0
+                            or args_cli.height_margin_coef != 0.0
+                            or args_cli.brake_angvel_coef != 0.0
+                        ):
+                            ang_vel_xy_norm = rd.root_ang_vel_b[:, :2].norm(dim=-1)
+                            stab_pen = stability_margin_penalty(
+                                h_rel,
+                                tilt,
+                                ang_vel_xy_norm,
+                                already_fell,
+                                dt=float(base.step_dt),
+                                tilt_margin_rad=args_cli.tilt_margin_rad,
+                                tilt_coef=args_cli.tilt_margin_coef,
+                                height_margin_m=args_cli.height_margin_m,
+                                height_coef=args_cli.height_margin_coef,
+                                brake_angvel_coef=args_cli.brake_angvel_coef,
+                            )
+                            stab_l = stab_pen * is_learner_s.float()
+                            rew += stab_l
+                            ep_stab_pen_sum += float(stab_l.sum().item())
+                        newly_fell = (~already_fell) & ((h_rel < 0.45) | (tilt > 1.25))
                         court_fell[:, s] |= newly_fell
-                        rew += args_cli.fall_penalty * (newly_fell & (learner_side == s)).float()
+                        rew += args_cli.fall_penalty * (newly_fell & is_learner_s).float()
+
+                    if args_cli.serve_margin_coef != 0.0:
+                        ball_z_after = base._shuttle.data.root_pos_w[:, 2] - origins[:, 2]
+                        est_contact_z = torch.minimum(ball_z_before, ball_z_after)
+                        learner_just_hit = base.just_hit[all_courts, learner_side]
+                        valid_opening_serve = (
+                            learner_just_hit
+                            & (base.initial_hitter == learner_side)
+                            & (base.hit_count[all_courts, learner_side] == 1)
+                            & (base.hit_count[all_courts, 1 - learner_side] == 0)
+                        )
+                        rew += serve_height_margin_penalty(
+                            valid_opening_serve,
+                            est_contact_z,
+                            safe_height=args_cli.serve_margin_height,
+                            coef=args_cli.serve_margin_coef,
+                        )
 
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
@@ -830,7 +968,14 @@ def main(env_cfg, _agent_cfg):
                         won = valid & (loser != learner_side)
                         lost = valid & (loser == learner_side)
                         foul = base.serve_height_fault | base.double_hit_fault
-                        rew += args_cli.win_reward * (won.float() - lost.float())
+                        learner_fell_now = court_fell[all_courts, learner_side]
+                        rew += rally_win_loss_reward(
+                            won,
+                            lost,
+                            learner_fell_now,
+                            win_reward=args_cli.win_reward,
+                            void_win_on_fall=args_cli.void_win_on_fall,
+                        )
                         rew += args_cli.fault_penalty * (lost & foul).float()
                         rew += args_cli.out_penalty * (lost & base.out_fault).float()
                         rew += args_cli.net_penalty * (lost & base.net_fault).float()
@@ -908,21 +1053,24 @@ def main(env_cfg, _agent_cfg):
 
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
+                        first_fall_phase[done_ids] = -1
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
-                        in_hist = (done_ids >= c_self_end) & (done_ids < c_hist_end)
-                        if in_hist.any():
-                            h_loc_all = done_ids[in_hist] - c_self_end
-                            hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
+                        if n_hist > 0:
+                            in_hist = (done_ids >= c_self_end) & (done_ids < c_hist_end)
+                            if in_hist.any():
+                                h_loc_all = done_ids[in_hist] - c_self_end
+                                hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
 
-                        in_v1 = done_ids >= c_v2_end
-                        if in_v1.any():
-                            v1_d_all = done_ids[in_v1]
-                            new_v1_side = 1 - learner_side[v1_d_all]
-                            for s in (0, 1):
-                                m = new_v1_side == s
-                                if m.any():
-                                    reset_v1_side_pose(base, v1_d_all[m], s)
+                        if n_v1 > 0:
+                            in_v1 = done_ids >= c_v2_end
+                            if in_v1.any():
+                                v1_d_all = done_ids[in_v1]
+                                new_v1_side = 1 - learner_side[v1_d_all]
+                                for s in (0, 1):
+                                    m = new_v1_side == s
+                                    if m.any():
+                                        reset_v1_side_pose(base, v1_d_all[m], s)
 
                         base.scene.write_data_to_sim()
                         base.sim.forward()
@@ -972,6 +1120,8 @@ def main(env_cfg, _agent_cfg):
             critic.train()
             pi_loss_sum = 0.0
             vf_loss_sum = 0.0
+            aux_loss_sum = 0.0
+            aux_hit_acc_sum = 0.0
             kl_anc_sum = 0.0
             leg_kl_ref_sum = 0.0
             up_kl_ref_sum = 0.0
@@ -982,6 +1132,7 @@ def main(env_cfg, _agent_cfg):
             n_actor_upd = 0
             n_kl_samples = 0
             early_stop = False
+            need_aux = args_cli.aux_ballistic_coef > 0.0
 
             mb = min(args_cli.minibatch_seqs, n_seqs)
             for _ep in range(args_cli.epochs):
@@ -1004,7 +1155,9 @@ def main(env_cfg, _agent_cfg):
                     ref_mb = c_ref_mu[:, idx]
                     h0_mb = c_h0[idx]
 
-                    mu_mb, h_norms_mb, _, _ = student.forward_sequence(f_mb, h0_mb, r_mb, return_aux=False)
+                    mu_mb, h_norms_mb, _, aux_mb = student.forward_sequence(
+                        f_mb, h0_mb, r_mb, return_aux=need_aux
+                    )
                     x_norm_mb = student.obs_norm(f_mb).detach()
                     v_pred = critic(x_norm_mb, h_norms_mb.detach(), p_mb)
 
@@ -1052,7 +1205,7 @@ def main(env_cfg, _agent_cfg):
                         pi_loss = -torch.minimum(surr1, surr2).mean()
                         ent = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_act)).sum()
 
-                        # Dimensionally consistent KL-to-Phase1 anchor (leg steadier, upper freed, head locked by MSE)
+                        # Dimensionally consistent KL-to-ref anchor (leg steadier, upper freed, head locked by MSE)
                         diff_sq = (mu_mb - ref_mb).square()
                         leg_kl_ref = (
                             0.5 * diff_sq[..., leg_idx_t] / std_mb[leg_idx_t].detach().square().clamp_min(1e-6)
@@ -1067,10 +1220,21 @@ def main(env_cfg, _agent_cfg):
                         kl_anc = diff_sq[..., active_idx_t].mean()
 
                         total_pi = pi_loss + kl_anc_weighted - args_cli.entropy_coef * ent
+                        if need_aux and aux_mb is not None:
+                            loss_aux, aux_hit_acc = compute_ballistic_aux_loss(aux_mb, p_mb)
+                            total_pi = total_pi + args_cli.aux_ballistic_coef * loss_aux
+                            aux_loss_sum += float(loss_aux.item())
+                            aux_hit_acc_sum += float(aux_hit_acc.item())
+
                         actor_opt.zero_grad(set_to_none=True)
+                        if aux_opt is not None:
+                            aux_opt.zero_grad(set_to_none=True)
                         total_pi.backward()
                         torch.nn.utils.clip_grad_norm_(actor_params, 1.0)
                         actor_opt.step()
+                        if aux_opt is not None:
+                            torch.nn.utils.clip_grad_norm_(student.aux_head.parameters(), 1.0)
+                            aux_opt.step()
 
                         pi_loss_sum += float(pi_loss.item())
                         kl_anc_sum += float(kl_anc.item())
@@ -1118,9 +1282,23 @@ def main(env_cfg, _agent_cfg):
                 ema_hits = (1.0 - alpha_ema) * ema_hits + alpha_ema * (ep_hits / ep_rallies)
                 ema_initialized = True
 
+            if (
+                args_cli.ref_refresh_interval > 0
+                and (not in_warmup)
+                and ((it + 1) % args_cli.ref_refresh_interval == 0)
+                and (ema_fall < 0.025)
+                and (ema_shf < 0.008)
+            ):
+                ref_actor = _clone_frozen_actor(student, dev)
+                print(
+                    f"[RL-V3] Refreshed KL reference anchor at iter {it} "
+                    f"(fall={100*ema_fall:.2f}%, winV2={100*ema_win_v2:.1f}%, winV1={100*ema_win_v1:.1f}%)",
+                    flush=True,
+                )
+
             # Archive PFSP historical snapshot ONLY when healthy (prevents polluting pool with broken weights)
-            healthy_for_pool = (ema_fall < 0.04) and (ema_shf < 0.015) and (ema_win_v2 >= 0.36)
-            if (not in_warmup) and healthy_for_pool and (
+            healthy_for_pool = (ema_fall < 0.04) and (ema_shf < 0.015) and (ema_win_v2 >= 0.36 or n_v2 == 0)
+            if (not in_warmup) and (n_hist > 0) and healthy_for_pool and (
                 (it - last_archive_it >= args_cli.archive_interval)
                 or (it - last_archive_it >= 6 and ema_win_hist >= 0.60)
             ):
@@ -1157,11 +1335,14 @@ def main(env_cfg, _agent_cfg):
                 "RL/double_hit_rate": ema_dhf,
                 "RL/out_fault_rate": ema_out,
                 "RL/mean_rally_hits": ema_hits,
+                "RL/stab_pen": ep_stab_pen_sum / float(max(1, h_steps * n_courts)),
                 "RL/mean_std": float(std_cur[active_idx_t].mean().item()),
                 "RL/std_leg": float(std_cur[leg_idx_t].mean().item()),
                 "RL/std_upper": float(std_cur[upper_idx_t].mean().item()),
                 "RL/pi_loss": pi_loss_sum / max(1, n_actor_upd),
                 "RL/vf_loss": vf_loss_sum / max(1, n_upd),
+                "RL/aux_loss": aux_loss_sum / max(1, n_actor_upd),
+                "RL/aux_hit_acc": aux_hit_acc_sum / max(1, n_actor_upd),
                 "RL/explained_var": ev,
                 "RL/kl_anchor": kl_anc_sum / max(1, n_actor_upd),
                 "RL/leg_kl_ref": leg_kl_ref_sum / max(1, n_actor_upd),
@@ -1176,7 +1357,7 @@ def main(env_cfg, _agent_cfg):
                 "Perf/iter_sec": dt_it,
             }
 
-            # Periodic zero-noise deterministic evaluation on all 4,096 steady-state courts
+            # Periodic zero-noise deterministic evaluation on all steady-state courts
             run_det_now = (
                 args_cli.det_eval_interval > 0
                 and (not in_warmup)
@@ -1184,12 +1365,7 @@ def main(env_cfg, _agent_cfg):
             )
             if run_det_now:
                 det_m = _run_det_eval(args_cli.det_eval_steps, record=True)
-                det_score = (
-                    0.50 * det_m["win_v1"]
-                    + 0.50 * det_m["win_v2"]
-                    - 3.0 * (det_m["shf"] + det_m["dhf"])
-                    - 1.5 * det_m["fall"]
-                )
+                det_score = _compute_eval_score(det_m["win_v1"], det_m["win_v2"], det_m["shf"], det_m["dhf"], det_m["fall"])
                 metrics.update(
                     {
                         "DetEval/win_vs_v1": det_m["win_v1"],
@@ -1227,20 +1403,21 @@ def main(env_cfg, _agent_cfg):
             if it % 5 == 0 or it == args_cli.max_iterations - 1:
                 el_m = (time.time() - t_wall0) / 60.0
                 tag = "WARMUP" if in_warmup else "PPO   "
+                aux_tag = f" aux={metrics['RL/aux_loss']:.3f}({100*metrics['RL/aux_hit_acc']:.1f}%)" if need_aux else ""
                 print(
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
                     f"winV1={100*ema_win_v1:.1f}% winV2={100*ema_win_v2:.1f}% winH={100*ema_win_hist:.1f}% | "
                     f"fall={100*ema_fall:.2f}% shf={100*ema_shf:.2f}% dhf={100*ema_dhf:.2f}% out={100*ema_out:.1f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100*metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
-                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 
             if (it + 1) % args_cli.save_interval == 0 or it == args_cli.max_iterations - 1:
                 _save_rl_ckpt(log_dir / f"model_{it}.pt", student, critic, actor_opt, critic_opt, it, metrics)
-            if not in_warmup and it >= args_cli.critic_warmup_iters + 5:
-                score = 0.50 * ema_win_v1 + 0.50 * ema_win_v2 - 3.0 * (ema_shf + ema_dhf) - 1.5 * ema_fall
+            if not in_warmup and it >= sched_start + 5:
+                score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall)
                 if score > best_score:
                     best_score = score
                     _save_rl_ckpt(log_dir / "model_best_rl.pt", student, critic, actor_opt, critic_opt, it, metrics)
