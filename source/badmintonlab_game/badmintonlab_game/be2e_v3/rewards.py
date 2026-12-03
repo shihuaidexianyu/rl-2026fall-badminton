@@ -5,6 +5,9 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e_v2.ballistic_solver import _rk4_step
+
 
 def own_side_landing_loss(
     shuttle_landed: torch.Tensor,
@@ -138,3 +141,142 @@ def partition_opponent_courts(
         for i in order[:remainder]:
             counts[i] += 1
     return counts[0], counts[1], counts[2], counts[3]
+
+
+@torch.no_grad()
+def outgoing_shot_quality_reward(
+    ball_pos_canon: torch.Tensor,
+    ball_vel_canon: torch.Tensor,
+    *,
+    clean_shot_bonus: float = 0.0,
+    net_margin_m: float = 0.16,
+    net_margin_coef: float = 0.0,
+    side_margin_m: float = 0.30,
+    base_margin_m: float = 0.30,
+    out_margin_coef: float = 0.0,
+    own_side_coef: float = 0.0,
+    dt: float = 0.01,
+    max_steps: int = 250,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Training-only zero-delay shot-quality reward evaluated at the exact moment of learner contact.
+
+    Predicts the outgoing shuttle trajectory in the canonical learner frame (own court ``x < 0``,
+    opponent court ``x > 0``, net at ``x = 0``, singles lines ``|x| <= 6.70``, ``|y| <= 2.59``)
+    using the exact aerodynamic RK4 ODE, providing instant contact-frame credit assignment to cut
+    unforced net faults, sideline/baseline outs, and own-side shanks without discouraging swings.
+
+    All margin/error coefficients are non-positive; ``clean_shot_bonus`` is non-negative.
+    Never exported into ``policy.pt``.
+    """
+    k = ball_pos_canon.shape[0]
+    dev = ball_pos_canon.device
+    if k == 0:
+        empty_f = torch.empty((0,), device=dev, dtype=torch.float32)
+        empty_b = torch.empty((0,), device=dev, dtype=torch.bool)
+        return empty_f, {
+            "clean_legal": empty_b,
+            "will_net_fault": empty_b,
+            "will_out_fault": empty_b,
+            "will_own_side": empty_b,
+        }
+
+    half_len = float(BS.COURT_HALF_LEN)
+    singles_w = float(BS.SINGLES_HALF_W)
+    doubles_w = float(BS.DOUBLES_HALF_W)
+    landing_z = float(BS.LANDING_Z)
+
+    p = ball_pos_canon.float().clone()
+    v = ball_vel_canon.float().clone()
+
+    landed = p[:, 2] <= landing_z
+    land_p = p.clone()
+    crossed_net = torch.zeros(k, dtype=torch.bool, device=dev)
+    will_net_fault = torch.zeros(k, dtype=torch.bool, device=dev)
+    net_clearance = torch.full((k,), 1.0, dtype=torch.float32, device=dev)
+
+    max_abs_x = p[:, 0].abs().clone()
+    max_abs_y = p[:, 1].abs().clone()
+    will_out_fault = (max_abs_x > half_len) | (max_abs_y > singles_w)
+
+    for step_idx in range(max_steps):
+        stopped = landed | will_net_fault | will_out_fault
+        if step_idx % 8 == 0 and bool(stopped.all()):
+            break
+        live = ~stopped
+        p_new, v_new = _rk4_step(p, v, dt)
+
+        # Outgoing net crossing (-x -> +x at x = 0)
+        cross_out = live & (~crossed_net) & (p[:, 0] <= 0.0) & (p_new[:, 0] > 0.0)
+        if bool(cross_out.any()):
+            dx = (p_new[:, 0] - p[:, 0]).clamp_min(1e-9)
+            f_n = ((-p[:, 0]) / dx).clamp(0.0, 1.0)
+            y_c = p[:, 1] + f_n * (p_new[:, 1] - p[:, 1])
+            z_c = p[:, 2] + f_n * (p_new[:, 2] - p[:, 2])
+            net_h = BS.net_height_at_y(y_c)
+            clr = z_c - net_h
+            crossed_net = crossed_net | cross_out
+            net_clearance = torch.where(cross_out, clr, net_clearance)
+            fault_now = cross_out & (y_c.abs() <= doubles_w) & (z_c < net_h)
+            will_net_fault = will_net_fault | fault_now
+
+        # Ground landing (z <= landing_z)
+        live_after_net = live & (~will_net_fault)
+        hit_g = live_after_net & (p_new[:, 2] <= landing_z)
+        if bool(hit_g.any()):
+            dz = (p[:, 2] - p_new[:, 2]).clamp_min(1e-9)
+            f_g = ((p[:, 2] - landing_z) / dz).clamp(0.0, 1.0)
+            p_g = p + f_g.unsqueeze(-1) * (p_new - p)
+            land_p = torch.where(hit_g.unsqueeze(-1), p_g, land_p)
+            max_abs_x = torch.where(hit_g, torch.maximum(max_abs_x, p_g[:, 0].abs()), max_abs_x)
+            max_abs_y = torch.where(hit_g, torch.maximum(max_abs_y, p_g[:, 1].abs()), max_abs_y)
+            oob_g = hit_g & ((p_g[:, 0].abs() > half_len) | (p_g[:, 1].abs() > singles_w))
+            will_out_fault = will_out_fault | oob_g
+            landed = landed | hit_g
+
+        still_live = live_after_net & (~landed)
+        if bool(still_live.any()):
+            max_abs_x = torch.where(still_live, torch.maximum(max_abs_x, p_new[:, 0].abs()), max_abs_x)
+            max_abs_y = torch.where(still_live, torch.maximum(max_abs_y, p_new[:, 1].abs()), max_abs_y)
+            oob_s = still_live & ((p_new[:, 0].abs() > half_len) | (p_new[:, 1].abs() > singles_w))
+            will_out_fault = will_out_fault | oob_s
+
+        p = torch.where(live.unsqueeze(-1), p_new, p)
+        v = torch.where(live.unsqueeze(-1), v_new, v)
+
+    land_p = torch.where(landed.unsqueeze(-1), land_p, p)
+    land_x = land_p[:, 0]
+    land_y = land_p[:, 1]
+
+    will_own_side = (~crossed_net) & (~will_net_fault) & (~will_out_fault) & (land_x <= 0.0)
+    clean_legal = (
+        crossed_net
+        & (~will_net_fault)
+        & (~will_out_fault)
+        & (land_x > 0.15)
+        & (land_x < half_len)
+        & (land_y.abs() < singles_w)
+    )
+
+    rew = torch.zeros(k, dtype=torch.float32, device=dev)
+    if clean_shot_bonus != 0.0:
+        rew = rew + float(clean_shot_bonus) * clean_legal.float()
+    if net_margin_coef != 0.0:
+        shortfall = ((float(net_margin_m) - net_clearance) / max(float(net_margin_m), 1e-4)).clamp(0.0, 1.5)
+        rew = rew + float(net_margin_coef) * crossed_net.float() * shortfall.square()
+    if out_margin_coef != 0.0:
+        side_safe = max(0.0, singles_w - float(side_margin_m))
+        base_safe = max(0.0, half_len - float(base_margin_m))
+        side_exc = ((max_abs_y - side_safe) / max(float(side_margin_m), 1e-4)).clamp(0.0, 1.5)
+        base_exc = ((max_abs_x - base_safe) / max(float(base_margin_m), 1e-4)).clamp(0.0, 1.5)
+        out_exc = torch.maximum(side_exc, base_exc)
+        rew = rew + float(out_margin_coef) * (crossed_net | will_out_fault).float() * out_exc.square()
+    if own_side_coef != 0.0:
+        rew = rew + float(own_side_coef) * will_own_side.float()
+
+    info = {
+        "clean_legal": clean_legal,
+        "will_net_fault": will_net_fault,
+        "will_out_fault": will_out_fault,
+        "will_own_side": will_own_side,
+    }
+    return rew, info

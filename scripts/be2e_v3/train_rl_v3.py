@@ -97,6 +97,13 @@ parser.add_argument("--height_margin_coef", type=float, default=0.0, help="Dense
 parser.add_argument("--brake_angvel_coef", type=float, default=0.0, help="Dense leaning ang-vel spike penalty coef (<= 0).")
 parser.add_argument("--serve_margin_height", type=float, default=1.08, help="Safe serve contact height (m) before margin penalty.")
 parser.add_argument("--serve_margin_coef", type=float, default=0.0, help="One-shot legal serve near-1.15m penalty coef (<= 0).")
+parser.add_argument("--clean_shot_bonus", type=float, default=0.0, help="Zero-delay bonus on learner contact for clean in-bounds crossing (>= 0).")
+parser.add_argument("--shot_net_margin_m", type=float, default=0.16, help="Safe net-crossing clearance (m) before shot-contact penalty.")
+parser.add_argument("--shot_net_margin_coef", type=float, default=0.0, help="Zero-delay net-clearance margin penalty coef (<= 0).")
+parser.add_argument("--shot_side_margin_m", type=float, default=0.30, help="Safe sideline inset (m) before shot-contact penalty.")
+parser.add_argument("--shot_base_margin_m", type=float, default=0.30, help="Safe baseline inset (m) before shot-contact penalty.")
+parser.add_argument("--shot_out_margin_coef", type=float, default=0.0, help="Zero-delay sideline/baseline margin penalty coef (<= 0).")
+parser.add_argument("--shot_own_side_coef", type=float, default=0.0, help="Zero-delay own-side drop/shank penalty coef (<= 0).")
 parser.add_argument(
     "--aux_ballistic_coef", type=float, default=0.0,
     help="Weight of training-only 4-D physics aux_head loss (land_xy, t_land, should_hit); dropped at export.",
@@ -144,9 +151,14 @@ for _flag, _val in (
     ("--height_margin_coef", args_cli.height_margin_coef),
     ("--brake_angvel_coef", args_cli.brake_angvel_coef),
     ("--serve_margin_coef", args_cli.serve_margin_coef),
+    ("--shot_net_margin_coef", args_cli.shot_net_margin_coef),
+    ("--shot_out_margin_coef", args_cli.shot_out_margin_coef),
+    ("--shot_own_side_coef", args_cli.shot_own_side_coef),
 ):
     if not math.isfinite(_val) or _val > 0.0:
         parser.error(f"{_flag} must be finite and non-positive")
+if not math.isfinite(args_cli.clean_shot_bonus) or args_cli.clean_shot_bonus < 0.0:
+    parser.error("--clean_shot_bonus must be finite and non-negative")
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
@@ -175,6 +187,7 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
 )
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
     compute_ballistic_aux_loss,
+    outgoing_shot_quality_reward,
     own_side_landing_loss,
     partition_opponent_courts,
     rally_win_loss_reward,
@@ -292,6 +305,13 @@ def main(env_cfg, _agent_cfg):
         "brake_angvel_coef": args_cli.brake_angvel_coef,
         "serve_margin_height": args_cli.serve_margin_height,
         "serve_margin_coef": args_cli.serve_margin_coef,
+        "clean_shot_bonus": args_cli.clean_shot_bonus,
+        "shot_net_margin_m": args_cli.shot_net_margin_m,
+        "shot_net_margin_coef": args_cli.shot_net_margin_coef,
+        "shot_side_margin_m": args_cli.shot_side_margin_m,
+        "shot_base_margin_m": args_cli.shot_base_margin_m,
+        "shot_out_margin_coef": args_cli.shot_out_margin_coef,
+        "shot_own_side_coef": args_cli.shot_own_side_coef,
         "aux_ballistic_coef": args_cli.aux_ballistic_coef,
         "smooth_coef": args_cli.smooth_coef,
     }
@@ -623,6 +643,10 @@ def main(env_cfg, _agent_cfg):
             d_shf = 0
             d_dhf = 0
             d_out = 0
+            d_own_out = 0
+            d_own_net = 0
+            d_own_onside = 0
+            d_own_foul = 0
             d_hits = 0.0
             categories = (
                 "rallies", "wins", "learner_falls", "losses_with_learner_fall",
@@ -697,6 +721,17 @@ def main(env_cfg, _agent_cfg):
                                 d_dhf += int(base.double_hit_fault[v_ids].sum().item())
                                 d_out += int(base.out_fault[v_ids].sum().item())
                                 d_hits += float(hits.float().sum().item())
+                                _foul = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
+                                _out = (~_foul) & base.out_fault[v_ids]
+                                _net = (~_foul) & (~_out) & base.net_fault[v_ids]
+                                _onside = own_side_landing_loss(
+                                    base.shuttle_landed[v_ids], loser[valid], base.last_hitter[v_ids], _foul | _out | _net,
+                                )
+                                _lost = ~v_won
+                                d_own_foul += int((_lost & _foul).sum().item())
+                                d_own_out += int((_lost & _out).sum().item())
+                                d_own_net += int((_lost & _net).sum().item())
+                                d_own_onside += int((_lost & _onside).sum().item())
                                 if counts is not None:
                                     standing_loss = ~v_won & ~learner_fell
                                     foul = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
@@ -774,6 +809,11 @@ def main(env_cfg, _agent_cfg):
                 "shf": d_shf / max(1, d_rallies),
                 "dhf": d_dhf / max(1, d_rallies),
                 "out": d_out / max(1, d_rallies),
+                "own_out": d_own_out / max(1, d_rallies),
+                "own_net": d_own_net / max(1, d_rallies),
+                "own_onside": d_own_onside / max(1, d_rallies),
+                "own_foul": d_own_foul / max(1, d_rallies),
+                "own_err": (d_own_out + d_own_net + d_own_onside + d_own_foul + d_falls) / max(1, d_rallies),
                 "hits": d_hits / max(1, d_rallies),
             }
             if counts is not None:
@@ -801,8 +841,10 @@ def main(env_cfg, _agent_cfg):
                 f"[RL-V3 DET-EVAL] baseline({baseline_label}) | rallies={int(det0['rallies'])} "
                 f"winV1={100*det0['win_v1']:.1f}% winV2={100*det0['win_v2']:.1f}% "
                 f"winH={100*det0['win_hist']:.1f}% winS={100*det0['win_self']:.1f}% | "
-                f"fall={100*det0['fall']:.2f}% shf={100*det0['shf']:.2f}% dhf={100*det0['dhf']:.2f}% "
-                f"out={100*det0['out']:.1f}% hits={det0['hits']:.2f} | score={baseline_score:.4f}",
+                f"fall={100*det0['fall']:.2f}% ownErr={100*det0['own_err']:.1f}%"
+                f"(net={100*det0['own_net']:.1f},out={100*det0['own_out']:.1f},own={100*det0['own_onside']:.1f}) "
+                f"shf={100*det0['shf']:.2f}% dhf={100*det0['dhf']:.2f}% "
+                f"hits={det0['hits']:.2f} | score={baseline_score:.4f}",
                 flush=True,
             )
             if start_iter > 0:
@@ -865,6 +907,15 @@ def main(env_cfg, _agent_cfg):
             ep_out = 0
             ep_hits = 0.0
             ep_stab_pen_sum = 0.0
+            ep_shot_rew_sum = 0.0
+            ep_shot_clean = 0
+            ep_shot_n = 0
+            use_shot_shaping = (
+                args_cli.clean_shot_bonus != 0.0
+                or args_cli.shot_net_margin_coef != 0.0
+                or args_cli.shot_out_margin_coef != 0.0
+                or args_cli.shot_own_side_coef != 0.0
+            )
 
             with torch.no_grad():
                 for step in range(h_steps):
@@ -941,10 +992,10 @@ def main(env_cfg, _agent_cfg):
                         court_fell[:, s] |= newly_fell
                         rew += args_cli.fall_penalty * (newly_fell & is_learner_s).float()
 
+                    learner_just_hit = base.just_hit[all_courts, learner_side]
                     if args_cli.serve_margin_coef != 0.0:
                         ball_z_after = base._shuttle.data.root_pos_w[:, 2] - origins[:, 2]
                         est_contact_z = torch.minimum(ball_z_before, ball_z_after)
-                        learner_just_hit = base.just_hit[all_courts, learner_side]
                         valid_opening_serve = (
                             learner_just_hit
                             & (base.initial_hitter == learner_side)
@@ -957,6 +1008,29 @@ def main(env_cfg, _agent_cfg):
                             safe_height=args_cli.serve_margin_height,
                             coef=args_cli.serve_margin_coef,
                         )
+
+                    if use_shot_shaping and bool(learner_just_hit.any().item()):
+                        hit_ids = learner_just_hit.nonzero(as_tuple=False).squeeze(-1)
+                        sh_pos_c = (base._shuttle.data.root_pos_w[hit_ids] - origins[hit_ids]).clone()
+                        sh_vel_c = base._shuttle.data.root_lin_vel_w[hit_ids].clone()
+                        sgn = torch.where(learner_side[hit_ids] == 0, 1.0, -1.0).unsqueeze(-1)
+                        sh_pos_c[:, :2] *= sgn
+                        sh_vel_c[:, :2] *= sgn
+                        shot_rew, shot_info = outgoing_shot_quality_reward(
+                            sh_pos_c,
+                            sh_vel_c,
+                            clean_shot_bonus=args_cli.clean_shot_bonus,
+                            net_margin_m=args_cli.shot_net_margin_m,
+                            net_margin_coef=args_cli.shot_net_margin_coef,
+                            side_margin_m=args_cli.shot_side_margin_m,
+                            base_margin_m=args_cli.shot_base_margin_m,
+                            out_margin_coef=args_cli.shot_out_margin_coef,
+                            own_side_coef=args_cli.shot_own_side_coef,
+                        )
+                        rew[hit_ids] += shot_rew
+                        ep_shot_rew_sum += float(shot_rew.sum().item())
+                        ep_shot_clean += int(shot_info["clean_legal"].sum().item())
+                        ep_shot_n += int(len(hit_ids))
 
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
@@ -1336,6 +1410,8 @@ def main(env_cfg, _agent_cfg):
                 "RL/out_fault_rate": ema_out,
                 "RL/mean_rally_hits": ema_hits,
                 "RL/stab_pen": ep_stab_pen_sum / float(max(1, h_steps * n_courts)),
+                "RL/shot_clean_rate": float(ep_shot_clean) / float(max(1, ep_shot_n)),
+                "RL/shot_rew_mean": ep_shot_rew_sum / float(max(1, ep_shot_n)),
                 "RL/mean_std": float(std_cur[active_idx_t].mean().item()),
                 "RL/std_leg": float(std_cur[leg_idx_t].mean().item()),
                 "RL/std_upper": float(std_cur[upper_idx_t].mean().item()),
@@ -1376,6 +1452,10 @@ def main(env_cfg, _agent_cfg):
                         "DetEval/serve_height_fault_rate": det_m["shf"],
                         "DetEval/double_hit_rate": det_m["dhf"],
                         "DetEval/out_fault_rate": det_m["out"],
+                        "DetEval/own_out_rate": det_m["own_out"],
+                        "DetEval/own_net_rate": det_m["own_net"],
+                        "DetEval/own_onside_rate": det_m["own_onside"],
+                        "DetEval/own_err_rate": det_m["own_err"],
                         "DetEval/mean_rally_hits": det_m["hits"],
                         "DetEval/score": det_score,
                     }
@@ -1389,8 +1469,10 @@ def main(env_cfg, _agent_cfg):
                     f"[RL-V3 DET-EVAL] iter {it:03d}/{args_cli.max_iterations} | rallies={int(det_m['rallies'])} "
                     f"winV1={100*det_m['win_v1']:.1f}% winV2={100*det_m['win_v2']:.1f}% "
                     f"winH={100*det_m['win_hist']:.1f}% winS={100*det_m['win_self']:.1f}% | "
-                    f"fall={100*det_m['fall']:.2f}% shf={100*det_m['shf']:.2f}% dhf={100*det_m['dhf']:.2f}% "
-                    f"out={100*det_m['out']:.1f}% hits={det_m['hits']:.2f} | score={det_score:.4f}{improved_tag}",
+                    f"fall={100*det_m['fall']:.2f}% ownErr={100*det_m['own_err']:.1f}%"
+                    f"(net={100*det_m['own_net']:.1f},out={100*det_m['own_out']:.1f},own={100*det_m['own_onside']:.1f}) "
+                    f"shf={100*det_m['shf']:.2f}% dhf={100*det_m['dhf']:.2f}% "
+                    f"hits={det_m['hits']:.2f} | score={det_score:.4f}{improved_tag}",
                     flush=True,
                 )
 
@@ -1404,13 +1486,14 @@ def main(env_cfg, _agent_cfg):
                 el_m = (time.time() - t_wall0) / 60.0
                 tag = "WARMUP" if in_warmup else "PPO   "
                 aux_tag = f" aux={metrics['RL/aux_loss']:.3f}({100*metrics['RL/aux_hit_acc']:.1f}%)" if need_aux else ""
+                shot_tag = f" clean={100*metrics['RL/shot_clean_rate']:.1f}%" if use_shot_shaping else ""
                 print(
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
                     f"winV1={100*ema_win_v1:.1f}% winV2={100*ema_win_v2:.1f}% winH={100*ema_win_hist:.1f}% | "
                     f"fall={100*ema_fall:.2f}% shf={100*ema_shf:.2f}% dhf={100*ema_dhf:.2f}% out={100*ema_out:.1f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100*metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
-                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 

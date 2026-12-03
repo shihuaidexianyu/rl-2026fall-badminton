@@ -19,6 +19,7 @@ from badmintonlab_game.be2e_v3 import (
 )
 from badmintonlab_game.be2e_v3.rewards import (
     compute_ballistic_aux_loss,
+    outgoing_shot_quality_reward,
     own_side_landing_loss,
     partition_opponent_courts,
     rally_win_loss_reward,
@@ -264,6 +265,59 @@ def test_partition_opponent_courts() -> None:
     assert sum(partition_opponent_courts(513, 0.20, 0.15, 0.45, 0.20)) == 513
     with pytest.raises(ValueError):
         partition_opponent_courts(512, -0.1, 0.5, 0.3, 0.3)
+
+
+def test_outgoing_shot_quality_reward() -> None:
+    # 0: clean high arc into opponent center court (safe net clearance + safe sideline)
+    # 1: flat low drive straight into the net
+    # 2: wide sideline shank flying past |y| > 2.59 m
+    # 3: weak backward/own-side drop landing on x < 0
+    pos = torch.tensor(
+        [
+            [-2.8, 0.2, 1.0],
+            [-2.8, 0.0, 0.9],
+            [-2.5, 1.4, 1.1],
+            [-2.8, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    vel = torch.tensor(
+        [
+            [11.0, -0.3, 7.5],
+            [12.0, 0.0, 0.5],
+            [9.5, 8.5, 5.5],
+            [1.0, 0.0, 1.0],
+        ],
+        dtype=torch.float32,
+    )
+    rew, info = outgoing_shot_quality_reward(
+        pos,
+        vel,
+        clean_shot_bonus=0.06,
+        net_margin_m=0.16,
+        net_margin_coef=-0.10,
+        side_margin_m=0.30,
+        base_margin_m=0.30,
+        out_margin_coef=-0.10,
+        own_side_coef=-0.10,
+    )
+    assert bool(info["clean_legal"][0]) and not bool(info["will_net_fault"][0]) and not bool(info["will_out_fault"][0])
+    assert rew[0].item() == pytest.approx(0.06, abs=1e-5)
+
+    assert bool(info["will_net_fault"][1]) and not bool(info["clean_legal"][1])
+    assert rew[1].item() < -0.05
+
+    assert bool(info["will_out_fault"][2]) and not bool(info["clean_legal"][2])
+    assert rew[2].item() < -0.05
+
+    assert bool(info["will_own_side"][3]) and not bool(info["clean_legal"][3])
+    assert rew[3].item() == pytest.approx(-0.10, abs=1e-5)
+
+    # Empty batch safety
+    empty_r, empty_i = outgoing_shot_quality_reward(
+        torch.empty((0, 3)), torch.empty((0, 3)), clean_shot_bonus=0.06
+    )
+    assert empty_r.shape == (0,) and empty_i["clean_legal"].shape == (0,)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton V2TeacherGPU parity check")
