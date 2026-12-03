@@ -30,7 +30,11 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
 )
 from badmintonlab_game.be2e_v2.rewards_2a import (
     RewardStatsTracker,
-    Stage2ARewardWeights,
+    anticipated_brake_quality,
+    brake_completion_quality,
+    braking_pitch_excess,
+    braking_pitch_rate_change,
+    braking_support_impulse_excess,
     compute_stage2a_rewards,
 )
 from badmintonlab_game.be2e_v2.upper_disturbance import (
@@ -62,6 +66,11 @@ TERM_NAMES = (
     "task_stride",
     "task_lean",
     "task_fall",
+    "task_brake_pitch",
+    "task_brake_progress",
+    "task_brake_completion",
+    "task_brake_pitch_excess",
+    "task_brake_support_impulse",
     "attr_pose",
     "attr_still",
     "attr_lean",
@@ -116,7 +125,7 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
         self.feet_sensor_order = [self.feet_contact.body_names.index(name) for name in FEET]
         self.robot_weight = float(robot.root_physx_view.get_masses()[0].sum()) * abs(self.cfg.gravity_z)
 
-        self.rew_weights = Stage2ARewardWeights()
+        self.rew_weights = self.cfg.rewards
         self.reward_stats = RewardStatsTracker(TERM_NAMES, GROUP_NAMES, dev)
         self.history = LegHistoryBuffer(n, dev)
 
@@ -149,6 +158,10 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
         self.min_dist_so_far = torch.zeros(n, device=dev)
         self.cmd_start_clock = torch.zeros(n, device=dev)
         self.cmd_init_dist = torch.zeros(n, device=dev)
+        self.brake_started = torch.zeros(n, dtype=torch.bool, device=dev)
+        self.brake_sample_count = torch.zeros(n, device=dev)
+        self.brake_pitch_sum_squared = torch.zeros(n, device=dev)
+        self.brake_pitch_peak = torch.zeros(n, device=dev)
         self.stable_time = torch.zeros(n, device=dev)
         self.foot_air_time = torch.zeros((n, 2), device=dev)
         self.prev_foot_contact = torch.ones((n, 2), dtype=torch.bool, device=dev)
@@ -224,9 +237,33 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
 
     # ================================================================== step override
     def step(self, action: torch.Tensor):
+        brake_before = None
+        if (
+            self.rew_weights.brake_pitch_smoothing
+            or self.rew_weights.brake_progress_bonus
+            or self.rew_weights.brake_completion_bonus
+            or self.rew_weights.brake_pitch_excess_cost
+            or self.rew_weights.brake_support_impulse_cost
+        ):
+            data = self.robot.data
+            to_target = self.target_xy - self._pelvis_pos_local()[:, :2]
+            distance = to_target.norm(dim=-1)
+            velocity = data.body_com_lin_vel_w[:, self.waist_id, :2]
+            closing_speed = (velocity * to_target).sum(dim=-1) / distance.clamp_min(1e-6)
+            brake_before = (
+                distance,
+                velocity.norm(dim=-1),
+                data.root_ang_vel_b[:, 1].clone(),
+                (self.subtask == SUBTASK_SPRINT_STOP) & self.active_move,
+                closing_speed,
+                self.cmd_start_clock.clone(),
+            )
         self._pre_physics_step(action.to(self.device))
         self._apply_disturbance_pushes()
 
+        vertical_impulse = None
+        if self.rew_weights.brake_support_impulse_cost:
+            vertical_impulse = torch.zeros(self.num_envs, device=self.device)
         rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
         for _ in range(self.cfg.decimation):
             self._sim_step_counter += 1
@@ -236,6 +273,9 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
             if self._sim_step_counter % self.cfg.sim.render_interval == 0 and rendering:
                 self.sim.render()
             self.scene.update(dt=self.physics_dt)
+            if vertical_impulse is not None:
+                force_z = self.feet_contact.data.force_matrix_w[..., 2].clamp_min(0.0)
+                vertical_impulse.add_(force_z.sum(dim=(1, 2)), alpha=self.physics_dt)
 
         self.episode_length_buf += 1
         self.common_step_counter += 1
@@ -248,7 +288,7 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
 
         self._update_commands()
         obs = self._compute_obs_idx(None)
-        total_rew, reward_groups = self._compute_and_track_rewards()
+        total_rew, reward_groups = self._compute_and_track_rewards(brake_before, vertical_impulse)
         self.reward_buf = total_rew
 
         self.extras = {
@@ -350,7 +390,11 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
 
         self.g_ready.copy_(compute_ready_gate(self.i_non_strike.float(), pos_err, yaw_err, speed=speed))
 
-    def _compute_and_track_rewards(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def _compute_and_track_rewards(
+        self,
+        brake_before: tuple[torch.Tensor, ...] | None = None,
+        vertical_impulse: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         data = self.robot.data
         pelvis_pos_local = self._pelvis_pos_local()
         pelvis_vel_w = data.body_com_lin_vel_w[:, self.waist_id]
@@ -384,6 +428,62 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
         )
         self.prev_foot_contact.copy_(foot_contact)
 
+        brake_pitch_change = None
+        brake_progress_quality = None
+        completed_brake_quality = None
+        brake_pitch_excess_sq = None
+        brake_support_impulse_loss = None
+        cmd_elapsed = (self.clock - self.cmd_start_clock).clamp_min(0.0)
+        if brake_before is not None:
+            distance, previous_speed, previous_pitch_rate, sprinting, closing_speed, command_clock = brake_before
+            braking, pitch_change = braking_pitch_rate_change(
+                distance, previous_speed, pelvis_vel_w[:, :2].norm(dim=-1),
+                previous_pitch_rate, data.root_ang_vel_b[:, 1],
+            )
+            if self.rew_weights.brake_pitch_smoothing:
+                brake_pitch_change = torch.where(braking & sprinting & ~self.fallen, pitch_change, 0.0)
+            same_sprint = sprinting & (command_clock == self.cmd_start_clock) & ~self.fallen
+            if self.rew_weights.brake_progress_bonus:
+                quality = anticipated_brake_quality(
+                    distance, closing_speed, pitch_change, self.rew_weights.lean_brake_accel
+                )
+                brake_progress_quality = torch.where(same_sprint, quality, 0.0)
+            if (
+                self.rew_weights.brake_completion_bonus
+                or self.rew_weights.brake_pitch_excess_cost
+                or vertical_impulse is not None
+            ):
+                stopping_distance = closing_speed.square() / (2.0 * self.rew_weights.lean_brake_accel)
+                start_braking = (closing_speed >= 0.45) & (distance <= stopping_distance + 0.55)
+                self.brake_started |= same_sprint & start_braking
+                # Keep sampling through the hold so a slow or interrupted stop still counts.
+                awaiting_arrival = ~self.arrive_paid | self.arrived_event
+                sample = self.brake_started & same_sprint & awaiting_arrival
+                pitch_sample = torch.where(sample, pitch_change, 0.0)
+                if vertical_impulse is not None:
+                    impulse_excess = braking_support_impulse_excess(
+                        vertical_impulse,
+                        self.robot_weight * self.step_dt,
+                        self.rew_weights.brake_support_impulse_limit_bw,
+                        linear_tail=self.rew_weights.brake_support_impulse_linear_tail,
+                    )
+                    brake_support_impulse_loss = torch.where(sample, impulse_excess, 0.0)
+            if self.rew_weights.brake_pitch_excess_cost:
+                brake_pitch_excess_sq = braking_pitch_excess(pitch_sample)
+            if self.rew_weights.brake_completion_bonus:
+                self.brake_sample_count += sample
+                self.brake_pitch_sum_squared += pitch_sample.square()
+                self.brake_pitch_peak.copy_(torch.maximum(self.brake_pitch_peak, pitch_sample))
+                completed_brake_quality = brake_completion_quality(
+                    sample_count=self.brake_sample_count,
+                    sum_squared_pitch_change=self.brake_pitch_sum_squared,
+                    peak_pitch_change=self.brake_pitch_peak,
+                    initial_distance=self.cmd_init_dist,
+                    elapsed=cmd_elapsed,
+                    arrived_event=self.arrived_event & same_sprint,
+                    fallen=self.fallen,
+                )
+
         total_rew, reward_groups, terms, new_min_dist = compute_stage2a_rewards(
             w=self.rew_weights,
             dt=self.step_dt,
@@ -412,8 +512,14 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
             arrived_event=self.arrived_event,
             fallen=self.fallen,
             cmd_init_dist=self.cmd_init_dist,
-            cmd_elapsed_s=(self.clock - self.cmd_start_clock).clamp_min(0.0),
+            cmd_elapsed_s=cmd_elapsed,
             air_time_on_land=self.air_time_on_land,
+            brake_pitch_change=brake_pitch_change,
+            brake_progress_quality=brake_progress_quality,
+            completed_brake_quality=completed_brake_quality,
+            brake_pitch_excess_sq=brake_pitch_excess_sq,
+            brake_support_impulse_loss=brake_support_impulse_loss,
+            sprint_stop=self.subtask == SUBTASK_SPRINT_STOP if self.rew_weights.smooth_sprint_braking else None,
         )
         self.min_dist_so_far.copy_(new_min_dist)
         self.reward_stats.record(terms, reward_groups)
@@ -725,6 +831,10 @@ class T1Be2eV2Stage2AEnv(DirectRLEnv):
         self.min_dist_so_far[ids] = init_dist
         self.cmd_init_dist[ids] = init_dist
         self.cmd_start_clock[ids] = self.clock[ids]
+        self.brake_started[ids] = False
+        self.brake_sample_count[ids] = 0.0
+        self.brake_pitch_sum_squared[ids] = 0.0
+        self.brake_pitch_peak[ids] = 0.0
         self.stable_time[ids] = 0.0
         self.arrive_paid[ids] = False
         self.active_move[ids] = True

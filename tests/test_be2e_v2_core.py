@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 
 import torch
 from badmintonlab_game.be2e_v2 import (
@@ -34,7 +35,14 @@ from badmintonlab_game.be2e_v2 import (
     predict_multi_height_intercepts,
     solve_shuttle_decision,
 )
-from badmintonlab_game.be2e_v2.multi_critic_ppo import MultiCriticTransition
+from badmintonlab_game.be2e_v2.multi_critic_ppo import MultiCriticTransition, stage2a_actor_reference_weight
+from badmintonlab_game.be2e_v2.rewards_2a import (
+    anticipated_brake_quality,
+    brake_completion_quality,
+    braking_pitch_excess,
+    braking_support_impulse_excess,
+    smooth_braking_reference,
+)
 from badmintonlab_game.skill.contract import NUM_JOINTS, wrap_to_pi
 from tensordict import TensorDict
 
@@ -279,6 +287,8 @@ def test_multi_critic_ppo_zero_var_safety_and_update():
 
     # End-to-end MultiCriticPPO rollout + update + optimizer state dict roundtrip
     alg = MultiCriticPPO(policy, num_learning_epochs=2, num_mini_batches=2, device="cpu")
+    reference = deepcopy(policy.actor)
+    alg.set_actor_reference(reference, coefficient=20.0)
     alg.init_storage("rl", n, steps, obs, [NUM_LEG_JOINTS])
     for t in range(steps):
         act = alg.act(obs)
@@ -294,9 +304,82 @@ def test_multi_critic_ppo_zero_var_safety_and_update():
     losses = alg.update()
     assert set(("value_function", "value_task", "value_attractor", "value_reg", "critic_ev", "surrogate")).issubset(losses)
     assert all(math.isfinite(float(v)) for v in losses.values())
+    assert losses["actor_reference"] > 0.0
+    assert all(param.grad is None and not param.requires_grad for param in reference.parameters())
 
     sd = alg.optimizer.state_dict()
     alg.optimizer.load_state_dict(sd)
+
+
+def test_brake_quality_favors_a_smooth_approach_at_stopping_distance():
+    distance = torch.tensor([0.90, 0.90, 2.00, 0.30, 0.30])
+    closing_speed = torch.tensor([2.4, 2.4, 2.4, 0.0, -2.4])
+    pitch_change = torch.tensor([0.10, 0.90, 0.10, 0.10, 0.10])
+    quality = anticipated_brake_quality(distance, closing_speed, pitch_change, deceleration=5.0)
+
+    assert quality[0] > quality[1] > 0.0
+    torch.testing.assert_close(quality[2:], torch.zeros(3))
+
+
+def test_brake_excess_and_actor_reference_protect_start_and_stance():
+    actor_obs = torch.zeros(5, STAGE2A_ACTOR_DIM)
+    actor_obs[:, STAGE2A_ACTOR_SLICES["cmd_dist"]] = torch.tensor([[0.30], [0.30], [1.20], [0.025], [0.30]])
+    velocity_start = STAGE2A_ACTOR_SLICES["pelvis_lin_vel_p"].start
+    actor_obs[1:, velocity_start] = 1.0 / 3.0
+    actor_obs[-1, STAGE2A_ACTOR_SLICES["cmd_h"]] = 0.3
+    torch.testing.assert_close(stage2a_actor_reference_weight(actor_obs), torch.tensor([1.0, 0.1, 1.0, 1.0, 1.0]))
+    torch.testing.assert_close(
+        braking_pitch_excess(torch.tensor([0.1, 0.25, 0.75, 3.0])), torch.tensor([0.0, 0.0, 0.25, 4.0])
+    )
+
+
+def test_brake_support_impulse_excess_preserves_normal_weight_bearing():
+    reference_impulse = 5.60
+    impulses = reference_impulse * torch.tensor([0.0, 1.0, 1.5, 2.0, 2.5, 4.0])
+    cost = braking_support_impulse_excess(impulses, reference_impulse, limit_bw=1.5)
+    torch.testing.assert_close(cost, torch.tensor([0.0, 0.0, 0.0, 0.25, 1.0, 4.0]))
+    linear_cost = braking_support_impulse_excess(impulses, reference_impulse, limit_bw=1.5, linear_tail=True)
+    torch.testing.assert_close(linear_cost, cost)
+    extreme = reference_impulse * torch.tensor([4.0, 5.0])
+    torch.testing.assert_close(
+        braking_support_impulse_excess(extreme, reference_impulse, limit_bw=1.5, linear_tail=True),
+        torch.tensor([4.0, 6.0]),
+    )
+
+
+def test_smooth_braking_speed_and_deceleration_share_continuous_envelope():
+    cap, peak, dead_zone = 3.5, 6.5, 0.02
+    length = 0.75 * cap**2 / peak
+    distance = dead_zone + length * torch.linspace(-0.1, 1.1, 121, dtype=torch.float64)
+    speed_cap = torch.full_like(distance, cap)
+    speed, deceleration = smooth_braking_reference(distance, speed_cap, peak, dead_zone)
+
+    assert torch.all(torch.diff(speed) >= 0.0)
+    assert speed[0] == deceleration[0] == deceleration[-1] == 0.0
+    assert speed[-1] == cap
+    torch.testing.assert_close(deceleration.max(), torch.tensor(peak, dtype=deceleration.dtype))
+
+    midpoint = torch.linspace(dead_zone + 0.01, dead_zone + length - 0.01, 11, dtype=torch.float64)
+    h = 1e-5
+    v0, _ = smooth_braking_reference(midpoint - h, torch.full_like(midpoint, cap), peak, dead_zone)
+    v1, _ = smooth_braking_reference(midpoint + h, torch.full_like(midpoint, cap), peak, dead_zone)
+    _, a = smooth_braking_reference(midpoint, torch.full_like(midpoint, cap), peak, dead_zone)
+    torch.testing.assert_close(a, (v1.square() - v0.square()) / (4.0 * h), atol=1e-7, rtol=1e-7)
+
+
+def test_brake_completion_requires_timely_stable_arrival_and_prefers_smaller_peaks():
+    quality = brake_completion_quality(
+        sample_count=torch.tensor([20, 20, 20, 20, 20, 0]),
+        sum_squared_pitch_change=torch.full((6,), 2.0),
+        peak_pitch_change=torch.tensor([0.4, 1.0, 0.4, 0.4, 0.4, 0.4]),
+        initial_distance=torch.full((6,), 3.5),
+        elapsed=torch.tensor([2.50, 2.50, 2.76, 2.50, 2.50, 2.50]),
+        arrived_event=torch.tensor([True, True, True, False, True, True]),
+        fallen=torch.tensor([False, False, False, False, True, False]),
+    )
+
+    assert quality[0] > quality[1] > 0.0
+    torch.testing.assert_close(quality[2:], torch.zeros(4))
 
 
 def test_rewards_2a_gating_stats_and_upper_disturbance():

@@ -17,6 +17,7 @@ from badmintonlab_game.be2e_v3 import (
     export_v3_torchscript,
     preprocess_raw_115_to_140,
 )
+from badmintonlab_game.be2e_v3.rewards import own_side_landing_loss
 
 
 def _quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
@@ -170,6 +171,17 @@ def test_privileged_critic_shape_and_finite() -> None:
     v = critic(torch.randn(10, E2E_FEAT_DIM), torch.randn(10, 256), torch.randn(10, 24))
     assert v.shape == (10,)
     assert torch.isfinite(v).all()
+
+
+def test_own_side_landing_loss_attribution() -> None:
+    # Own-half landings for both sides, an untouched serve, a clean winner, a timeout, an already-called fault.
+    landed = torch.tensor([True, True, True, True, False, True])
+    loser = torch.tensor([0, 1, 0, 0, -1, 1])
+    last_hitter = torch.tensor([0, 1, -1, 1, 0, 1])
+    has_called_fault = torch.tensor([False, False, False, False, False, True])
+    assert own_side_landing_loss(landed, loser, last_hitter, has_called_fault).tolist() == [
+        True, True, False, False, False, False,
+    ]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton V2TeacherGPU parity check")

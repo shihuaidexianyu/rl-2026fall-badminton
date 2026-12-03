@@ -14,6 +14,21 @@ from tensordict import TensorDict
 from badmintonlab_game.be2e.ppo import SplitOptimizer, _resolve_actor_lr
 
 from .multi_critic_network import DEFAULT_HEAD_NAMES, MultiCriticActorCritic
+from .obs_v2 import STAGE2A_ACTOR_SLICES
+
+
+def stage2a_actor_reference_weight(actor_obs: torch.Tensor) -> torch.Tensor:
+    """Allow larger policy changes near a nominal-height stopping target."""
+    distance = 2.0 * actor_obs[..., STAGE2A_ACTOR_SLICES["cmd_dist"]].squeeze(-1)
+    height_offset = 0.15 * actor_obs[..., STAGE2A_ACTOR_SLICES["cmd_h"]].squeeze(-1)
+    velocity = 3.0 * actor_obs[..., STAGE2A_ACTOR_SLICES["pelvis_lin_vel_p"]]
+    speed = velocity[..., :2].norm(dim=-1)
+    away_from_stance = ((distance - 0.12) / 0.25).clamp(0.0, 1.0)
+    close_enough_to_brake = ((1.65 - distance) / 0.45).clamp(0.0, 1.0)
+    moving = ((speed - 0.20) / 0.40).clamp(0.0, 1.0)
+    nominal_height = (height_offset.abs() < 0.015).to(distance.dtype)
+    freedom = away_from_stance * close_enough_to_brake * moving * nominal_height
+    return 1.0 - 0.9 * freedom.square() * (3.0 - 2.0 * freedom)
 
 
 class MultiCriticTransition(RolloutStorage.Transition):
@@ -176,6 +191,12 @@ class MultiCriticPPO(PPO):
         self.last_critic_ev_per_head: list[float] = [0.0] * self.num_critics
         self.last_critic_ev: float = 0.0
         self.last_update_metrics: dict[str, float] = {}
+        self.actor_reference: nn.Module | None = None
+        self.actor_reference_coef = 0.0
+
+    def set_actor_reference(self, actor: nn.Module, coefficient: float) -> None:
+        self.actor_reference = actor.eval().requires_grad_(False)
+        self.actor_reference_coef = coefficient
 
     def init_storage(self, training_type, num_envs, num_transitions_per_env, obs, actions_shape) -> None:
         self.storage = MultiCriticRolloutStorage(
@@ -269,6 +290,7 @@ class MultiCriticPPO(PPO):
         mean_value_loss = 0.0
         head_value_losses = [0.0] * self.num_critics
         mean_surrogate_loss = 0.0
+        mean_actor_reference_loss = 0.0
         mean_entropy = 0.0
         mean_kl = 0.0
         actor_steps = 0
@@ -325,7 +347,8 @@ class MultiCriticPPO(PPO):
             if not actor_active or early_stopped:
                 continue
 
-            self.policy._update_distribution(self.policy.get_actor_obs(obs_batch))
+            actor_obs = self.policy.get_actor_obs(obs_batch)
+            self.policy._update_distribution(actor_obs)
             actions_log_prob_batch = self.policy.get_actions_log_prob(actions_batch)
             mu_batch = self.policy.action_mean
             sigma_batch = self.policy.action_std
@@ -366,6 +389,14 @@ class MultiCriticPPO(PPO):
             surrogate_clipped = -adv * torch.clamp(ratio, 1.0 - self.clip_param, 1.0 + self.clip_param)
             surrogate_loss = torch.max(surrogate, surrogate_clipped).mean()
             actor_loss = surrogate_loss - self.entropy_coef * entropy_batch.mean()
+            if self.actor_reference is not None:
+                with torch.no_grad():
+                    reference_mu = self.actor_reference(actor_obs)
+                    reference_weight = stage2a_actor_reference_weight(actor_obs)
+                reference_error = (mu_batch - reference_mu).square().mean(dim=-1)
+                reference_loss = self.actor_reference_coef * (reference_weight * reference_error).mean()
+                actor_loss = actor_loss + reference_loss
+                mean_actor_reference_loss += float(reference_loss.item())
 
             self.actor_optimizer.zero_grad()
             actor_loss.backward()
@@ -396,6 +427,8 @@ class MultiCriticPPO(PPO):
             "kl_early_stop": 1.0 if early_stopped else 0.0,
             "actor_lr": cur_actor_lr,
         }
+        if self.actor_reference is not None:
+            loss_dict["actor_reference"] = mean_actor_reference_loss / n_act
         for k, name in enumerate(self.head_names):
             loss_dict[f"value_{name}"] = head_value_losses[k] / n_val
             loss_dict[f"critic_ev_{name}"] = self.last_critic_ev_per_head[k]

@@ -58,6 +58,10 @@ parser.add_argument("--fault_penalty", type=float, default=-0.50)
 parser.add_argument("--out_penalty", type=float, default=-0.12)
 parser.add_argument("--net_penalty", type=float, default=-0.05)
 parser.add_argument("--fall_penalty", type=float, default=-0.25)
+parser.add_argument(
+    "--own_side_landing_penalty", type=float, default=0.0,
+    help="Additional loss penalty when the learner's shot lands on its own half without another fault call.",
+)
 parser.add_argument("--smooth_coef", type=float, default=-0.0001)
 parser.add_argument("--pre_rollout_steps", type=int, default=150, help="Steady-state desync steps before iter 0.")
 parser.add_argument("--det_eval_interval", type=int, default=15, help="Periodic zero-noise eval interval (0 to disable).")
@@ -72,11 +76,29 @@ parser.add_argument(
     default="/personal_fast_storage/BadmintonLab-Game/outputs/submissions/ready_to_submit/v1_be2e_iter75/policy.pt",
 )
 parser.add_argument("--resume", default=None, help="Optional Phase 2 RL checkpoint to resume from.")
+parser.add_argument(
+    "--history_checkpoint", action="append", default=[],
+    help="Seed a PFSP historical opponent from a saved V3 checkpoint. May be repeated.",
+)
+parser.add_argument(
+    "--eval_resume_baseline", action="store_true",
+    help="Measure the starting checkpoint with the current number of courts and opponents.",
+)
+parser.add_argument(
+    "--eval_resume_only", action="store_true",
+    help="Evaluate a resumed checkpoint from a fresh start and record losses by opponent.",
+)
 parser.add_argument("--swanlab", action="store_true")
 parser.add_argument("--swanlab_project", default="badmintonlab-be2e-v3")
 parser.add_argument("--swanlab_name", default="v3_phase2_pfsp_rl_gru256")
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
+if len(args_cli.history_checkpoint) >= args_cli.max_snapshots:
+    parser.error("--max_snapshots must leave room for the Phase 1 historical opponent")
+if args_cli.eval_resume_only and (not args_cli.resume or args_cli.det_eval_steps <= 0):
+    parser.error("--eval_resume_only requires --resume and a positive --det_eval_steps")
+if not math.isfinite(args_cli.own_side_landing_penalty) or args_cli.own_side_landing_penalty > 0:
+    parser.error("--own_side_landing_penalty must be finite and non-positive")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -97,6 +119,7 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
     V3PrivilegedCritic,
     preprocess_raw_115_to_140,
 )
+from badmintonlab_game.be2e_v3.rewards import own_side_landing_loss  # noqa: E402
 from badmintonlab_game.be2e_v3.v2_teacher_gpu import (  # noqa: E402
     CourtRawObsExtractor,
     V2TeacherGPU,
@@ -193,6 +216,15 @@ def main(env_cfg, _agent_cfg):
     export_dir = Path(args_cli.export_dir).expanduser().resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
     export_dir.mkdir(parents=True, exist_ok=True)
+    reward_weights = {
+        "win_reward": args_cli.win_reward,
+        "fault_penalty": args_cli.fault_penalty,
+        "out_penalty": args_cli.out_penalty,
+        "net_penalty": args_cli.net_penalty,
+        "fall_penalty": args_cli.fall_penalty,
+        "own_side_landing_penalty": args_cli.own_side_landing_penalty,
+        "smooth_coef": args_cli.smooth_coef,
+    }
 
     # 4-way opponent pool partition across n_courts: 35% self, 25% hist, 20% V2-50Hz, 20% V1-champ
     n_self = int(round(0.35 * n_courts))
@@ -208,6 +240,8 @@ def main(env_cfg, _agent_cfg):
         f"horizon={args_cli.horizon}, chunk={args_cli.chunk_len}, init={args_cli.init_checkpoint}",
         flush=True,
     )
+    if not args_cli.eval_resume_only:
+        print(f"[RL-V3] Reward weights: {json.dumps(reward_weights)}", flush=True)
 
     sw_run = _init_swanlab(
         args_cli,
@@ -227,6 +261,7 @@ def main(env_cfg, _agent_cfg):
             "kl_anchor_leg_start": args_cli.kl_anchor_leg_start,
             "kl_anchor_upper_start": args_cli.kl_anchor_upper_start,
             "init_checkpoint": args_cli.init_checkpoint,
+            **reward_weights,
         },
     )
 
@@ -305,7 +340,7 @@ def main(env_cfg, _agent_cfg):
         best_score = -1e9
         best_det_score = -1e9
         lr_act_now = float(args_cli.lr_actor)
-        if args_cli.resume and os.path.isfile(args_cli.resume):
+        if args_cli.resume:
             ck = torch.load(args_cli.resume, map_location=dev, weights_only=False)
             student.load_state_dict(ck["student_state_dict"], strict=True)
             critic.load_state_dict(ck["critic_state_dict"], strict=True)
@@ -316,8 +351,18 @@ def main(env_cfg, _agent_cfg):
             start_iter = int(ck.get("iteration", 0)) + 1
             print(f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter} (lr={lr_act_now:.2e})", flush=True)
 
+        for path in args_cli.history_checkpoint:
+            saved = torch.load(path, map_location="cpu", weights_only=False)
+            snapshot = _clone_frozen_actor(student, dev)
+            snapshot.load_state_dict(saved["student_state_dict"], strict=True)
+            hist_snapshots.append(snapshot)
+            hist_win_ema.append(0.5)
+        if args_cli.history_checkpoint:
+            print(f"[RL-V3] Historical opponent pool seeded with {len(hist_snapshots)} checkpoints", flush=True)
+
         extractor = CourtRawObsExtractor(base)
-        v2_opp = V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0])
+        repo_root = Path(__file__).resolve().parents[2]
+        v2_opp = V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0], repo_root=str(repo_root))
         v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval()
 
         all_courts = torch.arange(n_courts, dtype=torch.long, device=dev)
@@ -401,8 +446,8 @@ def main(env_cfg, _agent_cfg):
             probs = weights / weights.sum()
             return torch.multinomial(probs, num_samples=k, replacement=True)
 
-        def _run_det_eval(n_steps: int, *, record: bool = True) -> dict[str, float]:
-            """Advance all 4,096 courts deterministically (zero exploration noise) while preserving live state."""
+        def _run_det_eval(n_steps: int, *, record: bool = True, audit: bool = False) -> dict:
+            """Advance the live courts with deterministic actions and optionally tally outcomes."""
             nonlocal court_reset, learner_h, learner_last_a, ref_h, v3_opp_h, v3_opp_last_a, v1_last_a
             student.eval()
             d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
@@ -412,6 +457,14 @@ def main(env_cfg, _agent_cfg):
             d_dhf = 0
             d_out = 0
             d_hits = 0.0
+            categories = (
+                "rallies", "wins", "learner_falls", "losses_with_learner_fall",
+                "losses_without_fall_serve_or_double_hit", "losses_without_fall_out",
+                "losses_without_fall_net", "other_losses_without_fall", "rallies_at_least_four_hits",
+                "learner_falls_in_rallies_at_least_four_hits", "losses_without_fall_own_side_landing",
+            )
+            counts = torch.zeros((4, len(categories)), dtype=torch.long, device=dev) if audit else None
+            group_boundaries = torch.tensor([c_self_end, c_hist_end, c_v2_end], device=dev) if audit else None
             with torch.no_grad():
                 for _ in range(int(n_steps)):
                     raw0 = extractor.build_raw_115(0, court_reset)
@@ -505,12 +558,32 @@ def main(env_cfg, _agent_cfg):
                                 v_ids = done_ids[valid]
                                 v_ls = learner_side[v_ids]
                                 v_won = loser[valid] != v_ls
+                                learner_fell = court_fell[v_ids, v_ls]
+                                hits = base.hit_count[v_ids].sum(dim=-1)
                                 d_rallies += len(v_ids)
-                                d_falls += int(court_fell[v_ids, v_ls].sum().item())
+                                d_falls += int(learner_fell.sum().item())
                                 d_shf += int(base.serve_height_fault[v_ids].sum().item())
                                 d_dhf += int(base.double_hit_fault[v_ids].sum().item())
                                 d_out += int(base.out_fault[v_ids].sum().item())
-                                d_hits += float(base.hit_count[v_ids].sum(dim=-1).float().sum().item())
+                                d_hits += float(hits.float().sum().item())
+                                if counts is not None:
+                                    standing_loss = ~v_won & ~learner_fell
+                                    foul = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
+                                    out = ~foul & base.out_fault[v_ids]
+                                    net = ~foul & ~out & base.net_fault[v_ids]
+                                    long_rally = hits >= 4
+                                    # A subset of other_losses_without_fall for comparison with older audits.
+                                    own_side_landing = own_side_landing_loss(
+                                        base.shuttle_landed[v_ids], loser[valid], base.last_hitter[v_ids], foul | out | net,
+                                    )
+                                    indicators = torch.stack((
+                                        torch.ones_like(v_won), v_won, learner_fell, ~v_won & learner_fell,
+                                        standing_loss & foul, standing_loss & out, standing_loss & net,
+                                        standing_loss & ~foul & ~out & ~net, long_rally, learner_fell & long_rally,
+                                        standing_loss & own_side_landing,
+                                    ), dim=-1)
+                                    groups = torch.bucketize(v_ids, group_boundaries, right=True)
+                                    counts.index_add_(0, groups, indicators.long())
                                 for key, lo, hi in (
                                     ("self", 0, c_self_end),
                                     ("hist", c_self_end, c_hist_end),
@@ -543,7 +616,7 @@ def main(env_cfg, _agent_cfg):
                         base.scene.write_data_to_sim()
                         base.sim.forward()
 
-            return {
+            result = {
                 "rallies": float(d_rallies),
                 "win_v1": d_tally["v1"][0] / max(1, d_tally["v1"][1]),
                 "win_v2": d_tally["v2"][0] / max(1, d_tally["v2"][1]),
@@ -555,28 +628,50 @@ def main(env_cfg, _agent_cfg):
                 "out": d_out / max(1, d_rallies),
                 "hits": d_hits / max(1, d_rallies),
             }
+            if counts is not None:
+                result["opponents"] = {
+                    name: dict(zip(categories, row, strict=True))
+                    for name, row in zip(d_tally, counts.tolist(), strict=True)
+                }
+            return result
 
-        # Desynchronize all 4,096 courts into steady-state multi-hit play before iter 0
+        if args_cli.history_checkpoint:
+            hist_assign.copy_(_sample_hist_slots(n_hist))
+
+        # Desynchronize the courts into steady-state multi-hit play.
         if args_cli.pre_rollout_steps > 0:
             _run_det_eval(args_cli.pre_rollout_steps, record=False)
 
         # Measure exact zero-noise Phase 1 baseline on identical steady-state courts
-        if args_cli.det_eval_interval > 0 and start_iter == 0:
-            det0 = _run_det_eval(args_cli.det_eval_steps, record=True)
-            best_det_score = (
+        if args_cli.eval_resume_only or (args_cli.det_eval_interval > 0 and (start_iter == 0 or args_cli.eval_resume_baseline)):
+            det0 = _run_det_eval(args_cli.det_eval_steps, record=True, audit=args_cli.eval_resume_only)
+            baseline_score = (
                 0.50 * det0["win_v1"]
                 + 0.50 * det0["win_v2"]
                 - 3.0 * (det0["shf"] + det0["dhf"])
                 - 1.5 * det0["fall"]
             )
+            if start_iter == 0:
+                best_det_score = baseline_score
+            baseline_label = "Phase1" if start_iter == 0 else f"resume-{start_iter - 1}"
             print(
-                f"[RL-V3 DET-EVAL] baseline(Phase1) | rallies={int(det0['rallies'])} "
+                f"[RL-V3 DET-EVAL] baseline({baseline_label}) | rallies={int(det0['rallies'])} "
                 f"winV1={100*det0['win_v1']:.1f}% winV2={100*det0['win_v2']:.1f}% "
                 f"winH={100*det0['win_hist']:.1f}% winS={100*det0['win_self']:.1f}% | "
                 f"fall={100*det0['fall']:.2f}% shf={100*det0['shf']:.2f}% dhf={100*det0['dhf']:.2f}% "
-                f"out={100*det0['out']:.1f}% hits={det0['hits']:.2f} | score={best_det_score:.4f}",
+                f"out={100*det0['out']:.1f}% hits={det0['hits']:.2f} | score={baseline_score:.4f}",
                 flush=True,
             )
+            if start_iter > 0:
+                (log_dir / "resume_baseline.json").write_text(
+                    json.dumps(
+                        {"checkpoint": args_cli.resume, "iteration": start_iter - 1, "score": baseline_score, **det0},
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
+            if args_cli.eval_resume_only:
+                return
 
         ema_initialized = False
         ema_win_self = 0.5
@@ -588,7 +683,7 @@ def main(env_cfg, _agent_cfg):
         ema_dhf = 0.0
         ema_out = 0.15
         ema_hits = 4.0
-        last_archive_it = 0
+        last_archive_it = start_iter if args_cli.history_checkpoint else 0
 
         t_wall0 = time.time()
         for it in range(start_iter, args_cli.max_iterations):
@@ -734,10 +829,16 @@ def main(env_cfg, _agent_cfg):
                         valid = term_mask & (loser >= 0) & (loser <= 1)
                         won = valid & (loser != learner_side)
                         lost = valid & (loser == learner_side)
+                        foul = base.serve_height_fault | base.double_hit_fault
                         rew += args_cli.win_reward * (won.float() - lost.float())
-                        rew += args_cli.fault_penalty * (lost & (base.serve_height_fault | base.double_hit_fault)).float()
+                        rew += args_cli.fault_penalty * (lost & foul).float()
                         rew += args_cli.out_penalty * (lost & base.out_fault).float()
                         rew += args_cli.net_penalty * (lost & base.net_fault).float()
+                        if args_cli.own_side_landing_penalty:
+                            own_side_landing = own_side_landing_loss(
+                                base.shuttle_landed, loser, base.last_hitter, foul | base.out_fault | base.net_fault,
+                            )
+                            rew += args_cli.own_side_landing_penalty * (lost & own_side_landing).float()
 
                     # Store transition (before updating learner_last_a/learner_h)
                     buf_feats[step] = feats
@@ -1151,7 +1252,9 @@ def main(env_cfg, _agent_cfg):
         chosen = best_ckpt if best_ckpt.is_file() else (best_rl_ckpt if best_rl_ckpt.is_file() else final_ckpt)
         meta = export_checkpoint_to_dir(chosen, export_dir, stage_label="v3_phase2_final_e2e", write_zip=True)
         (log_dir / "phase2_summary.json").write_text(
-            json.dumps({"chosen_checkpoint": str(chosen), "final_metrics": metrics, "export": meta}, indent=2),
+            json.dumps({
+                "chosen_checkpoint": str(chosen), "reward_weights": reward_weights, "final_metrics": metrics, "export": meta,
+            }, indent=2),
             encoding="utf-8",
         )
         print(f"[RL-V3] ALL DONE! Pure E2E GRU exported -> {export_dir / 'policy.pt'}", flush=True)

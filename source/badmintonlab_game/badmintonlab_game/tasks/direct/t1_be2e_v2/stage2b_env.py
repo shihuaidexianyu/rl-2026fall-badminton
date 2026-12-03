@@ -60,7 +60,6 @@ from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
 from badmintonlab_game.be2e_v2.rewards_2b import (
     STAGE2B_GROUP_NAMES,
     STAGE2B_TERM_NAMES,
-    Stage2BRewardWeights,
     compute_stage2b_rewards,
 )
 from badmintonlab_game.skill.contract import (
@@ -158,7 +157,7 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
 
         self.stage2a_actor = _load_frozen_stage2a_actor(self.cfg.stage2a_checkpoint, dev)
         self.stage2b_base_actor = _load_frozen_stage2b_actor(self.cfg.stage2b_base_checkpoint, dev)
-        self.rew_weights = Stage2BRewardWeights()
+        self.rew_weights = self.cfg.rewards
         self.reward_stats = RewardStatsTracker(STAGE2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self.leg_history = LegHistoryBuffer(n, dev)
         self.upper_history = UpperHistoryBuffer(n, dev)

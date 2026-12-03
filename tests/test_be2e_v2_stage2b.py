@@ -282,6 +282,24 @@ def test_stage2b_rewards_multicritic_gating_and_symmetry():
     assert float(terms4["task_fault"][0]) == 0.0
     assert float(terms4["task_fault"][1]) < 0.0
 
+    # A single confirmed prediction earns the extra return credit. A serve,
+    # out ball, fallen player, or step after settlement cannot collect it.
+    returns = _base_kwargs(5)
+    returns["due_40"] = torch.tensor([True, True, True, True, False])
+    returns["is_serve"][1] = True
+    returns["pred_land_in_opp"][2] = False
+    returns["fallen"][3] = True
+    _, _, default_terms, _, _, default_credit = compute_stage2b_rewards(**returns)
+    returns["w"] = Stage2BRewardWeights(legal_return_bonus=4.0, receive_accuracy_scale=0.25)
+    _, _, legal_terms, _, _, legal_credit = compute_stage2b_rewards(**returns)
+    torch.testing.assert_close(legal_terms["task_legal_return"], torch.tensor([4.0, 0.0, 0.0, 0.0, 0.0]))
+    torch.testing.assert_close(legal_terms["task_land_acc"][0], 0.25 * default_terms["task_land_acc"][0])
+    torch.testing.assert_close(legal_terms["task_land_acc"][1], default_terms["task_land_acc"][1])
+    torch.testing.assert_close(
+        legal_credit,
+        default_credit + legal_terms["task_legal_return"] + legal_terms["task_land_acc"] - default_terms["task_land_acc"],
+    )
+
     # 5. Tracker accepts exact STAGE2B_TERM_NAMES and STAGE2B_GROUP_NAMES
     tracker = RewardStatsTracker(STAGE2B_TERM_NAMES, STAGE2B_GROUP_NAMES, "cpu")
     tracker.record(terms, grp)

@@ -25,7 +25,7 @@ from badmintonlab_game.be2e_v3 import (
     export_v3_torchscript,
 )
 
-REPO_ROOT = Path("/personal_fast_storage/BadmintonLab-Game")
+REPO_ROOT = Path(__file__).resolve().parents[2]
 V2_PLAYER_CFG_TEMPLATE = REPO_ROOT / "scripts/be2e_v2/player_v2_cfg.py.template"
 V2_EXPORT_DIR = REPO_ROOT / "outputs/export_v2/s3_v2_final_50hz"
 V1_CHAMP_PT = REPO_ROOT / "outputs/submissions/ready_to_submit/v1_be2e_iter75/policy.pt"

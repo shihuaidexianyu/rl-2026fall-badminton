@@ -15,6 +15,7 @@ from badmintonlab_game.assets.robots.booster import BOOSTER_T1_CFG
 from badmintonlab_game.be2e.actuator_delay import apply_delay_bounds
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM, STAGE2A_CRITIC_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, READY_ROOT_Z
+from badmintonlab_game.be2e_v2.rewards_2a import Stage2ARewardWeights
 from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, PHYSICS_DT
 from badmintonlab_game.tasks.direct.t1_be2e.contact_sensor import Be2eContactSensor
 from badmintonlab_game.tasks.direct.t1_be2e.loco_cfg import FALL_BODIES, SUPPORT_BODIES
@@ -130,6 +131,7 @@ class T1Be2eV2Stage2AEnvCfg(DirectRLEnvCfg):
 
     task: Stage2ATaskCfg = Stage2ATaskCfg()
     termination: Stage2ATerminationCfg = Stage2ATerminationCfg()
+    rewards: Stage2ARewardWeights = Stage2ARewardWeights()
 
     def __post_init__(self):
         for sensor in ("feet_contact", "fall_contact", "support_contact"):

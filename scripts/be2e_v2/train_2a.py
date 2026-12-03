@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import os
 import re
 import sys
+from copy import deepcopy
 from datetime import datetime
 
 from isaaclab.app import AppLauncher
@@ -40,10 +42,16 @@ parser.add_argument(
 )
 parser.add_argument("--std_profile", choices=("default", "polish", "unleash"), default=None)
 parser.add_argument("--keep_checkpoints", type=int, default=5)
+parser.add_argument("--source_eval_report", help="Acceptance report for the starting checkpoint.")
+parser.add_argument("--actor_reference_checkpoint", help="Frozen Stage 2A actor used to preserve existing motion.")
+parser.add_argument("--actor_reference_coef", type=float, default=20.0, help="Action MSE weight with a frozen actor.")
 cli_args.add_rsl_rl_args(parser)
 add_swanlab_args(parser)
 AppLauncher.add_app_launcher_args(parser)
+raw_argv = sys.argv.copy()
 args_cli, hydra_args = parser.parse_known_args()
+if args_cli.actor_reference_checkpoint and args_cli.actor_reference_coef <= 0.0:
+    parser.error("--actor_reference_coef must be positive when using --actor_reference_checkpoint")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -51,6 +59,7 @@ simulation_app = app_launcher.app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e.launch_metadata import build_launch_metadata, write_launch_yaml  # noqa: E402
 from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv  # noqa: E402
 from badmintonlab_game.be2e_v2.multi_critic_ppo import install_v2_ppo_classes  # noqa: E402
@@ -99,11 +108,11 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
             pass
 
 
-def _load_actor_weights_only(policy: torch.nn.Module, model_sd: dict[str, torch.Tensor]) -> None:
+def _load_actor_weights_only(actor: torch.nn.Module, model_sd: dict[str, torch.Tensor]) -> None:
     actor_sd = {k[len("actor.") :]: v for k, v in model_sd.items() if k.startswith("actor.")}
     if not actor_sd:
         raise KeyError("Checkpoint has no 'actor.*' weights")
-    policy.actor.load_state_dict(actor_sd, strict=True)
+    actor.load_state_dict(actor_sd, strict=True)
 
 
 @hydra_task_config(args_cli.task, "rsl_rl_cfg_entry_point")
@@ -157,6 +166,7 @@ def main(env_cfg, agent_cfg):
             "polish" if (args_cli.init_checkpoint or args_cli.task == "T1-Be2eV2-Stage2A-v0") else "default"
         )
         init_s, min_s, max_s = per_leg_std_bounds(std_profile)
+        ckpt_path = args_cli.init_checkpoint
         if not agent_cfg.resume:
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
 
@@ -170,10 +180,22 @@ def main(env_cfg, agent_cfg):
                 runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
         elif args_cli.init_checkpoint:
             payload = torch.load(args_cli.init_checkpoint, map_location="cpu", weights_only=False)
-            _load_actor_weights_only(runner.alg.policy, payload["model_state_dict"])
+            _load_actor_weights_only(runner.alg.policy.actor, payload["model_state_dict"])
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
             runner.current_learning_iteration = 0
             print(f"[v2-2A] Loaded Actor weights from {args_cli.init_checkpoint} with std_profile={std_profile}", flush=True)
+
+        reference_path = args_cli.actor_reference_checkpoint
+        reference_digest = None
+        if reference_path:
+            reference = deepcopy(runner.alg.policy.actor)
+            with open(reference_path, "rb") as checkpoint:
+                reference_digest = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+                checkpoint.seek(0)
+                reference_state = torch.load(checkpoint, map_location="cpu", weights_only=False)
+            _load_actor_weights_only(reference, reference_state["model_state_dict"])
+            runner.alg.set_actor_reference(reference, args_cli.actor_reference_coef)
+            print(f"[v2-2A] Using frozen actor from: {reference_path}", flush=True)
 
         orig_save = runner.save
 
@@ -185,6 +207,26 @@ def main(env_cfg, agent_cfg):
         os.makedirs(os.path.join(log_dir, "params"), exist_ok=True)
         dump_yaml(os.path.join(log_dir, "params", "env.yaml"), env_cfg)
         dump_yaml(os.path.join(log_dir, "params", "agent.yaml"), agent_cfg)
+        source_digest = None
+        if ckpt_path:
+            with open(ckpt_path, "rb") as checkpoint:
+                source_digest = hashlib.file_digest(checkpoint, "sha256").hexdigest()
+        write_launch_yaml(
+            log_dir,
+            build_launch_metadata(
+                resolved_args={**vars(args_cli), "std_profile": std_profile},
+                raw_argv=raw_argv,
+                hydra_args=hydra_args,
+                seed=agent_cfg.seed,
+                source_checkpoints={"stage2a": ckpt_path, "actor_reference": reference_path},
+                source_eval_report=args_cli.source_eval_report,
+                extra={
+                    "stage2a_source_sha256": source_digest,
+                    "actor_reference_sha256": reference_digest,
+                    "torch_version": str(torch.__version__),
+                },
+            ),
+        )
         interrupt_on_termination()
         runner.learn(num_learning_iterations=agent_cfg.max_iterations, init_at_random_ep_len=True)
     finally:

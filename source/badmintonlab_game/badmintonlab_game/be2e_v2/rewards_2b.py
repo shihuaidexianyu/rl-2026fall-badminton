@@ -22,6 +22,7 @@ STAGE2B_TERM_NAMES: tuple[str, ...] = (
     "task_land_acc",
     "task_arc",
     "task_net_land",
+    "task_legal_return",
     "task_chase",
     "task_fault",
     "task_fall",
@@ -58,6 +59,8 @@ class Stage2BRewardWeights:
     out_progress: float = 2.5
     net_clear_bonus: float = 3.0
     land_in_bonus: float = 4.5
+    legal_return_bonus: float = 0.0
+    receive_accuracy_scale: float = 1.0
     land_acc_exp: float = 7.0
     land_acc_lin: float = 0.5
     land_acc_sigma: float = 1.35
@@ -213,6 +216,8 @@ def compute_stage2b_rewards(
         w_lin=w.land_acc_lin,
         sigma=w.land_acc_sigma,
     )
+    if w.receive_accuracy_scale != 1.0:
+        la_raw = torch.where(is_serve, la_raw, w.receive_accuracy_scale * la_raw)
     t_land_acc = due_f * torch.where(la_raw > 0.0, la_raw * contact_face_mult, la_raw)
     t_arc = (
         due_f
@@ -234,6 +239,8 @@ def compute_stage2b_rewards(
     t_net_land = due_f * contact_face_mult * (
         w.net_clear_bonus * pred_net_clear.float() + w.land_in_bonus * pred_land_in_opp.float()
     )
+    legal_return = due_40 & alive & ~is_serve & ~fault_new & pred_net_clear & pred_land_in_opp
+    t_legal_return = w.legal_return_bonus * legal_return.float()
 
     chase_ev, new_min_chase = RW.best_distance_progress(
         chase_dist,
@@ -263,7 +270,7 @@ def compute_stage2b_rewards(
         t_fault = w.miss_penalty * miss_event.float() + w.fault_penalty * fault_new.float() + serve_warn
 
     newly_paid_shot = (
-        t_approach + t_contact + t_hit_quality + t_out_prog + t_land_acc + t_arc + t_net_land
+        t_approach + t_contact + t_hit_quality + t_out_prog + t_land_acc + t_arc + t_net_land + t_legal_return
     ).clamp_min(0.0)
     clawback = -(w.clawback_c * (shot_paid + newly_paid_shot)).clamp(0.0, w.clawback_cap) * fallen.float()
     t_fall = w.fall_penalty * fallen.float() + clawback
@@ -304,6 +311,7 @@ def compute_stage2b_rewards(
         + t_land_acc
         + t_arc
         + t_net_land
+        + t_legal_return
         + t_chase
         + t_fault
         + t_fall
@@ -322,6 +330,7 @@ def compute_stage2b_rewards(
         "task_land_acc": t_land_acc,
         "task_arc": t_arc,
         "task_net_land": t_net_land,
+        "task_legal_return": t_legal_return,
         "task_chase": t_chase,
         "task_fault": t_fault,
         "task_fall": t_fall,

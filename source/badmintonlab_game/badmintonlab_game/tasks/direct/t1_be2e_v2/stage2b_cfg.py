@@ -21,6 +21,7 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     STAGE2B_CRITIC_DIM,
     STAGE2C_ACTION_DIM,
 )
+from badmintonlab_game.be2e_v2.rewards_2b import Stage2BRewardWeights
 from badmintonlab_game.skill.contract import ACTUATOR_DELAY_S, DECIMATION, PHYSICS_DT
 from badmintonlab_game.tasks.direct.t1_be2e.contact_sensor import Be2eContactSensor
 
@@ -161,6 +162,7 @@ class T1Be2eV2Stage2BEnvCfg(DirectRLEnvCfg):
 
     task: Stage2BTaskCfg = Stage2BTaskCfg()
     termination: Stage2ATerminationCfg = Stage2ATerminationCfg()
+    rewards: Stage2BRewardWeights = Stage2BRewardWeights()
 
     def __post_init__(self):
         # Enforce strict 1 ms physics whenever shuttle-racket collisions are active (Phase 0 tunneling proof).
