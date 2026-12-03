@@ -98,12 +98,14 @@ parser.add_argument("--brake_angvel_coef", type=float, default=0.0, help="Dense 
 parser.add_argument("--serve_margin_height", type=float, default=1.08, help="Safe serve contact height (m) before margin penalty.")
 parser.add_argument("--serve_margin_coef", type=float, default=0.0, help="One-shot legal serve near-1.15m penalty coef (<= 0).")
 parser.add_argument("--clean_shot_bonus", type=float, default=0.0, help="Zero-delay bonus on learner contact for clean in-bounds crossing (>= 0).")
+parser.add_argument("--clean_shot_max_hits", type=int, default=8, help="Max learner hits per rally eligible for +clean_shot_bonus (0 = unlimited).")
 parser.add_argument("--shot_net_margin_m", type=float, default=0.16, help="Safe net-crossing clearance (m) before shot-contact penalty.")
 parser.add_argument("--shot_net_margin_coef", type=float, default=0.0, help="Zero-delay net-clearance margin penalty coef (<= 0).")
 parser.add_argument("--shot_side_margin_m", type=float, default=0.30, help="Safe sideline inset (m) before shot-contact penalty.")
 parser.add_argument("--shot_base_margin_m", type=float, default=0.30, help="Safe baseline inset (m) before shot-contact penalty.")
 parser.add_argument("--shot_out_margin_coef", type=float, default=0.0, help="Zero-delay sideline/baseline margin penalty coef (<= 0).")
 parser.add_argument("--shot_own_side_coef", type=float, default=0.0, help="Zero-delay own-side drop/shank penalty coef (<= 0).")
+parser.add_argument("--eval_own_err_weight", type=float, default=0.0, help="Penalty weight on (own_net+own_out+own_onside) in model_best selection score (>= 0).")
 parser.add_argument(
     "--aux_ballistic_coef", type=float, default=0.0,
     help="Weight of training-only 4-D physics aux_head loss (land_xy, t_land, should_hit); dropped at export.",
@@ -159,6 +161,8 @@ for _flag, _val in (
         parser.error(f"{_flag} must be finite and non-positive")
 if not math.isfinite(args_cli.clean_shot_bonus) or args_cli.clean_shot_bonus < 0.0:
     parser.error("--clean_shot_bonus must be finite and non-negative")
+if not math.isfinite(args_cli.eval_own_err_weight) or args_cli.eval_own_err_weight < 0.0:
+    parser.error("--eval_own_err_weight must be finite and non-negative")
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
@@ -622,7 +626,14 @@ def main(env_cfg, _agent_cfg):
 
             return act_both
 
-        def _compute_eval_score(win_v1: float, win_v2: float, shf: float, dhf: float, fall: float) -> float:
+        def _compute_eval_score(
+            win_v1: float,
+            win_v2: float,
+            shf: float,
+            dhf: float,
+            fall: float,
+            own_unforced: float = 0.0,
+        ) -> float:
             if n_v1 > 0 and n_v2 > 0:
                 win_term = 0.50 * win_v1 + 0.50 * win_v2
             elif n_v2 > 0:
@@ -631,7 +642,7 @@ def main(env_cfg, _agent_cfg):
                 win_term = win_v1
             else:
                 win_term = 0.0
-            return win_term - 3.0 * (shf + dhf) - 1.5 * fall
+            return win_term - 3.0 * (shf + dhf) - 1.5 * fall - float(args_cli.eval_own_err_weight) * own_unforced
 
         def _run_det_eval(n_steps: int, *, record: bool = True, audit: bool = False) -> dict:
             """Advance the live courts with deterministic actions and optionally tally outcomes."""
@@ -833,7 +844,10 @@ def main(env_cfg, _agent_cfg):
         # Measure exact zero-noise Phase 1 baseline on identical steady-state courts
         if args_cli.eval_resume_only or (args_cli.det_eval_interval > 0 and (start_iter == 0 or args_cli.eval_resume_baseline)):
             det0 = _run_det_eval(args_cli.det_eval_steps, record=True, audit=args_cli.eval_resume_only)
-            baseline_score = _compute_eval_score(det0["win_v1"], det0["win_v2"], det0["shf"], det0["dhf"], det0["fall"])
+            baseline_own_u = det0["own_out"] + det0["own_net"] + det0["own_onside"]
+            baseline_score = _compute_eval_score(
+                det0["win_v1"], det0["win_v2"], det0["shf"], det0["dhf"], det0["fall"], baseline_own_u
+            )
             if start_iter == 0:
                 best_det_score = baseline_score
             baseline_label = "Phase1" if start_iter == 0 else f"resume-{start_iter - 1}"
@@ -867,6 +881,7 @@ def main(env_cfg, _agent_cfg):
         ema_shf = 0.0
         ema_dhf = 0.0
         ema_out = 0.15
+        ema_own_u = 0.12
         ema_hits = 4.0
         last_archive_it = start_iter if args_cli.history_checkpoint else 0
 
@@ -905,6 +920,7 @@ def main(env_cfg, _agent_cfg):
             ep_shf = 0
             ep_dhf = 0
             ep_out = 0
+            ep_own_u = 0
             ep_hits = 0.0
             ep_stab_pen_sum = 0.0
             ep_shot_rew_sum = 0.0
@@ -1027,6 +1043,11 @@ def main(env_cfg, _agent_cfg):
                             out_margin_coef=args_cli.shot_out_margin_coef,
                             own_side_coef=args_cli.shot_own_side_coef,
                         )
+                        if args_cli.clean_shot_bonus > 0.0 and args_cli.clean_shot_max_hits > 0:
+                            over_cap = base.hit_count[hit_ids, learner_side[hit_ids]] > int(args_cli.clean_shot_max_hits)
+                            shot_rew = shot_rew - float(args_cli.clean_shot_bonus) * (
+                                shot_info["clean_legal"] & over_cap
+                            ).float()
                         rew[hit_ids] += shot_rew
                         ep_shot_rew_sum += float(shot_rew.sum().item())
                         ep_shot_clean += int(shot_info["clean_legal"].sum().item())
@@ -1101,6 +1122,13 @@ def main(env_cfg, _agent_cfg):
                             ep_shf += int(base.serve_height_fault[v_ids].sum().item())
                             ep_dhf += int(base.double_hit_fault[v_ids].sum().item())
                             ep_out += int(base.out_fault[v_ids].sum().item())
+                            _ef = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
+                            _eo = (~_ef) & base.out_fault[v_ids]
+                            _en = (~_ef) & (~_eo) & base.net_fault[v_ids]
+                            _es = own_side_landing_loss(
+                                base.shuttle_landed[v_ids], loser[valid], base.last_hitter[v_ids], _ef | _eo | _en,
+                            )
+                            ep_own_u += int(((~v_won) & (_eo | _en | _es)).sum().item())
                             ep_hits += float(base.hit_count[v_ids].sum(dim=-1).float().sum().item())
 
                             for key, lo, hi in (
@@ -1353,6 +1381,7 @@ def main(env_cfg, _agent_cfg):
                 ema_shf = (1.0 - alpha_ema) * ema_shf + alpha_ema * (ep_shf / ep_rallies)
                 ema_dhf = (1.0 - alpha_ema) * ema_dhf + alpha_ema * (ep_dhf / ep_rallies)
                 ema_out = (1.0 - alpha_ema) * ema_out + alpha_ema * (ep_out / ep_rallies)
+                ema_own_u = (1.0 - alpha_ema) * ema_own_u + alpha_ema * (ep_own_u / ep_rallies)
                 ema_hits = (1.0 - alpha_ema) * ema_hits + alpha_ema * (ep_hits / ep_rallies)
                 ema_initialized = True
 
@@ -1408,6 +1437,7 @@ def main(env_cfg, _agent_cfg):
                 "RL/serve_height_fault_rate": ema_shf,
                 "RL/double_hit_rate": ema_dhf,
                 "RL/out_fault_rate": ema_out,
+                "RL/own_unforced_rate": ema_own_u,
                 "RL/mean_rally_hits": ema_hits,
                 "RL/stab_pen": ep_stab_pen_sum / float(max(1, h_steps * n_courts)),
                 "RL/shot_clean_rate": float(ep_shot_clean) / float(max(1, ep_shot_n)),
@@ -1441,7 +1471,10 @@ def main(env_cfg, _agent_cfg):
             )
             if run_det_now:
                 det_m = _run_det_eval(args_cli.det_eval_steps, record=True)
-                det_score = _compute_eval_score(det_m["win_v1"], det_m["win_v2"], det_m["shf"], det_m["dhf"], det_m["fall"])
+                det_own_u = det_m["own_out"] + det_m["own_net"] + det_m["own_onside"]
+                det_score = _compute_eval_score(
+                    det_m["win_v1"], det_m["win_v2"], det_m["shf"], det_m["dhf"], det_m["fall"], det_own_u
+                )
                 metrics.update(
                     {
                         "DetEval/win_vs_v1": det_m["win_v1"],
@@ -1490,7 +1523,7 @@ def main(env_cfg, _agent_cfg):
                 print(
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
                     f"winV1={100*ema_win_v1:.1f}% winV2={100*ema_win_v2:.1f}% winH={100*ema_win_hist:.1f}% | "
-                    f"fall={100*ema_fall:.2f}% shf={100*ema_shf:.2f}% dhf={100*ema_dhf:.2f}% out={100*ema_out:.1f}% | "
+                    f"fall={100*ema_fall:.2f}% ownU={100*ema_own_u:.1f}% shf={100*ema_shf:.2f}% dhf={100*ema_dhf:.2f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100*metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
                     f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
@@ -1500,7 +1533,7 @@ def main(env_cfg, _agent_cfg):
             if (it + 1) % args_cli.save_interval == 0 or it == args_cli.max_iterations - 1:
                 _save_rl_ckpt(log_dir / f"model_{it}.pt", student, critic, actor_opt, critic_opt, it, metrics)
             if not in_warmup and it >= sched_start + 5:
-                score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall)
+                score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall, ema_own_u)
                 if score > best_score:
                     best_score = score
                     _save_rl_ckpt(log_dir / "model_best_rl.pt", student, critic, actor_opt, critic_opt, it, metrics)
