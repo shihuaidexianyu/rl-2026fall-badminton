@@ -21,6 +21,10 @@ RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_r5_mon
 RESUME_WARMUP=${RESUME_WARMUP:-3}
 MAX_ITERS=${MAX_ITERS:-1240}
 NUM_ENVS=${NUM_ENVS:-512}
+LR_ACTOR=${LR_ACTOR:-7e-6}
+LR_ACTOR_MAX=${LR_ACTOR_MAX:-1.4e-5}
+INIT_STD_LEG=${INIT_STD_LEG:-0.026}
+INIT_STD_UPPER=${INIT_STD_UPPER:-0.060}
 LOG_DIR="$REPO_ROOT/logs/be2e_v3/$RUN_TAG"
 EXPORT_DIR="$LOG_DIR/export"
 
@@ -38,8 +42,8 @@ exec python -u scripts/be2e_v3/train_rl_v3.py \
   --num_envs "$NUM_ENVS" --seed 147 --max_iterations "$MAX_ITERS" \
   --resume_critic_warmup_iters "$RESUME_WARMUP" \
   --horizon 256 --chunk_len 32 --epochs 3 --minibatch_seqs 512 \
-  --lr_actor 7e-6 --lr_actor_min 1.5e-6 --lr_actor_max 1.4e-5 --override_lr_on_resume \
-  --init_std_leg 0.026 --init_std_upper 0.060 --override_std_on_resume \
+  --lr_actor "$LR_ACTOR" --lr_actor_min 1.5e-6 --lr_actor_max "$LR_ACTOR_MAX" --override_lr_on_resume \
+  --init_std_leg "$INIT_STD_LEG" --init_std_upper "$INIT_STD_UPPER" --override_std_on_resume \
   --target_kl 0.012 \
   --ref_anchor_mode resume --ref_refresh_interval 25 \
   --kl_anchor_leg_start 0.0002 --kl_anchor_leg_end 0.00005 \
