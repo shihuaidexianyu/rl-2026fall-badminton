@@ -110,6 +110,7 @@ parser.add_argument("--wide_bh_save_bonus", type=float, default=0.0, help="Extra
 parser.add_argument("--miss_prox_coef", type=float, default=0.0, help="Terminal standing-miss racket-distance penalty coef (<= 0).")
 parser.add_argument("--miss_prox_fh_mult", type=float, default=1.5, help="Forehand (y < -0.9m) weight multiplier for miss_prox_coef.")
 parser.add_argument("--eval_own_err_weight", type=float, default=0.0, help="Penalty weight on (own_net+own_out+own_onside) in model_best selection score (>= 0).")
+parser.add_argument("--eval_v2_weight", type=float, default=0.50, help="Weight of win_v2 in win_term when both V1 and V2 courts are active (0..1).")
 parser.add_argument(
     "--aux_ballistic_coef", type=float, default=0.0,
     help="Weight of training-only 4-D physics aux_head loss (land_xy, t_land, should_hit); dropped at export.",
@@ -172,6 +173,8 @@ for _flag, _val in (
 ):
     if not math.isfinite(_val) or _val < 0.0:
         parser.error(f"{_flag} must be finite and non-negative")
+if not math.isfinite(args_cli.eval_v2_weight) or not (0.0 <= args_cli.eval_v2_weight <= 1.0):
+    parser.error("--eval_v2_weight must be in [0, 1]")
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
@@ -652,7 +655,8 @@ def main(env_cfg, _agent_cfg):
             own_unforced: float = 0.0,
         ) -> float:
             if n_v1 > 0 and n_v2 > 0:
-                win_term = 0.50 * win_v1 + 0.50 * win_v2
+                w_v2 = float(args_cli.eval_v2_weight)
+                win_term = (1.0 - w_v2) * win_v1 + w_v2 * win_v2
             elif n_v2 > 0:
                 win_term = win_v2
             elif n_v1 > 0:

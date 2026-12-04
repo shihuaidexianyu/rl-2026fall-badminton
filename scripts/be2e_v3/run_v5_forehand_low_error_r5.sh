@@ -25,6 +25,7 @@ export OMNI_KIT_ACCEPT_EULA=YES
 
 RUN_TAG=${1:-v5_forehand_low_error_r5}
 RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_959.pt"}
+RESUME_WARMUP=${RESUME_WARMUP:-4}
 MAX_ITERS=${MAX_ITERS:-1140}
 NUM_ENVS=${NUM_ENVS:-512}
 LOG_DIR="$REPO_ROOT/logs/be2e_v3/$RUN_TAG"
@@ -42,7 +43,7 @@ exec python -u scripts/be2e_v3/train_rl_v3.py \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_929.pt" \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_959.pt" \
   --num_envs "$NUM_ENVS" --seed 146 --max_iterations "$MAX_ITERS" \
-  --resume_critic_warmup_iters 4 \
+  --resume_critic_warmup_iters "$RESUME_WARMUP" \
   --horizon 256 --chunk_len 32 --epochs 3 --minibatch_seqs 512 \
   --lr_actor 7.5e-6 --lr_actor_min 1.5e-6 --lr_actor_max 1.4e-5 --override_lr_on_resume \
   --init_std_leg 0.028 --init_std_upper 0.064 --override_std_on_resume \
