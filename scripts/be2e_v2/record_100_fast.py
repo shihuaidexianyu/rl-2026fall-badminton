@@ -16,7 +16,8 @@ import sys
 import tempfile
 from pathlib import Path
 
-OFFICIAL_EVAL_PLAY = Path("/personal_fast_storage/badminton/eval-play")
+_LOCAL_EVAL_PLAY = Path(__file__).resolve().parents[3] / "eval-play"
+OFFICIAL_EVAL_PLAY = _LOCAL_EVAL_PLAY if _LOCAL_EVAL_PLAY.is_dir() else Path("/personal_fast_storage/badminton/eval-play")
 _CFG_SUBDIR = Path("source/badmintonlab_game/badmintonlab_game/tasks/manager_based/badmintonlab_game")
 
 _STAGE1_SIM_WORKER = r"""
@@ -306,15 +307,28 @@ import badmintonlab_game.tasks  # noqa: F401
 from badmintonlab_game.assets.court import BadmintonCourtCfg, is_net_fault, is_out_of_bounds
 from render_scene import MatchVisuals
 
-FONT_PATH = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
-FONT_BOLD = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
+FONT_CANDIDATES_REG = (
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2),
+    ("/mnt/c/Windows/Fonts/msyh.ttc", 0),
+    ("/mnt/c/Windows/Fonts/simhei.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0),
+)
+FONT_CANDIDATES_BOLD = (
+    ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 2),
+    ("/mnt/c/Windows/Fonts/msyhbd.ttc", 0),
+    ("/mnt/c/Windows/Fonts/msyh.ttc", 0),
+    ("/mnt/c/Windows/Fonts/simhei.ttf", 0),
+    ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 0),
+)
 
 
 def _font(size: int, bold: bool = False):
-    try:
-        return ImageFont.truetype(FONT_BOLD if bold else FONT_PATH, size, index=2)
-    except OSError:
-        return ImageFont.load_default()
+    for fpath, idx in (FONT_CANDIDATES_BOLD if bold else FONT_CANDIDATES_REG):
+        try:
+            return ImageFont.truetype(fpath, size, index=idx)
+        except OSError:
+            continue
+    return ImageFont.load_default()
 
 
 F_TEAM = _font(24, True)
