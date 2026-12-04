@@ -672,9 +672,14 @@ def main(env_cfg, _agent_cfg):
             d_dhf = 0
             d_out = 0
             d_own_out = 0
+            d_own_out_r = 0
             d_own_net = 0
             d_own_onside = 0
             d_own_foul = 0
+            d_fh_saves = 0
+            d_bh_saves = 0
+            d_fh_misses = 0
+            d_bh_misses = 0
             d_hits = 0.0
             categories = (
                 "rallies", "wins", "learner_falls", "losses_with_learner_fall",
@@ -727,6 +732,16 @@ def main(env_cfg, _agent_cfg):
                     tout_mask = (~term_mask) & truncated
                     done_mask = term_mask | tout_mask
 
+                    if record:
+                        l_jh_eval = base.just_hit[all_courts, learner_side]
+                        if bool(l_jh_eval.any().item()):
+                            jh_ids = l_jh_eval.nonzero(as_tuple=False).squeeze(-1)
+                            jh_y_c = (base._shuttle.data.root_pos_w[jh_ids, 1] - origins[jh_ids, 1]) * torch.where(
+                                learner_side[jh_ids] == 0, 1.0, -1.0
+                            )
+                            d_fh_saves += int((jh_y_c < -1.0).sum().item())
+                            d_bh_saves += int((jh_y_c > 1.0).sum().item())
+
                     learner_h = h_next.detach()
                     learner_last_a = act.detach()
                     ref_h = ref_h_next.detach()
@@ -756,10 +771,17 @@ def main(env_cfg, _agent_cfg):
                                     base.shuttle_landed[v_ids], loser[valid], base.last_hitter[v_ids], _foul | _out | _net,
                                 )
                                 _lost = ~v_won
+                                _stand_miss = _lost & (~learner_fell) & (~_foul) & (~_out) & (~_net) & (~_onside) & base.shuttle_landed[v_ids]
+                                _v_y_c = (base._shuttle.data.root_pos_w[v_ids, 1] - origins[v_ids, 1]) * torch.where(
+                                    v_ls == 0, 1.0, -1.0
+                                )
                                 d_own_foul += int((_lost & _foul).sum().item())
                                 d_own_out += int((_lost & _out).sum().item())
+                                d_own_out_r += int((_lost & _out & (_v_y_c < 0.0)).sum().item())
                                 d_own_net += int((_lost & _net).sum().item())
                                 d_own_onside += int((_lost & _onside).sum().item())
+                                d_fh_misses += int((_stand_miss & (_v_y_c < -1.0)).sum().item())
+                                d_bh_misses += int((_stand_miss & (_v_y_c > 1.0)).sum().item())
                                 if counts is not None:
                                     standing_loss = ~v_won & ~learner_fell
                                     foul = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
@@ -839,10 +861,15 @@ def main(env_cfg, _agent_cfg):
                 "dhf": d_dhf / max(1, d_rallies),
                 "out": d_out / max(1, d_rallies),
                 "own_out": d_own_out / max(1, d_rallies),
+                "own_out_r": d_own_out_r / max(1, d_rallies),
                 "own_net": d_own_net / max(1, d_rallies),
                 "own_onside": d_own_onside / max(1, d_rallies),
                 "own_foul": d_own_foul / max(1, d_rallies),
                 "own_err": (d_own_out + d_own_net + d_own_onside + d_own_foul + d_falls) / max(1, d_rallies),
+                "fh_save_rate": d_fh_saves / max(1, d_fh_saves + d_fh_misses),
+                "bh_save_rate": d_bh_saves / max(1, d_bh_saves + d_bh_misses),
+                "fh_miss_rate": d_fh_misses / max(1, d_rallies),
+                "bh_miss_rate": d_bh_misses / max(1, d_rallies),
                 "hits": d_hits / max(1, d_rallies),
             }
             if counts is not None:
@@ -874,7 +901,9 @@ def main(env_cfg, _agent_cfg):
                 f"winV1={100*det0['win_v1']:.1f}% winV2={100*det0['win_v2']:.1f}% "
                 f"winH={100*det0['win_hist']:.1f}% winS={100*det0['win_self']:.1f}% | "
                 f"fall={100*det0['fall']:.2f}% ownErr={100*det0['own_err']:.1f}%"
-                f"(net={100*det0['own_net']:.1f},out={100*det0['own_out']:.1f},own={100*det0['own_onside']:.1f}) "
+                f"(net={100*det0['own_net']:.1f},out={100*det0['own_out']:.1f}/R={100*det0['own_out_r']:.1f},own={100*det0['own_onside']:.1f}) "
+                f"fhSave={100*det0['fh_save_rate']:.1f}%(bh={100*det0['bh_save_rate']:.1f}%) "
+                f"fhMiss={100*det0['fh_miss_rate']:.1f}%(bh={100*det0['bh_miss_rate']:.1f}%) "
                 f"shf={100*det0['shf']:.2f}% dhf={100*det0['dhf']:.2f}% "
                 f"hits={det0['hits']:.2f} | score={baseline_score:.4f}",
                 flush=True,
@@ -1557,9 +1586,14 @@ def main(env_cfg, _agent_cfg):
                         "DetEval/double_hit_rate": det_m["dhf"],
                         "DetEval/out_fault_rate": det_m["out"],
                         "DetEval/own_out_rate": det_m["own_out"],
+                        "DetEval/own_out_right_rate": det_m["own_out_r"],
                         "DetEval/own_net_rate": det_m["own_net"],
                         "DetEval/own_onside_rate": det_m["own_onside"],
                         "DetEval/own_err_rate": det_m["own_err"],
+                        "DetEval/fh_save_rate": det_m["fh_save_rate"],
+                        "DetEval/bh_save_rate": det_m["bh_save_rate"],
+                        "DetEval/fh_miss_rate": det_m["fh_miss_rate"],
+                        "DetEval/bh_miss_rate": det_m["bh_miss_rate"],
                         "DetEval/mean_rally_hits": det_m["hits"],
                         "DetEval/score": det_score,
                     }
@@ -1574,7 +1608,9 @@ def main(env_cfg, _agent_cfg):
                     f"winV1={100*det_m['win_v1']:.1f}% winV2={100*det_m['win_v2']:.1f}% "
                     f"winH={100*det_m['win_hist']:.1f}% winS={100*det_m['win_self']:.1f}% | "
                     f"fall={100*det_m['fall']:.2f}% ownErr={100*det_m['own_err']:.1f}%"
-                    f"(net={100*det_m['own_net']:.1f},out={100*det_m['own_out']:.1f},own={100*det_m['own_onside']:.1f}) "
+                    f"(net={100*det_m['own_net']:.1f},out={100*det_m['own_out']:.1f}/R={100*det_m['own_out_r']:.1f},own={100*det_m['own_onside']:.1f}) "
+                    f"fhSave={100*det_m['fh_save_rate']:.1f}%(bh={100*det_m['bh_save_rate']:.1f}%) "
+                    f"fhMiss={100*det_m['fh_miss_rate']:.1f}%(bh={100*det_m['bh_miss_rate']:.1f}%) "
                     f"shf={100*det_m['shf']:.2f}% dhf={100*det_m['dhf']:.2f}% "
                     f"hits={det_m['hits']:.2f} | score={det_score:.4f}{improved_tag}",
                     flush=True,
