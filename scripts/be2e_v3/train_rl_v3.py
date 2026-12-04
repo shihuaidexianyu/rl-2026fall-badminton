@@ -105,6 +105,10 @@ parser.add_argument("--shot_side_margin_m", type=float, default=0.30, help="Safe
 parser.add_argument("--shot_base_margin_m", type=float, default=0.30, help="Safe baseline inset (m) before shot-contact penalty.")
 parser.add_argument("--shot_out_margin_coef", type=float, default=0.0, help="Zero-delay sideline/baseline margin penalty coef (<= 0).")
 parser.add_argument("--shot_own_side_coef", type=float, default=0.0, help="Zero-delay own-side drop/shank penalty coef (<= 0).")
+parser.add_argument("--wide_fh_save_bonus", type=float, default=0.0, help="Extra bonus for cleanly returning right-forehand (y < -1.0m) wide balls (>= 0).")
+parser.add_argument("--wide_bh_save_bonus", type=float, default=0.0, help="Extra bonus for cleanly returning left-backhand (y > +1.0m) wide balls (>= 0).")
+parser.add_argument("--miss_prox_coef", type=float, default=0.0, help="Terminal standing-miss racket-distance penalty coef (<= 0).")
+parser.add_argument("--miss_prox_fh_mult", type=float, default=1.5, help="Forehand (y < -0.9m) weight multiplier for miss_prox_coef.")
 parser.add_argument("--eval_own_err_weight", type=float, default=0.0, help="Penalty weight on (own_net+own_out+own_onside) in model_best selection score (>= 0).")
 parser.add_argument(
     "--aux_ballistic_coef", type=float, default=0.0,
@@ -156,13 +160,18 @@ for _flag, _val in (
     ("--shot_net_margin_coef", args_cli.shot_net_margin_coef),
     ("--shot_out_margin_coef", args_cli.shot_out_margin_coef),
     ("--shot_own_side_coef", args_cli.shot_own_side_coef),
+    ("--miss_prox_coef", args_cli.miss_prox_coef),
 ):
     if not math.isfinite(_val) or _val > 0.0:
         parser.error(f"{_flag} must be finite and non-positive")
-if not math.isfinite(args_cli.clean_shot_bonus) or args_cli.clean_shot_bonus < 0.0:
-    parser.error("--clean_shot_bonus must be finite and non-negative")
-if not math.isfinite(args_cli.eval_own_err_weight) or args_cli.eval_own_err_weight < 0.0:
-    parser.error("--eval_own_err_weight must be finite and non-negative")
+for _flag, _val in (
+    ("--clean_shot_bonus", args_cli.clean_shot_bonus),
+    ("--wide_fh_save_bonus", args_cli.wide_fh_save_bonus),
+    ("--wide_bh_save_bonus", args_cli.wide_bh_save_bonus),
+    ("--eval_own_err_weight", args_cli.eval_own_err_weight),
+):
+    if not math.isfinite(_val) or _val < 0.0:
+        parser.error(f"{_flag} must be finite and non-negative")
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
@@ -191,12 +200,14 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
 )
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
     compute_ballistic_aux_loss,
+    miss_proximity_penalty,
     outgoing_shot_quality_reward,
     own_side_landing_loss,
     partition_opponent_courts,
     rally_win_loss_reward,
     serve_height_margin_penalty,
     stability_margin_penalty,
+    wide_save_bonus,
 )
 from badmintonlab_game.be2e_v3.v2_teacher_gpu import (  # noqa: E402
     CourtRawObsExtractor,
@@ -316,6 +327,11 @@ def main(env_cfg, _agent_cfg):
         "shot_base_margin_m": args_cli.shot_base_margin_m,
         "shot_out_margin_coef": args_cli.shot_out_margin_coef,
         "shot_own_side_coef": args_cli.shot_own_side_coef,
+        "wide_fh_save_bonus": args_cli.wide_fh_save_bonus,
+        "wide_bh_save_bonus": args_cli.wide_bh_save_bonus,
+        "miss_prox_coef": args_cli.miss_prox_coef,
+        "miss_prox_fh_mult": args_cli.miss_prox_fh_mult,
+        "eval_own_err_weight": args_cli.eval_own_err_weight,
         "aux_ballistic_coef": args_cli.aux_ballistic_coef,
         "smooth_coef": args_cli.smooth_coef,
     }
@@ -506,6 +522,7 @@ def main(env_cfg, _agent_cfg):
         v1_last_a = torch.zeros((n_v1, E2E_ACTION_DIM), device=dev)
         court_fell = torch.zeros((n_courts, 2), dtype=torch.bool, device=dev)
         first_fall_phase = torch.full((n_courts, 2), -1, dtype=torch.long, device=dev)
+        court_min_rk_dist = torch.full((n_courts,), 9.9, device=dev)
 
         # Rollout storage
         h_steps = int(args_cli.horizon)
@@ -789,6 +806,7 @@ def main(env_cfg, _agent_cfg):
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
                         first_fall_phase[done_ids] = -1
+                        court_min_rk_dist[done_ids] = 9.9
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:
@@ -931,6 +949,8 @@ def main(env_cfg, _agent_cfg):
                 or args_cli.shot_net_margin_coef != 0.0
                 or args_cli.shot_out_margin_coef != 0.0
                 or args_cli.shot_own_side_coef != 0.0
+                or args_cli.wide_fh_save_bonus != 0.0
+                or args_cli.wide_bh_save_bonus != 0.0
             )
 
             with torch.no_grad():
@@ -1009,6 +1029,23 @@ def main(env_cfg, _agent_cfg):
                         rew += args_cli.fall_penalty * (newly_fell & is_learner_s).float()
 
                     learner_just_hit = base.just_hit[all_courts, learner_side]
+                    if args_cli.miss_prox_coef != 0.0:
+                        opp_just_hit = base.just_hit[all_courts, 1 - learner_side]
+                        if bool(opp_just_hit.any().item()):
+                            court_min_rk_dist = torch.where(
+                                opp_just_hit, torch.full_like(court_min_rk_dist, 9.9), court_min_rk_dist
+                            )
+                        sh_loc_all = base._shuttle.data.root_pos_w - origins
+                        sgn_all = torch.where(learner_side == 0, 1.0, -1.0)
+                        in_own_half = (sh_loc_all[:, 0] * sgn_all) < 0.0
+                        rk_pos_l = torch.empty((n_courts, 3), device=dev)
+                        for s in (0, 1):
+                            ms = learner_side == s
+                            if bool(ms.any().item()):
+                                rk_pos_l[ms] = base._robots[s].data.body_link_pos_w[ms, extractor._sweet_ids[s]] - origins[ms]
+                        rk_d = (rk_pos_l - sh_loc_all).norm(dim=-1)
+                        court_min_rk_dist = torch.where(in_own_half, torch.minimum(court_min_rk_dist, rk_d), court_min_rk_dist)
+
                     if args_cli.serve_margin_coef != 0.0:
                         ball_z_after = base._shuttle.data.root_pos_w[:, 2] - origins[:, 2]
                         est_contact_z = torch.minimum(ball_z_before, ball_z_after)
@@ -1048,6 +1085,18 @@ def main(env_cfg, _agent_cfg):
                             shot_rew = shot_rew - float(args_cli.clean_shot_bonus) * (
                                 shot_info["clean_legal"] & over_cap
                             ).float()
+                        if args_cli.wide_fh_save_bonus > 0.0 or args_cli.wide_bh_save_bonus > 0.0:
+                            under_cap = (
+                                base.hit_count[hit_ids, learner_side[hit_ids]] <= int(args_cli.clean_shot_max_hits)
+                                if args_cli.clean_shot_max_hits > 0
+                                else torch.ones_like(shot_info["clean_legal"])
+                            )
+                            shot_rew = shot_rew + wide_save_bonus(
+                                sh_pos_c[:, 1],
+                                shot_info["clean_legal"] & under_cap,
+                                forehand_bonus=args_cli.wide_fh_save_bonus,
+                                backhand_bonus=args_cli.wide_bh_save_bonus,
+                            )
                         rew[hit_ids] += shot_rew
                         ep_shot_rew_sum += float(shot_rew.sum().item())
                         ep_shot_clean += int(shot_info["clean_legal"].sum().item())
@@ -1074,11 +1123,32 @@ def main(env_cfg, _agent_cfg):
                         rew += args_cli.fault_penalty * (lost & foul).float()
                         rew += args_cli.out_penalty * (lost & base.out_fault).float()
                         rew += args_cli.net_penalty * (lost & base.net_fault).float()
+                        own_side_landing = own_side_landing_loss(
+                            base.shuttle_landed, loser, base.last_hitter, foul | base.out_fault | base.net_fault,
+                        )
                         if args_cli.own_side_landing_penalty:
-                            own_side_landing = own_side_landing_loss(
-                                base.shuttle_landed, loser, base.last_hitter, foul | base.out_fault | base.net_fault,
-                            )
                             rew += args_cli.own_side_landing_penalty * (lost & own_side_landing).float()
+                        if args_cli.miss_prox_coef != 0.0:
+                            missed_inc = (
+                                lost
+                                & (~learner_fell_now)
+                                & (~foul)
+                                & (~base.out_fault)
+                                & (~base.net_fault)
+                                & (~own_side_landing)
+                                & base.shuttle_landed
+                                & (court_min_rk_dist < 8.0)
+                            )
+                            sh_y_canon = (base._shuttle.data.root_pos_w[:, 1] - origins[:, 1]) * torch.where(
+                                learner_side == 0, 1.0, -1.0
+                            )
+                            rew += miss_proximity_penalty(
+                                missed_inc,
+                                court_min_rk_dist,
+                                sh_y_canon,
+                                coef=args_cli.miss_prox_coef,
+                                forehand_mult=args_cli.miss_prox_fh_mult,
+                            )
 
                     # Store transition (before updating learner_last_a/learner_h)
                     buf_feats[step] = feats
@@ -1156,6 +1226,7 @@ def main(env_cfg, _agent_cfg):
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
                         first_fall_phase[done_ids] = -1
+                        court_min_rk_dist[done_ids] = 9.9
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:

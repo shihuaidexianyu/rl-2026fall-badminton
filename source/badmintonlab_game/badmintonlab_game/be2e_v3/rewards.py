@@ -280,3 +280,53 @@ def outgoing_shot_quality_reward(
         "will_own_side": will_own_side,
     }
     return rew, info
+
+
+def wide_save_bonus(
+    hit_y_canon: torch.Tensor,
+    clean_legal: torch.Tensor,
+    *,
+    wide_y_thresh: float = 1.0,
+    forehand_bonus: float = 0.0,
+    backhand_bonus: float = 0.0,
+) -> torch.Tensor:
+    """Extra contact-frame bonus for cleanly returning wide sideline balls.
+
+    In canonical Player-0 court coordinates (facing +x toward the net), ``y < 0`` is the
+    right-hand forehand side and ``y > 0`` is the left-hand backhand side.
+    """
+    rew = torch.zeros_like(hit_y_canon, dtype=torch.float32)
+    if forehand_bonus != 0.0:
+        is_wide_fh = clean_legal & (hit_y_canon < -float(wide_y_thresh))
+        rew = rew + float(forehand_bonus) * is_wide_fh.float()
+    if backhand_bonus != 0.0:
+        is_wide_bh = clean_legal & (hit_y_canon > float(wide_y_thresh))
+        rew = rew + float(backhand_bonus) * is_wide_bh.float()
+    return rew
+
+
+def miss_proximity_penalty(
+    missed_incoming: torch.Tensor,
+    min_racket_dist: torch.Tensor,
+    land_y_canon: torch.Tensor,
+    *,
+    coef: float = 0.0,
+    forehand_y_thresh: float = 0.9,
+    forehand_mult: float = 1.5,
+    dist_deadzone_m: float = 0.15,
+    dist_clip_m: float = 2.0,
+) -> torch.Tensor:
+    """Terminal distance-to-shuttle penalty on standing misses, weighted stronger on right forehand.
+
+    Gives direct credit assignment to close the final ~30 cm gap on wide forehand sideline balls
+    without injecting per-step distance-shaping noise during normal swings.
+    """
+    if coef == 0.0:
+        return torch.zeros_like(min_racket_dist, dtype=torch.float32)
+    excess = (min_racket_dist - float(dist_deadzone_m)).clamp(0.0, float(dist_clip_m))
+    weight = torch.where(
+        land_y_canon < -float(forehand_y_thresh),
+        torch.full_like(excess, float(forehand_mult)),
+        torch.ones_like(excess),
+    )
+    return float(coef) * missed_incoming.float() * weight * excess

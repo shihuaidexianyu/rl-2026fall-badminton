@@ -19,12 +19,14 @@ from badmintonlab_game.be2e_v3 import (
 )
 from badmintonlab_game.be2e_v3.rewards import (
     compute_ballistic_aux_loss,
+    miss_proximity_penalty,
     outgoing_shot_quality_reward,
     own_side_landing_loss,
     partition_opponent_courts,
     rally_win_loss_reward,
     serve_height_margin_penalty,
     stability_margin_penalty,
+    wide_save_bonus,
 )
 
 
@@ -318,6 +320,24 @@ def test_outgoing_shot_quality_reward() -> None:
         torch.empty((0, 3)), torch.empty((0, 3)), clean_shot_bonus=0.06
     )
     assert empty_r.shape == (0,) and empty_i["clean_legal"].shape == (0,)
+
+
+def test_wide_save_bonus_and_miss_proximity_penalty() -> None:
+    hit_y = torch.tensor([-1.5, 0.2, 1.4, -1.6])
+    clean = torch.tensor([True, True, True, False])
+    wb = wide_save_bonus(hit_y, clean, wide_y_thresh=1.0, forehand_bonus=0.10, backhand_bonus=0.05)
+    assert wb.tolist() == pytest.approx([0.10, 0.0, 0.05, 0.0], abs=1e-6)
+
+    missed = torch.tensor([True, True, True, False])
+    rk_dist = torch.tensor([0.55, 0.55, 0.10, 1.20])
+    land_y = torch.tensor([-1.5, 1.4, -1.6, -1.5])
+    mp = miss_proximity_penalty(
+        missed, rk_dist, land_y, coef=-0.25, forehand_y_thresh=0.9, forehand_mult=1.5, dist_deadzone_m=0.15
+    )
+    assert mp[0].item() == pytest.approx(-0.25 * 1.5 * 0.40, rel=1e-5)
+    assert mp[1].item() == pytest.approx(-0.25 * 1.0 * 0.40, rel=1e-5)
+    assert mp[2].item() == 0.0
+    assert mp[3].item() == 0.0
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton V2TeacherGPU parity check")
