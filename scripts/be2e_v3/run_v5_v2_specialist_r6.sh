@@ -25,6 +25,9 @@ LR_ACTOR=${LR_ACTOR:-7e-6}
 LR_ACTOR_MAX=${LR_ACTOR_MAX:-1.4e-5}
 INIT_STD_LEG=${INIT_STD_LEG:-0.026}
 INIT_STD_UPPER=${INIT_STD_UPPER:-0.060}
+NET_PENALTY=${NET_PENALTY:--0.45}
+SHOT_NET_MARGIN_M=${SHOT_NET_MARGIN_M:-0.42}
+SHOT_NET_MARGIN_COEF=${SHOT_NET_MARGIN_COEF:--0.60}
 LOG_DIR="$REPO_ROOT/logs/be2e_v3/$RUN_TAG"
 EXPORT_DIR="$LOG_DIR/export"
 
@@ -50,12 +53,12 @@ exec python -u scripts/be2e_v3/train_rl_v3.py \
   --kl_anchor_upper_start 0.0 --kl_anchor_upper_end 0.0 \
   --frac_self 0.20 --frac_hist 0.15 --frac_v2 0.60 --frac_v1 0.05 \
   --win_reward 1.0 --void_win_on_fall \
-  --fault_penalty -0.80 --out_penalty -0.35 --net_penalty -0.35 --own_side_landing_penalty -0.32 \
+  --fault_penalty -0.80 --out_penalty -0.35 --net_penalty "$NET_PENALTY" --own_side_landing_penalty -0.32 \
   --fall_penalty -1.2 \
   --clean_shot_bonus 0.16 --clean_shot_max_hits 8 \
   --wide_fh_save_bonus 0.10 --wide_bh_save_bonus 0.08 \
   --miss_prox_coef -0.25 --miss_prox_fh_mult 1.4 \
-  --shot_net_margin_m 0.28 --shot_net_margin_coef -0.40 \
+  --shot_net_margin_m "$SHOT_NET_MARGIN_M" --shot_net_margin_coef "$SHOT_NET_MARGIN_COEF" \
   --shot_side_margin_m 0.50 --shot_base_margin_m 0.40 --shot_out_margin_coef -0.40 \
   --shot_own_side_coef -0.38 \
   --eval_v2_weight 0.85 --eval_own_err_weight 2.0 \
