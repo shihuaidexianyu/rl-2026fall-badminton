@@ -255,6 +255,12 @@ def test_compute_ballistic_aux_loss_and_grad_flow() -> None:
     loss, acc = compute_ballistic_aux_loss(aux, priv)
     assert torch.isfinite(loss) and loss.item() > 0.0
     assert 0.0 <= acc.item() <= 1.0
+    valid = torch.ones((4, 6), dtype=torch.bool)
+    valid[:, -1] = False
+    masked_loss, masked_acc = compute_ballistic_aux_loss(aux, priv, sample_mask=valid)
+    sliced_loss, sliced_acc = compute_ballistic_aux_loss(aux[:, :-1], priv[:, :-1])
+    assert torch.allclose(masked_loss, sliced_loss)
+    assert torch.allclose(masked_acc, sliced_acc)
     loss.backward()
     assert core.gru_cell.weight_ih.grad is not None and core.gru_cell.weight_ih.grad.abs().sum().item() > 0.0
     assert core.fusion_head[0].weight.grad is None

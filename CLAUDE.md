@@ -57,6 +57,9 @@ python scripts/be2e_v2/export_v2.py --stage2a_checkpoint <2a.ckpt> --stage2b_che
 # V3 export: standalone policy.pt + player configs + isolated numeric/TorchScript checks
 python scripts/be2e_v3/export_v3.py --checkpoint <v3.ckpt> --out_dir outputs/export_v3/<run> --zip
 
+# Real-PhysX failure snapshot/restore and alternative-action branch smoke
+python scripts/be2e_v3/smoke_failure_rewind.py --headless --num_envs 1 --steps 8 --device cuda:0
+
 # Monitoring (reads logs/console/)
 python scripts/be2e/plot_curve.py --html
 ```
@@ -95,6 +98,9 @@ V1 trains a 216D→23D low-level executor and a 76D→6D tactical policy. Stage 
 - The actor receives only raw 115D observations. `preprocess_raw_115_to_140()` performs side canonicalization and heading-frame geometry; the last 23D action is internal state. A fast MLP and `GRUCell(256)` fuse into 23D actions. Teacher physics/tactics auxiliary targets and the privileged critic are training-only.
 - Export freezes normalization and removes the auxiliary head and exploration state. The exported module contains no RK4, aerodynamic/court constants or rule-based tactical state machine. It owns `h` and `last_a`, resets them per court from raw index 114, and supports dynamic batch sizes; a batch-size change starts fresh state.
 - V2/V3 raw observations are intentionally **unmirrored with a side flag**, unlike the original manager-based mirror configs. Keep the 115-field order in the player-config template, GPU raw extractor, preprocessing and TorchScript export exactly aligned.
+- Failure rewind is opt-in (`--rewind_branches 2 --rewind_steps 32 --rewind_max_cases 4`, disabled at zero branches). `failure_rewind.py` snapshots robot/shuttle state, action and actuator-delay buffers, contact history, rally bookkeeping and learner/reference GRU state. After an own fall/fault/out/net/own-side/missed return, it restores the whole batch, replays opponent actions, and samples fresh current-policy learner branches. Post-terminal steps are masked out of PPO; the original forced actions are diagnostic only, never training data.
+- Every rewind probe/branch starts with `sim.reset(soft=False)` followed by the snapshot restore. This canonicalizes PhysX contact caches that root/joint writes alone do not reset. Two restored probes must agree within `--rewind_determinism_tol` or the event is rejected. `Rewind/source_replay_error` separately records divergence from the original continuous trajectory: Isaac does not expose every solver-internal state, so do not interpret a successful branch as bit-exact continuation of that original trajectory. Restore the main terminal state and RNG after branching.
+- Rewind sequences use outcome/own-error/fall/stability/smoothness rewards plus `--rewind_recovery_bonus`; contact shot-quality, serve-margin and miss-proximity shaping remain normal-rollout-only. Opponent-court fractions are unchanged. Full-batch snapshots and two probes plus the requested branches add substantial memory/simulation work, so smoke-test overhead before enabling this on thousands of courts.
 
 ### Assets and action contracts
 

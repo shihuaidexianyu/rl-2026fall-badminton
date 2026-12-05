@@ -91,6 +91,7 @@ def compute_ballistic_aux_loss(
     *,
     hit_weight: float = 0.5,
     phys_weight: float = 0.5,
+    sample_mask: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute Phase-2 auxiliary ballistic loss on ``h_t`` directly from privileged critic targets.
 
@@ -104,15 +105,24 @@ def compute_ballistic_aux_loss(
     retains exact court-line / drag awareness without being pulled back toward V2's tactics.
     """
     sh_target = priv_feats[..., 3]
-    loss_hit = F.binary_cross_entropy_with_logits(aux_pred[..., 3], sh_target)
-    inc_mask = ((priv_feats[..., 4] > 0.5) | (priv_feats[..., 5] > 0.5)).float().unsqueeze(-1)
+    if sample_mask is None:
+        valid = torch.ones_like(sh_target)
+    else:
+        valid = sample_mask.to(dtype=sh_target.dtype)
+    valid_denom = valid.sum().clamp_min(1.0)
+    hit_map = F.binary_cross_entropy_with_logits(aux_pred[..., 3], sh_target, reduction="none")
+    loss_hit = (hit_map * valid).sum() / valid_denom
+    inc_mask = ((priv_feats[..., 4] > 0.5) | (priv_feats[..., 5] > 0.5)).to(dtype=sh_target.dtype)
+    inc_mask = (inc_mask * valid).unsqueeze(-1)
     inc_denom = inc_mask.sum().clamp_min(1.0)
     loss_phys = (
         F.smooth_l1_loss(aux_pred[..., 0:3], priv_feats[..., 0:3], beta=0.1, reduction="none") * inc_mask
     ).sum() / (3.0 * inc_denom)
     loss_aux = hit_weight * loss_hit + phys_weight * loss_phys
     with torch.no_grad():
-        hit_acc = ((aux_pred[..., 3] > 0.0) == (sh_target > 0.5)).float().mean()
+        hit_acc = (
+            ((aux_pred[..., 3] > 0.0) == (sh_target > 0.5)).to(dtype=sh_target.dtype) * valid
+        ).sum() / valid_denom
     return loss_aux, hit_acc
 
 
