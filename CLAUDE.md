@@ -57,9 +57,6 @@ python scripts/be2e_v2/export_v2.py --stage2a_checkpoint <2a.ckpt> --stage2b_che
 # V3 export: standalone policy.pt + player configs + isolated numeric/TorchScript checks
 python scripts/be2e_v3/export_v3.py --checkpoint <v3.ckpt> --out_dir outputs/export_v3/<run> --zip
 
-# Real-PhysX failure snapshot/restore and alternative-action branch smoke
-python scripts/be2e_v3/smoke_failure_rewind.py --headless --num_envs 1 --steps 8 --device cuda:0
-
 # Monitoring (reads logs/console/)
 python scripts/be2e/plot_curve.py --html
 ```
@@ -98,9 +95,44 @@ V1 trains a 216D→23D low-level executor and a 76D→6D tactical policy. Stage 
 - The actor receives only raw 115D observations. `preprocess_raw_115_to_140()` performs side canonicalization and heading-frame geometry; the last 23D action is internal state. A fast MLP and `GRUCell(256)` fuse into 23D actions. Teacher physics/tactics auxiliary targets and the privileged critic are training-only.
 - Export freezes normalization and removes the auxiliary head and exploration state. The exported module contains no RK4, aerodynamic/court constants or rule-based tactical state machine. It owns `h` and `last_a`, resets them per court from raw index 114, and supports dynamic batch sizes; a batch-size change starts fresh state.
 - V2/V3 raw observations are intentionally **unmirrored with a side flag**, unlike the original manager-based mirror configs. Keep the 115-field order in the player-config template, GPU raw extractor, preprocessing and TorchScript export exactly aligned.
-- Failure rewind is opt-in (`--rewind_branches 2 --rewind_steps 32 --rewind_max_cases 4`, disabled at zero branches). `failure_rewind.py` snapshots robot/shuttle state, action and actuator-delay buffers, contact history, rally bookkeeping and learner/reference GRU state. After an own fall/fault/out/net/own-side/missed return, it restores the whole batch, replays opponent actions, and samples fresh current-policy learner branches. Post-terminal steps are masked out of PPO; the original forced actions are diagnostic only, never training data.
-- Every rewind probe/branch starts with `sim.reset(soft=False)` followed by the snapshot restore. This canonicalizes PhysX contact caches that root/joint writes alone do not reset. Two restored probes must agree within `--rewind_determinism_tol` or the event is rejected. `Rewind/source_replay_error` separately records divergence from the original continuous trajectory: Isaac does not expose every solver-internal state, so do not interpret a successful branch as bit-exact continuation of that original trajectory. Restore the main terminal state and RNG after branching.
-- Rewind sequences use outcome/own-error/fall/stability/smoothness rewards plus `--rewind_recovery_bonus`; contact shot-quality, serve-margin and miss-proximity shaping remain normal-rollout-only. Opponent-court fractions are unchanged. Full-batch snapshots and two probes plus the requested branches add substantial memory/simulation work, so smoke-test overhead before enabling this on thousands of courts.
+
+#### V3 local failure pool and counterfactual specialist
+
+Failure capture is **disabled by default**. Enable it in the normal full-rally PPO process with `--failure_pool_path`; keep the usual latest-self/history/V2/V1 partitions so local repair does not replace overall training:
+
+```bash
+python scripts/be2e_v3/train_rl_v3.py --headless --device cuda:0 \
+  --init_checkpoint <phase2-init.ckpt> --log_dir logs/be2e_v3/<run> \
+  --export_dir outputs/export_v3/<run> --v1_checkpoint <v1-policy.pt> \
+  --failure_pool_path logs/be2e_v3/<run>/failure_pool.pt \
+  --failure_capture_courts 16 --failure_pool_size 256 \
+  --failure_events_per_iter 8 --failure_max_event_steps 128
+
+python scripts/be2e_v3/train_counterfactual.py --headless --device cuda:0 \
+  --checkpoint <phase2.ckpt> --failure_pool logs/be2e_v3/<run>/failure_pool.pt \
+  --output_dir logs/be2e_v3/<run>-counterfactual \
+  --export_dir outputs/export_v3/<run>-counterfactual \
+  --iterations 1 --cases_per_iter 4 --branches 2 --epochs 4
+
+# Return to complete rallies; critic-only warmup is optional but useful after specialization.
+python scripts/be2e_v3/train_rl_v3.py --headless --device cuda:0 \
+  --init_checkpoint <phase2-init.ckpt> \
+  --resume logs/be2e_v3/<run>-counterfactual/model_final.pt \
+  --ref_anchor_mode resume --resume_critic_warmup_iters 2 \
+  --max_iterations <absolute-final-iteration> \
+  --failure_pool_path logs/be2e_v3/<run>/failure_pool.pt \
+  --log_dir logs/be2e_v3/<run>-continued --export_dir outputs/export_v3/<run>-continued \
+  --v1_checkpoint <v1-policy.pt>
+```
+
+- The ring snapshots only a small stratified set of courts. A case contains one court's root/joint state, actuator targets and delay queues, shuttle/contact/referee state, learner `h`/`last_a`, KL-reference `h`, and a `[T,2,A]` original action tape. Positions are court-local so a case can move to the specialist's court 0. Pool entries are CPU-owned and atomically persisted across iterations/processes.
+- Normal rollouts are never rewound or hard-reset. Other courts' post-reset `scene.write_data_to_sim()` calls are recorded because they also advance explicit actuator delay queues; validation replays those writes at the same boundaries.
+- Incoming-shot cases are **event-anchored, not failure-backward windows**. The first learner decision after opponent contact starts the case; the tape covers movement and swing through learner contact, then continues only to adjudicate the outgoing shot. An untouched in-bounds landing on the learner's side closes a missed-return window. `window_kind` and `learner_contact_offset` record these boundaries. `--failure_max_event_steps` is only a safety cap: incomplete or late suffixes are rejected rather than silently truncated. Opening-serve faults use rally start; falls outside an incoming response retain a bounded stability window.
+- Before training a case, the independent single-court process replays both original action streams. Learner contact must match exactly and no new pre-contact fall is allowed. The failure kind must reproduce; only post-contact shot-outcome timing has a small configurable tolerance (`--source_outcome_tolerance`, default four control steps) for cross-court PhysX drift. Misses/falls get no timing tolerance. Rejected cases do not enter the update. New branches resample only the learner while replaying the opponent tape; this is fixed-context counterfactual learning, not live self-play against a reacting opponent.
+- `--eval_only` measures fresh-branch recovery without updating the model. `--branch_upper_std_scale` and `--branch_leg_std_scale` control directed exploration; both behavior and new-policy Gaussian log-probabilities use the same scales during PPO, so intentional exploration does not appear as a spurious initial KL. Use `--freeze_log_std` for controlled before/after comparisons; full-rally resume restores the actor learning rates.
+- A non-fall branch succeeds only on a clean legal learner hit without a new own failure. A fall case requires the configured consecutive stable steps. Reaching the time boundary is not recovery. Post-contact actions cannot change an outgoing shot: their terminal result is assigned back to contact and those actions are excluded from GAE/PPO/KL/auxiliary losses, while physics continues long enough to adjudicate the ball. Other variable-length padding is masked as well.
+- Use specialist recovery metrics together with complete-rally own-error/stability and self/history/V2/V1 evaluation. A low recovery rate is not evidence of improvement, and a high recovery rate alone is not acceptance evidence.
+- `scripts/be2e_v3/smoke_failure_rewind.py` checks real PhysX exact replay and a diverging branch. Small V2-scene smokes on the 8 GB workstation also need reduced `env.sim.physx.*` Hydra reservations; the specialist sets small-scene reservations itself. Large-scale capture throughput and long-term training benefit remain empirical checks, not unit-test guarantees.
 
 ### Assets and action contracts
 

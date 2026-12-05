@@ -189,37 +189,6 @@ parser.add_argument(
     help="Weight of training-only 4-D physics aux_head loss (land_xy, t_land, should_hit); dropped at export.",
 )
 parser.add_argument("--smooth_coef", type=float, default=-0.0001)
-parser.add_argument(
-    "--rewind_branches",
-    type=int,
-    default=0,
-    help="Fresh current-policy counterfactual branches per failure event (0 disables).",
-)
-parser.add_argument(
-    "--rewind_steps", type=int, default=32, help="Pre-failure rewind horizon; must divide into chunk_len chunks."
-)
-parser.add_argument("--rewind_max_cases", type=int, default=4, help="Maximum failed courts trained per rewind event.")
-parser.add_argument(
-    "--rewind_events_per_iter", type=int, default=1, help="Bound branch simulation cost per PPO iteration."
-)
-parser.add_argument(
-    "--rewind_recovery_bonus",
-    type=float,
-    default=0.5,
-    help="Reward for reaching the original failure time without an own error in a branch.",
-)
-parser.add_argument(
-    "--rewind_advantage_weight",
-    type=float,
-    default=1.0,
-    help="Relative normalized advantage weight for rewind sequences.",
-)
-parser.add_argument(
-    "--rewind_determinism_tol",
-    type=float,
-    default=1e-4,
-    help="Reject a rewind event if two restored exact-action probes exceed this root-state error.",
-)
 parser.add_argument("--pre_rollout_steps", type=int, default=150, help="Steady-state desync steps before iter 0.")
 parser.add_argument(
     "--det_eval_interval", type=int, default=15, help="Periodic zero-noise eval interval (0 to disable)."
@@ -250,6 +219,30 @@ parser.add_argument(
     "--eval_resume_only",
     action="store_true",
     help="Evaluate a resumed checkpoint from a fresh start and record losses by opponent.",
+)
+parser.add_argument(
+    "--failure_pool_path",
+    default="",
+    help="Enable local failure capture and persist this cross-iteration pool (empty disables).",
+)
+parser.add_argument(
+    "--failure_capture_courts", type=int, default=16, help="Instrumented courts, stratified by opponent."
+)
+parser.add_argument("--failure_pool_size", type=int, default=256)
+parser.add_argument("--failure_events_per_iter", type=int, default=8)
+parser.add_argument(
+    "--failure_max_event_steps",
+    "--rewind_steps",
+    dest="failure_max_event_steps",
+    type=int,
+    default=128,
+    help="Safety cap for a complete opponent-hit/rally event window at 50 Hz (not a failure-backward offset).",
+)
+parser.add_argument(
+    "--failure_miss_max_dist",
+    type=float,
+    default=1.5,
+    help="Only classify missed returns within this racket/ball approach distance as own failures (m).",
 )
 parser.add_argument("--swanlab", action="store_true")
 parser.add_argument("--swanlab_project", default="badmintonlab-be2e-v3")
@@ -287,21 +280,13 @@ if not math.isfinite(args_cli.eval_v2_weight) or not (0.0 <= args_cli.eval_v2_we
     parser.error("--eval_v2_weight must be in [0, 1]")
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
-if args_cli.rewind_branches < 0 or args_cli.rewind_branches == 1:
-    parser.error("--rewind_branches must be 0 (disabled) or >= 2 fresh alternative branches")
-if args_cli.rewind_branches > 0:
-    if args_cli.rewind_steps < 1 or args_cli.rewind_steps % args_cli.chunk_len != 0:
-        parser.error("--rewind_steps must be positive and divisible by --chunk_len")
-    if args_cli.rewind_steps > args_cli.horizon:
-        parser.error("--rewind_steps cannot exceed --horizon")
-    if args_cli.rewind_max_cases < 1 or args_cli.rewind_events_per_iter < 1:
-        parser.error("--rewind_max_cases and --rewind_events_per_iter must be positive")
-    if not math.isfinite(args_cli.rewind_recovery_bonus) or args_cli.rewind_recovery_bonus < 0.0:
-        parser.error("--rewind_recovery_bonus must be finite and non-negative")
-    if not math.isfinite(args_cli.rewind_advantage_weight) or args_cli.rewind_advantage_weight < 0.0:
-        parser.error("--rewind_advantage_weight must be finite and non-negative")
-    if not math.isfinite(args_cli.rewind_determinism_tol) or args_cli.rewind_determinism_tol <= 0.0:
-        parser.error("--rewind_determinism_tol must be finite and positive")
+if args_cli.failure_pool_path:
+    if args_cli.failure_capture_courts < 1 or args_cli.failure_pool_size < 1:
+        parser.error("--failure_capture_courts and --failure_pool_size must be positive")
+    if args_cli.failure_events_per_iter < 1 or args_cli.failure_max_event_steps < 1:
+        parser.error("--failure_events_per_iter and --failure_max_event_steps must be positive")
+    if not math.isfinite(args_cli.failure_miss_max_dist) or args_cli.failure_miss_max_dist <= 0.0:
+        parser.error("--failure_miss_max_dist must be finite and positive")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
     args_cli.frac_self + args_cli.frac_hist + args_cli.frac_v2 + args_cli.frac_v1 <= 0.0
 ):
@@ -327,17 +312,18 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
     preprocess_raw_115_to_140,
 )
 from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
+    CONTACT_OUTCOME_KINDS,
+    FailureCasePool,
     FailureRewindRing,
     RewindRecord,
     attribute_own_failures,
     capture_court_state,
-    capture_torch_rng,
-    compute_gae,
-    masked_mean,
-    masked_whiten,
-    restore_court_state,
-    restore_torch_rng,
-    select_rewind_cases,
+    failure_kind_from_attribution,
+    sample_clipped_gaussian,
+    stratified_capture_ids,
+)
+from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
+    gaussian_log_prob as _gaussian_log_prob,
 )
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
     compute_ballistic_aux_loss,
@@ -371,12 +357,6 @@ def _cosine_sched(it: int, start_it: int, total_iters: int, v_start: float, v_en
     span = max(1, total_iters - 1 - start_it)
     frac = min(1.0, max(0.0, float(it - start_it) / float(span)))
     return v_end + 0.5 * (v_start - v_end) * (1.0 + math.cos(math.pi * frac))
-
-
-def _gaussian_log_prob(actions: torch.Tensor, mu: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
-    var = std.square().clamp_min(1e-8)
-    log_scale = torch.log(std.clamp_min(1e-6))
-    return (-0.5 * ((actions - mu).square() / var + 2.0 * log_scale + math.log(2.0 * math.pi))).sum(dim=-1)
 
 
 def _init_swanlab(args: argparse.Namespace, config: dict):
@@ -512,6 +492,12 @@ def main(env_cfg, _agent_cfg):
             "kl_anchor_leg_start": args_cli.kl_anchor_leg_start,
             "kl_anchor_upper_start": args_cli.kl_anchor_upper_start,
             "init_checkpoint": args_cli.init_checkpoint,
+            "failure_pool_path": args_cli.failure_pool_path,
+            "failure_capture_courts": args_cli.failure_capture_courts,
+            "failure_pool_size": args_cli.failure_pool_size,
+            "failure_events_per_iter": args_cli.failure_events_per_iter,
+            "failure_max_event_steps": args_cli.failure_max_event_steps,
+            "failure_miss_max_dist": args_cli.failure_miss_max_dist,
             **reward_weights,
         },
     )
@@ -640,6 +626,28 @@ def main(env_cfg, _agent_cfg):
         v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval() if n_v1 > 0 else None
 
         all_courts = torch.arange(n_courts, dtype=torch.long, device=dev)
+        failure_pool = None
+        failure_capture_ids = torch.empty(0, dtype=torch.long, device=dev)
+        if args_cli.failure_pool_path:
+            failure_pool_path = Path(args_cli.failure_pool_path).expanduser().resolve()
+            failure_pool = (
+                FailureCasePool.load(failure_pool_path)
+                if failure_pool_path.is_file()
+                else FailureCasePool(args_cli.failure_pool_size, args_cli.failure_max_event_steps)
+            )
+            if failure_pool.max_event_steps != args_cli.failure_max_event_steps:
+                raise ValueError(
+                    f"Pool max_event_steps={failure_pool.max_event_steps} != "
+                    f"requested {args_cli.failure_max_event_steps}"
+                )
+            failure_capture_ids = stratified_capture_ids(
+                (n_self, n_hist, n_v2, n_v1), args_cli.failure_capture_courts
+            ).to(dev)
+            print(
+                f"[RL-V3] Failure capture: {len(failure_capture_ids)} courts, "
+                f"pool={len(failure_pool)}/{failure_pool.capacity}, path={failure_pool_path}",
+                flush=True,
+            )
         self_courts = all_courts[:c_self_end]
         hist_courts = all_courts[c_self_end:c_hist_end]
         v2_courts = all_courts[c_hist_end:c_v2_end]
@@ -668,7 +676,12 @@ def main(env_cfg, _agent_cfg):
         court_fell = torch.zeros((n_courts, 2), dtype=torch.bool, device=dev)
         first_fall_phase = torch.full((n_courts, 2), -1, dtype=torch.long, device=dev)
         court_min_rk_dist = torch.full((n_courts,), 9.9, device=dev)
-        court_age = torch.zeros((n_courts,), dtype=torch.long, device=dev)
+        court_age = torch.zeros(n_courts, dtype=torch.long, device=dev)
+        # Incoming-shot windows begin at the first decision after opponent contact.
+        # Ages are zero-based offsets into the ring; -1 means no active window.
+        incoming_age = torch.full((n_courts,), -1, dtype=torch.long, device=dev)
+        incoming_pending = torch.zeros(n_courts, dtype=torch.bool, device=dev)
+        incoming_contact_age = torch.full((n_courts,), -1, dtype=torch.long, device=dev)
 
         # Rollout storage
         h_steps = int(args_cli.horizon)
@@ -685,13 +698,124 @@ def main(env_cfg, _agent_cfg):
         buf_dones = torch.empty((h_steps, n_courts), dtype=torch.bool, device=dev)
         buf_ref_mu = torch.empty((h_steps, n_courts, E2E_ACTION_DIM), device=dev)
         buf_h_inits = torch.empty((n_chunks_per_court, n_courts, hidden_dim), device=dev)
-        rewind_ring = FailureRewindRing(args_cli.rewind_steps) if args_cli.rewind_branches > 0 else None
-        rewind_events_used = 0
+        failure_ring = FailureRewindRing(args_cli.failure_max_event_steps) if failure_pool is not None else None
+        failure_run_id = f"{time.time_ns():x}"
+        failure_capture_counts = {name: 0 for name in ("fall", "foul", "out", "net", "own_side", "missed_return")}
+        failure_window_rejections = {
+            name: 0
+            for name in ("missing_incoming", "missing_contact", "inconsistent_miss", "window_overrun", "invalid_window")
+        }
 
-        def _learner_features_priv(
-            court_ids: torch.Tensor, l_raw: torch.Tensor, last_a: torch.Tensor
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-            feats, _ = preprocess_raw_115_to_140(l_raw, last_a)
+        def _opponent_group(court_id: int) -> str:
+            if court_id < c_self_end:
+                return "self"
+            if court_id < c_hist_end:
+                return "hist"
+            if court_id < c_v2_end:
+                return "v2"
+            return "v1"
+
+        def _capture_failure_cases(
+            it: int,
+            step: int,
+            newly_fell_learner: torch.Tensor,
+            done_mask: torch.Tensor,
+            tout_mask: torch.Tensor,
+            max_new: int,
+        ) -> int:
+            """Move only failed instrumented courts to the persistent CPU pool."""
+            if failure_ring is None or failure_pool is None or len(failure_capture_ids) == 0:
+                return 0
+            terminal = attribute_own_failures(
+                done_mask=done_mask[failure_capture_ids],
+                tout_mask=tout_mask[failure_capture_ids],
+                rally_loser=base.rally_loser[failure_capture_ids],
+                learner_side=learner_side[failure_capture_ids],
+                learner_fell=court_fell[failure_capture_ids, learner_side[failure_capture_ids]],
+                serve_height_fault=base.serve_height_fault[failure_capture_ids],
+                double_hit_fault=base.double_hit_fault[failure_capture_ids],
+                out_fault=base.out_fault[failure_capture_ids],
+                net_fault=base.net_fault[failure_capture_ids],
+                shuttle_landed=base.shuttle_landed[failure_capture_ids],
+                last_hitter=base.last_hitter[failure_capture_ids],
+                racket_distance=court_min_rk_dist[failure_capture_ids],
+                max_racket_distance=args_cli.failure_miss_max_dist,
+            )
+            added = 0
+            for local_idx, global_id_t in enumerate(failure_capture_ids):
+                if added >= max_new:
+                    break
+                global_id = int(global_id_t)
+                kinds = []
+                if bool(newly_fell_learner[global_id]):
+                    kinds.append("fall")
+                terminal_kind = failure_kind_from_attribution(terminal, local_idx)
+                if terminal_kind is not None and terminal_kind not in kinds:
+                    kinds.append(terminal_kind)
+                for kind in kinds:
+                    needs_incoming = kind in ("out", "net", "own_side", "missed_return") or (
+                        kind == "foul" and bool(base.double_hit_fault[global_id])
+                    )
+                    use_incoming = int(incoming_age[global_id]) >= 0 and (needs_incoming or kind == "fall")
+                    contact_offset = -1
+                    require_full = True
+                    if use_incoming:
+                        length = int(incoming_age[global_id]) + 1
+                        window_kind = "opponent_hit"
+                        contact_offset = int(incoming_contact_age[global_id])
+                        if kind in CONTACT_OUTCOME_KINDS and contact_offset < 0:
+                            failure_window_rejections["missing_contact"] += 1
+                            continue
+                        if kind == "missed_return" and contact_offset >= 0:
+                            failure_window_rejections["inconsistent_miss"] += 1
+                            continue
+                    elif needs_incoming:
+                        failure_window_rejections["missing_incoming"] += 1
+                        continue
+                    elif kind == "foul":
+                        # Opening-serve faults have no opponent-hit predecessor.
+                        length = int(court_age[global_id])
+                        window_kind = "rally_start"
+                    else:
+                        # A fall outside an incoming-shot response keeps a bounded stability window.
+                        length = int(court_age[global_id])
+                        window_kind = "pre_fall"
+                        require_full = False
+                    case_id = f"{failure_run_id}-i{it:06d}-s{step:04d}-c{global_id:05d}-{kind}"
+                    case = failure_ring.make_case(
+                        local_idx,
+                        length,
+                        case_id=case_id,
+                        learner_side=int(learner_side[global_id]),
+                        opponent_group=_opponent_group(global_id),
+                        failure_kind=kind,
+                        source_court=global_id,
+                        source_iteration=it,
+                        source_step=step,
+                        window_kind=window_kind,
+                        learner_contact_offset=contact_offset,
+                        require_full_window=require_full,
+                    )
+                    if case is None:
+                        reason = "window_overrun" if require_full and length > len(failure_ring) else "invalid_window"
+                        failure_window_rejections[reason] += 1
+                        continue
+                    case.metadata["miss_max_dist"] = float(args_cli.failure_miss_max_dist)
+                    case.metadata["opponent_hit_source_step"] = (
+                        step - int(incoming_age[global_id]) - 1 if window_kind == "opponent_hit" else -1
+                    )
+                    case.metadata["failure_offset"] = case.length - 1
+                    if failure_pool.add(case):
+                        failure_capture_counts[kind] += 1
+                        added += 1
+                        break
+            return added
+
+        def _extract_learner_inputs(r0: torch.Tensor, r1: torch.Tensor, rst: torch.Tensor):
+            raw_both = torch.stack((r0, r1), dim=1)
+            l_raw = raw_both[all_courts, learner_side]
+            la = torch.where(rst.unsqueeze(-1), torch.zeros_like(learner_last_a), learner_last_a)
+            feats, _ = preprocess_raw_115_to_140(l_raw, la)
             # Extract canonical kinematics from feats for privileged critic
             ball_pos_c = feats[:, 125:128]
             ball_vel_c = feats[:, 128:131]
@@ -703,8 +827,8 @@ def main(env_cfg, _agent_cfg):
             opp_grav_b = feats[:, 122:125]
             priv = build_privileged_critic_feats(
                 base,
-                court_ids,
-                learner_side[court_ids],
+                all_courts,
+                learner_side,
                 ball_pos_c,
                 ball_vel_c,
                 pelvis_pos_c,
@@ -714,13 +838,6 @@ def main(env_cfg, _agent_cfg):
                 opp_pos_c,
                 opp_grav_b,
             )
-            return feats, priv
-
-        def _extract_learner_inputs(r0: torch.Tensor, r1: torch.Tensor, rst: torch.Tensor):
-            raw_both = torch.stack((r0, r1), dim=1)
-            l_raw = raw_both[all_courts, learner_side]
-            la = torch.where(rst.unsqueeze(-1), torch.zeros_like(learner_last_a), learner_last_a)
-            feats, priv = _learner_features_priv(all_courts, l_raw, la)
             return raw_both, l_raw, feats, priv
 
         def _sample_hist_slots(k: int) -> torch.Tensor:
@@ -795,314 +912,6 @@ def main(env_cfg, _agent_cfg):
 
             return act_both
 
-        @torch.no_grad()
-        def _run_failure_rewind(failure) -> tuple[dict | None, dict]:
-            """Replay one global pre-failure window and branch only selected learners.
-
-            Opponent actions and non-selected courts replay their original actions. Two cheap
-            physics-only probes verify that restoring the reconstructed state is repeatable.
-            Every training branch then draws fresh current-policy actions and log probabilities;
-            forced original learner actions are diagnostic only and never enter PPO.
-            """
-            stats = {
-                "events": 0.0,
-                "branches": 0.0,
-                "cases": 0.0,
-                "samples": 0.0,
-                "recoveries": 0.0,
-                "own_errors": 0.0,
-                "rejected": 0.0,
-                "determinism_error": 0.0,
-                "source_replay_error": 0.0,
-                "first_bad_step": -1.0,
-            }
-            if rewind_ring is None or len(rewind_ring) != args_cli.rewind_steps:
-                return None, stats
-            start, records = rewind_ring.window()
-            start_fell = start.court_fell[all_courts, learner_side]
-            case_ids = select_rewind_cases(
-                failure.any,
-                court_age,
-                min_age=args_cli.rewind_steps,
-                max_cases=args_cli.rewind_max_cases,
-                start_fell=start_fell,
-            )
-            if len(case_ids) == 0:
-                return None, stats
-
-            terminal_state = capture_court_state(base)
-            main_rng = capture_torch_rng(dev)
-            k_steps = len(records)
-            n_cases = len(case_ids)
-            case_side = learner_side[case_ids]
-            case_arange = torch.arange(n_cases, device=dev)
-            rw_chunks = k_steps // c_len
-            branches: list[dict] = []
-
-            def _root_error(reference) -> torch.Tensor:
-                error = torch.zeros((), device=dev)
-                for s in (0, 1):
-                    error = torch.maximum(
-                        error,
-                        (
-                            base._robots[s].data.root_state_w[case_ids]
-                            - reference.tensors[f"robot_{s}.root_state_w"][case_ids]
-                        )
-                        .abs()
-                        .amax(),
-                    )
-                return torch.maximum(
-                    error,
-                    (base._shuttle.data.root_state_w[case_ids] - reference.tensors["shuttle.root_state_w"][case_ids])
-                    .abs()
-                    .amax(),
-                )
-
-            def _restore_rewind_start() -> None:
-                # Make the pre-restore contact/cache state identical for every probe and branch.
-                restore_court_state(base, terminal_state, reset_sim=True)
-                restore_court_state(base, start.state)
-
-            try:
-                # PhysX does not expose contact-solver warm-start state. Compare the reconstructed
-                # rollout to the source for diagnostics, then require two reconstructed rollouts
-                # to match each other before any counterfactual data is accepted.
-                _restore_rewind_start()
-                probe_trace = []
-                for record in records:
-                    raw_env.step(torch.cat((record.action_both[:, 0], record.action_both[:, 1]), dim=-1))
-                    probe_trace.append(
-                        tuple(asset.data.root_state_w[case_ids].clone() for asset in (*base._robots, base._shuttle))
-                    )
-                stats["source_replay_error"] = float(_root_error(terminal_state).item())
-
-                _restore_rewind_start()
-                repeated_trace = []
-                for record in records:
-                    raw_env.step(torch.cat((record.action_both[:, 0], record.action_both[:, 1]), dim=-1))
-                    repeated_trace.append(
-                        tuple(asset.data.root_state_w[case_ids].clone() for asset in (*base._robots, base._shuttle))
-                    )
-                probe_roots = torch.stack([torch.stack(step) for step in probe_trace])
-                repeated_roots = torch.stack([torch.stack(step) for step in repeated_trace])
-                step_errors = (probe_roots - repeated_roots).abs().amax(dim=(1, 2, 3))
-                stats["determinism_error"] = float(step_errors.max().item())
-                bad_steps = (step_errors > args_cli.rewind_determinism_tol).nonzero(as_tuple=False)
-                if len(bad_steps) > 0:
-                    stats["first_bad_step"] = float(bad_steps[0, 0].item())
-                if stats["determinism_error"] > args_cli.rewind_determinism_tol:
-                    stats["rejected"] = 1.0
-                    return None, stats
-
-                for _ in range(args_cli.rewind_branches):
-                    _restore_rewind_start()
-                    h = start.learner_h[case_ids].clone()
-                    last_a = start.learner_last_a[case_ids].clone()
-                    ref_h_local = start.ref_h[case_ids].clone()
-                    resets = start.court_reset[case_ids].clone()
-                    fell = start.court_fell[case_ids].clone()
-                    active = torch.ones(n_cases, dtype=torch.bool, device=dev)
-                    had_failure = torch.zeros(n_cases, dtype=torch.bool, device=dev)
-                    had_win = torch.zeros(n_cases, dtype=torch.bool, device=dev)
-                    recovered = torch.zeros(n_cases, dtype=torch.bool, device=dev)
-
-                    rb = {
-                        "feats": torch.empty((k_steps, n_cases, E2E_FEAT_DIM), device=dev),
-                        "priv": torch.empty((k_steps, n_cases, PRIV_CRITIC_EXTRA_DIM), device=dev),
-                        "resets": torch.empty((k_steps, n_cases), dtype=torch.bool, device=dev),
-                        "actions": torch.empty((k_steps, n_cases, E2E_ACTION_DIM), device=dev),
-                        "old_mu": torch.empty((k_steps, n_cases, E2E_ACTION_DIM), device=dev),
-                        "logp": torch.empty((k_steps, n_cases), device=dev),
-                        "values": torch.empty((k_steps, n_cases), device=dev),
-                        "rewards": torch.empty((k_steps, n_cases), device=dev),
-                        "dones": torch.empty((k_steps, n_cases), dtype=torch.bool, device=dev),
-                        "ref_mu": torch.empty((k_steps, n_cases, E2E_ACTION_DIM), device=dev),
-                        "mask": torch.empty((k_steps, n_cases), dtype=torch.bool, device=dev),
-                        "h_inits": torch.empty((rw_chunks, n_cases, hidden_dim), device=dev),
-                    }
-                    for t, record in enumerate(records):
-                        if t % c_len == 0:
-                            rb["h_inits"][t // c_len] = h
-                        # The extractor always returns all courts; pass full reset flags and select cases afterwards.
-                        full_reset = torch.zeros(n_courts, dtype=torch.bool, device=dev)
-                        full_reset[case_ids] = resets
-                        raw_both = torch.stack(
-                            (extractor.build_raw_115(0, full_reset), extractor.build_raw_115(1, full_reset)), dim=1
-                        )
-                        l_raw = raw_both[case_ids, case_side]
-                        la = torch.where(resets.unsqueeze(-1), torch.zeros_like(last_a), last_a)
-                        feats, priv = _learner_features_priv(case_ids, l_raw, la)
-                        mu, h_next, _ = student.step_features(feats, h, resets)
-                        val = critic(student.obs_norm(feats), student.gru_ln(h_next), priv)
-                        ref_mu, ref_h_next, _ = ref_actor.step_features(feats, ref_h_local, resets)
-
-                        original_a = record.action_both[case_ids, case_side]
-                        noise = torch.zeros_like(mu)
-                        noise[:, active_idx_t] = old_std_active * torch.randn((n_cases, len(active_idx_t)), device=dev)
-                        sampled = (mu + noise).clamp(-6.0, 6.0)
-                        act = torch.where(active.unsqueeze(-1), sampled, original_a)
-                        logp = _gaussian_log_prob(act[:, active_idx_t], mu[:, active_idx_t], old_std_active)
-                        action_both = record.action_both.clone()
-                        action_both[case_ids, case_side] = act
-
-                        rew = (
-                            args_cli.smooth_coef
-                            * (act - last_a).square().sum(dim=-1)
-                            * (~resets).float()
-                            * active.float()
-                        )
-                        _, _, terminated, truncated, _ = raw_env.step(
-                            torch.cat((action_both[:, 0], action_both[:, 1]), dim=-1)
-                        )
-                        origins = base.scene.env_origins[case_ids]
-                        newly_fell_learner = torch.zeros(n_cases, dtype=torch.bool, device=dev)
-                        for s in (0, 1):
-                            rd = base._robots[s].data
-                            h_rel = rd.root_pos_w[case_ids, 2] - origins[:, 2]
-                            tilt = torch.acos((-rd.projected_gravity_b[case_ids, 2]).clamp(-1.0, 1.0))
-                            already_fell = fell[:, s]
-                            is_learner_s = case_side == s
-                            if (
-                                args_cli.tilt_margin_coef != 0.0
-                                or args_cli.height_margin_coef != 0.0
-                                or args_cli.brake_angvel_coef != 0.0
-                            ):
-                                stab = stability_margin_penalty(
-                                    h_rel,
-                                    tilt,
-                                    rd.root_ang_vel_b[case_ids, :2].norm(dim=-1),
-                                    already_fell,
-                                    dt=float(base.step_dt),
-                                    tilt_margin_rad=args_cli.tilt_margin_rad,
-                                    tilt_coef=args_cli.tilt_margin_coef,
-                                    height_margin_m=args_cli.height_margin_m,
-                                    height_coef=args_cli.height_margin_coef,
-                                    brake_angvel_coef=args_cli.brake_angvel_coef,
-                                )
-                                rew += stab * is_learner_s.float() * active.float()
-                            newly = (~already_fell) & ((h_rel < 0.45) | (tilt > 1.25))
-                            fell[:, s] |= newly
-                            newly_fell_learner |= newly & is_learner_s
-                            rew += args_cli.fall_penalty * (newly & is_learner_s & active).float()
-
-                        term_case = base.rally_resolved[case_ids] | terminated[case_ids]
-                        tout_case = (~term_case) & truncated[case_ids]
-                        done_case = term_case | tout_case
-                        learner_fell_now = fell[case_arange, case_side]
-                        outcome = attribute_own_failures(
-                            done_mask=done_case,
-                            tout_mask=tout_case,
-                            rally_loser=base.rally_loser[case_ids],
-                            learner_side=case_side,
-                            learner_fell=learner_fell_now,
-                            serve_height_fault=base.serve_height_fault[case_ids],
-                            double_hit_fault=base.double_hit_fault[case_ids],
-                            out_fault=base.out_fault[case_ids],
-                            net_fault=base.net_fault[case_ids],
-                            shuttle_landed=base.shuttle_landed[case_ids],
-                            last_hitter=base.last_hitter[case_ids],
-                        )
-                        rew += rally_win_loss_reward(
-                            outcome.won,
-                            outcome.lost,
-                            learner_fell_now,
-                            win_reward=args_cli.win_reward,
-                            void_win_on_fall=args_cli.void_win_on_fall,
-                        )
-                        foul = base.serve_height_fault[case_ids] | base.double_hit_fault[case_ids]
-                        rew += args_cli.fault_penalty * (outcome.lost & foul).float()
-                        rew += args_cli.out_penalty * (outcome.lost & base.out_fault[case_ids]).float()
-                        rew += args_cli.net_penalty * (outcome.lost & base.net_fault[case_ids]).float()
-                        own_side = own_side_landing_loss(
-                            base.shuttle_landed[case_ids],
-                            base.rally_loser[case_ids],
-                            base.last_hitter[case_ids],
-                            foul | base.out_fault[case_ids] | base.net_fault[case_ids],
-                        )
-                        if args_cli.own_side_landing_penalty:
-                            rew += args_cli.own_side_landing_penalty * (outcome.lost & own_side).float()
-
-                        rb["feats"][t] = feats
-                        rb["priv"][t] = priv
-                        rb["resets"][t] = resets
-                        rb["actions"][t] = act
-                        rb["old_mu"][t] = mu
-                        rb["logp"][t] = logp
-                        rb["values"][t] = val
-                        rb["dones"][t] = done_case
-                        rb["ref_mu"][t] = ref_mu
-                        rb["mask"][t] = active
-
-                        h = h_next.detach()
-                        last_a = act.detach()
-                        ref_h_local = ref_h_next.detach()
-                        had_failure |= outcome.any | (newly_fell_learner & active)
-                        had_win |= outcome.won
-
-                        if bool(tout_case.any().item()):
-                            z_rst = torch.zeros_like(resets)
-                            raw_both_t = torch.stack(
-                                (
-                                    extractor.build_raw_115(0, z_rst.new_zeros(n_courts)),
-                                    extractor.build_raw_115(1, z_rst.new_zeros(n_courts)),
-                                ),
-                                dim=1,
-                            )
-                            raw_t = raw_both_t[case_ids, case_side]
-                            feats_t, priv_t = _learner_features_priv(case_ids, raw_t, last_a)
-                            _, h_t, _ = student.step_features(feats_t, h, z_rst)
-                            v_t = critic(student.obs_norm(feats_t), student.gru_ln(h_t), priv_t)
-                            rew = torch.where(tout_case, rew + args_cli.gamma * v_t, rew)
-
-                        if t == k_steps - 1:
-                            recovered = active & ~done_case & ~had_failure
-                            rew += args_cli.rewind_recovery_bonus * recovered.float()
-                        rb["rewards"][t] = torch.where(active, rew, torch.zeros_like(rew))
-                        active = active & ~done_case
-                        resets = done_case
-
-                    z_rst = torch.zeros(n_cases, dtype=torch.bool, device=dev)
-                    raw_both_end = torch.stack(
-                        (
-                            extractor.build_raw_115(0, torch.zeros(n_courts, dtype=torch.bool, device=dev)),
-                            extractor.build_raw_115(1, torch.zeros(n_courts, dtype=torch.bool, device=dev)),
-                        ),
-                        dim=1,
-                    )
-                    feats_end, priv_end = _learner_features_priv(case_ids, raw_both_end[case_ids, case_side], last_a)
-                    _, h_end, _ = student.step_features(feats_end, h, z_rst)
-                    rb["next_value"] = critic(student.obs_norm(feats_end), student.gru_ln(h_end), priv_end)
-                    branches.append(rb)
-                    stats["branches"] += 1.0
-                    stats["samples"] += float(n_cases)
-                    success = recovered | (had_win & ~had_failure)
-                    stats["recoveries"] += float(success.sum().item())
-                    stats["own_errors"] += float(had_failure.sum().item())
-            finally:
-                restore_court_state(base, terminal_state, reset_sim=True)
-                restore_torch_rng(main_rng, dev)
-
-            result = {}
-            for key in (
-                "feats",
-                "priv",
-                "resets",
-                "actions",
-                "old_mu",
-                "logp",
-                "values",
-                "rewards",
-                "dones",
-                "ref_mu",
-                "mask",
-            ):
-                result[key] = torch.cat([b[key] for b in branches], dim=1)
-            result["h_inits"] = torch.cat([b["h_inits"] for b in branches], dim=1)
-            result["next_value"] = torch.cat([b["next_value"] for b in branches], dim=0)
-            stats["events"] = 1.0
-            stats["cases"] = float(n_cases)
-            return result, stats
-
         def _compute_eval_score(
             win_v1: float,
             win_v2: float,
@@ -1123,8 +932,14 @@ def main(env_cfg, _agent_cfg):
             return win_term - 3.0 * (shf + dhf) - 1.5 * fall - float(args_cli.eval_own_err_weight) * own_unforced
 
         def _run_det_eval(n_steps: int, *, record: bool = True, audit: bool = False) -> dict:
-            """Advance the live courts with deterministic actions and optionally tally outcomes."""
+            """Advance live courts deterministically; invalidate uncaptured rewind history."""
             nonlocal court_reset, learner_h, learner_last_a, ref_h
+            if failure_ring is not None:
+                failure_ring.clear()
+                court_age.zero_()
+                incoming_age.fill_(-1)
+                incoming_pending.zero_()
+                incoming_contact_age.fill_(-1)
             student.eval()
             d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
             d_rallies = 0
@@ -1330,6 +1145,9 @@ def main(env_cfg, _agent_cfg):
                         first_fall_phase[done_ids] = -1
                         court_min_rk_dist[done_ids] = 9.9
                         court_age[done_ids] = 0
+                        incoming_age[done_ids] = -1
+                        incoming_pending[done_ids] = False
+                        incoming_contact_age[done_ids] = -1
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:
@@ -1476,22 +1294,7 @@ def main(env_cfg, _agent_cfg):
             ep_shot_rew_sum = 0.0
             ep_shot_clean = 0
             ep_shot_n = 0
-            rewind_events_used = 0
-            rewind_batches: list[dict] = []
-            rewind_stats = {
-                "events": 0.0,
-                "branches": 0.0,
-                "cases": 0.0,
-                "samples": 0.0,
-                "recoveries": 0.0,
-                "own_errors": 0.0,
-                "rejected": 0.0,
-                "determinism_error": 0.0,
-                "source_replay_error": 0.0,
-                "first_bad_step": -1.0,
-            }
-            if rewind_ring is not None:
-                rewind_ring.clear()
+            failure_events_this_iter = 0
             use_shot_shaping = (
                 args_cli.clean_shot_bonus != 0.0
                 or args_cli.shot_net_margin_coef != 0.0
@@ -1522,11 +1325,8 @@ def main(env_cfg, _agent_cfg):
                     val = critic(student.obs_norm(feats), h_next_norm, priv)
                     ref_mu, ref_h_next, _ = ref_actor.step_features(feats, ref_h, court_reset)
 
-                    # Sample ONLY on 21 active body joints (head joints are deterministic & excluded from PPO)
-                    noise = torch.zeros_like(mu)
-                    noise[:, active_idx_t] = old_std_active * torch.randn((n_courts, len(active_idx_t)), device=dev)
-                    act = (mu + noise).clamp(-6.0, 6.0)
-                    logp = _gaussian_log_prob(act[:, active_idx_t], mu[:, active_idx_t], old_std_active)
+                    # PPO scores the Gaussian latent; clipping is only the actuator interface.
+                    latent, act, logp = sample_clipped_gaussian(mu, old_std_active, active_idx_t)
 
                     # Opponents: self (0..c_self_end), hist (c_self_end..c_hist_end), V2, V1
                     opp_side = 1 - learner_side
@@ -1537,26 +1337,36 @@ def main(env_cfg, _agent_cfg):
                         args_cli.smooth_coef * (act - learner_last_a).square().sum(dim=-1) * (~court_reset).float()
                     )
                     ball_z_before = base._shuttle.data.root_pos_w[:, 2] - base.scene.env_origins[:, 2]
-
-                    if rewind_ring is not None and rewind_events_used < args_cli.rewind_events_per_iter:
-                        rewind_ring.append(
+                    if failure_ring is not None:
+                        incoming_age[court_reset] = -1
+                        incoming_contact_age[court_reset] = -1
+                        incoming_pending[court_reset] = False
+                        start_incoming = incoming_pending & ~court_reset
+                        continue_incoming = (incoming_age >= 0) & ~court_reset & ~start_incoming
+                        incoming_age[continue_incoming] += 1
+                        incoming_age[start_incoming] = 0
+                        incoming_contact_age[start_incoming] = -1
+                        incoming_pending.zero_()
+                        failure_ring.append(
                             RewindRecord(
-                                state=capture_court_state(base),
-                                action_both=act_both,
-                                learner_h=learner_h,
-                                learner_last_a=learner_last_a,
-                                ref_h=ref_h,
-                                court_reset=court_reset,
-                                court_fell=court_fell,
-                                court_min_rk_dist=court_min_rk_dist,
+                                state=capture_court_state(base, failure_capture_ids),
+                                action_both=act_both[failure_capture_ids],
+                                learner_h=learner_h[failure_capture_ids],
+                                learner_last_a=learner_last_a[failure_capture_ids],
+                                ref_h=ref_h[failure_capture_ids],
+                                court_reset=court_reset[failure_capture_ids],
+                                court_fell=court_fell[failure_capture_ids],
+                                min_racket_distance=court_min_rk_dist[failure_capture_ids],
                             )
                         )
+
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
                     court_age += 1
 
                     # Per-step rewards
                     rew = smooth_rew.clone()
                     origins = base.scene.env_origins
+                    newly_fell_learner = torch.zeros(n_courts, dtype=torch.bool, device=dev)
                     for s in (0, 1):
                         rd = base._robots[s].data
                         h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
@@ -1585,11 +1395,15 @@ def main(env_cfg, _agent_cfg):
                             rew += stab_l
                             ep_stab_pen_sum += float(stab_l.sum().item())
                         newly_fell = (~already_fell) & ((h_rel < 0.45) | (tilt > 1.25))
+                        newly_fell_learner |= newly_fell & is_learner_s
                         court_fell[:, s] |= newly_fell
                         rew += args_cli.fall_penalty * (newly_fell & is_learner_s).float()
 
                     learner_just_hit = base.just_hit[all_courts, learner_side]
-                    if args_cli.miss_prox_coef != 0.0:
+                    if failure_ring is not None:
+                        contact_now = learner_just_hit & (incoming_age >= 0)
+                        incoming_contact_age[contact_now] = incoming_age[contact_now]
+                    if args_cli.miss_prox_coef != 0.0 or failure_ring is not None:
                         opp_just_hit = base.just_hit[all_courts, 1 - learner_side]
                         if bool(opp_just_hit.any().item()):
                             court_min_rk_dist = torch.where(
@@ -1724,7 +1538,7 @@ def main(env_cfg, _agent_cfg):
                     buf_feats[step] = feats
                     buf_priv[step] = priv
                     buf_resets[step] = court_reset
-                    buf_actions[step] = act
+                    buf_actions[step] = latent
                     buf_old_mu[step] = mu
                     buf_logp[step] = logp
                     buf_values[step] = val
@@ -1746,48 +1560,22 @@ def main(env_cfg, _agent_cfg):
                         rew = torch.where(tout_mask, rew + args_cli.gamma * v_t_next, rew)
 
                     buf_rewards[step] = rew
-
                     if (
-                        rewind_ring is not None
-                        and rewind_events_used < args_cli.rewind_events_per_iter
-                        and bool(done_mask.any().item())
+                        failure_ring is not None
+                        and failure_events_this_iter < args_cli.failure_events_per_iter
+                        and bool((newly_fell_learner | done_mask).any().item())
                     ):
-                        failure = attribute_own_failures(
-                            done_mask=done_mask,
-                            tout_mask=tout_mask,
-                            rally_loser=base.rally_loser,
-                            learner_side=learner_side,
-                            learner_fell=court_fell[all_courts, learner_side],
-                            serve_height_fault=base.serve_height_fault,
-                            double_hit_fault=base.double_hit_fault,
-                            out_fault=base.out_fault,
-                            net_fault=base.net_fault,
-                            shuttle_landed=base.shuttle_landed,
-                            last_hitter=base.last_hitter,
+                        failure_events_this_iter += _capture_failure_cases(
+                            it,
+                            step,
+                            newly_fell_learner,
+                            done_mask,
+                            tout_mask,
+                            args_cli.failure_events_per_iter - failure_events_this_iter,
                         )
-                        if bool(failure.any.any().item()):
-                            rewind_batch, event_stats = _run_failure_rewind(failure)
-                            for key in rewind_stats:
-                                if key in ("determinism_error", "source_replay_error"):
-                                    rewind_stats[key] = max(rewind_stats[key], event_stats[key])
-                                elif key == "first_bad_step":
-                                    if rewind_stats[key] < 0.0 and event_stats[key] >= 0.0:
-                                        rewind_stats[key] = event_stats[key]
-                                else:
-                                    rewind_stats[key] += event_stats[key]
-                            if rewind_batch is not None:
-                                rewind_batches.append(rewind_batch)
-                            if event_stats["events"] > 0.0 or event_stats["rejected"] > 0.0:
-                                rewind_events_used += 1
-                                rewind_ring.clear()
-                                if event_stats["rejected"] > 0.0:
-                                    print(
-                                        f"[RL-V3 REWIND] rejected non-deterministic replay at iter {it}, step {step}: "
-                                        f"restore_error={event_stats['determinism_error']:.3e}, "
-                                        f"source_error={event_stats['source_replay_error']:.3e}, "
-                                        f"first_step={int(event_stats['first_bad_step'])}",
-                                        flush=True,
-                                    )
+
+                    if failure_ring is not None:
+                        incoming_pending.copy_(opp_just_hit & ~done_mask)
 
                     # Record outcomes and reset finished courts
                     court_reset = done_mask.clone()
@@ -1843,6 +1631,9 @@ def main(env_cfg, _agent_cfg):
                         first_fall_phase[done_ids] = -1
                         court_min_rk_dist[done_ids] = 9.9
                         court_age[done_ids] = 0
+                        incoming_age[done_ids] = -1
+                        incoming_pending[done_ids] = False
+                        incoming_contact_age[done_ids] = -1
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:
@@ -1863,6 +1654,8 @@ def main(env_cfg, _agent_cfg):
 
                         base.scene.write_data_to_sim()
                         base.sim.forward()
+                        if failure_ring is not None:
+                            failure_ring.mark_last_scene_write()
 
                 # Bootstrap final value for GAE
                 raw0_end = extractor.build_raw_115(0, court_reset)
@@ -1872,32 +1665,27 @@ def main(env_cfg, _agent_cfg):
                 _, h_end_next, _ = student.step_features(feats_end, h_end_in, court_reset)
                 next_val = critic(student.obs_norm(feats_end), student.gru_ln(h_end_next), priv_end)
 
-                # Compute GAE independently for the main rollout and every counterfactual event.
-                advantages, returns = compute_gae(
-                    buf_rewards, buf_values, buf_dones, next_val, gamma=args_cli.gamma, lam=args_cli.lam
-                )
+                # Compute GAE
+                advantages = torch.zeros_like(buf_rewards)
+                gae = torch.zeros(n_courts, device=dev)
+                for t in reversed(range(h_steps)):
+                    non_term = (~buf_dones[t]).float()
+                    v_next = next_val if t == h_steps - 1 else buf_values[t + 1]
+                    delta = buf_rewards[t] + args_cli.gamma * v_next * non_term - buf_values[t]
+                    gae = delta + args_cli.gamma * args_cli.lam * non_term * gae
+                    advantages[t] = gae
+                returns = advantages + buf_values
                 adv_norm = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
-                for rb in rewind_batches:
-                    rw_adv, rw_ret = compute_gae(
-                        rb["rewards"],
-                        rb["values"],
-                        rb["dones"],
-                        rb["next_value"],
-                        gamma=args_cli.gamma,
-                        lam=args_cli.lam,
-                    )
-                    rb["adv"] = masked_whiten(rw_adv, rb["mask"]) * args_cli.rewind_advantage_weight
-                    rb["returns"] = rw_ret
 
-            # Reshape (T, B, ...) -> (c_len, chunks * B, ...), then append rewind sequences.
+            # Reshape (H, C, ...) -> (c_len, n_chunks_per_court * C, ...)
+            n_seqs = n_chunks_per_court * n_courts
+
             def _chunkify(x: torch.Tensor) -> torch.Tensor:
-                chunks = x.shape[0] // c_len
-                batch = x.shape[1]
                 rest = x.shape[2:]
                 return (
-                    x.view(chunks, c_len, batch, *rest)
+                    x.view(n_chunks_per_court, c_len, n_courts, *rest)
                     .permute(1, 0, 2, *range(3, 3 + len(rest)))
-                    .reshape(c_len, chunks * batch, *rest)
+                    .reshape(c_len, n_seqs, *rest)
                 )
 
             c_feats = _chunkify(buf_feats)
@@ -1910,22 +1698,7 @@ def main(env_cfg, _agent_cfg):
             c_ret = _chunkify(returns)
             c_old_val = _chunkify(buf_values)
             c_ref_mu = _chunkify(buf_ref_mu)
-            c_mask = torch.ones_like(c_adv, dtype=torch.bool)
-            c_h0 = buf_h_inits.reshape(-1, hidden_dim)
-            for rb in rewind_batches:
-                c_feats = torch.cat((c_feats, _chunkify(rb["feats"])), dim=1)
-                c_priv = torch.cat((c_priv, _chunkify(rb["priv"])), dim=1)
-                c_resets = torch.cat((c_resets, _chunkify(rb["resets"])), dim=1)
-                c_actions = torch.cat((c_actions, _chunkify(rb["actions"])), dim=1)
-                c_old_mu = torch.cat((c_old_mu, _chunkify(rb["old_mu"])), dim=1)
-                c_old_logp = torch.cat((c_old_logp, _chunkify(rb["logp"])), dim=1)
-                c_adv = torch.cat((c_adv, _chunkify(rb["adv"])), dim=1)
-                c_ret = torch.cat((c_ret, _chunkify(rb["returns"])), dim=1)
-                c_old_val = torch.cat((c_old_val, _chunkify(rb["values"])), dim=1)
-                c_ref_mu = torch.cat((c_ref_mu, _chunkify(rb["ref_mu"])), dim=1)
-                c_mask = torch.cat((c_mask, _chunkify(rb["mask"])), dim=1)
-                c_h0 = torch.cat((c_h0, rb["h_inits"].reshape(-1, hidden_dim)), dim=0)
-            n_seqs = c_feats.shape[1]
+            c_h0 = buf_h_inits.reshape(n_seqs, hidden_dim)
 
             student.train()
             critic.train()
@@ -1964,8 +1737,6 @@ def main(env_cfg, _agent_cfg):
                     ret_mb = c_ret[:, idx]
                     old_v_mb = c_old_val[:, idx]
                     ref_mb = c_ref_mu[:, idx]
-                    mask_mb = c_mask[:, idx]
-                    mask_f_mb = mask_mb.to(dtype=f_mb.dtype)
                     h0_mb = c_h0[idx]
 
                     mu_mb, h_norms_mb, _, aux_mb = student.forward_sequence(f_mb, h0_mb, r_mb, return_aux=need_aux)
@@ -1973,8 +1744,7 @@ def main(env_cfg, _agent_cfg):
                     v_pred = critic(x_norm_mb, h_norms_mb.detach(), p_mb)
 
                     v_clip = old_v_mb + (v_pred - old_v_mb).clamp(-0.2, 0.2)
-                    vf_element = 0.5 * torch.maximum((v_pred - ret_mb).square(), (v_clip - ret_mb).square())
-                    vf_loss = masked_mean(vf_element, mask_f_mb)
+                    vf_loss = 0.5 * torch.maximum((v_pred - ret_mb).square(), (v_clip - ret_mb).square()).mean()
 
                     critic_opt.zero_grad(set_to_none=True)
                     vf_loss.backward()
@@ -1995,17 +1765,17 @@ def main(env_cfg, _agent_cfg):
                         # Exact analytical Gaussian KL over 21 active body joints (zero MC variance)
                         with torch.no_grad():
                             kl_exact = (
-                                torch.log(std_act / old_std_active.clamp_min(1e-6))
-                                + (old_std_active.square() + (old_mu_act - mu_act).square())
-                                / (2.0 * std_act.square().clamp_min(1e-8))
-                                - 0.5
-                            ).sum(dim=-1)
-                            kl_val = float(masked_mean(kl_exact, mask_f_mb).item())
-                            clip_frac = float(
-                                masked_mean(
-                                    ((ratio - 1.0).abs() > args_cli.clip_param).to(dtype=ratio.dtype), mask_f_mb
-                                ).item()
+                                (
+                                    torch.log(std_act / old_std_active.clamp_min(1e-6))
+                                    + (old_std_active.square() + (old_mu_act - mu_act).square())
+                                    / (2.0 * std_act.square().clamp_min(1e-8))
+                                    - 0.5
+                                )
+                                .sum(dim=-1)
+                                .mean()
                             )
+                            kl_val = float(kl_exact.item())
+                            clip_frac = float(((ratio - 1.0).abs() > args_cli.clip_param).float().mean().item())
 
                         # Emergency per-minibatch LR pullback on large KL spike; hard stop only on severe 5x blowup
                         if n_actor_upd > 0 and kl_val > args_cli.target_kl * 2.5:
@@ -2018,32 +1788,30 @@ def main(env_cfg, _agent_cfg):
 
                         surr1 = adv_mb * ratio
                         surr2 = adv_mb * ratio.clamp(1.0 - args_cli.clip_param, 1.0 + args_cli.clip_param)
-                        pi_loss = -masked_mean(torch.minimum(surr1, surr2), mask_f_mb)
+                        pi_loss = -torch.minimum(surr1, surr2).mean()
                         ent = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_act)).sum()
 
                         # Dimensionally consistent KL-to-ref anchor (leg steadier, upper freed, head locked by MSE)
                         diff_sq = (mu_mb - ref_mb).square()
-                        leg_kl_ref = masked_mean(
-                            (0.5 * diff_sq[..., leg_idx_t] / std_mb[leg_idx_t].detach().square().clamp_min(1e-6)).sum(
-                                dim=-1
-                            ),
-                            mask_f_mb,
+                        leg_kl_ref = (
+                            (0.5 * diff_sq[..., leg_idx_t] / std_mb[leg_idx_t].detach().square().clamp_min(1e-6))
+                            .sum(dim=-1)
+                            .mean()
                         )
-                        up_kl_ref = masked_mean(
-                            (
-                                0.5 * diff_sq[..., upper_idx_t] / std_mb[upper_idx_t].detach().square().clamp_min(1e-6)
-                            ).sum(dim=-1),
-                            mask_f_mb,
+                        up_kl_ref = (
+                            (0.5 * diff_sq[..., upper_idx_t] / std_mb[upper_idx_t].detach().square().clamp_min(1e-6))
+                            .sum(dim=-1)
+                            .mean()
                         )
-                        head_mse_ref = masked_mean(diff_sq[..., head_idx_t].sum(dim=-1), mask_f_mb)
+                        head_mse_ref = diff_sq[..., head_idx_t].sum(dim=-1).mean()
                         kl_anc_weighted = (
                             kl_leg * leg_kl_ref + kl_upper * up_kl_ref + args_cli.head_anchor_coef * head_mse_ref
                         )
-                        kl_anc = masked_mean(diff_sq[..., active_idx_t].mean(dim=-1), mask_f_mb)
+                        kl_anc = diff_sq[..., active_idx_t].mean()
 
                         total_pi = pi_loss + kl_anc_weighted - args_cli.entropy_coef * ent
                         if need_aux and aux_mb is not None:
-                            loss_aux, aux_hit_acc = compute_ballistic_aux_loss(aux_mb, p_mb, sample_mask=mask_f_mb)
+                            loss_aux, aux_hit_acc = compute_ballistic_aux_loss(aux_mb, p_mb)
                             total_pi = total_pi + args_cli.aux_ballistic_coef * loss_aux
                             aux_loss_sum += float(loss_aux.item())
                             aux_hit_acc_sum += float(aux_hit_acc.item())
@@ -2185,17 +1953,17 @@ def main(env_cfg, _agent_cfg):
                 "RL/n_actor_updates": float(n_actor_upd),
                 "RL/lr_actor": lr_act_now,
                 "RL/pool_size": float(len(hist_snapshots)),
-                "Rewind/events": rewind_stats["events"],
-                "Rewind/branches": rewind_stats["branches"],
-                "Rewind/cases": rewind_stats["cases"],
-                "Rewind/recovery_rate": rewind_stats["recoveries"] / max(1.0, rewind_stats["samples"]),
-                "Rewind/own_error_rate": rewind_stats["own_errors"] / max(1.0, rewind_stats["samples"]),
-                "Rewind/rejected": rewind_stats["rejected"],
-                "Rewind/determinism_error": rewind_stats["determinism_error"],
-                "Rewind/source_replay_error": rewind_stats["source_replay_error"],
-                "Rewind/first_bad_step": rewind_stats["first_bad_step"],
                 "Perf/iter_sec": dt_it,
             }
+            if failure_pool is not None:
+                metrics["FailurePool/captured_iter"] = float(failure_events_this_iter)
+                for key, value in failure_pool.stats().items():
+                    metrics[f"FailurePool/{key}"] = float(value)
+                for key, value in failure_capture_counts.items():
+                    metrics[f"FailurePool/captured/{key}"] = float(value)
+                for key, value in failure_window_rejections.items():
+                    metrics[f"FailurePool/rejected_window/{key}"] = float(value)
+                failure_pool.save(args_cli.failure_pool_path)
 
             # Periodic zero-noise deterministic evaluation on all steady-state courts
             run_det_now = (
@@ -2263,19 +2031,13 @@ def main(env_cfg, _agent_cfg):
                     f" aux={metrics['RL/aux_loss']:.3f}({100 * metrics['RL/aux_hit_acc']:.1f}%)" if need_aux else ""
                 )
                 shot_tag = f" clean={100 * metrics['RL/shot_clean_rate']:.1f}%" if use_shot_shaping else ""
-                rewind_tag = (
-                    f" rewind={int(rewind_stats['recoveries'])}/{int(rewind_stats['samples'])}"
-                    f"(restore={rewind_stats['determinism_error']:.1e},source={rewind_stats['source_replay_error']:.1e})"
-                    if rewind_stats["branches"] > 0
-                    else ""
-                )
                 print(
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
                     f"winV1={100 * ema_win_v1:.1f}% winV2={100 * ema_win_v2:.1f}% winH={100 * ema_win_hist:.1f}% | "
                     f"fall={100 * ema_fall:.2f}% ownU={100 * ema_own_u:.1f}% shf={100 * ema_shf:.2f}% dhf={100 * ema_dhf:.2f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100 * metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
-                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{rewind_tag}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 
@@ -2298,6 +2060,14 @@ def main(env_cfg, _agent_cfg):
                 {
                     "chosen_checkpoint": str(chosen),
                     "reward_weights": reward_weights,
+                    "failure_pool": None
+                    if failure_pool is None
+                    else {
+                        "path": str(failure_pool_path),
+                        "capture_courts": len(failure_capture_ids),
+                        "max_event_steps": failure_pool.max_event_steps,
+                        "stats": failure_pool.stats(),
+                    },
                     "final_metrics": metrics,
                     "export": meta,
                 },

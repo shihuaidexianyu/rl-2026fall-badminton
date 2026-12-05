@@ -105,24 +105,27 @@ def compute_ballistic_aux_loss(
     retains exact court-line / drag awareness without being pulled back toward V2's tactics.
     """
     sh_target = priv_feats[..., 3]
-    if sample_mask is None:
-        valid = torch.ones_like(sh_target)
-    else:
-        valid = sample_mask.to(dtype=sh_target.dtype)
+    valid_bool = torch.ones_like(sh_target, dtype=torch.bool) if sample_mask is None else sample_mask.bool()
+    valid = valid_bool.to(dtype=sh_target.dtype)
     valid_denom = valid.sum().clamp_min(1.0)
-    hit_map = F.binary_cross_entropy_with_logits(aux_pred[..., 3], sh_target, reduction="none")
-    loss_hit = (hit_map * valid).sum() / valid_denom
-    inc_mask = ((priv_feats[..., 4] > 0.5) | (priv_feats[..., 5] > 0.5)).to(dtype=sh_target.dtype)
-    inc_mask = (inc_mask * valid).unsqueeze(-1)
+    safe_aux_hit = torch.where(valid_bool, aux_pred[..., 3], torch.zeros_like(sh_target))
+    safe_sh_target = torch.where(valid_bool, sh_target, torch.zeros_like(sh_target))
+    hit_map = F.binary_cross_entropy_with_logits(safe_aux_hit, safe_sh_target, reduction="none")
+    loss_hit = torch.where(valid_bool, hit_map, torch.zeros_like(hit_map)).sum() / valid_denom
+    inc_bool = ((priv_feats[..., 4] > 0.5) | (priv_feats[..., 5] > 0.5)) & valid_bool
+    inc_mask = inc_bool.to(dtype=sh_target.dtype).unsqueeze(-1)
     inc_denom = inc_mask.sum().clamp_min(1.0)
-    loss_phys = (
-        F.smooth_l1_loss(aux_pred[..., 0:3], priv_feats[..., 0:3], beta=0.1, reduction="none") * inc_mask
-    ).sum() / (3.0 * inc_denom)
+    safe_aux_phys = torch.where(inc_bool.unsqueeze(-1), aux_pred[..., 0:3], torch.zeros_like(aux_pred[..., 0:3]))
+    safe_priv_phys = torch.where(inc_bool.unsqueeze(-1), priv_feats[..., 0:3], torch.zeros_like(priv_feats[..., 0:3]))
+    phys_map = F.smooth_l1_loss(safe_aux_phys, safe_priv_phys, beta=0.1, reduction="none")
+    loss_phys = torch.where(inc_bool.unsqueeze(-1), phys_map, torch.zeros_like(phys_map)).sum() / (3.0 * inc_denom)
     loss_aux = hit_weight * loss_hit + phys_weight * loss_phys
     with torch.no_grad():
+        hit_map_correct = (aux_pred[..., 3] > 0.0) == (sh_target > 0.5)
         hit_acc = (
-            ((aux_pred[..., 3] > 0.0) == (sh_target > 0.5)).to(dtype=sh_target.dtype) * valid
-        ).sum() / valid_denom
+            torch.where(valid_bool, hit_map_correct, torch.zeros_like(hit_map_correct)).to(dtype=sh_target.dtype).sum()
+            / valid_denom
+        )
     return loss_aux, hit_acc
 
 

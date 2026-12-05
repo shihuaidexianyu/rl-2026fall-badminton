@@ -190,7 +190,12 @@ def test_own_side_landing_loss_attribution() -> None:
     last_hitter = torch.tensor([0, 1, -1, 1, 0, 1])
     has_called_fault = torch.tensor([False, False, False, False, False, True])
     assert own_side_landing_loss(landed, loser, last_hitter, has_called_fault).tolist() == [
-        True, True, False, False, False, False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
     ]
 
 
@@ -257,12 +262,18 @@ def test_compute_ballistic_aux_loss_and_grad_flow() -> None:
     assert 0.0 <= acc.item() <= 1.0
     valid = torch.ones((4, 6), dtype=torch.bool)
     valid[:, -1] = False
-    masked_loss, masked_acc = compute_ballistic_aux_loss(aux, priv, sample_mask=valid)
+    padded_aux = aux.clone()
+    padded_priv = priv.clone()
+    padded_aux[:, -1] = float("nan")
+    padded_priv[:, -1] = float("nan")
+    masked_loss, masked_acc = compute_ballistic_aux_loss(padded_aux, padded_priv, sample_mask=valid)
     sliced_loss, sliced_acc = compute_ballistic_aux_loss(aux[:, :-1], priv[:, :-1])
     assert torch.allclose(masked_loss, sliced_loss)
     assert torch.allclose(masked_acc, sliced_acc)
-    loss.backward()
-    assert core.gru_cell.weight_ih.grad is not None and core.gru_cell.weight_ih.grad.abs().sum().item() > 0.0
+    masked_loss.backward()
+    assert core.gru_cell.weight_ih.grad is not None
+    assert torch.isfinite(core.gru_cell.weight_ih.grad).all()
+    assert core.gru_cell.weight_ih.grad.abs().sum().item() > 0.0
     assert core.fusion_head[0].weight.grad is None
 
 
@@ -322,9 +333,7 @@ def test_outgoing_shot_quality_reward() -> None:
     assert rew[3].item() == pytest.approx(-0.10, abs=1e-5)
 
     # Empty batch safety
-    empty_r, empty_i = outgoing_shot_quality_reward(
-        torch.empty((0, 3)), torch.empty((0, 3)), clean_shot_bonus=0.06
-    )
+    empty_r, empty_i = outgoing_shot_quality_reward(torch.empty((0, 3)), torch.empty((0, 3)), clean_shot_bonus=0.06)
     assert empty_r.shape == (0,) and empty_i["clean_legal"].shape == (0,)
 
 
