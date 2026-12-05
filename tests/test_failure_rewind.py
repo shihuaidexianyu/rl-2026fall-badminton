@@ -335,6 +335,174 @@ def test_pool_persists_and_samples_categories_without_global_rng(tmp_path) -> No
     )
 
 
+def _scheduler_pool(capacity: int = 0) -> tuple[FailureCasePool, object]:
+    base = _fake_base()
+    ring = FailureRewindRing(2)
+    ring.append(_record(base, 1.0))
+    case = _case(ring, index=0, age=1, kind="out")
+    pool = FailureCasePool(capacity=capacity, max_event_steps=2)
+    assert pool.add(case)
+    return pool, pool.cases[0]
+
+
+def _record_review(pool: FailureCasePool, case_id: str, step: int, successes: int, branches: int = 4):
+    return pool.record_evaluation(
+        case_id,
+        step=step,
+        successes=successes,
+        branches=branches,
+        pass_rate=0.5,
+        strong_rate=1.0,
+        initial_interval=1,
+        growth=2.0,
+        max_interval=8,
+    )
+
+
+def test_spaced_review_grows_interval_and_lapses_back_to_active() -> None:
+    pool, case = _scheduler_pool()
+
+    first = _record_review(pool, case.case_id, step=5, successes=4)
+    assert first["state"] == "review"
+    assert (first["interval"], first["next_due_step"]) == (1, 6)
+    assert pool.due_reviews(5, 4, seed=1) == []
+    assert [old.case_id for old in pool.due_reviews(6, 4, seed=1)] == [case.case_id]
+
+    second = _record_review(pool, case.case_id, step=6, successes=4)
+    assert (second["interval"], second["next_due_step"]) == (2, 8)
+    borderline = _record_review(pool, case.case_id, step=8, successes=2)
+    assert borderline["passed"] and not borderline["strong"]
+    assert (borderline["interval"], borderline["next_due_step"]) == (2, 10)
+    third = _record_review(pool, case.case_id, step=10, successes=4)
+    assert (third["interval"], third["next_due_step"]) == (4, 14)
+
+    failed = _record_review(pool, case.case_id, step=14, successes=1)
+    assert failed["state"] == "active"
+    assert failed["lapses"] == 1
+    assert (failed["interval"], failed["next_due_step"]) == (0, 14)
+    assert pool.sample(1, seed=2, require_evaluation=True)[0].case_id == case.case_id
+    # An ordinary active-learning failure is not another review lapse.
+    _record_review(pool, case.case_id, step=15, successes=0)
+    assert pool.cases[0].review_lapses == 1
+    relearned = _record_review(pool, case.case_id, step=16, successes=4)
+    assert (relearned["interval"], relearned["next_due_step"], relearned["lapses"]) == (1, 17, 1)
+
+
+def test_spaced_review_interval_is_capped_and_persistent(tmp_path) -> None:
+    pool, case = _scheduler_pool()
+    _record_review(pool, case.case_id, step=0, successes=4)
+    for step in (1, 3, 7, 15):
+        event = _record_review(pool, case.case_id, step=step, successes=4)
+    assert event["interval"] == 8
+    assert event["next_due_step"] == 23
+    assert pool.stats(now=15)["review"] == 1
+    assert pool.stats(now=23)["due"] == 1
+
+    path = tmp_path / "spaced-pool.pt"
+    pool.save(path)
+    loaded = FailureCasePool.load(path)
+    restored = loaded.cases[0]
+    assert restored.review_state == "review"
+    assert restored.review_interval == 8
+    assert restored.due_step == 23
+    assert restored.review_attempts == 5
+    assert restored.eval_successes == 20
+    assert restored.last_recovery_rate == 1.0
+
+
+def test_bounded_pool_rejects_new_cases_without_forgetting_old_ones() -> None:
+    pool, first = _scheduler_pool(capacity=1)
+    base = _fake_base()
+    ring = FailureRewindRing(2)
+    ring.append(_record(base, 2.0))
+    second = _case(ring, index=0, age=1, kind="fall")
+    second.case_id = "different-case"
+
+    assert not pool.add(second)
+    assert [case.case_id for case in pool.cases] == [first.case_id]
+    assert pool.stats()["total_rejected"] == 1
+
+
+def test_load_preserves_existing_cases_when_saved_cap_is_smaller(tmp_path) -> None:
+    pool, first = _scheduler_pool()
+    base = _fake_base()
+    ring = FailureRewindRing(2)
+    ring.append(_record(base, 2.0))
+    second = _case(ring, index=0, age=1, kind="fall")
+    second.case_id = "second-case"
+    assert pool.add(second)
+    path = tmp_path / "over-capacity-pool.pt"
+    pool.save(path)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["capacity"] = 1
+    torch.save(payload, path)
+
+    loaded = FailureCasePool.load(path)
+    assert loaded.capacity == 1
+    assert len(loaded) == 2
+    third = second.to(torch.device("cpu"))
+    third.case_id = "third-case"
+    assert not loaded.add(third)
+    assert len(loaded) == 2
+
+
+def test_held_out_assignment_is_stable_for_a_source_court_iteration() -> None:
+    pool, first = _scheduler_pool()
+    pool.held_out_fraction = 0.999999999
+    second = first.to(torch.device("cpu"))
+    second.case_id = "same-source-new-failure"
+    second.split = "train"
+
+    assert pool.add(second)
+    assert second.split == "held_out"
+    assert pool.cases[-1].split == "held_out"
+
+
+def test_held_out_evaluation_never_enters_training_or_review_schedule() -> None:
+    pool, case = _scheduler_pool()
+    case.split = "held_out"
+
+    event = pool.record_evaluation(
+        case.case_id,
+        step=10,
+        successes=0,
+        branches=4,
+        pass_rate=0.5,
+        strong_rate=1.0,
+    )
+    assert not event["scheduled"]
+    assert case.split == "held_out"
+    assert case.review_state == "active"
+    assert case.review_lapses == 0
+    assert pool.sample(4, seed=1, include_review=True) == []
+    assert pool.new_cases(4, seed=1) == []
+    assert pool.due_reviews(100, 4, seed=1) == []
+    assert [old.case_id for old in pool.held_out_cases(4, seed=1)] == [case.case_id]
+
+
+def test_legacy_pool_migrates_without_capacity_loss(tmp_path) -> None:
+    pool, case = _scheduler_pool(capacity=1)
+    del case.review_state
+    del case.review_attempts
+    path = tmp_path / "legacy-pool.pt"
+    torch.save(
+        {
+            "format": FailureCasePool.LEGACY_FORMAT,
+            "capacity": 1,
+            "max_event_steps": 2,
+            "cases": [case],
+            "total_added": 1,
+            "total_rejected": 0,
+        },
+        path,
+    )
+
+    loaded = FailureCasePool.load(path)
+    assert loaded.capacity == 0
+    assert loaded.cases[0].review_state == "active"
+    assert loaded.cases[0].review_attempts == 0
+
+
 def test_failure_attribution_filters_unreachable_winners_and_supports_early_faults() -> None:
     n = 4
     result = attribute_own_failures(

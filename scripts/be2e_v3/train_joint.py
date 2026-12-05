@@ -69,6 +69,7 @@ _CF_MANAGED = {
     "--device",
     "--headless",
     "--resume_optimizer",
+    "--schedule_step",
     "--eval_only",
 }
 
@@ -171,7 +172,7 @@ def _pool_size(path: Path) -> int:
     import torch
 
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    if payload.get("format") != "be2e_v3_failure_pool_v3":
+    if payload.get("format") not in ("be2e_v3_failure_pool_v3", "be2e_v3_failure_pool_v4"):
         raise ValueError(f"Unsupported failure pool format in {path}: {payload.get('format')}")
     return len(payload["cases"])
 
@@ -234,7 +235,7 @@ def build_pfsp_command(config: dict[str, Any], state: dict[str, Any], cycle_dir:
 
 
 def build_counterfactual_command(
-    config: dict[str, Any], source_checkpoint: str, cycle_dir: Path, pool_path: Path
+    config: dict[str, Any], source_checkpoint: str, cycle_dir: Path, pool_path: Path, schedule_step: int
 ) -> list[str]:
     command = _base_command("scripts/be2e_v3/train_counterfactual.py", config)
     command.extend(
@@ -247,6 +248,8 @@ def build_counterfactual_command(
             str(cycle_dir / "counterfactual"),
             "--iterations",
             str(config["counterfactual_iterations"]),
+            "--schedule_step",
+            str(schedule_step),
             "--resume_optimizer",
         )
     )
@@ -391,7 +394,7 @@ def run_joint(config_path: str | Path, *, resume: bool = False, runner: CommandR
         specialist_checkpoint = None
         if pool_cases:
             if not _counterfactual_complete(cycle_dir, source_checkpoint):
-                command = build_counterfactual_command(config, source_checkpoint, cycle_dir, pool_path)
+                command = build_counterfactual_command(config, source_checkpoint, cycle_dir, pool_path, cycle)
                 runner(command, cycle_dir / "counterfactual" / "console.log")
             if not _counterfactual_complete(cycle_dir, source_checkpoint):
                 raise RuntimeError(f"Counterfactual stage did not produce complete outputs in {cycle_dir}")

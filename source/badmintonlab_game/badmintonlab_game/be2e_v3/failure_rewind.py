@@ -11,6 +11,7 @@ unit-tested without starting Isaac Sim.
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import random
@@ -110,6 +111,17 @@ class FailureCase:
     learner_contact_offset: int = -1
     uses: int = 0
     validated: bool = False
+    split: str = "train"
+    review_state: str = "active"
+    review_interval: int = 0
+    due_step: int = 0
+    successful_reviews: int = 0
+    review_lapses: int = 0
+    review_attempts: int = 0
+    eval_branches: int = 0
+    eval_successes: int = 0
+    last_review_step: int = -1
+    last_recovery_rate: float = 0.0
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -145,6 +157,17 @@ class FailureCase:
             learner_contact_offset=self.learner_contact_offset,
             uses=self.uses,
             validated=self.validated,
+            split=self.split,
+            review_state=self.review_state,
+            review_interval=self.review_interval,
+            due_step=self.due_step,
+            successful_reviews=self.successful_reviews,
+            review_lapses=self.review_lapses,
+            review_attempts=self.review_attempts,
+            eval_branches=self.eval_branches,
+            eval_successes=self.eval_successes,
+            last_review_step=self.last_review_step,
+            last_recovery_rate=self.last_recovery_rate,
             metadata=dict(self.metadata),
         )
 
@@ -241,15 +264,24 @@ class FailureRewindRing:
 
 
 class FailureCasePool:
-    """Capacity-bounded persistent failure pool with category-balanced sampling."""
+    """Persistent case library with active learning and spaced independent review.
 
-    FORMAT = "be2e_v3_failure_pool_v3"
+    ``capacity=0`` means unlimited retention. A bounded pool rejects new cases when
+    full rather than silently forgetting the oldest ones. Review intervals use an
+    external schedule step (normally the joint cycle), never wall-clock time.
+    """
 
-    def __init__(self, capacity: int, max_event_steps: int):
-        if capacity < 1 or max_event_steps < 1:
-            raise ValueError("Pool capacity and max_event_steps must be positive")
+    FORMAT = "be2e_v3_failure_pool_v4"
+    LEGACY_FORMAT = "be2e_v3_failure_pool_v3"
+
+    def __init__(self, capacity: int, max_event_steps: int, held_out_fraction: float = 0.0):
+        if capacity < 0 or max_event_steps < 1:
+            raise ValueError("Pool capacity must be >= 0 and max_event_steps must be positive")
+        if not 0.0 <= held_out_fraction < 1.0:
+            raise ValueError("held_out_fraction must be in [0, 1)")
         self.capacity = int(capacity)
         self.max_event_steps = int(max_event_steps)
+        self.held_out_fraction = float(held_out_fraction)
         self._cases: deque[FailureCase] = deque()
         self.total_added = 0
         self.total_rejected = 0
@@ -261,7 +293,27 @@ class FailureCasePool:
     def cases(self) -> list[FailureCase]:
         return list(self._cases)
 
-    def add(self, case: FailureCase) -> bool:
+    @staticmethod
+    def _migrate_case(case: FailureCase) -> None:
+        defaults = {
+            "split": "train",
+            "review_state": "active",
+            "review_interval": 0,
+            "due_step": 0,
+            "successful_reviews": 0,
+            "review_lapses": 0,
+            "review_attempts": 0,
+            "eval_branches": 0,
+            "eval_successes": 0,
+            "last_review_step": -1,
+            "last_recovery_rate": 0.0,
+        }
+        for name, default in defaults.items():
+            if not hasattr(case, name):
+                setattr(case, name, default)
+
+    def add(self, case: FailureCase, *, assign_split: bool = True) -> bool:
+        self._migrate_case(case)
         if case.failure_kind not in FAILURE_KINDS or not (1 <= case.length <= self.max_event_steps):
             self.total_rejected += 1
             return False
@@ -282,14 +334,22 @@ class FailureCasePool:
         if len(case.extra_scene_writes) != case.length or case.learner_side not in (0, 1):
             self.total_rejected += 1
             return False
+        if case.split not in ("train", "held_out") or case.review_state not in ("active", "review"):
+            self.total_rejected += 1
+            return False
         if any(old.case_id == case.case_id for old in self._cases):
             return False
-        # The pool is cross-iteration and persistent; never retain rollout GPU
-        # storage through a case's local physical snapshot or delay queues.
-        case = case.to(torch.device("cpu"))
-        if len(self._cases) >= self.capacity:
-            self._cases.popleft()
-        self._cases.append(case)
+        if assign_split and case.split == "train" and self.held_out_fraction > 0.0:
+            # Keep every failure from one source court/iteration in the same split.
+            key = f"{case.source_iteration}:{case.source_court}".encode()
+            fraction = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") / float(2**64)
+            if fraction < self.held_out_fraction:
+                case.split = "held_out"
+        if self.capacity > 0 and len(self._cases) >= self.capacity:
+            self.total_rejected += 1
+            return False
+        # Never retain rollout GPU storage in the persistent library.
+        self._cases.append(case.to(torch.device("cpu")))
         self.total_added += 1
         return True
 
@@ -297,31 +357,77 @@ class FailureCasePool:
         self._cases = deque(case for case in self._cases if case.case_id != case_id)
         self.total_rejected += 1
 
-    def sample(self, count: int, *, seed: int) -> list[FailureCase]:
-        """Round-robin failure categories, preferring least-used cases, without global RNG use."""
+    def sample(
+        self,
+        count: int,
+        *,
+        seed: int,
+        include_review: bool = False,
+        require_evaluation: bool = False,
+    ) -> list[FailureCase]:
+        """Round-robin active categories by weakness without touching global RNG."""
         if count < 1 or not self._cases:
             return []
         rng = random.Random(int(seed))
         buckets: dict[str, list[FailureCase]] = {}
         for case in self._cases:
+            if case.split != "train":
+                continue
+            if not include_review and case.review_state != "active":
+                continue
+            if require_evaluation and case.review_attempts == 0:
+                continue
             buckets.setdefault(case.failure_kind, []).append(case)
         for bucket in buckets.values():
             rng.shuffle(bucket)
-            bucket.sort(key=lambda case: case.uses)
+            bucket.sort(key=lambda case: (case.last_recovery_rate, -case.review_lapses, case.uses))
         kinds = sorted(buckets)
         rng.shuffle(kinds)
+        eligible = sum(len(bucket) for bucket in buckets.values())
+        target = min(count, eligible)
         result: list[FailureCase] = []
-        while len(result) < min(count, len(self._cases)):
+        while len(result) < target:
             progressed = False
             for kind in list(kinds):
                 if buckets[kind]:
                     result.append(buckets[kind].pop(0))
                     progressed = True
-                    if len(result) == min(count, len(self._cases)):
+                    if len(result) == target:
                         break
             if not progressed:
                 break
         return result
+
+    def new_cases(self, count: int, *, seed: int) -> list[FailureCase]:
+        """New training cases require a baseline before entering PPO."""
+        rng = random.Random(int(seed))
+        cases = [
+            case
+            for case in self._cases
+            if case.split == "train" and case.review_state == "active" and case.review_attempts == 0
+        ]
+        rng.shuffle(cases)
+        cases.sort(key=lambda case: (case.uses, case.source_iteration))
+        return cases[:count]
+
+    def due_reviews(self, step: int, count: int, *, seed: int) -> list[FailureCase]:
+        """Earliest-due reviews first; randomness only breaks scheduling ties."""
+        rng = random.Random(int(seed))
+        cases = [
+            case
+            for case in self._cases
+            if case.split == "train" and case.review_state == "review" and case.due_step <= step
+        ]
+        rng.shuffle(cases)
+        cases.sort(key=lambda case: (case.due_step, -case.review_lapses, case.review_attempts))
+        return cases[:count]
+
+    def held_out_cases(self, count: int, *, seed: int) -> list[FailureCase]:
+        rng = random.Random(int(seed))
+        cases = [case for case in self._cases if case.split == "held_out"]
+        rng.shuffle(cases)
+        cases.sort(key=lambda case: (case.review_attempts, case.last_review_step))
+        return cases[:count]
 
     def mark_used(self, cases: list[FailureCase]) -> None:
         used = {case.case_id for case in cases}
@@ -329,16 +435,98 @@ class FailureCasePool:
             if case.case_id in used:
                 case.uses += 1
 
-    def stats(self) -> dict[str, int]:
+    def record_evaluation(
+        self,
+        case_id: str,
+        *,
+        step: int,
+        successes: int,
+        branches: int,
+        pass_rate: float,
+        strong_rate: float,
+        initial_interval: int = 1,
+        growth: float = 2.0,
+        max_interval: int = 32,
+        schedule: bool = True,
+    ) -> dict[str, Any]:
+        """Apply one independent evaluation; training rollouts never call this."""
+        case = next((old for old in self._cases if old.case_id == case_id), None)
+        if case is None:
+            raise KeyError(case_id)
+        if branches < 1 or not 0 <= successes <= branches:
+            raise ValueError("Evaluation requires 0 <= successes <= branches and branches > 0")
+        if not 0.0 <= pass_rate <= strong_rate <= 1.0:
+            raise ValueError("Require 0 <= pass_rate <= strong_rate <= 1")
+        if initial_interval < 1 or max_interval < initial_interval or not math.isfinite(growth) or growth < 1.0:
+            raise ValueError("Require 1 <= initial_interval <= max_interval and growth >= 1")
+        rate = successes / branches
+        passed = rate >= pass_rate
+        strong = passed and rate >= strong_rate
+        previous_state = case.review_state
+        case.review_attempts += 1
+        case.eval_branches += branches
+        case.eval_successes += successes
+        case.last_review_step = int(step)
+        case.last_recovery_rate = rate
+        schedule = bool(schedule and case.split == "train")
+        if schedule:
+            if passed:
+                case.successful_reviews += 1
+                if previous_state != "review" or case.review_interval < 1:
+                    case.review_interval = initial_interval
+                elif strong:
+                    case.review_interval = min(
+                        max_interval,
+                        max(case.review_interval + 1, int(math.ceil(case.review_interval * growth))),
+                    )
+                case.review_state = "review"
+                case.due_step = int(step + case.review_interval)
+            else:
+                if previous_state == "review":
+                    case.review_lapses += 1
+                case.review_state = "active"
+                case.successful_reviews = 0
+                case.review_interval = 0
+                case.due_step = int(step)
+        return {
+            "case_id": case.case_id,
+            "step": int(step),
+            "branches": int(branches),
+            "successes": int(successes),
+            "recovery_rate": rate,
+            "passed": passed,
+            "strong": strong,
+            "scheduled": schedule,
+            "previous_state": previous_state,
+            "state": case.review_state,
+            "interval": case.review_interval,
+            "next_due_step": case.due_step,
+            "successful_reviews": case.successful_reviews,
+            "lapses": case.review_lapses,
+        }
+
+    def stats(self, now: int | None = None) -> dict[str, int]:
         by_kind = Counter(case.failure_kind for case in self._cases)
         by_opponent = Counter(case.opponent_group for case in self._cases)
         by_window = Counter(case.window_kind for case in self._cases)
+        train = [case for case in self._cases if case.split == "train"]
         result = {
             "size": len(self._cases),
+            "capacity": self.capacity,
             "total_added": self.total_added,
             "total_rejected": self.total_rejected,
             "validated": sum(case.validated for case in self._cases),
+            "active": sum(case.review_state == "active" for case in train),
+            "review": sum(case.review_state == "review" for case in train),
+            "held_out": sum(case.split == "held_out" for case in self._cases),
+            "review_lapses": sum(case.review_lapses for case in train),
+            "eval_branches": sum(case.eval_branches for case in self._cases),
+            "eval_successes": sum(case.eval_successes for case in self._cases),
         }
+        if now is not None:
+            result["due"] = sum(case.review_state == "review" and case.due_step <= now for case in train)
+            result["overdue"] = sum(case.review_state == "review" and case.due_step < now for case in train)
+            result["new_unscored"] = sum(case.review_state == "active" and case.review_attempts == 0 for case in train)
         result.update({f"kind/{key}": value for key, value in sorted(by_kind.items())})
         result.update({f"opponent/{key}": value for key, value in sorted(by_opponent.items())})
         result.update({f"window/{key}": value for key, value in sorted(by_window.items())})
@@ -351,6 +539,7 @@ class FailureCasePool:
             "format": self.FORMAT,
             "capacity": self.capacity,
             "max_event_steps": self.max_event_steps,
+            "held_out_fraction": self.held_out_fraction,
             "cases": list(self._cases),
             "total_added": self.total_added,
             "total_rejected": self.total_rejected,
@@ -362,12 +551,17 @@ class FailureCasePool:
     @classmethod
     def load(cls, path: str | Path) -> FailureCasePool:
         payload = torch.load(Path(path), map_location="cpu", weights_only=False)
-        if payload.get("format") != cls.FORMAT:
-            raise ValueError(f"Unsupported failure pool format: {payload.get('format')}")
-        pool = cls(int(payload["capacity"]), int(payload["max_event_steps"]))
+        format_name = payload.get("format")
+        if format_name not in (cls.FORMAT, cls.LEGACY_FORMAT):
+            raise ValueError(f"Unsupported failure pool format: {format_name}")
+        # Legacy bounded FIFO pools become unlimited so migration never drops old cases.
+        capacity = int(payload["capacity"]) if format_name == cls.FORMAT else 0
+        pool = cls(0, int(payload["max_event_steps"]), float(payload.get("held_out_fraction", 0.0)))
         for case in payload["cases"]:
-            if not pool.add(case):
+            if not pool.add(case, assign_split=False):
                 raise ValueError(f"Invalid or duplicate failure case in {path}: {case.case_id}")
+        # Apply a stored cap only after every existing case has been restored.
+        pool.capacity = capacity
         pool.total_added = int(payload.get("total_added", len(pool)))
         pool.total_rejected = int(payload.get("total_rejected", 0))
         return pool

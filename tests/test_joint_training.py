@@ -38,7 +38,7 @@ class FakeRunner:
             pool_path = Path(_value(command, "--failure_pool_path"))
             pool_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(
-                {"format": "be2e_v3_failure_pool_v3", "cases": [None] * self.pool_cases},
+                {"format": "be2e_v3_failure_pool_v4", "cases": [None] * self.pool_cases},
                 pool_path,
             )
         elif command[2].endswith("train_counterfactual.py"):
@@ -100,6 +100,7 @@ def test_joint_cycles_resume_specialist_and_feed_recent_history(tmp_path: Path) 
     pfsp_commands = [command for command in runner.commands if command[2].endswith("train_rl_v3.py")]
     cf_commands = [command for command in runner.commands if command[2].endswith("train_counterfactual.py")]
     assert len(pfsp_commands) == len(cf_commands) == 2
+    assert _value(cf_commands[1], "--schedule_step") == "1"
     assert "--resume_optimizer" in cf_commands[0]
     first_specialist = str(Path(_value(cf_commands[0], "--output_dir")) / "model_final.pt")
     assert _value(pfsp_commands[1], "--resume") == first_specialist

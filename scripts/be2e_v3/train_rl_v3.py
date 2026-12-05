@@ -228,7 +228,13 @@ parser.add_argument(
 parser.add_argument(
     "--failure_capture_courts", type=int, default=16, help="Instrumented courts, stratified by opponent."
 )
-parser.add_argument("--failure_pool_size", type=int, default=256)
+parser.add_argument("--failure_pool_size", type=int, default=0, help="Retention cap; 0 keeps all validated cases.")
+parser.add_argument(
+    "--failure_held_out_fraction",
+    type=float,
+    default=0.1,
+    help="Fraction of source court/iteration groups reserved for evaluation only.",
+)
 parser.add_argument("--failure_events_per_iter", type=int, default=8)
 parser.add_argument(
     "--failure_max_event_steps",
@@ -281,10 +287,12 @@ if not math.isfinite(args_cli.eval_v2_weight) or not (0.0 <= args_cli.eval_v2_we
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if args_cli.failure_pool_path:
-    if args_cli.failure_capture_courts < 1 or args_cli.failure_pool_size < 1:
-        parser.error("--failure_capture_courts and --failure_pool_size must be positive")
+    if args_cli.failure_capture_courts < 1 or args_cli.failure_pool_size < 0:
+        parser.error("--failure_capture_courts must be positive and --failure_pool_size must be >= 0")
     if args_cli.failure_events_per_iter < 1 or args_cli.failure_max_event_steps < 1:
         parser.error("--failure_events_per_iter and --failure_max_event_steps must be positive")
+    if not 0.0 <= args_cli.failure_held_out_fraction < 1.0:
+        parser.error("--failure_held_out_fraction must be in [0, 1)")
     if not math.isfinite(args_cli.failure_miss_max_dist) or args_cli.failure_miss_max_dist <= 0.0:
         parser.error("--failure_miss_max_dist must be finite and positive")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
@@ -493,6 +501,7 @@ def main(env_cfg, _agent_cfg):
             "kl_anchor_upper_start": args_cli.kl_anchor_upper_start,
             "init_checkpoint": args_cli.init_checkpoint,
             "failure_pool_path": args_cli.failure_pool_path,
+            "failure_held_out_fraction": args_cli.failure_held_out_fraction,
             "failure_capture_courts": args_cli.failure_capture_courts,
             "failure_pool_size": args_cli.failure_pool_size,
             "failure_events_per_iter": args_cli.failure_events_per_iter,
@@ -633,8 +642,15 @@ def main(env_cfg, _agent_cfg):
             failure_pool = (
                 FailureCasePool.load(failure_pool_path)
                 if failure_pool_path.is_file()
-                else FailureCasePool(args_cli.failure_pool_size, args_cli.failure_max_event_steps)
+                else FailureCasePool(
+                    args_cli.failure_pool_size,
+                    args_cli.failure_max_event_steps,
+                    args_cli.failure_held_out_fraction,
+                )
             )
+            # These acquisition settings apply to new cases; existing splits/states are preserved.
+            failure_pool.capacity = args_cli.failure_pool_size
+            failure_pool.held_out_fraction = args_cli.failure_held_out_fraction
             if failure_pool.max_event_steps != args_cli.failure_max_event_steps:
                 raise ValueError(
                     f"Pool max_event_steps={failure_pool.max_event_steps} != "

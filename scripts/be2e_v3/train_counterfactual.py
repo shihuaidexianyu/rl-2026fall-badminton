@@ -28,6 +28,16 @@ parser.add_argument("--export_dir", default="")
 parser.add_argument("--iterations", type=int, default=1)
 parser.add_argument("--cases_per_iter", type=int, default=4)
 parser.add_argument("--branches", type=int, default=2)
+parser.add_argument("--schedule_step", type=int, default=0, help="Starting logical cycle for spaced review.")
+parser.add_argument("--review_cases_per_iter", type=int, default=4)
+parser.add_argument("--review_branches", type=int, default=4)
+parser.add_argument("--review_pass_rate", type=float, default=0.75)
+parser.add_argument("--review_strong_rate", type=float, default=1.0)
+parser.add_argument("--review_initial_interval", type=int, default=1)
+parser.add_argument("--review_growth", type=float, default=2.0)
+parser.add_argument("--review_max_interval", type=int, default=32)
+parser.add_argument("--held_out_interval", type=int, default=8, help="Held-out audit interval; 0 disables.")
+parser.add_argument("--held_out_cases_per_iter", type=int, default=4)
 parser.add_argument(
     "--eval_only",
     action="store_true",
@@ -92,8 +102,16 @@ if args_cli.iterations < 1 or args_cli.cases_per_iter < 1 or args_cli.branches <
     parser.error("--iterations/--cases_per_iter must be positive and --branches must be >= 2")
 if args_cli.epochs < 1 or args_cli.minibatch_seqs < 1 or args_cli.fall_recovery_steps < 1:
     parser.error("--epochs/--minibatch_seqs/--fall_recovery_steps must be positive")
-if args_cli.source_outcome_tolerance < 0:
-    parser.error("--source_outcome_tolerance must be non-negative")
+if args_cli.source_outcome_tolerance < 0 or args_cli.schedule_step < 0 or args_cli.held_out_interval < 0:
+    parser.error("--source_outcome_tolerance/--schedule_step/--held_out_interval must be non-negative")
+if args_cli.review_cases_per_iter < 1 or args_cli.review_branches < 1 or args_cli.held_out_cases_per_iter < 1:
+    parser.error("--review_cases_per_iter/--review_branches/--held_out_cases_per_iter must be positive")
+if not 0.0 <= args_cli.review_pass_rate <= args_cli.review_strong_rate <= 1.0:
+    parser.error("Require 0 <= --review_pass_rate <= --review_strong_rate <= 1")
+if args_cli.review_initial_interval < 1 or args_cli.review_max_interval < args_cli.review_initial_interval:
+    parser.error("Require 1 <= --review_initial_interval <= --review_max_interval")
+if not math.isfinite(args_cli.review_growth) or args_cli.review_growth < 1.0:
+    parser.error("--review_growth must be finite and >= 1")
 for flag, value in (
     ("--branch_leg_std_scale", args_cli.branch_leg_std_scale),
     ("--branch_upper_std_scale", args_cli.branch_upper_std_scale),
@@ -552,34 +570,124 @@ def main(env_cfg, _agent_cfg) -> None:
             rb["next_value"] = torch.zeros(1, device=dev)
             return rb, success, had_failure, valid_steps, physical_steps
 
+        review_events: list[dict] = []
+
+        def _source_case(original_case: FailureCase) -> FailureCase | None:
+            case = original_case.to(dev)
+            if not original_case.validated:
+                source_valid, rejection_reason = _validate_source(case)
+                if not source_valid:
+                    print(f"[CF-V3] reject {case.case_id}: {rejection_reason}", flush=True)
+                    pool.discard(original_case.case_id)
+                    return None
+                original_case.validated = True
+            return case
+
+        def _independent_evaluate(
+            original_case: FailureCase, *, phase: str, step: int, schedule: bool = True
+        ) -> dict | None:
+            """Score fresh branches and update review state without an optimizer step."""
+            case = _source_case(original_case)
+            if case is None:
+                return None
+            eval_std = _std().detach()[active_idx]
+            eval_successes = 0
+            for _ in range(args_cli.review_branches):
+                _, branch_success, _, _, _ = _run_branch(case, eval_std)
+                eval_successes += int(branch_success)
+            event = pool.record_evaluation(
+                original_case.case_id,
+                step=step,
+                successes=eval_successes,
+                branches=args_cli.review_branches,
+                pass_rate=args_cli.review_pass_rate,
+                strong_rate=args_cli.review_strong_rate,
+                initial_interval=args_cli.review_initial_interval,
+                growth=args_cli.review_growth,
+                max_interval=args_cli.review_max_interval,
+                schedule=schedule,
+            )
+            event["phase"] = phase
+            event["split"] = original_case.split
+            review_events.append(event)
+            schedule_text = (
+                f"state={event['state']} interval={event['interval']} due={event['next_due_step']} "
+                f"lapses={event['lapses']}"
+                if event["scheduled"]
+                else "held_out(no reschedule)"
+            )
+            print(
+                f"[CF-V3-REVIEW] phase={phase} case={case.case_id} "
+                f"recovery={eval_successes}/{args_cli.review_branches} pass={event['passed']} {schedule_text}",
+                flush=True,
+            )
+            return event
+
+        def _with_schedule_metrics(metrics: dict, now: int, events: list[dict]) -> dict:
+            for phase in ("review", "baseline", "post_train", "held_out"):
+                selected = [event for event in events if event["phase"] == phase]
+                metrics[f"Counterfactual/{phase}_evaluations"] = float(len(selected))
+                metrics[f"Counterfactual/{phase}_pass_rate"] = sum(event["passed"] for event in selected) / max(
+                    1, len(selected)
+                )
+            for key, value in pool.stats(now).items():
+                metrics[f"FailurePool/{key}"] = float(value)
+            return metrics
+
         t_start = time.time()
+        iteration_history: list[dict] = []
         final_metrics = {}
         for iteration in range(args_cli.iterations):
             student.eval()
             critic.eval()
+            schedule_now = args_cli.schedule_step + iteration
+            event_start = len(review_events)
+            source_rejected = 0
+            if not args_cli.eval_only:
+                review_candidates = [
+                    (case, "review", True)
+                    for case in pool.due_reviews(
+                        schedule_now, args_cli.review_cases_per_iter, seed=args_cli.seed + iteration
+                    )
+                ]
+                review_candidates.extend(
+                    (case, "baseline", True)
+                    for case in pool.new_cases(args_cli.review_cases_per_iter, seed=args_cli.seed + 10007 + iteration)
+                )
+                if args_cli.held_out_interval > 0 and schedule_now % args_cli.held_out_interval == 0:
+                    review_candidates.extend(
+                        (case, "held_out", False)
+                        for case in pool.held_out_cases(
+                            args_cli.held_out_cases_per_iter, seed=args_cli.seed + 20011 + iteration
+                        )
+                    )
+                for original_case, phase, schedule in review_candidates:
+                    if _independent_evaluate(original_case, phase=phase, step=schedule_now, schedule=schedule) is None:
+                        source_rejected += 1
+                pool.save(output_pool)
+
             behavior_scale = torch.ones_like(student.log_std)
             behavior_scale[leg_idx] = args_cli.branch_leg_std_scale
             behavior_scale[upper_idx] = args_cli.branch_upper_std_scale
             behavior_std = _std().detach() * behavior_scale
             old_std_active = behavior_std[active_idx].detach()
-            selected = pool.sample(args_cli.cases_per_iter, seed=args_cli.seed + iteration)
+            selected = pool.sample(
+                args_cli.cases_per_iter,
+                seed=args_cli.seed + iteration,
+                include_review=args_cli.eval_only,
+                require_evaluation=not args_cli.eval_only,
+            )
             valid_cases = []
             batches = []
             successes = 0
             own_errors = 0
             valid_transition_count = 0
             physical_transition_count = 0
-            source_rejected = 0
             for original_case in selected:
-                case = original_case.to(dev)
-                if not original_case.validated:
-                    source_valid, rejection_reason = _validate_source(case)
-                    if not source_valid:
-                        print(f"[CF-V3] reject {case.case_id}: {rejection_reason}", flush=True)
-                        pool.discard(original_case.case_id)
-                        source_rejected += 1
-                        continue
-                    original_case.validated = True
+                case = _source_case(original_case)
+                if case is None:
+                    source_rejected += 1
+                    continue
                 valid_cases.append(original_case)
                 for _ in range(args_cli.branches):
                     batch, success, had_failure, valid_steps, physical_steps = _run_branch(case, old_std_active)
@@ -591,12 +699,17 @@ def main(env_cfg, _agent_cfg) -> None:
             pool.mark_used(valid_cases)
             pool.save(output_pool)
             if not batches:
-                final_metrics = {
-                    "Counterfactual/branches": 0.0,
-                    "Counterfactual/source_rejected": float(source_rejected),
-                    "FailurePool/size": float(len(pool)),
-                }
-                print(f"[CF-V3] iter {iteration}: no source-valid cases; skip update", flush=True)
+                final_metrics = _with_schedule_metrics(
+                    {
+                        "Counterfactual/branches": 0.0,
+                        "Counterfactual/source_rejected": float(source_rejected),
+                        "Counterfactual/n_actor_updates": 0.0,
+                    },
+                    schedule_now,
+                    review_events[event_start:],
+                )
+                iteration_history.append(final_metrics)
+                print(f"[CF-V3] iter {iteration}: no active source-valid cases; skip update", flush=True)
                 continue
 
             keys = (
@@ -635,6 +748,8 @@ def main(env_cfg, _agent_cfg) -> None:
                     "FailurePool/size": float(len(pool)),
                     "FailurePool/validated": float(pool.stats()["validated"]),
                 }
+                final_metrics = _with_schedule_metrics(final_metrics, schedule_now, review_events[event_start:])
+                iteration_history.append(final_metrics)
                 print(
                     f"[CF-V3-EVAL] iter {iteration} | cases={len(valid_cases)} branches={len(batches)} "
                     f"recovery={successes}/{len(batches)} ownErr={own_errors} updates=0 "
@@ -748,6 +863,13 @@ def main(env_cfg, _agent_cfg) -> None:
                     vf_loss_sum += float(vf_loss.item())
                     approx_kl_sum += kl_value
 
+            student.eval()
+            critic.eval()
+            for original_case in valid_cases:
+                if _independent_evaluate(original_case, phase="post_train", step=schedule_now) is None:
+                    source_rejected += 1
+            pool.save(output_pool)
+
             final_metrics = {
                 "Counterfactual/cases": float(len(valid_cases)),
                 "Counterfactual/branches": float(len(batches)),
@@ -764,6 +886,8 @@ def main(env_cfg, _agent_cfg) -> None:
                 "FailurePool/size": float(len(pool)),
                 "FailurePool/validated": float(pool.stats()["validated"]),
             }
+            final_metrics = _with_schedule_metrics(final_metrics, schedule_now, review_events[event_start:])
+            iteration_history.append(final_metrics)
             print(
                 f"[CF-V3] iter {iteration} | cases={len(valid_cases)} branches={len(batches)} "
                 f"recovery={successes}/{len(batches)} ownErr={own_errors} "
@@ -796,7 +920,9 @@ def main(env_cfg, _agent_cfg) -> None:
             "source_failure_pool": str(Path(args_cli.failure_pool).resolve()),
             "output_failure_pool": str(output_pool),
             "final_metrics": final_metrics,
-            "pool_stats": pool.stats(),
+            "iteration_history": iteration_history,
+            "review_events": review_events,
+            "pool_stats": pool.stats(args_cli.schedule_step + args_cli.iterations - 1),
             "config": {key: value for key, value in vars(args_cli).items() if key != "hydra_args"},
             "export": export_meta,
             "elapsed_sec": time.time() - t_start,
