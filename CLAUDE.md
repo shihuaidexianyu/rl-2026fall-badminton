@@ -4,122 +4,111 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Shared-policy self-play for Booster T1 humanoid badminton, built on Isaac Lab (manager-based RL env) and RSL-RL PPO. Each simulated court holds two T1 robots and one shuttle; a single policy controls both players.
+Booster T1 humanoid badminton on Isaac Lab and RSL-RL/PyTorch. The repository contains three training generations:
 
-Required stack (README is explicit): **Isaac Lab 2.3.2 + Isaac Sim 5.1.0**, Python 3.11, PyTorch 2.7, `rsl-rl-lib>=3.0.1`.
+- Original shared-policy manager-based self-play and the V1 hierarchical BE2E pipeline.
+- V2: a clean hierarchical controller (legs, upper body/residuals, tactical self-play).
+- V3: the current deployment lineage—distill the V2 teacher into one recurrent end-to-end policy, then fine-tune with PFSP PPO and export TorchScript.
 
-## Commands
+Required simulator stack: **Isaac Lab 2.3.2 + Isaac Sim 5.1.0**, Python 3.11, PyTorch 2.7, `rsl-rl-lib>=3.0.1`.
 
-All commands run from the repo root. Scripts import `cli_args` / `common` as sibling modules and write logs relative to CWD.
+## Setup and commands
+
+Run commands from this repository root. Scripts rely on their CWD for logs and on sibling-module imports. On this workstation:
 
 ```bash
-# Install (editable; the full checkout is required, see "Assets" below)
-python -m pip install -e source/badmintonlab_game
-python -m pip install -e 'source/badmintonlab_game[video]'   # for --video
+cd /home/hw/badminton
+source ./activate.sh                    # Bash script: main venv + WSL CUDA library path
+cd BadmintonLab-Game
+export PYTHONPATH="$PWD:$PWD/source/badmintonlab_game${PYTHONPATH:+:$PYTHONPATH}"
+```
 
-# Train (default task BadmintonLab-Game, 2048 courts, 50000 iterations)
-python scripts/rsl_rl/train.py --headless
-# Smoke check: the only end-to-end validation available
-python scripts/rsl_rl/train.py --headless --num_envs 4 --max_iterations 2
-# Hydra overrides go after the normal args (env.* = env cfg, agent.* = PPO cfg)
-python scripts/rsl_rl/train.py --headless env.process_reward_cap=10
-# Resume (restores optimizer + iteration)
-python scripts/rsl_rl/train.py --headless --resume --checkpoint path/to/model_1000.pt   # or --load_run RUN_DIR
+The repository root is needed for `scripts.be2e` imports in tests. The package path prevents imports resolving to another checkout. Training and `../eval-play` both use the module name `badmintonlab_game`; do not mix them in one process.
 
-# Playback: 1 court, deterministic policy; omitting --checkpoint picks the latest in logs/
-python scripts/rsl_rl/play.py --checkpoint path/to/model_1000.pt --real-time
-python scripts/rsl_rl/play.py --headless --checkpoint path/to/model.pt --video --video_length 500
+```bash
+# Install into an existing Isaac Lab environment
+python -m pip install -e 'source/badmintonlab_game[dev]'
+python -m pip install -e 'source/badmintonlab_game[video]'  # video recording
+python -m pip install 'swanlab>=0.10.6'                       # logging + all pipeline tests
 
-# Lint / format (config in root pyproject.toml: line-length 120, target py310)
+# Simulator-free unit tests and a single test
+python -m pytest -q tests
+python -m pytest -q tests/test_be2e_v3.py::test_preprocess_180_symmetry_and_shape
+
+# Lint; scope formatting to changed Python files (doc/blog contains archived code blocks)
 ruff check .
-ruff format --check .
+ruff format --check <changed-python-files>
+
+# Original manager-based PPO baseline
+python scripts/rsl_rl/train.py --headless
+python scripts/rsl_rl/train.py --headless --num_envs 4 --max_iterations 2  # smoke
+python scripts/rsl_rl/train.py --headless --resume --checkpoint path/to/model_1000.pt
+python scripts/rsl_rl/play.py --checkpoint path/to/model_1000.pt --real-time
+# Hydra overrides follow normal args, e.g. env.process_reward_cap=10 or agent.* fields.
+
+# V2 individual stages (checkpoint paths are examples of the required handoffs)
+python scripts/be2e_v2/train_2a.py --task T1-Be2eV2-Stage2AFast-v0 --headless --num_envs 32768
+python scripts/be2e_v2/train_2a.py --task T1-Be2eV2-Stage2A-v0 --headless --init_checkpoint <fast-2a.ckpt>
+python scripts/be2e_v2/train_2b.py --headless --stage2a_checkpoint <verified-2a.ckpt>
+python scripts/be2e_v2/train_3.py --headless --stage2a_checkpoint <2a.ckpt> --stage2b_checkpoint <2b-or-2c.ckpt>
+python scripts/be2e_v2/export_v2.py --stage2a_checkpoint <2a.ckpt> --stage2b_checkpoint <2b-or-2c.ckpt> \
+  --stage3_checkpoint <stage3.ckpt> --output_dir outputs/export_v2/<run>
+
+# V3 export: standalone policy.pt + player configs + isolated numeric/TorchScript checks
+python scripts/be2e_v3/export_v3.py --checkpoint <v3.ckpt> --out_dir outputs/export_v3/<run> --zip
+
+# Monitoring (reads logs/console/)
+python scripts/be2e/plot_curve.py --html
 ```
 
-Logs and checkpoints go to `logs/rsl_rl/badmintonlab_game/<timestamp>[_run_name]/`, with resolved configs in `params/env.yaml` and `params/agent.yaml`. Playback videos go to `<checkpoint_dir>/videos/play/`.
+The workspace-level `../smoke-local.sh [cuda:0|cpu]` runs one original-PPO iteration with one court. Logs normally go under `logs/`; exports and videos go under `outputs/`.
 
-In `train.py`/`play.py`, `AppLauncher` must be constructed before any `isaaclab`/`rsl_rl`/`badmintonlab_game` import. That is why those files (and `scripts/skill/*.py`) are exempt from E402/I001.
+### Legacy paths in V3 entry points
 
-### Machine-specific environment (this workstation)
+V3 training entry points are `scripts/be2e_v3/train_dagger.py` (Phase 1) and `train_rl_v3.py` (Phase 2, requires `--init_checkpoint`). Before running them on this workstation, migrate their teacher paths: `V2TeacherGPU.from_default_v2()` defaults `repo_root` to `/personal_fast_storage/BadmintonLab-Game`, which does not exist here. Also pass explicit repo-local `--log_dir`, `--export_dir`, and `--v1_checkpoint` values; the V3 CLI defaults contain the same legacy prefix.
 
-Python with Isaac Lab lives in the uv venv of the sibling repo. Its editable `badmintonlab_game` install points at **that** repo, so always put this checkout first on the path:
-
-```bash
-source /personal_fast_storage/badminton/activate.sh
-export PYTHONPATH=$PWD/source/badmintonlab_game
-```
-
-The official evaluation code (`play` branch, `player_cfg.py` + TorchScript submission, 120-dim reference obs) is checked out at `/personal_fast_storage/badminton/eval-play`. `assets/robots/booster.py` and `assets/court.py` here are copied from it, so the delay bounds (10-40 x 1 ms) and the net-collider filtering match the evaluator.
-
-### T1 skill pipeline (TODO.md)
-
-`TODO.md` is the training spec: train everything from scratch on the official 1 ms x 20 clock. `doc/skill_pipeline.md` maps every TODO section to code, lists commands, and records deviations from the TODO's starting weights.
-
-```bash
-python -m pytest -q tests                            # pure-torch tests of skill/*, no Isaac Sim
-python scripts/skill/stage0_checks.py --headless     # Stage 0 gate; writes logs/stage0/stage0_report.json
-python scripts/skill/train.py --task T1-Skill-Move-v0 --headless --run_name NAME [--init_checkpoint X]
-python scripts/skill/eval_s1b.py --headless --checkpoint X       # frozen S1b footwork gate
-python scripts/skill/eval_serve.py --headless --phase 2 --checkpoint X
-python scripts/skill/export_policy.py --checkpoint X             # TorchScript + numeric checks
-```
-
-Autonomous work follows `doc/goal.md` (milestones with machine-checkable gates, per-wake procedure, what may and may not be changed) and appends to `doc/progress.md`. `python scripts/skill/status.py` prints the state of all runs. Long runs are started with `scripts/skill/launch_tmux.sh <name> <train.py args>` in tmux sessions named `bl-game-*`, console log in `logs/console/`. Do not stop `train-*` sessions: those belong to the sibling project.
+`scripts/be2e_v2/verify_eval_play_v2.py` stages an isolated official evaluation without modifying `eval-play`, but its `OFFICIAL_EVAL_PLAY` constant also has a legacy absolute path. Point it to `../eval-play` before using the verifier or `export_v3.py --eval_opponents`. Older `run_v3_*.sh` launchers are historical examples; newer repo-relative launchers show the current continuation style, not a from-scratch recipe.
 
 ## Architecture
 
-### Two players in one env, 2N samples for the learner
+### Shared two-player court and original PPO wrapper
 
-- `DualAgentBadmintonEnv` (`dual_agent_env.py`) is a `ManagerBasedRLEnv` with `num_envs = N` courts. It has two action terms (`player_0`, `player_1`) and two observation groups (`player_0`, `player_1`). The env-level action has shape `(N, 2·A)`: player 0's joints come first, then player 1's, following the declaration order in `DualActionsCfg`.
-- `SharedPolicyVecEnvWrapper` (`shared_policy_wrapper.py`) is the `rsl_rl.VecEnv` given to `OnPolicyRunner`. It exposes **2N samples stacked by player, not interleaved**: rows `[0:N]` are player 0 on every court and rows `[N:2N]` are player 1. Actions are split the same way. Rewards come from `env.agent_reward_buf` of shape `(N, 2)`, transposed and flattened. Done flags are repeated for both players. The env's own `reward_buf` is just the mean of the two players and is not used for learning.
-- The task is registered in `tasks/manager_based/badmintonlab_game/__init__.py` with an env cfg entry point and an `rsl_rl_cfg_entry_point` (`agents/rsl_rl_ppo_cfg.py`).
+- `DualAgentBadmintonEnv` is a `ManagerBasedRLEnv` with N courts, two robots and one shuttle per court. `SharedPolicyVecEnvWrapper` exposes **2N samples stacked by player**, not interleaved: `[0:N]` is player 0 and `[N:2N]` is player 1. It reads `agent_reward_buf (N,2)`; the env mean reward is not the shared-policy learning signal.
+- The court frame has x baseline-to-baseline, net at x=0, z up. Original player-1 observations/rewards are mirrored into player 0's canonical frame by negating x/y. `Player0Cfg`/`Player1Cfg` and the two reward configs are hand-written mirrors: preserve term names, order and weights when editing them.
+- `step()` now processes drag, landing, contacts and rules through `_fused_dual_substep_events()` on **every physics substep**. The official path is 1 ms × 20 = 50 Hz control. It detects contact edges, wrong-turn/double-hit and >1.15 m serve faults, then net/out/landing outcomes. A robot falling alone does not resolve a rally. Contact sensor history must equal `decimation`.
+- After substeps, the normal path updates post-hit/approach/return state, then terminations, both reward managers, resets and observations. V2/V3 wrappers may set `skip_manager_obs_rew` and `defer_reset`; in that path the wrapper owns raw observations, rewards and deferred resets. Do not bypass that bookkeeping or reset recurrent state early.
+- One-shot rewards compensate for manager dt scaling with `1/step_dt`; continuous shaping is dt-scaled. `outgoing_quality` reads the post-impact shuttle one control step after contact. The approach tracker still reads `interval_approach.params` directly, so renaming that term breaks the env.
 
-### Canonical court frame / mirroring
+### V1 BE2E (`be2e/`, `tasks/direct/t1_be2e/`, `scripts/be2e/`)
 
-The court is centered at each env origin. x runs baseline to baseline, the net is the plane x = 0, and z is up. Player 0 occupies the negative-x half and player 1 the positive-x half (spawned with yaw π). To share one policy, player 1's observations and rewards are mirrored into player 0's frame by negating x and y. That is why most obs/reward functions take a `side` argument (`sign = 1 if side == 0 else -1`). Shuttle and opponent quantities are expressed in the observing robot's base frame or in the canonical court frame.
+V1 trains a 216D→23D low-level executor and a 76D→6D tactical policy. Stage 2C deliberately disables court-boundary and miss decisions; Stage 3 owns placement and whether to intercept. Its self-play layer combines frozen low-level execution, tactical macro-steps, rule opponents and a PFSP history pool. `doc/be2e_pipeline.md` is the detailed V1 command and reward reference. The `be2e/pipeline.py` DAG automates that V1 lineage, not V2/V3.
 
-**Player configs are hand-written mirrors.** `Player0Cfg`/`Player1Cfg` (observations) and `Player0RewardsCfg`/`Player1RewardsCfg` (rewards) in `dual_agent_env_cfg.py` must be kept in sync: same term names, same order, same weights, with robot names and `side` swapped. Player 0's rewards are the standard `cfg.rewards`. Player 1's rewards live in `cfg.player_1_rewards` and run through a second `RewardManager` that the env creates itself. Episode logs are prefixed `Player0/` and `Player1/`, and rally metrics go under `Metrics/Rally/`.
+### V2 hierarchy (`be2e_v2/`, `tasks/direct/t1_be2e_v2/`)
 
-### Custom `step()` and env-owned event state
+- Stage 2A is the 12-DoF leg chassis. Stage 2B adds 9 upper-body outputs plus 4 leg offsets; Stage 2C can add a bounded 25D residual while freezing the base actors. Stage 3 trains 5–50 Hz tactical actions over the frozen executor and exact ballistic solver.
+- `V2SelfPlayHierarchicalVecEnv` adapts the shared `DualAgentBadmintonEnv`, preserving per-side histories, command latches and PFSP assignments across macro-steps. Resume data includes optimizer, curriculum and opponent-pool state; do not treat an actor-only checkpoint as a full resume.
+- `stage4_v2_policy.py` combines tactical, RK4/intercept and low-level actors into a stateful 115D→23D TorchScript policy. It has no Isaac imports, so CPU parity, reset and symmetry tests run without simulator startup.
 
-`DualAgentBadmintonEnv.step()` overrides the base loop. Several reward and termination functions depend on this ordering:
+### V3 recurrent policy (`be2e_v3/`, `scripts/be2e_v3/`)
 
-1. On every physics substep (decimation 20, sim dt 0.001, so 50 Hz control, the official play clock): `_apply_shuttle_forces()` applies quadratic drag plus gravity as an external force (the shuttle rigid body has `disable_gravity=True`), then `_detect_landing()` runs.
-2. After the substeps, the env updates its own state in this order: `_update_hits` → `_update_rally_result` → `_update_approach_state` → `_update_return_history`.
-3. Only then are terminations, both reward managers, resets, and observations computed.
+- Phase 1 (`train_dagger.py`) uses online V2-50Hz teacher labels on the V2 self-play court. Phase 2 (`train_rl_v3.py`) uses an asymmetric privileged critic, BPTT, KL anchors and latest/historical/V2/V1 opponents.
+- The actor receives only raw 115D observations. `preprocess_raw_115_to_140()` performs side canonicalization and heading-frame geometry; the last 23D action is internal state. A fast MLP and `GRUCell(256)` fuse into 23D actions. Teacher physics/tactics auxiliary targets and the privileged critic are training-only.
+- Export freezes normalization and removes the auxiliary head and exploration state. The exported module contains no RK4, aerodynamic/court constants or rule-based tactical state machine. It owns `h` and `last_a`, resets them per court from raw index 114, and supports dynamic batch sizes; a batch-size change starts fresh state.
+- V2/V3 raw observations are intentionally **unmirrored with a side flag**, unlike the original manager-based mirror configs. Keep the 115-field order in the player-config template, GPU raw extractor, preprocessing and TorchScript export exactly aligned.
 
-Reward functions in `mdp/rewards.py` read env attributes directly: `just_hit`, `hit_count`, `rally_just_resolved`, `rally_loser`, `approach_reward_event`, `approach_event_distance`, `outgoing_eval_step`. A new state-dependent reward usually means adding a buffer and update logic in the env, plus a reset in `_reset_idx`.
+### Assets and action contracts
 
-Game rules as implemented:
-- **Hits.** A racket↔shuttle contact (sensor `racket_contact_{0,1}`, filtered to the Shuttle prim) counts only if that player is `next_hitter`, so hits must alternate, and only while the rally is unresolved. The env raises in `__init__` unless the contact sensor `history_length` equals `decimation`, because the detector reduces over exactly one control step of substeps.
-- **Rally end comes only from shuttle events:** landing (height ≤ `shuttle_landing_detection_height`), out of bounds, or a net fault. A robot falling is deliberately *not* terminal and does not lose the rally. The net fault is judged analytically by interpolating the shuttle's crossing of x = 0 against the net height (`assets/court.py: is_net_fault`). For that reason the physical net collider filters out the shuttle via USD `FilteredPairsAPI` (`spawn_net_collider`): it blocks robots, but the shuttle passes through.
-- **Loser.** On a net or out fault, the last hitter loses. On a landing, the player whose half the shuttle landed on loses.
-- **Reset.** `mdp.reset_shuttle_drop_state` picks a random opening hitter, drops the shuttle with zero velocity from a mirrored point above that player's half, and writes `env.initial_hitter`. `_reset_idx` then reads `initial_hitter` *after* `super()._reset_idx()` has run the reset events.
+- `assets/robots/booster.py` loads `robots/T1/T1_23dof.urdf` from the full checkout and caches USD under `tmp/usd/`; use an editable full-tree install. `merge_fixed_joints=False` preserves `racket_link` and `racket_sweet_spot` for sensors and observations.
+- Original manager-based actions use `T1_ACTION_SCALE = 0.5 * effort_limit / stiffness`. V2 has a separate per-joint `V2ActionContract`; do not substitute one scaling/clipping contract for the other.
+- `BoosterDelayedPDActuator` uses 10–40 physics-step delays at 1 ms (10–40 ms), 4 Hz/damping-ratio 1.5 motor models and torque-speed limits. Fast delay buffers avoid per-substep CPU synchronization.
+- Shuttle gravity is applied explicitly with quadratic drag (`disable_gravity=True`). The physical net blocks robots but filters the shuttle; net faults are judged analytically at the x=0 crossing. Keep this consistent with official `eval-play`.
 
-### Reward conventions
+`AppLauncher` must be constructed before simulator/task/RSL-RL imports in executable scripts. Preserve the existing sibling `sys.path` setup and E402 import pragmas. Route original RSL-RL runner/checkpoint compatibility through `scripts/rsl_rl/common.py` (`rsl-rl-lib>=3.0.1`).
 
-- Shaping terms are "zero-at-ideal" costs with negative weights. The main signal is `rally_result` (±1 × weight 10), and the win side is paid only if the winner made at least one valid hit.
-- One-shot event rewards multiply by `1/step_dt` (`_event_scale`) to cancel the `RewardManager`'s dt scaling.
-- The process rewards (`interval_approach`, `outgoing_quality`) are masked once a player's `hit_count` exceeds `hit_cap`, or `env.process_reward_cap` (default 4) if `hit_cap` is unset.
-- The env reads `min_height`/`max_height` straight from the `interval_approach` term's params (`cfg.rewards.interval_approach.params`) to track approaches. The reward function itself ignores them. Renaming or removing that term breaks the env.
-- `outgoing_quality` is evaluated one control step after the hit (`outgoing_eval_step`), so it sees the post-impact shuttle velocity.
+## Documentation map
 
-### Assets
-
-- `assets/robots/booster.py` loads the URDF from the **repo checkout** (`PROJECT_ROOT = Path(__file__).parents[5]` → `robots/T1/T1_23dof.urdf`) and caches the converted USD under `tmp/usd/`. The package does not bundle the robot assets, so it only works as an editable install from a full checkout.
-- The URDF attaches `racket_link` and `racket_sweet_spot` to the right hand with fixed joints. The scene sets `merge_fixed_joints=False` so those bodies survive conversion: the env looks up `racket_sweet_spot` by name, and the contact sensors attach to `racket_link`. `spawn_urdf_with_racket_material` binds a high-restitution material to the racket on the source env before cloning.
-- Actions are joint-position targets with `use_default_offset=True` and per-joint scale `T1_ACTION_SCALE = 0.5 · effort_limit / stiffness`. Actuators are `BoosterDelayedPDActuator` (`actuator.py`): a 2–8 physics-step command delay and a piecewise-linear torque–speed limit. Gains come from motor models (E4310/E6408/…, armature × natural frequency). The ankles use a parallel-mechanism wrapper.
-- The court (`assets/court.py`) is built procedurally from cuboids by `create_badminton_court()`. It is attached to the scene with `setattr` in `DualAgentBadmintonEnvCfg.__post_init__`. `BadmintonCourtCfg` also holds the rule geometry (singles bounds by default, net height profile).
-
-### RSL-RL version compatibility
-
-`scripts/rsl_rl/common.py` enforces `rsl-rl-lib>=3.0.1`. It migrates the runner cfg through `isaaclab_rl`'s `handle_deprecated_rsl_rl_cfg` when available, and `load_weights` adapts to the two `runner.load` signatures (`load_cfg=` vs `load_optimizer=`). Route any new runner or checkpoint API use through these helpers.
-
-### Single-robot skill env (`tasks/direct/t1_skill`, `skill/`)
-
-- **Separate from self-play.** `T1SkillEnv` is a `DirectRLEnv` with one robot on the canonical player-0 half (x < 0) and one shuttle. Task IDs: `T1-Skill-Move-v0` (velocity tracking plus automatic curriculum), `-MoveStop-v0` (cruise-stop and the S1b schedule), `-S1b-v0` (frozen evaluation scene), `-Serve-v0`/`-ServeP2-v0` (Stage 1B phases), `-Debug-v0`. The per-env task id (`TASK_*` in `skill_env_cfg.py`) selects commands, rewards and reset.
-- **`skill/` is pure torch by design.** It imports no Isaac modules so `tests/` can run without the simulator: `contract.py` (clock, H frame, a_raw → q_target → a_sent), `obs_layout.py` (fixed 203/222 layout; widths are asserted), `s1b.py` (verbatim port of the original evaluator; do not change its numbers), `swing_reference.py` plus `data/serve_reference_z095.json` (FK-solved keyframes, reward-side only), `ballistics.py` (official drag model), `kinematics.py` (URDF FK), `ppo.py` (`TerminalBootstrapPPO`, `SkillVecEnv`), `network.py`.
-- **Action separation.** The env receives `a_raw` and clips internally. `SkillPPORunnerCfg.clip_actions` must stay `None` so PPO ratios use `a_raw`. Observations and history store `a_sent`.
-- **Substep latching.** The step runs 20 x 1 ms substeps. When a shuttle is near a racket, it records per-substep racket/ball snapshots, and `_latch_ball_events` freezes the state of the substep *before* the first racket contact (one-shot per `shot_id`). Time-outs carry `extras["terminal_obs"]` (pre-reset obs) and `TerminalBootstrapPPO` bootstraps from it.
-- **Rewards.** Rewards are additive. Continuous terms are multiplied by `step_dt`; one-shot events (`events` dict) are not. Stage 0's AST check rejects any product of two `gauss`/`exp` kernels in `skill_env.py`.
-- **Per-step overhead.** Each policy step costs about 0.25 s of fixed per-substep overhead (actuator delay buffers sync on `.item()`). Throughput therefore comes from env count: about 15k steps/s at 4096 envs.
-
+- `README.md`: installation and original-PPO smoke/training commands.
+- `doc/be2e_pipeline.md`: detailed V1 architecture and automated pipeline.
+- `doc/blog/project_ai_archive/blog_material.md` §§7–8: V2/V3 retrospective and evaluation-result distinctions.
+- `doc/goal.md`, `doc/progress.md`, `doc/skill_pipeline.md` and `TODO.md`: the paused November skill lineage; their `scripts/skill/*` and `tasks/direct/t1_skill` references are historical and those entry points no longer exist.
+- `../eval-play/README.md`: authoritative submission and official-match contract. A submission is `player_cfg.py` plus a `torch.jit.load()`-compatible model; V2/V3 exports use 115D observations and 23D actions rather than the evaluator's default 120D example.
