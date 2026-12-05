@@ -129,6 +129,32 @@ def test_joint_resume_continues_next_cycle(tmp_path: Path) -> None:
     assert _value(next_pfsp, "--max_iterations") == "12"
 
 
+def test_joint_resume_does_not_repeat_training_after_export_failure(tmp_path: Path) -> None:
+    config_path = _write_config(tmp_path, _config(tmp_path, cycles=1))
+
+    class ExportFailureRunner(FakeRunner):
+        def __call__(self, command: list[str], log_path: Path) -> None:
+            assert command[2].endswith("train_rl_v3.py")
+            log_dir = Path(_value(command, "--log_dir"))
+            end_iteration = int(_value(command, "--max_iterations"))
+            _save_checkpoint(log_dir / "model_final.pt", end_iteration - 1)
+            pool_path = Path(_value(command, "--failure_pool_path"))
+            pool_path.parent.mkdir(parents=True, exist_ok=True)
+            torch.save({"format": "be2e_v3_failure_pool_v4", "cases": [None]}, pool_path)
+            raise RuntimeError("optional isolated export ran out of memory")
+
+    with pytest.raises(RuntimeError, match="optional isolated export"):
+        run_joint(config_path, runner=ExportFailureRunner())
+
+    resumed_runner = FakeRunner()
+    state = run_joint(config_path, resume=True, runner=resumed_runner)
+
+    assert len(resumed_runner.commands) == 1
+    assert resumed_runner.commands[0][2].endswith("train_counterfactual.py")
+    assert state["next_iteration"] == 11
+    assert state["cycles"][0]["end_iteration"] == 11
+
+
 def test_empty_failure_pool_skips_specialist(tmp_path: Path) -> None:
     config = _config(tmp_path, cycles=1)
     config_path = _write_config(tmp_path, config)

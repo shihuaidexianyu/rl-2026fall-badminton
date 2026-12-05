@@ -293,9 +293,10 @@ def _run_command(command: list[str], log_path: Path) -> None:
 
 
 def _pfsp_complete(cycle_dir: Path, end_iteration: int) -> bool:
+    # model_final is written only after the complete PPO loop and before optional
+    # TorchScript export. An export/verification failure must not repeat training.
     checkpoint = cycle_dir / "pfsp" / "model_final.pt"
-    summary = cycle_dir / "pfsp" / "phase2_summary.json"
-    return checkpoint.is_file() and summary.is_file() and _checkpoint_iteration(checkpoint) == end_iteration - 1
+    return checkpoint.is_file() and _checkpoint_iteration(checkpoint) == end_iteration - 1
 
 
 def _counterfactual_complete(cycle_dir: Path, source_checkpoint: str) -> bool:

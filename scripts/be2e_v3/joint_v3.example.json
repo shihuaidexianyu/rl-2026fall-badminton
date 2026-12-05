@@ -16,6 +16,7 @@
   "headless": true,
   "export_counterfactual": false,
   "pfsp_args": [
+    "--skip_export",
     "--num_envs", "512",
     "--seed", "147",
     "--horizon", "256",

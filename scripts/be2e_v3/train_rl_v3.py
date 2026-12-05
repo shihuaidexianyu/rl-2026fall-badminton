@@ -200,6 +200,11 @@ parser.add_argument("--save_interval", type=int, default=20)
 parser.add_argument("--log_dir", default="/personal_fast_storage/BadmintonLab-Game/logs/be2e_v3/v3_pfsp_rl_gru")
 parser.add_argument("--export_dir", default="/personal_fast_storage/BadmintonLab-Game/outputs/export_v3/v3_final_e2e")
 parser.add_argument(
+    "--skip_export",
+    action="store_true",
+    help="Skip optional TorchScript export/verification; still write the full RL checkpoint and phase2 summary.",
+)
+parser.add_argument(
     "--v1_checkpoint",
     default="/personal_fast_storage/BadmintonLab-Game/outputs/submissions/ready_to_submit/v1_be2e_iter75/policy.pt",
 )
@@ -2070,7 +2075,9 @@ def main(env_cfg, _agent_cfg):
         best_ckpt = log_dir / "model_best.pt"
         best_rl_ckpt = log_dir / "model_best_rl.pt"
         chosen = best_ckpt if best_ckpt.is_file() else (best_rl_ckpt if best_rl_ckpt.is_file() else final_ckpt)
-        meta = export_checkpoint_to_dir(chosen, export_dir, stage_label="v3_phase2_final_e2e", write_zip=True)
+        meta = None
+        if not args_cli.skip_export:
+            meta = export_checkpoint_to_dir(chosen, export_dir, stage_label="v3_phase2_final_e2e", write_zip=True)
         (log_dir / "phase2_summary.json").write_text(
             json.dumps(
                 {
@@ -2091,7 +2098,10 @@ def main(env_cfg, _agent_cfg):
             ),
             encoding="utf-8",
         )
-        print(f"[RL-V3] ALL DONE! Pure E2E GRU exported -> {export_dir / 'policy.pt'}", flush=True)
+        if meta is None:
+            print(f"[RL-V3] ALL DONE! RL checkpoint saved -> {final_ckpt} (export skipped)", flush=True)
+        else:
+            print(f"[RL-V3] ALL DONE! Pure E2E GRU exported -> {export_dir / 'policy.pt'}", flush=True)
     finally:
         if sw_run is not None:
             try:
