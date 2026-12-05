@@ -35,6 +35,11 @@ parser.add_argument(
 )
 parser.add_argument("--branch_leg_std_scale", type=float, default=1.0)
 parser.add_argument(
+    "--resume_optimizer",
+    action="store_true",
+    help="Load full-rally Adam state before specialization and carry it into the updated checkpoint.",
+)
+parser.add_argument(
     "--freeze_log_std",
     action="store_true",
     help="Keep source exploration std fixed during specialist updates for controlled before/after comparisons.",
@@ -249,6 +254,17 @@ def main(env_cfg, _agent_cfg) -> None:
             lr=args_cli.lr_actor,
         )
         critic_opt = torch.optim.AdamW(critic.parameters(), lr=args_cli.lr_critic, weight_decay=1e-4)
+        if args_cli.resume_optimizer:
+            try:
+                actor_opt.load_state_dict(checkpoint["actor_opt_state_dict"])
+                critic_opt.load_state_dict(checkpoint["critic_opt_state_dict"])
+            except KeyError as exc:
+                raise ValueError("--resume_optimizer requires a full Phase-2 optimizer checkpoint") from exc
+            for group in actor_opt.param_groups:
+                group["lr"] = args_cli.lr_actor
+            actor_opt.param_groups[1]["lr"] = 0.0 if args_cli.freeze_log_std else args_cli.lr_actor
+            for group in critic_opt.param_groups:
+                group["lr"] = args_cli.lr_critic
         aux_opt = (
             torch.optim.AdamW(student.aux_head.parameters(), lr=1e-4, weight_decay=1e-4)
             if args_cli.aux_ballistic_coef > 0.0

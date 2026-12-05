@@ -125,7 +125,16 @@ python scripts/be2e_v3/train_rl_v3.py --headless --device cuda:0 \
   --v1_checkpoint <v1-policy.pt>
 ```
 
-- The ring snapshots only a small stratified set of courts. A case contains one court's root/joint state, actuator targets and delay queues, shuttle/contact/referee state, learner `h`/`last_a`, KL-reference `h`, and a `[T,2,A]` original action tape. Positions are court-local so a case can move to the specialist's court 0. Pool entries are CPU-owned and atomically persisted across iterations/processes.
+For repeated alternating cycles, copy and edit `scripts/be2e_v3/joint_v3.example.json`, then use the resumable driver:
+
+```bash
+python scripts/be2e_v3/train_joint.py --config <joint-config.json>
+# Continue after an interrupted stage or add more cycles from joint_state.json.
+python scripts/be2e_v3/train_joint.py --config <joint-config.json> --resume_joint
+```
+
+- `train_joint.py` runs PFSP and the one-court specialist in separate processes. It carries the root failure pool and full optimizer state across cycles (`--resume_optimizer`), resumes the next PFSP cycle from the specialist checkpoint, and feeds recent PFSP/specialist versions back as historical opponents. Empty pools skip specialization. `joint_state.json`, per-stage console logs, checkpoints, and cycle summaries make an interrupted run resumable; do not start a new run in a non-empty output directory.
+ A case contains one court's root/joint state, actuator targets and delay queues, shuttle/contact/referee state, learner `h`/`last_a`, KL-reference `h`, and a `[T,2,A]` original action tape. Positions are court-local so a case can move to the specialist's court 0. Pool entries are CPU-owned and atomically persisted across iterations/processes.
 - Normal rollouts are never rewound or hard-reset. Other courts' post-reset `scene.write_data_to_sim()` calls are recorded because they also advance explicit actuator delay queues; validation replays those writes at the same boundaries.
 - Incoming-shot cases are **event-anchored, not failure-backward windows**. The first learner decision after opponent contact starts the case; the tape covers movement and swing through learner contact, then continues only to adjudicate the outgoing shot. An untouched in-bounds landing on the learner's side closes a missed-return window. `window_kind` and `learner_contact_offset` record these boundaries. `--failure_max_event_steps` is only a safety cap: incomplete or late suffixes are rejected rather than silently truncated. Opening-serve faults use rally start; falls outside an incoming response retain a bounded stability window.
 - Before training a case, the independent single-court process replays both original action streams. Learner contact must match exactly and no new pre-contact fall is allowed. The failure kind must reproduce; only post-contact shot-outcome timing has a small configurable tolerance (`--source_outcome_tolerance`, default four control steps) for cross-court PhysX drift. Misses/falls get no timing tolerance. Rejected cases do not enter the update. New branches resample only the learner while replaying the opponent tape; this is fixed-context counterfactual learning, not live self-play against a reacting opponent.
