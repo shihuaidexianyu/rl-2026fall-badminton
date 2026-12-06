@@ -25,6 +25,14 @@ import torch
 FAILURE_KINDS = ("fall", "foul", "out", "net", "own_side", "missed_return")
 CONTACT_OUTCOME_KINDS = frozenset(("foul", "out", "net", "own_side"))
 WINDOW_KINDS = frozenset(("opponent_hit", "rally_start", "pre_fall", "pre_failure"))
+EXPLORATION_ARM_NAMES = ("base", "upper", "leg", "both")
+
+
+def balanced_exploration_arm(branch_index: int) -> str:
+    """Assign equal branch counts to each intervention without adaptive statistics."""
+    if branch_index < 0:
+        raise ValueError("Branch index must be non-negative")
+    return EXPLORATION_ARM_NAMES[branch_index % len(EXPLORATION_ARM_NAMES)]
 
 
 @dataclass
@@ -49,6 +57,18 @@ class DelayBufferState:
             buffer=None if self.buffer is None else self.buffer.to(device),
             pointer=self.pointer,
         )
+
+    def rotated_to(self, target_pointer: int) -> torch.Tensor | None:
+        """Rotate ring buffer along time axis so reading at ``target_pointer`` is bit-exact."""
+        if self.buffer is None:
+            return None
+        max_len = int(self.buffer.shape[0])
+        if max_len <= 1 or self.pointer < 0:
+            return self.buffer.clone()
+        shift = (int(target_pointer) - int(self.pointer)) % max_len
+        if shift == 0:
+            return self.buffer.clone()
+        return torch.roll(self.buffer, shifts=shift, dims=0)
 
 
 @dataclass
@@ -85,6 +105,7 @@ class RewindRecord:
     court_fell: torch.Tensor
     min_racket_distance: torch.Tensor
     extra_scene_write: bool = False
+    learner_raw_obs: torch.Tensor | None = None
 
 
 @dataclass
@@ -122,7 +143,13 @@ class FailureCase:
     eval_successes: int = 0
     last_review_step: int = -1
     last_recovery_rate: float = 0.0
+    exploration_stats: dict[str, dict[str, float | int]] = field(default_factory=dict)
     metadata: dict[str, Any] = field(default_factory=dict)
+    pre_obs_raw: torch.Tensor | None = None
+    pre_last_a: torch.Tensor | None = None
+    pre_resets: torch.Tensor | None = None
+    saveability_feats: torch.Tensor | None = None
+    unrecoverable_strikes: int = 0
 
     @property
     def length(self) -> int:
@@ -168,7 +195,13 @@ class FailureCase:
             eval_successes=self.eval_successes,
             last_review_step=self.last_review_step,
             last_recovery_rate=self.last_recovery_rate,
+            exploration_stats={name: dict(stats) for name, stats in self.exploration_stats.items()},
             metadata=dict(self.metadata),
+            pre_obs_raw=None if self.pre_obs_raw is None else self.pre_obs_raw.to(device),
+            pre_last_a=None if self.pre_last_a is None else self.pre_last_a.to(device),
+            pre_resets=None if self.pre_resets is None else self.pre_resets.to(device),
+            saveability_feats=None if self.saveability_feats is None else self.saveability_feats.to(device),
+            unrecoverable_strikes=int(self.unrecoverable_strikes),
         )
 
 
@@ -199,6 +232,7 @@ class FailureRewindRing:
                 court_fell=record.court_fell.clone(),
                 min_racket_distance=record.min_racket_distance.clone(),
                 extra_scene_write=False,
+                learner_raw_obs=None if record.learner_raw_obs is None else record.learner_raw_obs.clone(),
             )
         )
 
@@ -222,6 +256,7 @@ class FailureRewindRing:
         window_kind: str = "pre_failure",
         learner_contact_offset: int = -1,
         require_full_window: bool = False,
+        prefix_steps: int = 0,
     ) -> FailureCase | None:
         """Extract one complete causal window without retaining other courts."""
         requested = max(int(court_age), 0)
@@ -237,10 +272,30 @@ class FailureRewindRing:
                 return None
             if failure_kind == "missed_return" and learner_contact_offset >= 0:
                 return None
-        records = list(self._records)[-length:]
+        all_records = list(self._records)
+        start_idx = len(all_records) - length
+        records = all_records[start_idx:]
         start = records[0]
         if bool(start.court_fell[local_index, learner_side]):
             return None
+        pre_obs_raw = None
+        pre_last_a = None
+        pre_resets = None
+        if prefix_steps > 0 and start_idx > 0 and not bool(start.court_reset[local_index]):
+            prefix_recs: list[RewindRecord] = []
+            lo_idx = max(0, start_idx - int(prefix_steps))
+            for idx in range(start_idx - 1, lo_idx - 1, -1):
+                rec = all_records[idx]
+                if rec.learner_raw_obs is None:
+                    break
+                prefix_recs.append(rec)
+                if bool(rec.court_reset[local_index]):
+                    break
+            if prefix_recs:
+                prefix_recs.reverse()
+                pre_obs_raw = torch.stack([r.learner_raw_obs[local_index] for r in prefix_recs]).detach().cpu()
+                pre_last_a = torch.stack([r.learner_last_a[local_index] for r in prefix_recs]).detach().cpu()
+                pre_resets = torch.stack([r.court_reset[local_index] for r in prefix_recs]).detach().cpu()
         return FailureCase(
             case_id=case_id,
             state=start.state.select(local_index),
@@ -260,6 +315,9 @@ class FailureRewindRing:
             source_step=int(source_step),
             window_kind=str(window_kind),
             learner_contact_offset=int(learner_contact_offset),
+            pre_obs_raw=pre_obs_raw,
+            pre_last_a=pre_last_a,
+            pre_resets=pre_resets,
         )
 
 
@@ -274,17 +332,30 @@ class FailureCasePool:
     FORMAT = "be2e_v3_failure_pool_v4"
     LEGACY_FORMAT = "be2e_v3_failure_pool_v3"
 
-    def __init__(self, capacity: int, max_event_steps: int, held_out_fraction: float = 0.0):
+    def __init__(
+        self,
+        capacity: int,
+        max_event_steps: int,
+        held_out_fraction: float = 0.0,
+        *,
+        sliding_eviction: bool = False,
+        max_miss_pool_frac: float = 0.40,
+    ):
         if capacity < 0 or max_event_steps < 1:
             raise ValueError("Pool capacity must be >= 0 and max_event_steps must be positive")
         if not 0.0 <= held_out_fraction < 1.0:
             raise ValueError("held_out_fraction must be in [0, 1)")
+        if not 0.0 <= max_miss_pool_frac <= 1.0:
+            raise ValueError("max_miss_pool_frac must be in [0, 1]")
         self.capacity = int(capacity)
         self.max_event_steps = int(max_event_steps)
         self.held_out_fraction = float(held_out_fraction)
+        self.sliding_eviction = bool(sliding_eviction)
+        self.max_miss_pool_frac = float(max_miss_pool_frac)
         self._cases: deque[FailureCase] = deque()
         self.total_added = 0
         self.total_rejected = 0
+        self.total_evicted = 0
 
     def __len__(self) -> int:
         return len(self._cases)
@@ -307,10 +378,17 @@ class FailureCasePool:
             "eval_successes": 0,
             "last_review_step": -1,
             "last_recovery_rate": 0.0,
+            "pre_obs_raw": None,
+            "pre_last_a": None,
+            "pre_resets": None,
+            "saveability_feats": None,
+            "unrecoverable_strikes": 0,
         }
         for name, default in defaults.items():
             if not hasattr(case, name):
                 setattr(case, name, default)
+        if not hasattr(case, "exploration_stats"):
+            case.exploration_stats = {}
 
     def add(self, case: FailureCase, *, assign_split: bool = True) -> bool:
         self._migrate_case(case)
@@ -345,13 +423,66 @@ class FailureCasePool:
             fraction = int.from_bytes(hashlib.sha256(key).digest()[:8], "big") / float(2**64)
             if fraction < self.held_out_fraction:
                 case.split = "held_out"
+        if self.sliding_eviction and self.capacity > 0 and case.split == "train" and case.failure_kind == "missed_return":
+            miss_cap = int(math.floor(self.capacity * self.max_miss_pool_frac))
+            if miss_cap <= 0:
+                self.total_rejected += 1
+                return False
+            miss_train = [c for c in self._cases if c.split == "train" and c.failure_kind == "missed_return"]
+            if len(miss_train) >= miss_cap:
+                victim = max(
+                    miss_train,
+                    key=lambda c: (
+                        int(c.unrecoverable_strikes >= 2),
+                        int(c.review_state == "review" and c.successful_reviews >= 2),
+                        int(c.unrecoverable_strikes),
+                        int(c.uses),
+                        -int(c.source_iteration),
+                        -int(c.source_step),
+                    ),
+                )
+                self._remove_case_by_id(victim.case_id)
+                self.total_evicted += 1
         if self.capacity > 0 and len(self._cases) >= self.capacity:
-            self.total_rejected += 1
-            return False
+            if not self.sliding_eviction:
+                self.total_rejected += 1
+                return False
+            victim = self._pick_eviction_victim(case)
+            if victim is None:
+                self.total_rejected += 1
+                return False
+            self._remove_case_by_id(victim.case_id)
+            self.total_evicted += 1
         # Never retain rollout GPU storage in the persistent library.
         self._cases.append(case.to(torch.device("cpu")))
         self.total_added += 1
         return True
+
+    def _remove_case_by_id(self, case_id: str) -> None:
+        self._cases = deque(c for c in self._cases if c.case_id != case_id)
+
+    def _pick_eviction_victim(self, incoming: FailureCase) -> FailureCase | None:
+        if not self._cases:
+            return None
+        same_split = [c for c in self._cases if c.split == incoming.split]
+        candidates = same_split if same_split else list(self._cases)
+        miss_cap = int(math.floor(self.capacity * self.max_miss_pool_frac))
+        miss_train_n = sum(1 for c in self._cases if c.split == "train" and c.failure_kind == "missed_return")
+
+        def _eviction_key(c: FailureCase) -> tuple[int, int, int, int, int]:
+            if c.unrecoverable_strikes >= 2:
+                tier = 4
+            elif c.review_state == "review" and c.successful_reviews >= 2:
+                tier = 3
+            elif incoming.failure_kind != "missed_return" and c.failure_kind == "missed_return" and miss_train_n > miss_cap:
+                tier = 2
+            elif c.review_state == "review":
+                tier = 1
+            else:
+                tier = 0
+            return (tier, int(c.unrecoverable_strikes), int(c.uses), -int(c.source_iteration), -int(c.source_step))
+
+        return max(candidates, key=_eviction_key)
 
     def discard(self, case_id: str) -> None:
         self._cases = deque(case for case in self._cases if case.case_id != case_id)
@@ -429,6 +560,57 @@ class FailureCasePool:
         cases.sort(key=lambda case: (case.review_attempts, case.last_review_step))
         return cases[:count]
 
+    def select_exploration_arm(
+        self,
+        case_id: str,
+        arm_names: tuple[str, ...] = EXPLORATION_ARM_NAMES,
+        *,
+        ucb_coef: float = 1.0,
+    ) -> str:
+        """Select a per-case noise intervention, covering every arm before UCB."""
+        if not arm_names or len(set(arm_names)) != len(arm_names):
+            raise ValueError("Exploration arms must be non-empty and unique")
+        if set(arm_names) != set(EXPLORATION_ARM_NAMES):
+            raise ValueError(f"Exploration arms must be {EXPLORATION_ARM_NAMES}")
+        if not math.isfinite(ucb_coef) or ucb_coef < 0.0:
+            raise ValueError("UCB coefficient must be finite and non-negative")
+        case = next((old for old in self._cases if old.case_id == case_id), None)
+        if case is None:
+            raise KeyError(case_id)
+        for arm in arm_names:
+            if int(case.exploration_stats.get(arm, {}).get("selections", 0)) == 0:
+                return arm
+        total = sum(float(case.exploration_stats[arm].get("attempts", 0.0)) for arm in arm_names)
+        log_total = math.log1p(max(0.0, total))
+
+        def score(arm: str) -> float:
+            stats = case.exploration_stats[arm]
+            attempts = max(1e-8, float(stats.get("attempts", 0.0)))
+            mean_recovery = float(stats.get("successes", 0.0)) / attempts
+            return mean_recovery + ucb_coef * math.sqrt(log_total / attempts)
+
+        return max(arm_names, key=score)
+
+    def record_exploration(self, case_id: str, arm: str, *, success: bool, decay: float) -> dict[str, float | int]:
+        """Record one training branch and discount stale intervention outcomes."""
+        if arm not in EXPLORATION_ARM_NAMES:
+            raise ValueError(f"Unknown exploration arm: {arm}")
+        if not math.isfinite(decay) or not 0.0 < decay <= 1.0:
+            raise ValueError("Exploration decay must be in (0, 1]")
+        case = next((old for old in self._cases if old.case_id == case_id), None)
+        if case is None:
+            raise KeyError(case_id)
+        if case.split != "train":
+            raise ValueError("Exploration statistics are training-only")
+        for stats in case.exploration_stats.values():
+            stats["attempts"] = float(stats.get("attempts", 0.0)) * decay
+            stats["successes"] = float(stats.get("successes", 0.0)) * decay
+        stats = case.exploration_stats.setdefault(arm, {"attempts": 0.0, "successes": 0.0, "selections": 0})
+        stats["attempts"] = float(stats.get("attempts", 0.0)) + 1.0
+        stats["successes"] = float(stats.get("successes", 0.0)) + float(success)
+        stats["selections"] = int(stats.get("selections", 0)) + 1
+        return dict(stats)
+
     def mark_used(self, cases: list[FailureCase]) -> None:
         used = {case.case_id for case in cases}
         for case in self._cases:
@@ -505,6 +687,204 @@ class FailureCasePool:
             "lapses": case.review_lapses,
         }
 
+    def record_grpo_outcome(
+        self,
+        case_id: str,
+        *,
+        det_recovered: bool,
+        stoch_recoveries: int,
+        stoch_branches: int,
+        step: int = 0,
+        grad_reviews_needed: int = 2,
+        initial_interval: int = 2,
+        max_interval: int = 32,
+    ) -> dict[str, Any]:
+        """Update per-case GRPO recovery statistics, graduation schedule, and unrecoverable strikes."""
+        case = next((old for old in self._cases if old.case_id == case_id), None)
+        if case is None:
+            raise KeyError(case_id)
+        if stoch_branches < 1 or not 0 <= stoch_recoveries <= stoch_branches:
+            raise ValueError("Require stoch_branches >= 1 and 0 <= stoch_recoveries <= stoch_branches")
+        stoch_rate = float(stoch_recoveries) / float(stoch_branches)
+        case.uses += 1
+        case.review_attempts += 1
+        case.eval_branches += int(stoch_branches)
+        case.eval_successes += int(stoch_recoveries)
+        case.last_review_step = int(step)
+        case.last_recovery_rate = stoch_rate
+
+        if det_recovered or stoch_recoveries > 0:
+            case.unrecoverable_strikes = 0
+        else:
+            case.unrecoverable_strikes += 1
+
+        previous_state = case.review_state
+        if case.split == "train":
+            if det_recovered and stoch_rate >= 0.5:
+                case.successful_reviews += 1
+                if case.successful_reviews >= max(1, int(grad_reviews_needed)):
+                    if previous_state != "review" or case.review_interval < 1:
+                        case.review_interval = max(1, int(initial_interval))
+                    else:
+                        case.review_interval = min(int(max_interval), max(case.review_interval + 1, case.review_interval * 2))
+                    case.review_state = "review"
+                    case.due_step = int(step + case.review_interval)
+            elif not det_recovered:
+                if previous_state == "review":
+                    case.review_lapses += 1
+                case.review_state = "active"
+                case.successful_reviews = 0
+                case.review_interval = 0
+                case.due_step = int(step)
+
+        return {
+            "case_id": case.case_id,
+            "det_recovered": bool(det_recovered),
+            "stoch_rate": stoch_rate,
+            "unrecoverable_strikes": int(case.unrecoverable_strikes),
+            "review_state": case.review_state,
+            "due_step": int(case.due_step),
+        }
+
+    def sample_grpo_batch(
+        self,
+        count: int,
+        *,
+        scores_by_id: dict[str, dict[str, float]] | None = None,
+        v_reqs_by_id: dict[str, float] | None = None,
+        seed: int = 0,
+        step: int = 0,
+        frontier_frac: float = 0.15,
+        max_miss_frac: float = 0.30,
+        dead_thresh: float = 0.15,
+        frontier_lo: float = 0.05,
+        frontier_hi: float = 0.25,
+        frontier_max_vreq: float = 2.5,
+        max_unrecoverable_strikes: int = 2,
+    ) -> tuple[list[FailureCase], set[str]]:
+        """Sample an 85% regret-weighted stratified batch + 15% frontier-probe batch for GRPO.
+
+        Non-miss own errors (``out/net/own_side/fall/foul``) are never filtered by ``dead_thresh``.
+        ``missed_return`` cases in the main batch must satisfy ``p_feas >= dead_thresh`` and are
+        capped at ``max_miss_frac`` of ``count``. Frontier probes sample ``missed_return`` balls in
+        ``[frontier_lo, frontier_hi)`` with ``v_req <= frontier_max_vreq`` so improving policies
+        continuously expand the feasible frontier.
+        """
+        if count < 1 or not self._cases:
+            return [], set()
+        if not 0.0 <= frontier_frac <= 1.0 or not 0.0 <= max_miss_frac <= 1.0:
+            raise ValueError("frontier_frac and max_miss_frac must be in [0, 1]")
+        rng = random.Random(int(seed))
+        scores = scores_by_id or {}
+        v_reqs = v_reqs_by_id or {}
+
+        def _score_of(case: FailureCase) -> tuple[float, float, float]:
+            entry = scores.get(case.case_id)
+            if entry is None:
+                return 0.5, 0.25, 0.0
+            return (
+                float(entry.get("p_feas", 0.5)),
+                float(entry.get("regret", 0.25)),
+                float(entry.get("v2_gap", 0.0)),
+            )
+
+        def _vreq_of(case: FailureCase) -> float:
+            if case.case_id in v_reqs:
+                return float(v_reqs[case.case_id])
+            if case.saveability_feats is not None and case.saveability_feats.numel() >= 10:
+                return float(case.saveability_feats.reshape(-1)[9].item()) * 3.0
+            return 0.0
+
+        eligible = [
+            c
+            for c in self._cases
+            if c.split == "train" and (c.review_state == "active" or c.due_step <= step)
+        ]
+        if not eligible:
+            return [], set()
+
+        # Frontier candidates: boundary missed_return cases near current capability edge
+        frontier_pool: list[FailureCase] = []
+        for c in eligible:
+            if c.failure_kind != "missed_return":
+                continue
+            if c.unrecoverable_strikes >= max_unrecoverable_strikes + 2:
+                continue
+            p_feas, _, _ = _score_of(c)
+            v_req = _vreq_of(c)
+            if frontier_lo <= p_feas < frontier_hi and v_req <= frontier_max_vreq:
+                frontier_pool.append(c)
+
+        rng.shuffle(frontier_pool)
+        frontier_pool.sort(key=lambda c: (c.uses, -_score_of(c)[0], _vreq_of(c), -c.source_iteration))
+        target_frontier = min(len(frontier_pool), int(round(count * frontier_frac)))
+        frontier_selected = frontier_pool[:target_frontier]
+        frontier_ids = {c.case_id for c in frontier_selected}
+
+        # Main batch: stratified non-miss + verified-feasible regret-ranked missed_return (capped)
+        target_main = count - len(frontier_selected)
+        max_miss_main = int(math.floor(count * max_miss_frac))
+        buckets: dict[str, list[FailureCase]] = {}
+        miss_bucket: list[FailureCase] = []
+        for c in eligible:
+            if c.case_id in frontier_ids:
+                continue
+            if c.unrecoverable_strikes >= max_unrecoverable_strikes:
+                continue
+            if c.failure_kind == "missed_return":
+                p_feas, _, _ = _score_of(c)
+                if p_feas >= dead_thresh:
+                    miss_bucket.append(c)
+            else:
+                buckets.setdefault(c.failure_kind, []).append(c)
+
+        for bucket in buckets.values():
+            rng.shuffle(bucket)
+            bucket.sort(
+                key=lambda c: (
+                    int(c.review_state == "review"),
+                    -_score_of(c)[1],
+                    c.uses,
+                    -c.source_iteration,
+                )
+            )
+        rng.shuffle(miss_bucket)
+        miss_bucket.sort(
+            key=lambda c: (
+                int(c.review_state == "review"),
+                -_score_of(c)[1],
+                -_score_of(c)[2],
+                c.uses,
+                -c.source_iteration,
+            )
+        )
+        miss_bucket = miss_bucket[:max_miss_main]
+        if miss_bucket:
+            buckets["missed_return"] = miss_bucket
+
+        kinds = sorted(buckets)
+        rng.shuffle(kinds)
+        main_selected: list[FailureCase] = []
+        while len(main_selected) < target_main and kinds:
+            progressed = False
+            for kind in list(kinds):
+                if buckets[kind]:
+                    main_selected.append(buckets[kind].pop(0))
+                    progressed = True
+                    if len(main_selected) == target_main:
+                        break
+            if not progressed:
+                break
+
+        # If main could not fill all slots, top up with extra frontier probes if available
+        if len(main_selected) + len(frontier_selected) < count and len(frontier_pool) > len(frontier_selected):
+            rem = count - len(main_selected) - len(frontier_selected)
+            extra = frontier_pool[len(frontier_selected) : len(frontier_selected) + rem]
+            frontier_selected.extend(extra)
+            frontier_ids.update(c.case_id for c in extra)
+
+        return main_selected + frontier_selected, frontier_ids
+
     def stats(self, now: int | None = None) -> dict[str, int]:
         by_kind = Counter(case.failure_kind for case in self._cases)
         by_opponent = Counter(case.opponent_group for case in self._cases)
@@ -515,6 +895,8 @@ class FailureCasePool:
             "capacity": self.capacity,
             "total_added": self.total_added,
             "total_rejected": self.total_rejected,
+            "total_evicted": self.total_evicted,
+            "unrecoverable": sum(case.unrecoverable_strikes >= 2 for case in train),
             "validated": sum(case.validated for case in self._cases),
             "active": sum(case.review_state == "active" for case in train),
             "review": sum(case.review_state == "review" for case in train),
@@ -540,9 +922,12 @@ class FailureCasePool:
             "capacity": self.capacity,
             "max_event_steps": self.max_event_steps,
             "held_out_fraction": self.held_out_fraction,
+            "sliding_eviction": self.sliding_eviction,
+            "max_miss_pool_frac": self.max_miss_pool_frac,
             "cases": list(self._cases),
             "total_added": self.total_added,
             "total_rejected": self.total_rejected,
+            "total_evicted": self.total_evicted,
         }
         tmp = path.with_suffix(path.suffix + ".tmp")
         torch.save(payload, tmp)
@@ -556,14 +941,22 @@ class FailureCasePool:
             raise ValueError(f"Unsupported failure pool format: {format_name}")
         # Legacy bounded FIFO pools become unlimited so migration never drops old cases.
         capacity = int(payload["capacity"]) if format_name == cls.FORMAT else 0
-        pool = cls(0, int(payload["max_event_steps"]), float(payload.get("held_out_fraction", 0.0)))
+        pool = cls(
+            0,
+            int(payload["max_event_steps"]),
+            float(payload.get("held_out_fraction", 0.0)),
+            sliding_eviction=False,
+            max_miss_pool_frac=float(payload.get("max_miss_pool_frac", 0.40)),
+        )
         for case in payload["cases"]:
             if not pool.add(case, assign_split=False):
                 raise ValueError(f"Invalid or duplicate failure case in {path}: {case.case_id}")
         # Apply a stored cap only after every existing case has been restored.
         pool.capacity = capacity
+        pool.sliding_eviction = bool(payload.get("sliding_eviction", False))
         pool.total_added = int(payload.get("total_added", len(pool)))
         pool.total_rejected = int(payload.get("total_rejected", 0))
+        pool.total_evicted = int(payload.get("total_evicted", 0))
         return pool
 
 
@@ -643,8 +1036,8 @@ def failure_kind_from_attribution(failure: FailureAttribution, index: int) -> st
     return None
 
 
-def stratified_capture_ids(group_counts: tuple[int, int, int, int], max_courts: int) -> torch.Tensor:
-    """Select round-robin courts from self/history/V2/V1 ranges without replacement."""
+def stratified_capture_ids(group_counts: tuple[int, ...], max_courts: int) -> torch.Tensor:
+    """Select round-robin courts from each opponent partition without replacement."""
     if max_courts < 1 or sum(group_counts) < 1:
         return torch.empty(0, dtype=torch.long)
     groups: list[list[int]] = []
@@ -1000,3 +1393,456 @@ def restore_court_state(
             if key in snapshot.tensors and getattr(data, attr, None) is not None:
                 target = getattr(data, attr)
                 target[court_ids] = _saved_like(snapshot, key, target[court_ids])
+
+
+def _restore_delay_batch(
+    buffer: Any,
+    states: list[DelayBufferState],
+    court_ids: torch.Tensor,
+    *,
+    reset_pointer: bool,
+) -> None:
+    """Restore independent single-court delay snapshots into ``court_ids`` with bit-exact ring rotation."""
+    dev = buffer._time_lags.device
+    buffer._time_lags[court_ids] = torch.cat([s.time_lags for s in states], dim=0).to(device=dev)
+    buffer._num_pushes[court_ids] = torch.cat([s.num_pushes for s in states], dim=0).to(device=dev)
+
+    proto = next((s.buffer for s in states if s.buffer is not None), None)
+    if proto is None:
+        if buffer._buffer is not None:
+            buffer._buffer[:, court_ids] = 0
+        elif reset_pointer:
+            buffer._pointer = -1
+        return
+
+    max_len = int(proto.shape[0])
+    feat_shape = proto.shape[2:]
+    dtype = proto.dtype
+    if reset_pointer or int(buffer._pointer) < 0:
+        target_pointer = 0
+    else:
+        target_pointer = int(buffer._pointer) % max_len
+
+    if buffer._buffer is None:
+        buffer._buffer = torch.zeros((max_len, buffer._batch_size, *feat_shape), dtype=dtype, device=dev)
+
+    rotated_cols: list[torch.Tensor] = []
+    for s in states:
+        if s.buffer is None:
+            rotated_cols.append(torch.zeros((max_len, 1, *feat_shape), dtype=dtype, device=dev))
+        else:
+            rot = s.rotated_to(target_pointer)
+            assert rot is not None
+            rotated_cols.append(rot.to(device=dev, dtype=dtype))
+    buffer._buffer[:, court_ids] = torch.cat(rotated_cols, dim=1)
+    buffer._pointer = target_pointer
+
+
+def restore_court_states_batch(
+    base: Any,
+    snapshots: list[CourtStateSnapshot],
+    court_ids: torch.Tensor,
+    *,
+    reset_sim: bool = True,
+) -> None:
+    """Restore ``M`` independent single-court snapshots into ``court_ids`` in a single vectorized GPU write.
+
+    Each snapshot may have been captured at an arbitrary ``FastDelayBuffer._pointer``; ring buffers are
+    rotated to a shared ``target_pointer`` via ``DelayBufferState.rotated_to`` so actuator delays remain
+    bit-exact across heterogeneous multi-case parallel GRPO rollouts.
+    """
+    if not snapshots:
+        raise ValueError("snapshots must be non-empty")
+    court_ids = court_ids.to(device=base.device, dtype=torch.long)
+    m = len(snapshots)
+    if len(court_ids) != m:
+        raise ValueError(f"Need {m} target court ids, got {len(court_ids)}")
+    for idx, snap in enumerate(snapshots):
+        batch = next(iter(snap.tensors.values())).shape[0]
+        if batch != 1:
+            raise ValueError(f"Each snapshot must be single-court (batch=1), got batch={batch} at index {idx}")
+
+    if reset_sim:
+        base.sim.reset(soft=False)
+
+    def _cat_saved(key: str, target: torch.Tensor) -> torch.Tensor:
+        stacked = torch.cat([snap.tensors[key] for snap in snapshots], dim=0)
+        if stacked.shape != target.shape or stacked.dtype != target.dtype:
+            raise ValueError(
+                f"Batched snapshot mismatch for {key}: target {target.shape}/{target.dtype}, "
+                f"saved {stacked.shape}/{stacked.dtype}"
+            )
+        return stacked.to(device=target.device)
+
+    origins = base.scene.env_origins.index_select(0, court_ids)
+    reset_ptr = bool(reset_sim or m == base.num_envs)
+    for side, robot in enumerate(base._robots):
+        prefix = f"robot_{side}"
+        root = _cat_saved(f"{prefix}.root_state_w", robot.data.root_state_w[court_ids]).clone()
+        root[:, :3] += origins
+        robot.write_root_state_to_sim(root, env_ids=court_ids)
+        robot.write_joint_state_to_sim(
+            _cat_saved(f"{prefix}.joint_pos", robot.data.joint_pos[court_ids]),
+            _cat_saved(f"{prefix}.joint_vel", robot.data.joint_vel[court_ids]),
+            env_ids=court_ids,
+        )
+        robot.set_joint_position_target(
+            _cat_saved(f"{prefix}.joint_pos_target", robot.data.joint_pos_target[court_ids]),
+            env_ids=court_ids,
+        )
+        robot.set_joint_velocity_target(
+            _cat_saved(f"{prefix}.joint_vel_target", robot.data.joint_vel_target[court_ids]),
+            env_ids=court_ids,
+        )
+        robot.set_joint_effort_target(
+            _cat_saved(f"{prefix}.joint_effort_target", robot.data.joint_effort_target[court_ids]),
+            env_ids=court_ids,
+        )
+        for actuator_name, actuator in robot.actuators.items():
+            for buffer_name in ("positions_delay_buffer", "velocities_delay_buffer", "efforts_delay_buffer"):
+                key = f"{prefix}.{actuator_name}.{buffer_name}"
+                if all(key in snap.delays for snap in snapshots):
+                    _restore_delay_batch(
+                        getattr(actuator, buffer_name),
+                        [snap.delays[key] for snap in snapshots],
+                        court_ids,
+                        reset_pointer=reset_ptr,
+                    )
+
+    shuttle_root = _cat_saved("shuttle.root_state_w", base._shuttle.data.root_state_w[court_ids]).clone()
+    shuttle_root[:, :3] += origins
+    base._shuttle.write_root_state_to_sim(shuttle_root, env_ids=court_ids)
+
+    manager = base.action_manager
+    manager._action[court_ids] = _cat_saved("action._action", manager._action[court_ids])
+    manager._prev_action[court_ids] = _cat_saved("action._prev_action", manager._prev_action[court_ids])
+    for name, term in manager._terms.items():
+        for attr in ("_raw_actions", "_processed_actions"):
+            key = f"action.{name}.{attr}"
+            if all(key in snap.tensors for snap in snapshots):
+                target = getattr(term, attr)
+                target[court_ids] = _cat_saved(key, target[court_ids])
+
+    if reset_ptr:
+        base._sim_step_counter = snapshots[0].counters["_sim_step_counter"]
+        base.common_step_counter = snapshots[0].counters["common_step_counter"]
+    for attr in _COURT_TENSOR_ATTRS:
+        key = f"court.{attr}"
+        if all(key in snap.tensors for snap in snapshots):
+            target = getattr(base, attr, None)
+            if target is None:
+                sample = snapshots[0].tensors[key].to(device=base.device)
+                target = sample.new_zeros((base.num_envs, *sample.shape[1:]))
+                setattr(base, attr, target)
+            saved = _cat_saved(key, target[court_ids]).clone()
+            if attr in ("prev_shuttle_pos_w", "curr_shuttle_pos_w"):
+                saved += origins
+            target[court_ids] = saved
+
+    base.sim.forward()
+    for sensor_name, sensor in base.scene.sensors.items():
+        data = sensor._data
+        for attr in ("net_forces_w", "net_forces_w_history", "force_matrix_w", "force_matrix_w_history"):
+            key = f"sensor.{sensor_name}.{attr}"
+            if all(key in snap.tensors for snap in snapshots) and getattr(data, attr, None) is not None:
+                target = getattr(data, attr)
+                target[court_ids] = _cat_saved(key, target[court_ids])
+
+
+@torch.no_grad()
+def warmup_gru_hidden(
+    actor: Any,
+    pre_obs_raw: torch.Tensor | None,
+    pre_last_a: torch.Tensor | None,
+    pre_resets: torch.Tensor | None,
+    *,
+    start_reset: bool,
+    fallback_h: torch.Tensor,
+) -> torch.Tensor:
+    """Recompute fresh GRU hidden state at window start via R2D2-style pre-window burn-in."""
+    dev = fallback_h.device
+    dtype = fallback_h.dtype
+    if start_reset:
+        return torch.zeros_like(fallback_h)
+    if pre_obs_raw is None or pre_last_a is None or pre_resets is None or int(pre_obs_raw.shape[0]) == 0:
+        return fallback_h.clone()
+
+    from badmintonlab_game.be2e_v3.e2e_gru_policy import preprocess_raw_115_to_140
+
+    p_len = int(pre_obs_raw.shape[0])
+    obs = pre_obs_raw.to(device=dev, dtype=torch.float32)
+    la = pre_last_a.to(device=dev, dtype=torch.float32)
+    rst = pre_resets.to(device=dev, dtype=torch.bool).reshape(p_len)
+    la_eff = torch.where(rst.unsqueeze(-1), torch.zeros_like(la), la)
+    feats, _ = preprocess_raw_115_to_140(obs, la_eff)
+    h0 = torch.zeros_like(fallback_h, dtype=torch.float32)
+    _, _, h_last, _ = actor.forward_sequence(feats.unsqueeze(1), h0, rst.unsqueeze(1), return_aux=False)
+    return h_last.to(dtype=dtype).detach()
+
+
+@torch.no_grad()
+def warmup_gru_hidden_batch(
+    actor: Any,
+    cases: list[FailureCase],
+    device: torch.device,
+    *,
+    use_ref_fallback: bool = False,
+) -> torch.Tensor:
+    """Vectorized R2D2-style GRU burn-in for a batch of ``FailureCase`` objects -> ``[B, H]``."""
+    b = len(cases)
+    if b == 0:
+        return torch.empty((0, int(actor.hidden_dim)), device=device, dtype=torch.float32)
+
+    from badmintonlab_game.be2e_v3.e2e_gru_policy import E2E_FEAT_DIM, preprocess_raw_115_to_140
+
+    fallbacks = torch.cat(
+        [c.ref_h if use_ref_fallback else c.learner_h for c in cases],
+        dim=0,
+    ).to(device=device, dtype=torch.float32)
+    h_out = fallbacks.clone()
+
+    burn_indices: list[int] = []
+    burn_feats: list[torch.Tensor] = []
+    burn_resets: list[torch.Tensor] = []
+    for idx, c in enumerate(cases):
+        if bool(c.court_reset.reshape(-1)[0].item()):
+            h_out[idx].zero_()
+            continue
+        if c.pre_obs_raw is None or c.pre_last_a is None or c.pre_resets is None or int(c.pre_obs_raw.shape[0]) == 0:
+            continue
+        p_len = int(c.pre_obs_raw.shape[0])
+        obs = c.pre_obs_raw.to(device=device, dtype=torch.float32)
+        la = c.pre_last_a.to(device=device, dtype=torch.float32)
+        rst = c.pre_resets.to(device=device, dtype=torch.bool).reshape(p_len)
+        la_eff = torch.where(rst.unsqueeze(-1), torch.zeros_like(la), la)
+        feats, _ = preprocess_raw_115_to_140(obs, la_eff)
+        burn_indices.append(idx)
+        burn_feats.append(feats)
+        burn_resets.append(rst)
+
+    if burn_indices:
+        max_p = max(int(f.shape[0]) for f in burn_feats)
+        nb = len(burn_indices)
+        seq_f = torch.zeros((max_p, nb, E2E_FEAT_DIM), device=device, dtype=torch.float32)
+        seq_r = torch.zeros((max_p, nb), device=device, dtype=torch.bool)
+        for col, (f, r) in enumerate(zip(burn_feats, burn_resets, strict=True)):
+            p_len = int(f.shape[0])
+            off = max_p - p_len
+            seq_f[off:, col] = f
+            seq_r[off:, col] = r
+            seq_r[off, col] = True  # Guarantee exact h=0 entry at the first real prefix step
+        h0 = torch.zeros((nb, fallbacks.shape[-1]), device=device, dtype=torch.float32)
+        _, _, h_last, _ = actor.forward_sequence(seq_f, h0, seq_r, return_aux=False)
+        idx_t = torch.tensor(burn_indices, dtype=torch.long, device=device)
+        h_out[idx_t] = h_last.detach()
+
+    return h_out
+
+
+def sample_ar1_clipped_gaussian(
+    mu: torch.Tensor,
+    std_active: torch.Tensor,
+    active_indices: torch.Tensor,
+    prev_eps: torch.Tensor,
+    rho: torch.Tensor,
+    is_init: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sample one step of stationary AR(1) Gaussian exploration in latent space and clip only execution.
+
+    Maintains unit marginal variance ``Var(eps_t) == 1`` for every ``rho in [0, 0.95]`` and returns
+    ``(latent, executed, exact_step_logp, eps_new)`` so PPO ratios equal 1.0 identically at
+    ``mu_new == mu_old``.
+    """
+    b = int(mu.shape[0])
+    d_act = int(len(active_indices))
+    std_b = std_active.unsqueeze(0).expand(b, d_act) if std_active.ndim == 1 else std_active
+    rho_col = rho.to(device=mu.device, dtype=mu.dtype).clamp(0.0, 0.95).reshape(b, 1)
+    rho_eff = torch.where(is_init.to(device=mu.device, dtype=torch.bool).reshape(b, 1), torch.zeros_like(rho_col), rho_col)
+    scale_innov = torch.sqrt((1.0 - rho_eff.square()).clamp_min(1e-6))
+
+    eps_unit = torch.randn((b, d_act), device=mu.device, dtype=mu.dtype)
+    eps_new = rho_eff * prev_eps.to(device=mu.device, dtype=mu.dtype) + scale_innov * eps_unit
+
+    noise = torch.zeros_like(mu)
+    noise[:, active_indices] = std_b * eps_new
+    latent = mu + noise
+    executed = latent.clamp(-6.0, 6.0)
+
+    cond_std = std_b * scale_innov
+    innov = std_b * (eps_new - rho_eff * prev_eps.to(device=mu.device, dtype=mu.dtype))
+    var = cond_std.square().clamp_min(1e-8)
+    log_scale = torch.log(cond_std.clamp_min(1e-6))
+    logp = (-0.5 * (innov.square() / var + 2.0 * log_scale + math.log(2.0 * math.pi))).sum(dim=-1)
+    return latent, executed, logp, eps_new
+
+
+def _broadcast_ar1_params(
+    t_len: int,
+    b_sz: int,
+    d_act: int,
+    std: torch.Tensor,
+    rho: torch.Tensor,
+    resets: torch.Tensor,
+    mask: torch.Tensor | None,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    if std.ndim == 1:
+        std_t = std.to(device=device, dtype=dtype).view(1, 1, d_act).expand(t_len, b_sz, d_act)
+    elif std.ndim == 2:
+        std_t = std.to(device=device, dtype=dtype).view(1, b_sz, d_act).expand(t_len, b_sz, d_act)
+    else:
+        std_t = std.to(device=device, dtype=dtype)
+
+    if rho.ndim == 0:
+        rho_t = rho.to(device=device, dtype=dtype).clamp(0.0, 0.95).view(1, 1, 1).expand(t_len, b_sz, 1)
+    elif rho.ndim == 1:
+        rho_t = rho.to(device=device, dtype=dtype).clamp(0.0, 0.95).view(1, b_sz, 1).expand(t_len, b_sz, 1)
+    else:
+        rho_t = rho.to(device=device, dtype=dtype).clamp(0.0, 0.95).unsqueeze(-1)
+
+    is_init = resets.to(device=device, dtype=torch.bool).clone()
+    is_init[0] = True
+    if mask is not None and t_len > 1:
+        is_init[1:] = is_init[1:] | (~mask[:-1].to(device=device, dtype=torch.bool))
+    rho_eff = torch.where(is_init.unsqueeze(-1), torch.zeros_like(rho_t), rho_t)
+    cond_std = std_t * torch.sqrt((1.0 - rho_eff.square()).clamp_min(1e-6))
+    return rho_eff, cond_std, is_init
+
+
+def ar1_sequence_log_prob(
+    actions: torch.Tensor,
+    mu: torch.Tensor,
+    std: torch.Tensor,
+    rho: torch.Tensor,
+    resets: torch.Tensor,
+    *,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact conditional step log-prob ``[T, B]`` for an AR(1) Gaussian latent action sequence.
+
+    Reduces identically to i.i.d. ``gaussian_log_prob`` when ``rho == 0`` and preserves
+    ``new_logp == old_logp`` identically when ``mu == mu_old``.
+    """
+    t_len, b_sz, d_act = actions.shape
+    rho_eff, cond_std, _ = _broadcast_ar1_params(
+        t_len, b_sz, d_act, std, rho, resets, mask, actions.device, actions.dtype
+    )
+    e = actions - mu
+    e_prev = torch.zeros_like(e)
+    if t_len > 1:
+        e_prev[1:] = e[:-1]
+    innov = e - rho_eff * e_prev
+    var = cond_std.square().clamp_min(1e-8)
+    log_scale = torch.log(cond_std.clamp_min(1e-6))
+    return (-0.5 * (innov.square() / var + 2.0 * log_scale + math.log(2.0 * math.pi))).sum(dim=-1)
+
+
+def ar1_sequence_kl(
+    mu_old: torch.Tensor,
+    mu_new: torch.Tensor,
+    std: torch.Tensor,
+    rho: torch.Tensor,
+    resets: torch.Tensor,
+    *,
+    mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Exact zero-variance analytical per-step KL ``KL(p_old || p_new)`` ``[T, B]`` for fixed-std AR(1)."""
+    t_len, b_sz, d_act = mu_old.shape
+    rho_eff, cond_std, _ = _broadcast_ar1_params(
+        t_len, b_sz, d_act, std, rho, resets, mask, mu_old.device, mu_old.dtype
+    )
+    delta = mu_new - mu_old
+    delta_prev = torch.zeros_like(delta)
+    if t_len > 1:
+        delta_prev[1:] = delta[:-1]
+    diff = delta - rho_eff * delta_prev
+    var = cond_std.square().clamp_min(1e-8)
+    return (0.5 * diff.square() / var).sum(dim=-1)
+
+
+def compute_grpo_group_advantages(
+    branch_returns: torch.Tensor,
+    branch_recovered: torch.Tensor,
+    branch_min_dist: torch.Tensor,
+    branch_fell: torch.Tensor,
+    *,
+    is_miss_case: torch.Tensor,
+    allow_progress_shaping: torch.Tensor | None = None,
+    min_dist_gain: float = 0.10,
+    max_progress_dist: float = 1.50,
+    min_return_std: float = 0.05,
+    progress_weight: float = 0.35,
+    adv_clip: float = 3.0,
+) -> tuple[torch.Tensor, torch.Tensor, dict[str, int]]:
+    """Compute Critic-Free within-case GRPO advantages ``[B, G_s]`` and case weights ``[B]``.
+
+    Enforces three strict safety gates:
+      1. Zero-recovery gate: non-miss cases with 0 stochastic recoveries get ``weight = 0`` (never
+         reinforce less-bad net/out/fall errors).
+      2. Low-contrast gate: groups with return ``std < min_return_std`` get ``weight = 0``.
+      3. Close-miss distance-progress gate: feasible ``missed_return`` cases with 0 recoveries
+         only activate (at dampened ``progress_weight``) if an upright branch gets within
+         ``max_progress_dist`` and improves at least ``min_dist_gain`` over the group median.
+      4. Fallen branches are never assigned positive advantage.
+    """
+    b, g_s = branch_returns.shape
+    dev = branch_returns.device
+    adv = torch.zeros((b, g_s), dtype=torch.float32, device=dev)
+    weights = torch.zeros((b,), dtype=torch.float32, device=dev)
+    if allow_progress_shaping is None:
+        allow_prog = torch.ones((b,), dtype=torch.bool, device=dev)
+    else:
+        allow_prog = allow_progress_shaping.to(device=dev, dtype=torch.bool)
+
+    counts = {
+        "active_recovery": 0,
+        "active_progress": 0,
+        "skipped_zero_recovery": 0,
+        "skipped_low_contrast": 0,
+    }
+    if g_s < 2:
+        counts["skipped_low_contrast"] = b
+        return adv, weights, counts
+
+    for idx in range(b):
+        ret = branch_returns[idx].float()
+        rec = branch_recovered[idx].bool()
+        fell = branch_fell[idx].bool()
+        dist = branch_min_dist[idx].float()
+        ret_std = float(ret.std(unbiased=False).item())
+        n_rec = int(rec.sum().item())
+
+        if n_rec >= 1:
+            if ret_std < float(min_return_std):
+                counts["skipped_low_contrast"] += 1
+                continue
+            a = ((ret - ret.mean()) / (ret_std + 1e-6)).clamp(-float(adv_clip), float(adv_clip))
+            a = torch.where(fell, a.clamp_max(0.0), a)
+            adv[idx] = a
+            weights[idx] = 1.0
+            counts["active_recovery"] += 1
+            continue
+
+        if bool(is_miss_case[idx].item()) and bool(allow_prog[idx].item()):
+            upright = ~fell
+            if int(upright.sum().item()) >= 2 and ret_std >= float(min_return_std):
+                valid_u_dist = dist[upright]
+                best_u_dist = float(valid_u_dist.min().item())
+                med_dist = float(torch.quantile(valid_u_dist, 0.5).item())
+                if (
+                    math.isfinite(best_u_dist)
+                    and math.isfinite(med_dist)
+                    and best_u_dist <= float(max_progress_dist)
+                    and (med_dist - best_u_dist) >= float(min_dist_gain)
+                ):
+                    a = ((ret - ret.mean()) / (ret_std + 1e-6)).clamp(-float(adv_clip), float(adv_clip))
+                    a = torch.where(fell, a.clamp_max(0.0), a)
+                    adv[idx] = a
+                    weights[idx] = float(progress_weight)
+                    counts["active_progress"] += 1
+                    continue
+
+        counts["skipped_zero_recovery"] += 1
+
+    return adv, weights, counts

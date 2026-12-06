@@ -8,11 +8,13 @@ from unittest.mock import patch
 import torch
 from badmintonlab_game.be2e.fast_delay_buffer import FastDelayBuffer
 from badmintonlab_game.be2e_v3.failure_rewind import (
+    EXPLORATION_ARM_NAMES,
     CourtStateSnapshot,
     FailureCasePool,
     FailureRewindRing,
     RewindRecord,
     attribute_own_failures,
+    balanced_exploration_arm,
     capture_court_state,
     compute_gae,
     counterfactual_outcome,
@@ -410,6 +412,55 @@ def test_spaced_review_interval_is_capped_and_persistent(tmp_path) -> None:
     assert restored.last_recovery_rate == 1.0
 
 
+def test_balanced_exploration_assigns_equal_branch_counts() -> None:
+    assert [balanced_exploration_arm(index) for index in range(8)] == list(EXPLORATION_ARM_NAMES) * 2
+
+
+def test_ucb_exploration_covers_arms_prefers_success_and_persists(tmp_path) -> None:
+    pool, case = _scheduler_pool()
+    outcomes = {"base": False, "upper": False, "leg": True, "both": False}
+    for arm in EXPLORATION_ARM_NAMES:
+        assert pool.select_exploration_arm(case.case_id, ucb_coef=1.0) == arm
+        stats = pool.record_exploration(case.case_id, arm, success=outcomes[arm], decay=1.0)
+        assert stats["selections"] == 1
+
+    assert pool.select_exploration_arm(case.case_id, ucb_coef=1.0) == "leg"
+    copied = case.to(torch.device("cpu"))
+    copied.exploration_stats["leg"]["successes"] = 99.0
+    assert case.exploration_stats["leg"]["successes"] == 1.0
+
+    path = tmp_path / "ucb-pool.pt"
+    pool.save(path)
+    loaded = FailureCasePool.load(path)
+    restored = loaded.cases[0]
+    assert restored.exploration_stats["leg"]["selections"] == 1
+    assert restored.exploration_stats["leg"]["successes"] == 1.0
+    assert loaded.select_exploration_arm(restored.case_id) == "leg"
+
+    second = restored.to(torch.device("cpu"))
+    second.case_id = "independent-case"
+    second.exploration_stats = {}
+    assert loaded.add(second)
+    assert loaded.select_exploration_arm(second.case_id) == "base"
+
+
+def test_ucb_exploration_decay_discounts_old_outcomes_but_keeps_coverage() -> None:
+    pool, case = _scheduler_pool()
+    for arm in EXPLORATION_ARM_NAMES:
+        assert pool.select_exploration_arm(case.case_id) == arm
+        pool.record_exploration(case.case_id, arm, success=arm == "leg", decay=1.0)
+
+    stats = pool.record_exploration(case.case_id, "leg", success=False, decay=0.5)
+    assert stats["selections"] == 2
+    assert stats["attempts"] == 1.5
+    assert stats["successes"] == 0.5
+    assert case.exploration_stats["upper"]["attempts"] == 0.5
+    assert case.exploration_stats["upper"]["selections"] == 1
+    for arm in EXPLORATION_ARM_NAMES:
+        assert int(case.exploration_stats[arm]["selections"]) > 0
+    assert pool.select_exploration_arm(case.case_id, ucb_coef=0.0) == "leg"
+
+
 def test_bounded_pool_rejects_new_cases_without_forgetting_old_ones() -> None:
     pool, first = _scheduler_pool(capacity=1)
     base = _fake_base()
@@ -484,6 +535,7 @@ def test_legacy_pool_migrates_without_capacity_loss(tmp_path) -> None:
     pool, case = _scheduler_pool(capacity=1)
     del case.review_state
     del case.review_attempts
+    del case.exploration_stats
     path = tmp_path / "legacy-pool.pt"
     torch.save(
         {
@@ -501,6 +553,7 @@ def test_legacy_pool_migrates_without_capacity_loss(tmp_path) -> None:
     assert loaded.capacity == 0
     assert loaded.cases[0].review_state == "active"
     assert loaded.cases[0].review_attempts == 0
+    assert loaded.cases[0].exploration_stats == {}
 
 
 def test_failure_attribution_filters_unreachable_winners_and_supports_early_faults() -> None:
@@ -593,6 +646,24 @@ def test_clipped_execution_scores_the_unclipped_latent() -> None:
     assert torch.all(latent > 6.0)
     assert torch.equal(executed, torch.full_like(executed, 6.0))
     assert torch.allclose(logp, gaussian_log_prob(latent, mu, std))
+
+
+def test_gaussian_log_prob_uses_each_branchs_own_intervention_std() -> None:
+    torch.manual_seed(7)
+    actions = torch.randn(4, 2, 3)
+    mu = torch.randn(4, 2, 3)
+    base_std = torch.tensor([0.02, 0.03, 0.04])
+    scales = torch.tensor([[1.0, 1.0, 1.0], [2.0, 1.5, 0.5]])
+    per_branch_std = base_std.unsqueeze(0) * scales
+
+    actual = gaussian_log_prob(actions, mu, per_branch_std)
+    expected = torch.stack(
+        [gaussian_log_prob(actions[:, index], mu[:, index], per_branch_std[index]) for index in range(2)],
+        dim=1,
+    )
+    assert actual.shape == (4, 2)
+    assert torch.allclose(actual, expected)
+    assert torch.allclose(torch.exp(actual - expected), torch.ones_like(actual))
 
 
 def _outcome(kind: str, **overrides):

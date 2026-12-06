@@ -52,6 +52,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 
 from .e2e_gru_policy import AUX_TARGET_DIM, PRIV_CRITIC_EXTRA_DIM, RAW_OBS_DIM
+from .v2_coach_buff import compute_lead_target_xy
 
 
 def _quat_rotate_x(quat_wxyz: torch.Tensor) -> torch.Tensor:
@@ -314,8 +315,20 @@ class V2TeacherGPU:
         )
 
     @torch.no_grad()
-    def step_raw_115(self, raw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
+    def step_raw_115(
+        self,
+        raw: torch.Tensor,
+        *,
+        target_lead_mask: torch.Tensor | None = None,
+        target_lead_min_dist: float = 0.55,
+        target_lead_gain: float = 0.45,
+        target_lead_max_m: float = 0.45,
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Advance V2-50Hz teacher on all ``M`` slots from 115-D raw obs.
+
+        ``target_lead_mask`` is an opt-in training-only coach buff: slots where it is False (or
+        when it is None) are **bit-identical** to the plain V2 teacher. Selected slots get a
+        lead-extended movement target so the coach starts chasing earlier.
 
         Returns ``(action_23 (M, 23), aux_targets (M, 11), info_dict)``.
         """
@@ -538,6 +551,16 @@ class V2TeacherGPU:
             non_strike_mask=i_non_strike,
         )
         base_xy = torch.where(i_non_strike.unsqueeze(-1), home_xy, anchor_xy)
+        if target_lead_mask is not None:
+            base_xy = compute_lead_target_xy(
+                pelvis_pos[:, :2],
+                base_xy,
+                should_hit,
+                lead_mask=target_lead_mask,
+                min_dist=target_lead_min_dist,
+                gain=target_lead_gain,
+                max_lead=target_lead_max_m,
+            )
         tgt_xy = base_xy + delta_xy
         tgt_xy[:, 0] = tgt_xy[:, 0].clamp(-6.50, -0.50)
         tgt_xy[:, 1] = tgt_xy[:, 1].clamp(-2.55, 2.55)
@@ -607,6 +630,8 @@ class V2TeacherGPU:
             "t_land": t_land,
             "anchor_xy": anchor_xy,
             "anchor_t": anchor_t,
+            "base_xy": base_xy,
+            "tgt_xy": tgt_xy,
         }
         return action_23, aux_targets, info
 

@@ -87,6 +87,38 @@ parser.add_argument("--frac_self", type=float, default=0.35, help="Court fractio
 parser.add_argument("--frac_hist", type=float, default=0.25, help="Court fraction for PFSP historical snapshots.")
 parser.add_argument("--frac_v2", type=float, default=0.20, help="Court fraction for frozen V2-50Hz opponent.")
 parser.add_argument("--frac_v1", type=float, default=0.20, help="Court fraction for frozen V1 champion opponent.")
+parser.add_argument(
+    "--frac_coach",
+    type=float,
+    default=0.0,
+    help="Court fraction for the opt-in Super-V2 coach opponent (0.0 disables the coach entirely).",
+)
+parser.add_argument(
+    "--enable_coach_buff",
+    action="store_true",
+    help="Enable the training-only 4-layer Super-V2 coach buff on the --frac_coach courts.",
+)
+parser.add_argument("--coach_init_level", type=float, default=0.50, help="Initial coach difficulty in [0, 1].")
+parser.add_argument("--coach_v_cap_min", type=float, default=1.95, help="Coach horizontal speed cap at level 0 (m/s).")
+parser.add_argument("--coach_v_cap_max", type=float, default=2.55, help="Coach horizontal speed cap at level 1 (m/s).")
+parser.add_argument("--coach_aim_alpha", type=float, default=1.0, help="Blend of aimed vs raw launch velocity [0, 1].")
+parser.add_argument(
+    "--coach_anti_pos_prob", type=float, default=0.30, help="Fraction of coach shots biasing away from the learner."
+)
+parser.add_argument(
+    "--coach_target_win_lo", type=float, default=0.32, help="Lower win-rate edge of the challenge band."
+)
+parser.add_argument(
+    "--coach_target_win_hi", type=float, default=0.58, help="Upper win-rate edge of the challenge band."
+)
+parser.add_argument(
+    "--coach_failure_capture",
+    action="store_true",
+    help=(
+        "Also instrument coach courts for failure capture. OFF by default because the coach buff is applied "
+        "outside the recorded action tape and therefore cannot be replayed bit-exactly."
+    ),
+)
 parser.add_argument("--win_reward", type=float, default=1.0)
 parser.add_argument(
     "--void_win_on_fall",
@@ -255,6 +287,50 @@ parser.add_argument(
     default=1.5,
     help="Only classify missed returns within this racket/ball approach distance as own failures (m).",
 )
+parser.add_argument(
+    "--failure_pool_sliding",
+    action="store_true",
+    help="Enable sliding eviction with missed_return quota so bounded pools stay fresh and balanced.",
+)
+parser.add_argument(
+    "--failure_pool_max_miss_frac",
+    type=float,
+    default=0.40,
+    help="Maximum fraction of bounded pool capacity reserved for missed_return when sliding eviction is on.",
+)
+parser.add_argument(
+    "--failure_prefix_steps",
+    type=int,
+    default=10,
+    help="Pre-window raw obs steps recorded per failure case for R2D2-style GRU burn-in (0 disables).",
+)
+parser.add_argument(
+    "--enable_saveability_critic",
+    action="store_true",
+    help="Train online 3-head Saveability Critic (pi/V2/frontier) across all PFSP courts.",
+)
+parser.add_argument("--saveability_train_steps", type=int, default=16)
+parser.add_argument("--saveability_post_contact_steps", type=int, default=15)
+parser.add_argument(
+    "--grpo_cf_interval",
+    type=int,
+    default=0,
+    help="Run in-process vectorized Critic-Free GRPO counterfactual update every N iters (0 disables).",
+)
+parser.add_argument("--grpo_cf_branches", type=int, default=8)
+parser.add_argument("--grpo_cf_epochs", type=int, default=2)
+parser.add_argument("--grpo_cf_minibatch_seqs", type=int, default=64)
+parser.add_argument("--grpo_cf_lr", type=float, default=3.5e-6)
+parser.add_argument("--grpo_cf_kl_leg", type=float, default=0.01)
+parser.add_argument("--grpo_cf_kl_upper", type=float, default=0.005)
+parser.add_argument("--grpo_cf_target_kl", type=float, default=0.008)
+parser.add_argument("--grpo_cf_post_contact_steps", type=int, default=20)
+parser.add_argument("--grpo_cf_ar1_rho", type=float, default=0.80)
+parser.add_argument("--grpo_cf_frontier_frac", type=float, default=0.15)
+parser.add_argument("--grpo_cf_dead_thresh", type=float, default=0.15)
+parser.add_argument("--grpo_cf_max_miss_frac", type=float, default=0.30)
+parser.add_argument("--grpo_cf_progress_weight", type=float, default=0.35)
+parser.add_argument("--grpo_cf_desync_steps", type=int, default=60)
 parser.add_argument("--swanlab", action="store_true")
 parser.add_argument("--swanlab_project", default="badmintonlab-be2e-v3")
 parser.add_argument("--swanlab_name", default="v3_phase2_pfsp_rl_gru256")
@@ -300,10 +376,41 @@ if args_cli.failure_pool_path:
         parser.error("--failure_held_out_fraction must be in [0, 1)")
     if not math.isfinite(args_cli.failure_miss_max_dist) or args_cli.failure_miss_max_dist <= 0.0:
         parser.error("--failure_miss_max_dist must be finite and positive")
+    if not 0.0 <= args_cli.failure_pool_max_miss_frac <= 1.0:
+        parser.error("--failure_pool_max_miss_frac must be in [0, 1]")
+    if args_cli.failure_prefix_steps < 0:
+        parser.error("--failure_prefix_steps must be non-negative")
+if args_cli.grpo_cf_interval < 0:
+    parser.error("--grpo_cf_interval must be >= 0")
+if args_cli.grpo_cf_interval > 0:
+    if not args_cli.failure_pool_path:
+        parser.error("--grpo_cf_interval > 0 requires --failure_pool_path")
+    if args_cli.grpo_cf_branches < 3:
+        parser.error("--grpo_cf_branches must be >= 3")
+    if not (0.0 <= args_cli.grpo_cf_ar1_rho <= 0.95):
+        parser.error("--grpo_cf_ar1_rho must be in [0, 0.95]")
+    if not (0.0 <= args_cli.grpo_cf_frontier_frac <= 1.0 and 0.0 <= args_cli.grpo_cf_max_miss_frac <= 1.0):
+        parser.error("--grpo_cf_frontier_frac and --grpo_cf_max_miss_frac must be in [0, 1]")
+    if not (0.0 <= args_cli.grpo_cf_dead_thresh <= 1.0):
+        parser.error("--grpo_cf_dead_thresh must be in [0, 1]")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
     args_cli.frac_self + args_cli.frac_hist + args_cli.frac_v2 + args_cli.frac_v1 <= 0.0
 ):
     parser.error("--frac_{self,hist,v2,v1} must be non-negative with positive sum")
+if not math.isfinite(args_cli.frac_coach) or args_cli.frac_coach < 0.0:
+    parser.error("--frac_coach must be finite and non-negative")
+if not (0.0 <= args_cli.coach_init_level <= 1.0):
+    parser.error("--coach_init_level must be in [0, 1]")
+if not (0.0 <= args_cli.coach_aim_alpha <= 1.0):
+    parser.error("--coach_aim_alpha must be in [0, 1]")
+if not (0.0 <= args_cli.coach_anti_pos_prob <= 1.0):
+    parser.error("--coach_anti_pos_prob must be in [0, 1]")
+if not math.isfinite(args_cli.coach_v_cap_min) or not math.isfinite(args_cli.coach_v_cap_max):
+    parser.error("--coach_v_cap_{min,max} must be finite")
+if args_cli.coach_v_cap_min <= 0.0 or args_cli.coach_v_cap_max < args_cli.coach_v_cap_min:
+    parser.error("--coach_v_cap_min must be positive and <= --coach_v_cap_max")
+if not (0.0 <= args_cli.coach_target_win_lo <= args_cli.coach_target_win_hi <= 1.0):
+    parser.error("--coach_target_win_lo <= --coach_target_win_hi must hold inside [0, 1]")
 sys.argv = [sys.argv[0]] + hydra_args
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
@@ -338,16 +445,33 @@ from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
 from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
     gaussian_log_prob as _gaussian_log_prob,
 )
+from badmintonlab_game.be2e_v3.grpo_counterfactual import (  # noqa: E402
+    GrpoCounterfactualConfig,
+    run_vectorized_grpo_step,
+)
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
     compute_ballistic_aux_loss,
     miss_proximity_penalty,
     outgoing_shot_quality_reward,
     own_side_landing_loss,
-    partition_opponent_courts,
     rally_win_loss_reward,
     serve_height_margin_penalty,
     stability_margin_penalty,
     wide_save_bonus,
+)
+from badmintonlab_game.be2e_v3.saveability_critic import (  # noqa: E402
+    POL_LEARNER,
+    POL_OTHER,
+    POL_V2,
+    SAVEABILITY_FEAT_DIM,
+    OnlineSaveabilityTracker,
+    ThreeHeadSaveabilityCritic,
+)
+from badmintonlab_game.be2e_v3.v2_coach_buff import (  # noqa: E402
+    CoachBuffConfig,
+    WeaknessTargetingCoach,
+    compute_coach_kinematic_assist,
+    partition_5way_courts,
 )
 from badmintonlab_game.be2e_v3.v2_teacher_gpu import (  # noqa: E402
     CourtRawObsExtractor,
@@ -397,21 +521,25 @@ def _save_rl_ckpt(
     critic_opt: torch.optim.Optimizer,
     iteration: int,
     metrics: dict,
+    saveability_critic: ThreeHeadSaveabilityCritic | None = None,
+    coach_buff: WeaknessTargetingCoach | None = None,
 ) -> None:
     tmp = path.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "format": "be2e_v3_rl_ckpt",
-            "iteration": int(iteration),
-            "hidden_dim": int(student.hidden_dim),
-            "student_state_dict": student.state_dict(),
-            "critic_state_dict": critic.state_dict(),
-            "actor_opt_state_dict": actor_opt.state_dict(),
-            "critic_opt_state_dict": critic_opt.state_dict(),
-            "metrics": metrics,
-        },
-        tmp,
-    )
+    payload = {
+        "format": "be2e_v3_rl_ckpt",
+        "iteration": int(iteration),
+        "hidden_dim": int(student.hidden_dim),
+        "student_state_dict": student.state_dict(),
+        "critic_state_dict": critic.state_dict(),
+        "actor_opt_state_dict": actor_opt.state_dict(),
+        "critic_opt_state_dict": critic_opt.state_dict(),
+        "metrics": metrics,
+    }
+    if saveability_critic is not None:
+        payload["saveability_critic"] = saveability_critic.state_dict_bundle()
+    if coach_buff is not None:
+        payload["coach_buff"] = coach_buff.state_dict()
+    torch.save(payload, tmp)
     os.replace(tmp, path)
 
 
@@ -470,16 +598,22 @@ def main(env_cfg, _agent_cfg):
         "smooth_coef": args_cli.smooth_coef,
     }
 
-    # 4-way opponent pool partition across n_courts (defaults: 35% self, 25% hist, 20% V2-50Hz, 20% V1-champ)
-    n_self, n_hist, n_v2, n_v1 = partition_opponent_courts(
-        n_courts, args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1
+    # 5-way opponent pool partition across n_courts (coach defaults to 0 courts unless opted in)
+    n_self, n_hist, n_v2, n_coach, n_v1 = partition_5way_courts(
+        n_courts,
+        args_cli.frac_self,
+        args_cli.frac_hist,
+        args_cli.frac_v2,
+        args_cli.frac_coach,
+        args_cli.frac_v1,
     )
     c_self_end = n_self
     c_hist_end = c_self_end + n_hist
     c_v2_end = c_hist_end + n_v2
+    c_coach_end = c_v2_end + n_coach
 
     print(
-        f"[RL-V3] courts={n_courts} (self={n_self}, hist={n_hist}, v2={n_v2}, v1={n_v1}) | "
+        f"[RL-V3] courts={n_courts} (self={n_self}, hist={n_hist}, v2={n_v2}, coach={n_coach}, v1={n_v1}) | "
         f"horizon={args_cli.horizon}, chunk={args_cli.chunk_len}, ref={args_cli.ref_anchor_mode}, "
         f"init={args_cli.init_checkpoint}",
         flush=True,
@@ -591,6 +725,7 @@ def main(env_cfg, _agent_cfg):
             if args_cli.aux_ballistic_coef > 0.0
             else None
         )
+        saveability_critic = ThreeHeadSaveabilityCritic().to(dev) if args_cli.enable_saveability_critic else None
 
         start_iter = 0
         best_score = -1e9
@@ -602,6 +737,8 @@ def main(env_cfg, _agent_cfg):
             critic.load_state_dict(ck["critic_state_dict"], strict=True)
             actor_opt.load_state_dict(ck["actor_opt_state_dict"])
             critic_opt.load_state_dict(ck["critic_opt_state_dict"])
+            if saveability_critic is not None and "saveability_critic" in ck:
+                saveability_critic.load_state_dict_bundle(ck["saveability_critic"])
             if args_cli.override_std_on_resume:
                 with torch.no_grad():
                     student.log_std.copy_(torch.log(init_std_vec))
@@ -634,10 +771,56 @@ def main(env_cfg, _agent_cfg):
 
         extractor = CourtRawObsExtractor(base)
         repo_root = Path(__file__).resolve().parents[2]
+
+        # Training-only Super-V2 coach (strictly opt-in; never exported into policy.pt).
+        coach_buff: WeaknessTargetingCoach | None = None
+        coach_cfg: CoachBuffConfig | None = None
+        if args_cli.enable_coach_buff and n_coach > 0:
+            coach_cfg = CoachBuffConfig(
+                init_level=args_cli.coach_init_level,
+                v_cap_min=args_cli.coach_v_cap_min,
+                v_cap_max=args_cli.coach_v_cap_max,
+                aim_alpha=args_cli.coach_aim_alpha,
+                anti_pos_prob=args_cli.coach_anti_pos_prob,
+                target_win_lo=args_cli.coach_target_win_lo,
+                target_win_hi=args_cli.coach_target_win_hi,
+            )
+            coach_buff = WeaknessTargetingCoach(coach_cfg, device=dev)
+            print(
+                f"[RL-V3] Coach buff ENABLED on {n_coach} courts "
+                f"(level={coach_buff.coach_level:.2f}, v_cap={coach_buff.v_cap:.2f} m/s, "
+                f"margin={coach_buff.margin_m:.2f} m, aim_alpha={coach_cfg.aim_alpha:.2f})",
+                flush=True,
+            )
+
+        # One shared frozen V2 teacher drives BOTH the pure V2 and the coach courts; the coach
+        # slots additionally receive the opt-in target-lead buff through target_lead_mask.
+        n_v2_slots = n_v2 + n_coach
         v2_opp = (
-            V2TeacherGPU.from_default_v2(n_v2, dev, base._robots[0], repo_root=str(repo_root)) if n_v2 > 0 else None
+            V2TeacherGPU.from_default_v2(n_v2_slots, dev, base._robots[0], repo_root=str(repo_root))
+            if n_v2_slots > 0
+            else None
+        )
+        target_lead_mask = (
+            torch.cat(
+                (
+                    torch.zeros(n_v2, dtype=torch.bool, device=dev),
+                    torch.ones(n_coach, dtype=torch.bool, device=dev),
+                )
+            )
+            if coach_buff is not None
+            else None
         )
         v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval() if n_v1 > 0 else None
+        if args_cli.resume and coach_buff is not None:
+            ck_coach = torch.load(args_cli.resume, map_location="cpu", weights_only=False)
+            if "coach_buff" in ck_coach:
+                coach_buff.load_state_dict(ck_coach["coach_buff"])
+                print(
+                    f"[RL-V3] Restored coach state from {args_cli.resume} "
+                    f"(level={coach_buff.coach_level:.2f}, ema_win={coach_buff.ema_win_coach})",
+                    flush=True,
+                )
 
         all_courts = torch.arange(n_courts, dtype=torch.long, device=dev)
         failure_pool = None
@@ -656,23 +839,37 @@ def main(env_cfg, _agent_cfg):
             # These acquisition settings apply to new cases; existing splits/states are preserved.
             failure_pool.capacity = args_cli.failure_pool_size
             failure_pool.held_out_fraction = args_cli.failure_held_out_fraction
+            failure_pool.sliding_eviction = bool(args_cli.failure_pool_sliding)
+            failure_pool.max_miss_pool_frac = float(args_cli.failure_pool_max_miss_frac)
             if failure_pool.max_event_steps != args_cli.failure_max_event_steps:
                 raise ValueError(
                     f"Pool max_event_steps={failure_pool.max_event_steps} != "
                     f"requested {args_cli.failure_max_event_steps}"
                 )
             failure_capture_ids = stratified_capture_ids(
-                (n_self, n_hist, n_v2, n_v1), args_cli.failure_capture_courts
+                (n_self, n_hist, n_v2, n_coach, n_v1), args_cli.failure_capture_courts
             ).to(dev)
+            if n_coach > 0 and not args_cli.coach_failure_capture:
+                keep = ~((failure_capture_ids >= c_v2_end) & (failure_capture_ids < c_coach_end))
+                failure_capture_ids = failure_capture_ids[keep]
             print(
                 f"[RL-V3] Failure capture: {len(failure_capture_ids)} courts, "
-                f"pool={len(failure_pool)}/{failure_pool.capacity}, path={failure_pool_path}",
+                f"pool={len(failure_pool)}/{failure_pool.capacity} "
+                f"(sliding={failure_pool.sliding_eviction}, prefix={args_cli.failure_prefix_steps}), "
+                f"path={failure_pool_path}",
                 flush=True,
             )
         self_courts = all_courts[:c_self_end]
         hist_courts = all_courts[c_self_end:c_hist_end]
         v2_courts = all_courts[c_hist_end:c_v2_end]
-        v1_courts = all_courts[c_v2_end:]
+        coach_courts = all_courts[c_v2_end:c_coach_end]
+        v2_and_coach_courts = all_courts[c_hist_end:c_coach_end]
+        v1_courts = all_courts[c_coach_end:]
+        # Live coach slots inside the shared V2 teacher (coach rows are always the trailing block).
+        coach_slot_ids = torch.arange(n_v2, n_v2_slots, dtype=torch.long, device=dev)
+        coach_tgt_xy = torch.zeros((n_coach, 2), device=dev)
+        coach_should_hit = torch.zeros(n_coach, dtype=torch.bool, device=dev)
+        coach_is_serve = torch.zeros(n_coach, dtype=torch.bool, device=dev)
 
         learner_side = torch.randint(0, 2, (n_courts,), device=dev, dtype=torch.long)
         hist_assign = torch.zeros(n_hist, dtype=torch.long, device=dev)
@@ -703,6 +900,14 @@ def main(env_cfg, _agent_cfg):
         incoming_age = torch.full((n_courts,), -1, dtype=torch.long, device=dev)
         incoming_pending = torch.zeros(n_courts, dtype=torch.bool, device=dev)
         incoming_contact_age = torch.full((n_courts,), -1, dtype=torch.long, device=dev)
+        incoming_save_feats = torch.zeros((n_courts, SAVEABILITY_FEAT_DIM), dtype=torch.float32, device=dev)
+        incoming_save_valid = torch.zeros(n_courts, dtype=torch.bool, device=dev)
+        saveability_tracker = (
+            OnlineSaveabilityTracker(n_courts, dev, post_contact_steps=args_cli.saveability_post_contact_steps)
+            if saveability_critic is not None
+            else None
+        )
+        side_pol_ids_buf = torch.full((n_courts, 2), POL_OTHER, dtype=torch.long, device=dev)
 
         # Rollout storage
         h_steps = int(args_cli.horizon)
@@ -734,6 +939,8 @@ def main(env_cfg, _agent_cfg):
                 return "hist"
             if court_id < c_v2_end:
                 return "v2"
+            if court_id < c_coach_end:
+                return "coach"
             return "v1"
 
         def _capture_failure_cases(
@@ -816,11 +1023,14 @@ def main(env_cfg, _agent_cfg):
                         window_kind=window_kind,
                         learner_contact_offset=contact_offset,
                         require_full_window=require_full,
+                        prefix_steps=args_cli.failure_prefix_steps,
                     )
                     if case is None:
                         reason = "window_overrun" if require_full and length > len(failure_ring) else "invalid_window"
                         failure_window_rejections[reason] += 1
                         continue
+                    if window_kind == "opponent_hit" and bool(incoming_save_valid[global_id].item()):
+                        case.saveability_feats = incoming_save_feats[global_id].detach().cpu().clone()
                     case.metadata["miss_max_dist"] = float(args_cli.failure_miss_max_dist)
                     case.metadata["opponent_hit_source_step"] = (
                         step - int(incoming_age[global_id]) - 1 if window_kind == "opponent_hit" else -1
@@ -869,7 +1079,7 @@ def main(env_cfg, _agent_cfg):
             return torch.multinomial(probs, num_samples=k, replacement=True)
 
         def _step_opponents(raw_both: torch.Tensor, opp_side: torch.Tensor, learner_act: torch.Tensor) -> torch.Tensor:
-            nonlocal v3_opp_h, v3_opp_last_a, v1_last_a
+            nonlocal v3_opp_h, v3_opp_last_a, v1_last_a, coach_tgt_xy, coach_should_hit, coach_is_serve
             act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
             act_both[all_courts, learner_side] = learner_act
 
@@ -913,10 +1123,14 @@ def main(env_cfg, _agent_cfg):
                 v3_opp_h = torch.cat((h_opp_self, h_opp_hist), dim=0).detach()
                 v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
 
-            if n_v2 > 0 and v2_opp is not None:
-                opp_raw_v2 = raw_both[v2_courts, opp_side[v2_courts]]
-                a_opp_v2, _, _ = v2_opp.step_raw_115(opp_raw_v2)
-                act_both[v2_courts, opp_side[v2_courts]] = a_opp_v2
+            if n_v2_slots > 0 and v2_opp is not None:
+                opp_raw_v2 = raw_both[v2_and_coach_courts, opp_side[v2_and_coach_courts]]
+                a_opp_v2, _, v2_info = v2_opp.step_raw_115(opp_raw_v2, target_lead_mask=target_lead_mask)
+                act_both[v2_and_coach_courts, opp_side[v2_and_coach_courts]] = a_opp_v2
+                if coach_buff is not None:
+                    coach_tgt_xy = v2_info["tgt_xy"][coach_slot_ids]
+                    coach_should_hit = v2_info["should_hit"][coach_slot_ids]
+                    coach_is_serve = v2_info["is_serve"][coach_slot_ids]
 
             if n_v1 > 0 and v1_opp is not None:
                 v1_rst = court_reset[v1_courts]
@@ -932,6 +1146,107 @@ def main(env_cfg, _agent_cfg):
                 act_both[v1_courts, opp_side[v1_courts]] = a_opp_v1
 
             return act_both
+
+        def _apply_coach_kinematic_assist() -> None:
+            """Layer 1b: bounded smooth horizontal velocity nudge on coach robots (never a position write)."""
+            if coach_buff is None or coach_cfg is None or n_coach == 0:
+                return
+            origins_c = base.scene.env_origins[coach_courts]
+            coach_sides = 1 - learner_side[coach_courts]
+            for s in (0, 1):
+                sel = (coach_sides == s).nonzero(as_tuple=False).squeeze(-1)
+                if len(sel) == 0:
+                    continue
+                ids = coach_courts[sel]
+                rd = base._robots[s].data
+                vel_6d, modified = compute_coach_kinematic_assist(
+                    root_pos_local=rd.root_pos_w[ids] - origins_c[sel],
+                    root_lin_vel_w=rd.root_lin_vel_w[ids],
+                    root_ang_vel_w=rd.root_ang_vel_w[ids],
+                    projected_gravity_b=rd.projected_gravity_b[ids],
+                    target_xy_canon=coach_tgt_xy[sel],
+                    coach_side=coach_sides[sel],
+                    active_mask=~court_reset[ids],
+                    coach_level=coach_buff.coach_level,
+                    cfg=coach_cfg,
+                )
+                m_ids = ids[modified]
+                if len(m_ids) == 0:
+                    continue
+                # Write ONLY the modified rows so untouched coach robots keep exact physics.
+                base._robots[s].write_root_velocity_to_sim(vel_6d[modified], env_ids=m_ids)
+
+        def _apply_coach_aimbot(done_mask: torch.Tensor) -> None:
+            """Layer 2 + 3: exact inverse-RK4 aimed launch velocity on the coach's genuine contact frame."""
+            if coach_buff is None or coach_cfg is None or n_coach == 0:
+                return
+            coach_sides = 1 - learner_side[coach_courts]
+            foul = base.serve_height_fault[coach_courts] | base.double_hit_fault[coach_courts]
+            jh = base.just_hit[coach_courts, coach_sides] & (~done_mask[coach_courts]) & (~foul)
+            if not bool(jh.any().item()):
+                return
+            hit_local = jh.nonzero(as_tuple=False).squeeze(-1)
+            hit_courts = coach_courts[hit_local]
+            hit_sides = coach_sides[hit_local]
+            l_sides = learner_side[hit_courts]
+            l_is_0 = (l_sides == 0).unsqueeze(-1)
+            origins_h = base.scene.env_origins[hit_courts]
+
+            c_sgn = torch.where(hit_sides == 0, 1.0, -1.0).unsqueeze(-1)
+            l_sgn = torch.where(l_sides == 0, 1.0, -1.0).unsqueeze(-1)
+
+            def _to_coach(vec: torch.Tensor) -> torch.Tensor:
+                """Rotate a court-local 3-vector into the coach canonical frame (z preserved)."""
+                rot = vec * c_sgn
+                return torch.cat((rot[:, :2], vec[:, 2:3]), dim=-1)
+
+            p0_c = _to_coach(base._shuttle.data.root_pos_w[hit_courts] - origins_h)
+            v_raw_c = _to_coach(base._shuttle.data.root_lin_vel_w[hit_courts])
+
+            def _side_pick(a0: torch.Tensor, a1: torch.Tensor) -> torch.Tensor:
+                return torch.where(l_is_0, a0, a1)
+
+            def _to_learner(vec: torch.Tensor) -> torch.Tensor:
+                """Rotate a court-local 3-vector into the learner canonical frame (z preserved)."""
+                rot = vec * l_sgn
+                return torch.cat((rot[:, :2], vec[:, 2:3]), dim=-1)
+
+            def _quat_to_learner(q: torch.Tensor) -> torch.Tensor:
+                """Left-multiply a wxyz quaternion by the 180-deg yaw rotation when the learner is side 1."""
+                rot180 = torch.stack((-q[:, 3], -q[:, 2], q[:, 1], q[:, 0]), dim=-1)
+                return torch.where(l_is_0, q, rot180)
+
+            r0 = base._robots[0].data
+            r1 = base._robots[1].data
+            pelvis_pos_l = _to_learner(
+                _side_pick(r0.root_pos_w[hit_courts] - origins_h, r1.root_pos_w[hit_courts] - origins_h)
+            )
+            pelvis_vel_l = _to_learner(_side_pick(r0.root_lin_vel_w[hit_courts], r1.root_lin_vel_w[hit_courts]))
+            pelvis_quat_l = _quat_to_learner(_side_pick(r0.root_quat_w[hit_courts], r1.root_quat_w[hit_courts]))
+            racket_pos_l = _to_learner(
+                _side_pick(
+                    r0.body_link_pos_w[hit_courts, extractor._sweet_ids[0]] - origins_h,
+                    r1.body_link_pos_w[hit_courts, extractor._sweet_ids[1]] - origins_h,
+                )
+            )
+            is_opening = (base.initial_hitter[hit_courts] == hit_sides) & (base.hit_count[hit_courts, hit_sides] == 1)
+
+            v_final_c, valid, _cells = coach_buff.sample_aimed_velocities(
+                p0_c,
+                v_raw_c,
+                pelvis_pos_l,
+                pelvis_vel_l,
+                pelvis_quat_l,
+                racket_pos_l,
+                is_opening,
+                saveability_critic=saveability_critic,
+            )
+            if not bool(valid.any().item()):
+                return
+            v_xy = v_final_c[:, :2] * c_sgn
+            v_world = torch.cat((v_xy, v_final_c[:, 2:3]), dim=-1)
+            new_vel = torch.cat((v_world, base._shuttle.data.root_ang_vel_w[hit_courts]), dim=-1)
+            base._shuttle.write_root_velocity_to_sim(new_vel[valid], env_ids=hit_courts[valid])
 
         def _compute_eval_score(
             win_v1: float,
@@ -961,8 +1276,11 @@ def main(env_cfg, _agent_cfg):
                 incoming_age.fill_(-1)
                 incoming_pending.zero_()
                 incoming_contact_age.fill_(-1)
+                incoming_save_valid.zero_()
+            if saveability_tracker is not None:
+                saveability_tracker.reset_all()
             student.eval()
-            d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
+            d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "coach": [0, 0], "v1": [0, 0]}
             d_rallies = 0
             d_falls = 0
             d_shf = 0
@@ -998,8 +1316,10 @@ def main(env_cfg, _agent_cfg):
                 "fall_within_300ms_of_own_hit",
                 "fall_more_than_300ms_after_own_hit",
             )
-            counts = torch.zeros((4, len(categories)), dtype=torch.long, device=dev) if audit else None
-            group_boundaries = torch.tensor([c_self_end, c_hist_end, c_v2_end], device=dev) if audit else None
+            counts = torch.zeros((5, len(categories)), dtype=torch.long, device=dev) if audit else None
+            group_boundaries = (
+                torch.tensor([c_self_end, c_hist_end, c_v2_end, c_coach_end], device=dev) if audit else None
+            )
             with torch.no_grad():
                 for _ in range(int(n_steps)):
                     raw0 = extractor.build_raw_115(0, court_reset)
@@ -1019,6 +1339,7 @@ def main(env_cfg, _agent_cfg):
 
                     opp_side = 1 - learner_side
                     act_both = _step_opponents(raw_both, opp_side, act)
+                    _apply_coach_kinematic_assist()
 
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
 
@@ -1039,6 +1360,7 @@ def main(env_cfg, _agent_cfg):
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
                     done_mask = term_mask | tout_mask
+                    _apply_coach_aimbot(done_mask)
 
                     if record:
                         l_jh_eval = base.just_hit[all_courts, learner_side]
@@ -1154,7 +1476,8 @@ def main(env_cfg, _agent_cfg):
                                     ("self", 0, c_self_end),
                                     ("hist", c_self_end, c_hist_end),
                                     ("v2", c_hist_end, c_v2_end),
-                                    ("v1", c_v2_end, n_courts),
+                                    ("coach", c_v2_end, c_coach_end),
+                                    ("v1", c_coach_end, n_courts),
                                 ):
                                     m_g = (v_ids >= lo) & (v_ids < hi)
                                     if m_g.any():
@@ -1169,6 +1492,7 @@ def main(env_cfg, _agent_cfg):
                         incoming_age[done_ids] = -1
                         incoming_pending[done_ids] = False
                         incoming_contact_age[done_ids] = -1
+                        incoming_save_valid[done_ids] = False
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:
@@ -1178,7 +1502,7 @@ def main(env_cfg, _agent_cfg):
                                 hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
 
                         if n_v1 > 0:
-                            in_v1 = done_ids >= c_v2_end
+                            in_v1 = done_ids >= c_coach_end
                             if in_v1.any():
                                 v1_d_all = done_ids[in_v1]
                                 new_v1_side = 1 - learner_side[v1_d_all]
@@ -1194,6 +1518,7 @@ def main(env_cfg, _agent_cfg):
                 "rallies": float(d_rallies),
                 "win_v1": d_tally["v1"][0] / max(1, d_tally["v1"][1]),
                 "win_v2": d_tally["v2"][0] / max(1, d_tally["v2"][1]),
+                "win_coach": d_tally["coach"][0] / max(1, d_tally["coach"][1]),
                 "win_hist": d_tally["hist"][0] / max(1, d_tally["hist"][1]),
                 "win_self": d_tally["self"][0] / max(1, d_tally["self"][1]),
                 "fall": d_falls / max(1, d_rallies),
@@ -1238,10 +1563,11 @@ def main(env_cfg, _agent_cfg):
             if start_iter == 0:
                 best_det_score = baseline_score
             baseline_label = "Phase1" if start_iter == 0 else f"resume-{start_iter - 1}"
+            coach_tag0 = f" winC={100 * det0['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}" if n_coach > 0 else ""
             print(
                 f"[RL-V3 DET-EVAL] baseline({baseline_label}) | rallies={int(det0['rallies'])} "
                 f"winV1={100 * det0['win_v1']:.1f}% winV2={100 * det0['win_v2']:.1f}% "
-                f"winH={100 * det0['win_hist']:.1f}% winS={100 * det0['win_self']:.1f}% | "
+                f"winH={100 * det0['win_hist']:.1f}% winS={100 * det0['win_self']:.1f}%{coach_tag0} | "
                 f"fall={100 * det0['fall']:.2f}% ownErr={100 * det0['own_err']:.1f}%"
                 f"(net={100 * det0['own_net']:.1f},out={100 * det0['own_out']:.1f}/R={100 * det0['own_out_r']:.1f},own={100 * det0['own_onside']:.1f}) "
                 f"fhSave={100 * det0['fh_save_rate']:.1f}%(bh={100 * det0['bh_save_rate']:.1f}%) "
@@ -1303,7 +1629,7 @@ def main(env_cfg, _agent_cfg):
             std_now = _get_std()
             old_std_active = std_now[active_idx_t].detach()
 
-            tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "v1": [0, 0]}
+            tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "coach": [0, 0], "v1": [0, 0]}
             ep_rallies = 0
             ep_falls = 0
             ep_shf = 0
@@ -1332,7 +1658,7 @@ def main(env_cfg, _agent_cfg):
 
                     raw0 = extractor.build_raw_115(0, court_reset)
                     raw1 = extractor.build_raw_115(1, court_reset)
-                    raw_both, _, feats, priv = _extract_learner_inputs(raw0, raw1, court_reset)
+                    raw_both, l_raw, feats, priv = _extract_learner_inputs(raw0, raw1, court_reset)
 
                     if court_reset.any():
                         learner_h = torch.where(court_reset.unsqueeze(-1), torch.zeros_like(learner_h), learner_h)
@@ -1349,7 +1675,7 @@ def main(env_cfg, _agent_cfg):
                     # PPO scores the Gaussian latent; clipping is only the actuator interface.
                     latent, act, logp = sample_clipped_gaussian(mu, old_std_active, active_idx_t)
 
-                    # Opponents: self (0..c_self_end), hist (c_self_end..c_hist_end), V2, V1
+                    # Opponents: self (0..c_self_end), hist (..c_hist_end), V2 (..c_v2_end), coach (..c_coach_end), V1
                     opp_side = 1 - learner_side
                     act_both = _step_opponents(raw_both, opp_side, act)
 
@@ -1378,8 +1704,15 @@ def main(env_cfg, _agent_cfg):
                                 court_reset=court_reset[failure_capture_ids],
                                 court_fell=court_fell[failure_capture_ids],
                                 min_racket_distance=court_min_rk_dist[failure_capture_ids],
+                                learner_raw_obs=(
+                                    l_raw[failure_capture_ids] if args_cli.failure_prefix_steps > 0 else None
+                                ),
                             )
                         )
+
+                    # Layer 1b: velocity-only assist on coach robots, applied after the rewind ring has
+                    # recorded this step's pre-physics state so snapshots stay bit-exact.
+                    _apply_coach_kinematic_assist()
 
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
                     court_age += 1
@@ -1507,6 +1840,9 @@ def main(env_cfg, _agent_cfg):
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
                     done_mask = term_mask | tout_mask
+                    # Layer 2 + 3 aimbot: rewrite ONLY the post-contact shuttle launch velocity on
+                    # genuine coach hits, BEFORE saveability_tracker.step observes the trajectory.
+                    _apply_coach_aimbot(done_mask)
 
                     if term_mask.any():
                         loser = base.rally_loser
@@ -1598,6 +1934,51 @@ def main(env_cfg, _agent_cfg):
                     if failure_ring is not None:
                         incoming_pending.copy_(opp_just_hit & ~done_mask)
 
+                    if saveability_tracker is not None and saveability_critic is not None:
+                        side_pol_ids_buf.fill_(POL_OTHER)
+                        side_pol_ids_buf[all_courts, learner_side] = POL_LEARNER
+                        if n_v2 > 0:
+                            side_pol_ids_buf[v2_courts, 1 - learner_side[v2_courts]] = POL_V2
+                        # Coach courts keep POL_OTHER: v2_head must stay a pure-physics V2 baseline.
+                        emission = saveability_tracker.step(
+                            just_hit=base.just_hit,
+                            court_fell=court_fell,
+                            done_mask=done_mask,
+                            tout_mask=tout_mask,
+                            rally_loser=base.rally_loser,
+                            foul_mask=base.serve_height_fault | base.double_hit_fault,
+                            sh_pos_local=base._shuttle.data.root_pos_w - origins,
+                            sh_vel=base._shuttle.data.root_lin_vel_w,
+                            rb_pos_local=(
+                                base._robots[0].data.root_pos_w - origins,
+                                base._robots[1].data.root_pos_w - origins,
+                            ),
+                            rb_vel=(
+                                base._robots[0].data.root_lin_vel_w,
+                                base._robots[1].data.root_lin_vel_w,
+                            ),
+                            rb_quat=(
+                                base._robots[0].data.root_quat_w,
+                                base._robots[1].data.root_quat_w,
+                            ),
+                            rk_pos_local=(
+                                base._robots[0].data.body_link_pos_w[:, extractor._sweet_ids[0]] - origins,
+                                base._robots[1].data.body_link_pos_w[:, extractor._sweet_ids[1]] - origins,
+                            ),
+                            side_pol_ids=side_pol_ids_buf,
+                        )
+                        if emission is not None:
+                            saveability_critic.add_online_samples(
+                                emission.feats, emission.pol_ids, emission.clean_save, emission.contact
+                            )
+                        if failure_ring is not None:
+                            opp_live = opp_just_hit & (~done_mask)
+                            if bool(opp_live.any().item()):
+                                o_ids = opp_live.nonzero(as_tuple=False).squeeze(-1)
+                                o_ls = learner_side[o_ids]
+                                incoming_save_valid[o_ids] = saveability_tracker.active[o_ids, o_ls]
+                                incoming_save_feats[o_ids] = saveability_tracker.feats[o_ids, o_ls]
+
                     # Record outcomes and reset finished courts
                     court_reset = done_mask.clone()
                     if done_mask.any():
@@ -1629,7 +2010,8 @@ def main(env_cfg, _agent_cfg):
                                 ("self", 0, c_self_end),
                                 ("hist", c_self_end, c_hist_end),
                                 ("v2", c_hist_end, c_v2_end),
-                                ("v1", c_v2_end, n_courts),
+                                ("coach", c_v2_end, c_coach_end),
+                                ("v1", c_coach_end, n_courts),
                             ):
                                 m_g = (v_ids >= lo) & (v_ids < hi)
                                 if m_g.any():
@@ -1647,6 +2029,23 @@ def main(env_cfg, _agent_cfg):
                                         wr = float(h_w[mk].float().mean().item())
                                         hist_win_ema[k_idx] = 0.90 * hist_win_ema[k_idx] + 0.10 * wr
 
+                            # Feed the coach's 3x5 weakness heatmap: every resolved incoming shot
+                            # that the coach sent into the learner's half and the learner failed.
+                            if coach_buff is not None:
+                                m_c = (v_ids >= c_v2_end) & (v_ids < c_coach_end)
+                                if bool(m_c.any().item()):
+                                    c_ids = v_ids[m_c]
+                                    c_ls = v_ls[m_c]
+                                    opp_last = base.last_hitter[c_ids] == (1 - c_ls)
+                                    landed_in = base.shuttle_landed[c_ids] & (~base.out_fault[c_ids])
+                                    targeted = opp_last & landed_in
+                                    if bool(targeted.any().item()):
+                                        t_ids = c_ids[targeted]
+                                        t_ls = c_ls[targeted]
+                                        land_local = base._shuttle.data.root_pos_w[t_ids] - origins[t_ids]
+                                        land_xy = land_local[:, :2] * torch.where(t_ls == 0, 1.0, -1.0).unsqueeze(-1)
+                                        coach_buff.record_learner_outcomes(land_xy, ~v_won[m_c][targeted])
+
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
                         first_fall_phase[done_ids] = -1
@@ -1655,6 +2054,7 @@ def main(env_cfg, _agent_cfg):
                         incoming_age[done_ids] = -1
                         incoming_pending[done_ids] = False
                         incoming_contact_age[done_ids] = -1
+                        incoming_save_valid[done_ids] = False
                         learner_side[done_ids] = torch.randint(0, 2, (len(done_ids),), device=dev, dtype=torch.long)
 
                         if n_hist > 0:
@@ -1664,7 +2064,7 @@ def main(env_cfg, _agent_cfg):
                                 hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
 
                         if n_v1 > 0:
-                            in_v1 = done_ids >= c_v2_end
+                            in_v1 = done_ids >= c_coach_end
                             if in_v1.any():
                                 v1_d_all = done_ids[in_v1]
                                 new_v1_side = 1 - learner_side[v1_d_all]
@@ -1976,6 +2376,141 @@ def main(env_cfg, _agent_cfg):
                 "RL/pool_size": float(len(hist_snapshots)),
                 "Perf/iter_sec": dt_it,
             }
+            if saveability_critic is not None:
+                save_metrics = saveability_critic.train_online(steps=args_cli.saveability_train_steps)
+                metrics.update(save_metrics)
+            if coach_buff is not None:
+                win_rate_coach = tally["coach"][0] / max(1, tally["coach"][1])
+                metrics.update(coach_buff.update_difficulty(win_rate_coach, tally["coach"][1]))
+                metrics["RL/win_vs_coach"] = float(win_rate_coach)
+
+            # Periodic zero-noise deterministic evaluation schedule (checked before GRPO so colliding iters desync fully)
+            run_det_now = (
+                args_cli.det_eval_interval > 0
+                and (not in_warmup)
+                and (((it + 1) % args_cli.det_eval_interval == 0) or (it == args_cli.max_iterations - 1))
+            )
+            run_grpo_now = (
+                args_cli.grpo_cf_interval > 0
+                and (not in_warmup)
+                and failure_pool is not None
+                and ((it + 1) % args_cli.grpo_cf_interval == 0)
+            )
+            if run_grpo_now:
+                grpo_cfg = GrpoCounterfactualConfig(
+                    branches=args_cli.grpo_cf_branches,
+                    post_contact_steps=args_cli.grpo_cf_post_contact_steps,
+                    ar1_rho=args_cli.grpo_cf_ar1_rho,
+                    frontier_frac=args_cli.grpo_cf_frontier_frac,
+                    max_miss_frac=args_cli.grpo_cf_max_miss_frac,
+                    dead_thresh=args_cli.grpo_cf_dead_thresh,
+                    progress_weight=args_cli.grpo_cf_progress_weight,
+                    epochs=args_cli.grpo_cf_epochs,
+                    minibatch_seqs=args_cli.grpo_cf_minibatch_seqs,
+                    lr=args_cli.grpo_cf_lr,
+                    clip_param=args_cli.clip_param,
+                    kl_leg=args_cli.grpo_cf_kl_leg,
+                    kl_upper=args_cli.grpo_cf_kl_upper,
+                    head_anchor_coef=args_cli.head_anchor_coef,
+                    target_kl=args_cli.grpo_cf_target_kl,
+                    fault_penalty=args_cli.fault_penalty,
+                    out_penalty=args_cli.out_penalty,
+                    net_penalty=args_cli.net_penalty,
+                    own_side_landing_penalty=args_cli.own_side_landing_penalty,
+                    fall_penalty=args_cli.fall_penalty,
+                    clean_shot_bonus=args_cli.clean_shot_bonus,
+                    shot_net_margin_m=args_cli.shot_net_margin_m,
+                    shot_net_margin_coef=args_cli.shot_net_margin_coef,
+                    shot_side_margin_m=args_cli.shot_side_margin_m,
+                    shot_base_margin_m=args_cli.shot_base_margin_m,
+                    shot_out_margin_coef=args_cli.shot_out_margin_coef,
+                    shot_own_side_coef=args_cli.shot_own_side_coef,
+                    wide_fh_save_bonus=args_cli.wide_fh_save_bonus,
+                    wide_bh_save_bonus=args_cli.wide_bh_save_bonus,
+                    tilt_margin_rad=args_cli.tilt_margin_rad,
+                    tilt_margin_coef=args_cli.tilt_margin_coef,
+                    height_margin_m=args_cli.height_margin_m,
+                    height_margin_coef=args_cli.height_margin_coef,
+                    brake_angvel_coef=args_cli.brake_angvel_coef,
+                    serve_margin_height=args_cli.serve_margin_height,
+                    serve_margin_coef=args_cli.serve_margin_coef,
+                    smooth_coef=args_cli.smooth_coef,
+                )
+                grpo_m = run_vectorized_grpo_step(
+                    raw_env=raw_env,
+                    base=base,
+                    extractor=extractor,
+                    student=student,
+                    ref_actor=ref_actor,
+                    base_std=_get_std().detach(),
+                    leg_idx=leg_idx_t,
+                    upper_idx=upper_idx_t,
+                    head_idx=head_idx_t,
+                    active_idx=active_idx_t,
+                    failure_pool=failure_pool,
+                    saveability_critic=saveability_critic,
+                    cfg=grpo_cfg,
+                    iteration=it,
+                    seed=int(args_cli.seed) * 100003 + int(it),
+                )
+                metrics.update(grpo_m)
+                if grpo_m.get("GRPO/skipped", 0.0) < 0.5:
+                    self_opp_actor = _clone_frozen_actor(student, dev)
+                    # Restore all courts back to clean steady-state PFSP play after GRPO rewind
+                    base._reset_idx(all_courts)
+                    court_fell.zero_()
+                    first_fall_phase.fill_(-1)
+                    court_min_rk_dist.fill_(9.9)
+                    court_age.zero_()
+                    incoming_age.fill_(-1)
+                    incoming_pending.zero_()
+                    incoming_contact_age.fill_(-1)
+                    incoming_save_valid.zero_()
+                    if failure_ring is not None:
+                        failure_ring.clear()
+                    if saveability_tracker is not None:
+                        saveability_tracker.reset_all()
+                    learner_side.copy_(torch.randint(0, 2, (n_courts,), device=dev, dtype=torch.long))
+                    if n_hist > 0:
+                        hist_assign.copy_(_sample_hist_slots(n_hist))
+                    if n_v1 > 0:
+                        v1_opp_side = 1 - learner_side[v1_courts]
+                        for s in (0, 1):
+                            m_s = v1_opp_side == s
+                            if m_s.any():
+                                reset_v1_side_pose(base, v1_courts[m_s], s)
+                    base.scene.write_data_to_sim()
+                    base.sim.forward()
+                    learner_h.zero_()
+                    learner_last_a.zero_()
+                    ref_h.zero_()
+                    v3_opp_h.zero_()
+                    v3_opp_last_a.zero_()
+                    v1_last_a.zero_()
+                    court_reset.fill_(True)
+                    desync_steps = (
+                        max(args_cli.grpo_cf_desync_steps, args_cli.pre_rollout_steps)
+                        if run_det_now
+                        else args_cli.grpo_cf_desync_steps
+                    )
+                    if desync_steps > 0:
+                        _run_det_eval(desync_steps, record=False)
+                    print(
+                        f"[RL-V3 GRPO-CF] iter {it:03d}/{args_cli.max_iterations} | "
+                        f"cases={int(grpo_m['GRPO/cases'])} "
+                        f"act={int(grpo_m['GRPO/active_recovery_cases'])}r/{int(grpo_m['GRPO/active_progress_cases'])}p "
+                        f"skip={int(grpo_m['GRPO/skipped_zero_recovery'])}z/{int(grpo_m['GRPO/skipped_low_contrast'])}lc | "
+                        f"detRec={100 * grpo_m['GRPO/det_recovery_rate']:.1f}% "
+                        f"stochRec={100 * grpo_m['GRPO/stoch_recovery_rate']:.1f}% "
+                        f"anyRec={100 * grpo_m['GRPO/any_stoch_recovery_rate']:.1f}% "
+                        f"fall={100 * grpo_m['GRPO/fall_rate']:.1f}% | "
+                        f"frontBT={int(grpo_m['GRPO/frontier_breakthroughs'])}/{int(grpo_m['GRPO/frontier_cases'])} "
+                        f"bt={int(grpo_m['GRPO/breakthroughs'])} | "
+                        f"upd={int(grpo_m['GRPO/updates'])} kl={grpo_m['GRPO/approx_kl']:.4f} "
+                        f"clip={100 * grpo_m['GRPO/clip_frac']:.1f}% | {grpo_m['GRPO/elapsed_sec']:.1f}s",
+                        flush=True,
+                    )
+
             if failure_pool is not None:
                 metrics["FailurePool/captured_iter"] = float(failure_events_this_iter)
                 for key, value in failure_pool.stats().items():
@@ -1987,11 +2522,6 @@ def main(env_cfg, _agent_cfg):
                 failure_pool.save(args_cli.failure_pool_path)
 
             # Periodic zero-noise deterministic evaluation on all steady-state courts
-            run_det_now = (
-                args_cli.det_eval_interval > 0
-                and (not in_warmup)
-                and (((it + 1) % args_cli.det_eval_interval == 0) or (it == args_cli.max_iterations - 1))
-            )
             if run_det_now:
                 det_m = _run_det_eval(args_cli.det_eval_steps, record=True)
                 det_own_u = det_m["own_out"] + det_m["own_net"] + det_m["own_onside"]
@@ -2024,12 +2554,25 @@ def main(env_cfg, _agent_cfg):
                 improved_tag = ""
                 if det_score > best_det_score:
                     best_det_score = det_score
-                    _save_rl_ckpt(log_dir / "model_best.pt", student, critic, actor_opt, critic_opt, it, metrics)
+                    _save_rl_ckpt(
+                        log_dir / "model_best.pt",
+                        student,
+                        critic,
+                        actor_opt,
+                        critic_opt,
+                        it,
+                        metrics,
+                        saveability_critic=saveability_critic,
+                        coach_buff=coach_buff,
+                    )
                     improved_tag = " [NEW BEST]"
+                coach_tag_d = (
+                    f" winC={100 * det_m['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}" if n_coach > 0 else ""
+                )
                 print(
                     f"[RL-V3 DET-EVAL] iter {it:03d}/{args_cli.max_iterations} | rallies={int(det_m['rallies'])} "
                     f"winV1={100 * det_m['win_v1']:.1f}% winV2={100 * det_m['win_v2']:.1f}% "
-                    f"winH={100 * det_m['win_hist']:.1f}% winS={100 * det_m['win_self']:.1f}% | "
+                    f"winH={100 * det_m['win_hist']:.1f}% winS={100 * det_m['win_self']:.1f}%{coach_tag_d} | "
                     f"fall={100 * det_m['fall']:.2f}% ownErr={100 * det_m['own_err']:.1f}%"
                     f"(net={100 * det_m['own_net']:.1f},out={100 * det_m['own_out']:.1f}/R={100 * det_m['own_out_r']:.1f},own={100 * det_m['own_onside']:.1f}) "
                     f"fhSave={100 * det_m['fh_save_rate']:.1f}%(bh={100 * det_m['bh_save_rate']:.1f}%) "
@@ -2052,26 +2595,70 @@ def main(env_cfg, _agent_cfg):
                     f" aux={metrics['RL/aux_loss']:.3f}({100 * metrics['RL/aux_hit_acc']:.1f}%)" if need_aux else ""
                 )
                 shot_tag = f" clean={100 * metrics['RL/shot_clean_rate']:.1f}%" if use_shot_shaping else ""
+                sc_tag = ""
+                if saveability_critic is not None and "SaveCrit/auc_pi" in metrics:
+                    v2_auc_s = f"/{metrics['SaveCrit/auc_v2']:.2f}" if "SaveCrit/auc_v2" in metrics else ""
+                    sc_tag = (
+                        f" scAUC={metrics['SaveCrit/auc_pi']:.2f}{v2_auc_s}"
+                        f"({int(metrics.get('SaveCrit/pi_buf', 0))}/{int(metrics.get('SaveCrit/v2_buf', 0))})"
+                    )
+                coach_tag_p = (
+                    f" winC={100 * (tally['coach'][0] / max(1, tally['coach'][1])):.1f}% "
+                    f"lvl={coach_buff.coach_level:.2f}"
+                    if (n_coach > 0 and coach_buff is not None)
+                    else ""
+                )
                 print(
                     f"[RL-V3 {tag}] iter {it:03d}/{args_cli.max_iterations} | "
-                    f"winV1={100 * ema_win_v1:.1f}% winV2={100 * ema_win_v2:.1f}% winH={100 * ema_win_hist:.1f}% | "
+                    f"winV1={100 * ema_win_v1:.1f}% winV2={100 * ema_win_v2:.1f}% winH={100 * ema_win_hist:.1f}%"
+                    f"{coach_tag_p} | "
                     f"fall={100 * ema_fall:.2f}% ownU={100 * ema_own_u:.1f}% shf={100 * ema_shf:.2f}% dhf={100 * ema_dhf:.2f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100 * metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
-                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag}{sc_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 
             if (it + 1) % args_cli.save_interval == 0 or it == args_cli.max_iterations - 1:
-                _save_rl_ckpt(log_dir / f"model_{it}.pt", student, critic, actor_opt, critic_opt, it, metrics)
+                _save_rl_ckpt(
+                    log_dir / f"model_{it}.pt",
+                    student,
+                    critic,
+                    actor_opt,
+                    critic_opt,
+                    it,
+                    metrics,
+                    saveability_critic=saveability_critic,
+                    coach_buff=coach_buff,
+                )
             if not in_warmup and it >= sched_start + 5:
                 score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall, ema_own_u)
                 if score > best_score:
                     best_score = score
-                    _save_rl_ckpt(log_dir / "model_best_rl.pt", student, critic, actor_opt, critic_opt, it, metrics)
+                    _save_rl_ckpt(
+                        log_dir / "model_best_rl.pt",
+                        student,
+                        critic,
+                        actor_opt,
+                        critic_opt,
+                        it,
+                        metrics,
+                        saveability_critic=saveability_critic,
+                        coach_buff=coach_buff,
+                    )
 
         final_ckpt = log_dir / "model_final.pt"
-        _save_rl_ckpt(final_ckpt, student, critic, actor_opt, critic_opt, args_cli.max_iterations - 1, metrics)
+        _save_rl_ckpt(
+            final_ckpt,
+            student,
+            critic,
+            actor_opt,
+            critic_opt,
+            args_cli.max_iterations - 1,
+            metrics,
+            saveability_critic=saveability_critic,
+            coach_buff=coach_buff,
+        )
         best_ckpt = log_dir / "model_best.pt"
         best_rl_ckpt = log_dir / "model_best_rl.pt"
         chosen = best_ckpt if best_ckpt.is_file() else (best_rl_ckpt if best_rl_ckpt.is_file() else final_ckpt)
