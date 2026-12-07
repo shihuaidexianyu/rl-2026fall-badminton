@@ -45,6 +45,19 @@ parser.add_argument(
 )
 parser.add_argument("--branch_leg_std_scale", type=float, default=1.0)
 parser.add_argument(
+    "--exploration_policy",
+    choices=("fixed", "balanced", "ucb"),
+    default="fixed",
+    help="Fixed scales or per-case UCB over base/upper/leg/both exploration interventions.",
+)
+parser.add_argument("--exploration_ucb_coef", type=float, default=1.0)
+parser.add_argument(
+    "--exploration_decay",
+    type=float,
+    default=0.98,
+    help="Per-branch discount for old UCB outcomes as the learner policy changes.",
+)
+parser.add_argument(
     "--resume_optimizer",
     action="store_true",
     help="Load full-rally Adam state before specialization and carry it into the updated checkpoint.",
@@ -112,6 +125,10 @@ if args_cli.review_initial_interval < 1 or args_cli.review_max_interval < args_c
     parser.error("Require 1 <= --review_initial_interval <= --review_max_interval")
 if not math.isfinite(args_cli.review_growth) or args_cli.review_growth < 1.0:
     parser.error("--review_growth must be finite and >= 1")
+if not math.isfinite(args_cli.exploration_ucb_coef) or args_cli.exploration_ucb_coef < 0.0:
+    parser.error("--exploration_ucb_coef must be finite and non-negative")
+if not math.isfinite(args_cli.exploration_decay) or not 0.0 < args_cli.exploration_decay <= 1.0:
+    parser.error("--exploration_decay must be in (0, 1]")
 for flag, value in (
     ("--branch_leg_std_scale", args_cli.branch_leg_std_scale),
     ("--branch_upper_std_scale", args_cli.branch_upper_std_scale),
@@ -142,9 +159,11 @@ from badmintonlab_game.be2e_v3 import (  # noqa: E402
 )
 from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
     CONTACT_OUTCOME_KINDS,
+    EXPLORATION_ARM_NAMES,
     FailureCase,
     FailureCasePool,
     attribute_own_failures,
+    balanced_exploration_arm,
     compute_gae,
     counterfactual_outcome,
     failure_kind_from_attribution,
@@ -634,14 +653,26 @@ def main(env_cfg, _agent_cfg) -> None:
                 metrics[f"FailurePool/{key}"] = float(value)
             return metrics
 
+        def _with_exploration_metrics(metrics: dict, events: list[dict]) -> dict:
+            arms = EXPLORATION_ARM_NAMES if args_cli.exploration_policy in ("balanced", "ucb") else ("fixed",)
+            for arm in arms:
+                selected = [event for event in events if event["arm"] == arm]
+                metrics[f"Counterfactual/exploration/{arm}_branches"] = float(len(selected))
+                metrics[f"Counterfactual/exploration/{arm}_recovery_rate"] = sum(
+                    event["success"] for event in selected
+                ) / max(1, len(selected))
+            return metrics
+
         t_start = time.time()
         iteration_history: list[dict] = []
+        exploration_events: list[dict] = []
         final_metrics = {}
         for iteration in range(args_cli.iterations):
             student.eval()
             critic.eval()
             schedule_now = args_cli.schedule_step + iteration
             event_start = len(review_events)
+            exploration_event_start = len(exploration_events)
             source_rejected = 0
             if not args_cli.eval_only:
                 review_candidates = [
@@ -666,11 +697,24 @@ def main(env_cfg, _agent_cfg) -> None:
                         source_rejected += 1
                 pool.save(output_pool)
 
-            behavior_scale = torch.ones_like(student.log_std)
-            behavior_scale[leg_idx] = args_cli.branch_leg_std_scale
-            behavior_scale[upper_idx] = args_cli.branch_upper_std_scale
-            behavior_std = _std().detach() * behavior_scale
-            old_std_active = behavior_std[active_idx].detach()
+            fixed_scale = torch.ones_like(student.log_std)
+            fixed_scale[leg_idx] = args_cli.branch_leg_std_scale
+            fixed_scale[upper_idx] = args_cli.branch_upper_std_scale
+            base_scale = torch.ones_like(student.log_std)
+            upper_scale = base_scale.clone()
+            upper_scale[upper_idx] = args_cli.branch_upper_std_scale
+            leg_scale = base_scale.clone()
+            leg_scale[leg_idx] = args_cli.branch_leg_std_scale
+            both_scale = base_scale.clone()
+            both_scale[leg_idx] = args_cli.branch_leg_std_scale
+            both_scale[upper_idx] = args_cli.branch_upper_std_scale
+            exploration_scales = {
+                "fixed": fixed_scale,
+                "base": base_scale,
+                "upper": upper_scale,
+                "leg": leg_scale,
+                "both": both_scale,
+            }
             selected = pool.sample(
                 args_cli.cases_per_iter,
                 seed=args_cli.seed + iteration,
@@ -689,13 +733,41 @@ def main(env_cfg, _agent_cfg) -> None:
                     source_rejected += 1
                     continue
                 valid_cases.append(original_case)
-                for _ in range(args_cli.branches):
+                for branch_index in range(args_cli.branches):
+                    if args_cli.exploration_policy == "ucb":
+                        arm = pool.select_exploration_arm(
+                            original_case.case_id,
+                            ucb_coef=args_cli.exploration_ucb_coef,
+                        )
+                    elif args_cli.exploration_policy == "balanced":
+                        arm = balanced_exploration_arm(branch_index)
+                    else:
+                        arm = "fixed"
+                    behavior_scale = exploration_scales[arm]
+                    old_std_active = (_std().detach() * behavior_scale)[active_idx].detach()
                     batch, success, had_failure, valid_steps, physical_steps = _run_branch(case, old_std_active)
+                    batch["behavior_scale"] = behavior_scale[active_idx].detach().clone()
+                    batch["behavior_std"] = old_std_active.clone()
                     batches.append(batch)
                     successes += int(success)
                     own_errors += int(had_failure)
                     valid_transition_count += valid_steps
                     physical_transition_count += physical_steps
+                    event = {
+                        "case_id": original_case.case_id,
+                        "step": schedule_now,
+                        "branch": branch_index,
+                        "arm": arm,
+                        "success": bool(success),
+                    }
+                    if args_cli.exploration_policy == "ucb" and not args_cli.eval_only:
+                        event["stats"] = pool.record_exploration(
+                            original_case.case_id,
+                            arm,
+                            success=success,
+                            decay=args_cli.exploration_decay,
+                        )
+                    exploration_events.append(event)
             pool.mark_used(valid_cases)
             pool.save(output_pool)
             if not batches:
@@ -708,6 +780,7 @@ def main(env_cfg, _agent_cfg) -> None:
                     schedule_now,
                     review_events[event_start:],
                 )
+                final_metrics = _with_exploration_metrics(final_metrics, exploration_events[exploration_event_start:])
                 iteration_history.append(final_metrics)
                 print(f"[CF-V3] iter {iteration}: no active source-valid cases; skip update", flush=True)
                 continue
@@ -728,6 +801,8 @@ def main(env_cfg, _agent_cfg) -> None:
             data = {key: torch.cat([batch[key] for batch in batches], dim=1) for key in keys}
             h0 = torch.cat([batch["h0"] for batch in batches], dim=0)
             next_value = torch.cat([batch["next_value"] for batch in batches], dim=0)
+            behavior_scales = torch.stack([batch["behavior_scale"] for batch in batches], dim=0)
+            old_std_seqs = torch.stack([batch["behavior_std"] for batch in batches], dim=0)
             mask = data["mask"]
             for key in ("feats", "priv", "actions", "old_mu", "logp", "values", "rewards", "ref_mu"):
                 if not bool(torch.isfinite(data[key][mask]).all().item()):
@@ -749,6 +824,7 @@ def main(env_cfg, _agent_cfg) -> None:
                     "FailurePool/validated": float(pool.stats()["validated"]),
                 }
                 final_metrics = _with_schedule_metrics(final_metrics, schedule_now, review_events[event_start:])
+                final_metrics = _with_exploration_metrics(final_metrics, exploration_events[exploration_event_start:])
                 iteration_history.append(final_metrics)
                 print(
                     f"[CF-V3-EVAL] iter {iteration} | cases={len(valid_cases)} branches={len(batches)} "
@@ -802,7 +878,8 @@ def main(env_cfg, _agent_cfg) -> None:
                     torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
                     critic_opt.step()
 
-                    std_active = (_std() * behavior_scale)[active_idx]
+                    std_active = _std()[active_idx].unsqueeze(0) * behavior_scales[indices]
+                    old_std_active = old_std_seqs[indices]
                     new_logp = gaussian_log_prob(mb["actions"][..., active_idx], mu[..., active_idx], std_active)
                     ratio = torch.exp((new_logp - mb["logp"]).clamp(-10.0, 10.0))
                     surrogate = torch.minimum(
@@ -833,7 +910,7 @@ def main(env_cfg, _agent_cfg) -> None:
                         mb_mask,
                     )
                     head_mse = masked_mean(difference[..., head_idx].sum(dim=-1), mb_mask)
-                    entropy = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_active)).sum()
+                    entropy = (0.5 + 0.5 * math.log(2.0 * math.pi) + torch.log(std_active)).mean(dim=0).sum()
                     total = (
                         pi_loss
                         + args_cli.kl_leg * leg_kl
@@ -887,12 +964,21 @@ def main(env_cfg, _agent_cfg) -> None:
                 "FailurePool/validated": float(pool.stats()["validated"]),
             }
             final_metrics = _with_schedule_metrics(final_metrics, schedule_now, review_events[event_start:])
+            final_metrics = _with_exploration_metrics(final_metrics, exploration_events[exploration_event_start:])
             iteration_history.append(final_metrics)
+            explore_text = ""
+            if args_cli.exploration_policy in ("balanced", "ucb"):
+                current_exploration = exploration_events[exploration_event_start:]
+                explore_text = " explore=" + ",".join(
+                    f"{arm}:{sum(event['success'] for event in current_exploration if event['arm'] == arm)}"
+                    f"/{sum(event['arm'] == arm for event in current_exploration)}"
+                    for arm in EXPLORATION_ARM_NAMES
+                )
             print(
                 f"[CF-V3] iter {iteration} | cases={len(valid_cases)} branches={len(batches)} "
                 f"recovery={successes}/{len(batches)} ownErr={own_errors} "
                 f"updates={actor_updates} rejected={source_rejected} "
-                f"masked_post_contact={physical_transition_count - valid_transition_count}",
+                f"masked_post_contact={physical_transition_count - valid_transition_count}{explore_text}",
                 flush=True,
             )
 
@@ -922,6 +1008,7 @@ def main(env_cfg, _agent_cfg) -> None:
             "final_metrics": final_metrics,
             "iteration_history": iteration_history,
             "review_events": review_events,
+            "exploration_events": exploration_events,
             "pool_stats": pool.stats(args_cli.schedule_step + args_cli.iterations - 1),
             "config": {key: value for key, value in vars(args_cli).items() if key != "hydra_args"},
             "export": export_meta,

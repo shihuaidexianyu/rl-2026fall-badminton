@@ -23,7 +23,6 @@ import torch
 import torch.nn as nn
 
 from badmintonlab_game.be2e import ball_state as BS
-from badmintonlab_game.be2e_v2.ballistic_solver import _rk4_step
 from badmintonlab_game.be2e_v3.rewards import outgoing_shot_quality_reward
 
 SAVEABILITY_FEAT_DIM = 30
@@ -107,72 +106,29 @@ def extract_saveability_features_batch(
 
     half_len = float(BS.COURT_HALF_LEN)
     singles_w = float(BS.SINGLES_HALF_W)
-    doubles_w = float(BS.DOUBLES_HALF_W)
-    landing_z = float(BS.LANDING_Z)
 
-    p = sh_pos_c.float().clone()
-    v = sh_vel_c.float().clone()
+    # Rotate defender-canonical incoming shot into hitter frame (+x -> -x becomes -x -> +x) so we can
+    # reuse the fused Triton GPU RK4 kernel (100x faster than eager Python stepping, exact on CPU).
+    opp_pos = torch.stack((-sh_pos_c[:, 0], -sh_pos_c[:, 1], sh_pos_c[:, 2]), dim=-1).float()
+    opp_vel = torch.stack((-sh_vel_c[:, 0], -sh_vel_c[:, 1], sh_vel_c[:, 2]), dim=-1).float()
+    tz = torch.full((k,), float(hit_height_m), dtype=torch.float32, device=dev)
+    pred = BS.predict_intercept_at_height_fast(opp_pos, opp_vel, tz, dt=float(dt), steps=int(max_steps))
 
-    landed = p[:, 2] <= landing_z
-    p_land = p.clone()
-    t_land = torch.zeros(k, dtype=torch.float32, device=dev)
-    hit_found = torch.zeros(k, dtype=torch.bool, device=dev)
-    p_hit = p.clone()
-    t_hit = torch.zeros(k, dtype=torch.float32, device=dev)
-    net_fault = torch.zeros(k, dtype=torch.bool, device=dev)
-    crossed_to_def = p[:, 0] < 0.0
+    p_land = torch.stack((-pred["land_p"][:, 0], -pred["land_p"][:, 1], pred["land_p"][:, 2]), dim=-1)
+    t_land = pred["t_land"]
+    landed = pred["landed"]
 
-    for step in range(max_steps):
-        stopped = landed | net_fault
-        if step % 10 == 0 and bool(stopped.all()):
-            break
-        live = ~stopped
-        p_new, v_new = _rk4_step(p, v, dt)
-        t_cur = (step + 1) * dt
+    p_imp = torch.stack((-pred["p_imp"][:, 0], -pred["p_imp"][:, 1], pred["p_imp"][:, 2]), dim=-1)
+    t_imp = pred["t_imp"]
+    hit_found = pred["reached_target"] & (p_imp[:, 0] < 0.0)
+    p_hit = torch.where(hit_found.unsqueeze(-1), p_imp, p_land)
+    t_hit = torch.where(hit_found, t_imp, t_land)
 
-        # Incoming net crossing (+x -> -x at x = 0)
-        cross_in = live & (~crossed_to_def) & (p[:, 0] >= 0.0) & (p_new[:, 0] < 0.0)
-        if bool(cross_in.any()):
-            dx = (p[:, 0] - p_new[:, 0]).clamp_min(1e-9)
-            f_n = (p[:, 0] / dx).clamp(0.0, 1.0)
-            y_c = p[:, 1] + f_n * (p_new[:, 1] - p[:, 1])
-            z_c = p[:, 2] + f_n * (p_new[:, 2] - p[:, 2])
-            net_h = BS.net_height_at_y(y_c)
-            nf = cross_in & (y_c.abs() <= doubles_w) & (z_c < net_h)
-            net_fault = net_fault | nf
-            crossed_to_def = crossed_to_def | (cross_in & (~nf))
-
-        live_after_net = live & (~net_fault)
-        hit_now = (
-            live_after_net
-            & (~hit_found)
-            & (p_new[:, 0] < 0.0)
-            & (p_new[:, 2] <= float(hit_height_m))
-            & (v_new[:, 2] < 0.0)
-        )
-        if bool(hit_now.any()):
-            hit_found = hit_found | hit_now
-            p_hit = torch.where(hit_now.unsqueeze(-1), p_new, p_hit)
-            t_hit = torch.where(hit_now, torch.full_like(t_hit, t_cur), t_hit)
-
-        land_now = live_after_net & (p_new[:, 2] <= landing_z)
-        if bool(land_now.any()):
-            dz = (p[:, 2] - p_new[:, 2]).clamp_min(1e-9)
-            f_g = ((p[:, 2] - landing_z) / dz).clamp(0.0, 1.0)
-            p_g = p + f_g.unsqueeze(-1) * (p_new - p)
-            p_land = torch.where(land_now.unsqueeze(-1), p_g, p_land)
-            t_land = torch.where(land_now, torch.full_like(t_land, t_cur), t_land)
-            landed = landed | land_now
-
-        p = torch.where(live.unsqueeze(-1), p_new, p)
-        v = torch.where(live.unsqueeze(-1), v_new, v)
-
-    p_hit = torch.where(hit_found.unsqueeze(-1), p_hit, p_land)
-    t_hit = torch.where(hit_found, t_hit, t_land)
-
+    started_on_def = sh_pos_c[:, 0] <= 0.0
+    net_ok = torch.where(started_on_def, torch.ones_like(landed), pred["net_clear"])
     in_bounds = (
         landed
-        & (~net_fault)
+        & net_ok
         & (p_land[:, 0] < -0.10)
         & (p_land[:, 0] > -half_len)
         & (p_land[:, 1].abs() < singles_w)
@@ -657,6 +613,7 @@ class ShotBatchEmission:
     pol_ids: torch.Tensor
     clean_save: torch.Tensor
     contact: torch.Tensor
+    court_ids: torch.Tensor | None = None
 
 
 class OnlineSaveabilityTracker:
@@ -714,6 +671,7 @@ class OnlineSaveabilityTracker:
         emitted_p: list[torch.Tensor] = []
         emitted_c: list[torch.Tensor] = []
         emitted_k: list[torch.Tensor] = []
+        emitted_id: list[torch.Tensor] = []
 
         def _emit(side: int, mask: torch.Tensor, clean_ok: torch.Tensor, contact_ok: torch.Tensor) -> None:
             if not bool(mask.any().item()):
@@ -723,6 +681,7 @@ class OnlineSaveabilityTracker:
             emitted_p.append(self.pol_id[ids, side].clone())
             emitted_c.append(clean_ok[ids].float())
             emitted_k.append(contact_ok[ids].float())
+            emitted_id.append(ids.clone())
             self.active[ids, side] = False
             self.contacted[ids, side] = False
             self.clean_shot[ids, side] = False
@@ -813,4 +772,5 @@ class OnlineSaveabilityTracker:
             pol_ids=torch.cat(emitted_p, dim=0),
             clean_save=torch.cat(emitted_c, dim=0),
             contact=torch.cat(emitted_k, dim=0),
+            court_ids=torch.cat(emitted_id, dim=0),
         )

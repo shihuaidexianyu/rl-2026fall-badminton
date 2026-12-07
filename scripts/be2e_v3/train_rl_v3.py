@@ -103,6 +103,33 @@ parser.add_argument("--coach_v_cap_min", type=float, default=1.95, help="Coach h
 parser.add_argument("--coach_v_cap_max", type=float, default=2.55, help="Coach horizontal speed cap at level 1 (m/s).")
 parser.add_argument("--coach_aim_alpha", type=float, default=1.0, help="Blend of aimed vs raw launch velocity [0, 1].")
 parser.add_argument(
+    "--coach_max_aim_angle_deg",
+    type=float,
+    default=0.0,
+    help="Max 3D launch deflection from raw physics in degrees (0 disables angle bound; e.g. 14.0 for natural polish).",
+)
+parser.add_argument(
+    "--coach_max_aim_speed_rel",
+    type=float,
+    default=0.0,
+    help="Max relative launch speed change vs raw physics (0 disables speed bound; e.g. 0.22 for natural polish).",
+)
+parser.add_argument(
+    "--coach_num_candidates",
+    type=int,
+    default=4,
+    help="Number of vectorized inverse-RK4 candidate targets scored per coach contact (e.g. 8 for in-cone search).",
+)
+parser.add_argument(
+    "--coach_champion_frac",
+    type=float,
+    default=0.0,
+    help=(
+        "Fraction of --frac_coach courts driven by Champion-VR+ (best RL policy body with zero kinematic velocity "
+        "assist + natural bounded VR+ weakness aiming); remaining coach courts run upgraded V2-VR+."
+    ),
+)
+parser.add_argument(
     "--coach_anti_pos_prob", type=float, default=0.30, help="Fraction of coach shots biasing away from the learner."
 )
 parser.add_argument(
@@ -201,6 +228,9 @@ parser.add_argument(
 )
 parser.add_argument(
     "--miss_prox_fh_mult", type=float, default=1.5, help="Forehand (y < -0.9m) weight multiplier for miss_prox_coef."
+)
+parser.add_argument(
+    "--miss_prox_bh_mult", type=float, default=1.0, help="Backhand (y > +0.9m) weight multiplier for miss_prox_coef."
 )
 parser.add_argument(
     "--eval_own_err_weight",
@@ -403,6 +433,14 @@ if not (0.0 <= args_cli.coach_init_level <= 1.0):
     parser.error("--coach_init_level must be in [0, 1]")
 if not (0.0 <= args_cli.coach_aim_alpha <= 1.0):
     parser.error("--coach_aim_alpha must be in [0, 1]")
+if not math.isfinite(args_cli.coach_max_aim_angle_deg) or args_cli.coach_max_aim_angle_deg < 0.0:
+    parser.error("--coach_max_aim_angle_deg must be finite and non-negative")
+if not math.isfinite(args_cli.coach_max_aim_speed_rel) or args_cli.coach_max_aim_speed_rel < 0.0:
+    parser.error("--coach_max_aim_speed_rel must be finite and non-negative")
+if args_cli.coach_num_candidates < 1:
+    parser.error("--coach_num_candidates must be >= 1")
+if not (0.0 <= args_cli.coach_champion_frac <= 1.0):
+    parser.error("--coach_champion_frac must be in [0, 1]")
 if not (0.0 <= args_cli.coach_anti_pos_prob <= 1.0):
     parser.error("--coach_anti_pos_prob must be in [0, 1]")
 if not math.isfinite(args_cli.coach_v_cap_min) or not math.isfinite(args_cli.coach_v_cap_max):
@@ -418,6 +456,7 @@ simulation_app = app_launcher.app
 import badmintonlab_game.tasks  # noqa: E402, F401
 import gymnasium as gym  # noqa: E402
 import torch  # noqa: E402
+from badmintonlab_game.be2e import ball_state as BS  # noqa: E402
 from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
     HEAD_JOINT_INDICES,
     LEG_JOINT_INDICES,
@@ -593,6 +632,7 @@ def main(env_cfg, _agent_cfg):
         "wide_bh_save_bonus": args_cli.wide_bh_save_bonus,
         "miss_prox_coef": args_cli.miss_prox_coef,
         "miss_prox_fh_mult": args_cli.miss_prox_fh_mult,
+        "miss_prox_bh_mult": args_cli.miss_prox_bh_mult,
         "eval_own_err_weight": args_cli.eval_own_err_weight,
         "aux_ballistic_coef": args_cli.aux_ballistic_coef,
         "smooth_coef": args_cli.smooth_coef,
@@ -730,6 +770,7 @@ def main(env_cfg, _agent_cfg):
         start_iter = 0
         best_score = -1e9
         best_det_score = -1e9
+        coach_champ_best_score = -1e9
         lr_act_now = float(args_cli.lr_actor)
         if args_cli.resume:
             ck = torch.load(args_cli.resume, map_location=dev, weights_only=False)
@@ -772,9 +813,11 @@ def main(env_cfg, _agent_cfg):
         extractor = CourtRawObsExtractor(base)
         repo_root = Path(__file__).resolve().parents[2]
 
-        # Training-only Super-V2 coach (strictly opt-in; never exported into policy.pt).
+        # Training-only dual-body VR+ coach (strictly opt-in; never exported into policy.pt).
         coach_buff: WeaknessTargetingCoach | None = None
         coach_cfg: CoachBuffConfig | None = None
+        n_coach_champ = 0
+        n_coach_v2 = n_coach
         if args_cli.enable_coach_buff and n_coach > 0:
             coach_cfg = CoachBuffConfig(
                 init_level=args_cli.coach_init_level,
@@ -784,18 +827,25 @@ def main(env_cfg, _agent_cfg):
                 anti_pos_prob=args_cli.coach_anti_pos_prob,
                 target_win_lo=args_cli.coach_target_win_lo,
                 target_win_hi=args_cli.coach_target_win_hi,
+                num_candidates=args_cli.coach_num_candidates,
+                max_aim_angle_deg=args_cli.coach_max_aim_angle_deg,
+                max_aim_speed_rel=args_cli.coach_max_aim_speed_rel,
             )
-            coach_buff = WeaknessTargetingCoach(coach_cfg, device=dev)
+            n_coach_champ = min(n_coach, max(0, int(round(n_coach * float(args_cli.coach_champion_frac)))))
+            n_coach_v2 = n_coach - n_coach_champ
+            coach_buff = WeaknessTargetingCoach(coach_cfg, device=dev, num_courts=n_coach)
             print(
                 f"[RL-V3] Coach buff ENABLED on {n_coach} courts "
-                f"(level={coach_buff.coach_level:.2f}, v_cap={coach_buff.v_cap:.2f} m/s, "
-                f"margin={coach_buff.margin_m:.2f} m, aim_alpha={coach_cfg.aim_alpha:.2f})",
+                f"(v2={n_coach_v2}, champ={n_coach_champ}, cands={coach_cfg.num_candidates}, "
+                f"level={coach_buff.coach_level:.2f}, v_cap={coach_buff.v_cap:.2f} m/s, "
+                f"margin={coach_buff.margin_m:.2f} m, aim_alpha={coach_cfg.aim_alpha:.2f}, "
+                f"max_ang={coach_cfg.max_aim_angle_deg:.1f}deg, max_spd_rel={coach_cfg.max_aim_speed_rel:.2f})",
                 flush=True,
             )
 
-        # One shared frozen V2 teacher drives BOTH the pure V2 and the coach courts; the coach
-        # slots additionally receive the opt-in target-lead buff through target_lead_mask.
-        n_v2_slots = n_v2 + n_coach
+        # Shared frozen V2 teacher drives pure V2 + V2-VR+ courts; Champion-VR+ courts run a frozen
+        # best-RL body (zero kinematic velocity assist) with bounded natural weakness aiming.
+        n_v2_slots = n_v2 + n_coach_v2
         v2_opp = (
             V2TeacherGPU.from_default_v2(n_v2_slots, dev, base._robots[0], repo_root=str(repo_root))
             if n_v2_slots > 0
@@ -805,12 +855,13 @@ def main(env_cfg, _agent_cfg):
             torch.cat(
                 (
                     torch.zeros(n_v2, dtype=torch.bool, device=dev),
-                    torch.ones(n_coach, dtype=torch.bool, device=dev),
+                    torch.ones(n_coach_v2, dtype=torch.bool, device=dev),
                 )
             )
-            if coach_buff is not None
+            if (coach_buff is not None and n_coach_v2 > 0)
             else None
         )
+        coach_champ_actor = _clone_frozen_actor(student, dev) if n_coach_champ > 0 else None
         v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval() if n_v1 > 0 else None
         if args_cli.resume and coach_buff is not None:
             ck_coach = torch.load(args_cli.resume, map_location="cpu", weights_only=False)
@@ -863,13 +914,21 @@ def main(env_cfg, _agent_cfg):
         hist_courts = all_courts[c_self_end:c_hist_end]
         v2_courts = all_courts[c_hist_end:c_v2_end]
         coach_courts = all_courts[c_v2_end:c_coach_end]
-        v2_and_coach_courts = all_courts[c_hist_end:c_coach_end]
+        coach_v2_courts = coach_courts[:n_coach_v2]
+        coach_champ_courts = coach_courts[n_coach_v2:]
+        v2_and_coach_courts = all_courts[c_hist_end : c_v2_end + n_coach_v2]
         v1_courts = all_courts[c_coach_end:]
-        # Live coach slots inside the shared V2 teacher (coach rows are always the trailing block).
-        coach_slot_ids = torch.arange(n_v2, n_v2_slots, dtype=torch.long, device=dev)
-        coach_tgt_xy = torch.zeros((n_coach, 2), device=dev)
-        coach_should_hit = torch.zeros(n_coach, dtype=torch.bool, device=dev)
-        coach_is_serve = torch.zeros(n_coach, dtype=torch.bool, device=dev)
+        # Live V2-VR+ coach slots inside the shared V2 teacher (trailing block after pure V2).
+        coach_v2_slot_ids = torch.arange(n_v2, n_v2_slots, dtype=torch.long, device=dev)
+        coach_tgt_xy = torch.zeros((n_coach_v2, 2), device=dev)
+        coach_should_hit = torch.zeros(n_coach_v2, dtype=torch.bool, device=dev)
+        coach_is_serve = torch.zeros(n_coach_v2, dtype=torch.bool, device=dev)
+        coach_last_target_xy = torch.zeros((n_coach_v2, 2), device=dev)
+        if n_coach_v2 > 0:
+            coach_last_target_xy[:, 0] = 3.5
+        coach_plan_xy = torch.zeros((n_coach, 2), device=dev)
+        coach_plan_arc = torch.zeros(n_coach, device=dev)
+        coach_plan_valid = torch.zeros(n_coach, dtype=torch.bool, device=dev)
 
         learner_side = torch.randint(0, 2, (n_courts,), device=dev, dtype=torch.long)
         hist_assign = torch.zeros(n_hist, dtype=torch.long, device=dev)
@@ -890,6 +949,8 @@ def main(env_cfg, _agent_cfg):
         ref_h = torch.zeros((n_courts, hidden_dim), device=dev)
         v3_opp_h = torch.zeros((c_hist_end, hidden_dim), device=dev)
         v3_opp_last_a = torch.zeros((c_hist_end, E2E_ACTION_DIM), device=dev)
+        coach_champ_h = torch.zeros((n_coach_champ, hidden_dim), device=dev)
+        coach_champ_last_a = torch.zeros((n_coach_champ, E2E_ACTION_DIM), device=dev)
         v1_last_a = torch.zeros((n_v1, E2E_ACTION_DIM), device=dev)
         court_fell = torch.zeros((n_courts, 2), dtype=torch.bool, device=dev)
         first_fall_phase = torch.full((n_courts, 2), -1, dtype=torch.long, device=dev)
@@ -908,6 +969,8 @@ def main(env_cfg, _agent_cfg):
             else None
         )
         side_pol_ids_buf = torch.full((n_courts, 2), POL_OTHER, dtype=torch.long, device=dev)
+        coach_pending_xy = torch.zeros((n_coach, 2), dtype=torch.float32, device=dev)
+        coach_pending_active = torch.zeros(n_coach, dtype=torch.bool, device=dev)
 
         # Rollout storage
         h_steps = int(args_cli.horizon)
@@ -1080,6 +1143,7 @@ def main(env_cfg, _agent_cfg):
 
         def _step_opponents(raw_both: torch.Tensor, opp_side: torch.Tensor, learner_act: torch.Tensor) -> torch.Tensor:
             nonlocal v3_opp_h, v3_opp_last_a, v1_last_a, coach_tgt_xy, coach_should_hit, coach_is_serve
+            nonlocal coach_champ_h, coach_champ_last_a
             act_both = torch.empty((n_courts, 2, E2E_ACTION_DIM), device=dev)
             act_both[all_courts, learner_side] = learner_act
 
@@ -1124,13 +1188,46 @@ def main(env_cfg, _agent_cfg):
                 v3_opp_last_a = torch.cat((a_opp_self, a_opp_hist), dim=0).detach()
 
             if n_v2_slots > 0 and v2_opp is not None:
+                ov_target: torch.Tensor | None = None
+                ov_arc: torch.Tensor | None = None
+                ov_mask: torch.Tensor | None = None
                 opp_raw_v2 = raw_both[v2_and_coach_courts, opp_side[v2_and_coach_courts]]
-                a_opp_v2, _, v2_info = v2_opp.step_raw_115(opp_raw_v2, target_lead_mask=target_lead_mask)
+                if coach_buff is not None and n_coach_v2 > 0:
+                    need_plan = court_reset[coach_v2_courts] | (~coach_plan_valid[:n_coach_v2])
+                    if bool(need_plan.any().item()):
+                        _refresh_coach_plans(need_plan)
+                    ov_target = torch.zeros((n_v2_slots, 2), device=dev)
+                    ov_arc = torch.zeros(n_v2_slots, device=dev)
+                    ov_mask = torch.zeros(n_v2_slots, dtype=torch.bool, device=dev)
+                    ov_target[coach_v2_slot_ids] = coach_plan_xy[:n_coach_v2]
+                    ov_arc[coach_v2_slot_ids] = coach_plan_arc[:n_coach_v2]
+                    ov_mask[coach_v2_slot_ids] = coach_plan_valid[:n_coach_v2]
+                a_opp_v2, _, v2_info = v2_opp.step_raw_115(
+                    opp_raw_v2,
+                    target_lead_mask=target_lead_mask,
+                    override_target_xy=ov_target,
+                    override_arc=ov_arc,
+                    override_mask=ov_mask,
+                )
                 act_both[v2_and_coach_courts, opp_side[v2_and_coach_courts]] = a_opp_v2
-                if coach_buff is not None:
-                    coach_tgt_xy = v2_info["tgt_xy"][coach_slot_ids]
-                    coach_should_hit = v2_info["should_hit"][coach_slot_ids]
-                    coach_is_serve = v2_info["is_serve"][coach_slot_ids]
+                if coach_buff is not None and n_coach_v2 > 0:
+                    coach_tgt_xy = v2_info["tgt_xy"][coach_v2_slot_ids]
+                    coach_should_hit = v2_info["should_hit"][coach_v2_slot_ids]
+                    coach_is_serve = v2_info["is_serve"][coach_v2_slot_ids]
+
+            if n_coach_champ > 0 and coach_champ_actor is not None:
+                champ_rst = court_reset[coach_champ_courts]
+                if champ_rst.any():
+                    coach_champ_h = torch.where(champ_rst.unsqueeze(-1), torch.zeros_like(coach_champ_h), coach_champ_h)
+                    coach_champ_last_a = torch.where(
+                        champ_rst.unsqueeze(-1), torch.zeros_like(coach_champ_last_a), coach_champ_last_a
+                    )
+                champ_raw = raw_both[coach_champ_courts, opp_side[coach_champ_courts]]
+                champ_feats, _ = preprocess_raw_115_to_140(champ_raw, coach_champ_last_a)
+                a_opp_champ, h_opp_champ, _ = coach_champ_actor.step_features(champ_feats, coach_champ_h, champ_rst)
+                act_both[coach_champ_courts, opp_side[coach_champ_courts]] = a_opp_champ
+                coach_champ_h = h_opp_champ.detach()
+                coach_champ_last_a = a_opp_champ.detach()
 
             if n_v1 > 0 and v1_opp is not None:
                 v1_rst = court_reset[v1_courts]
@@ -1147,17 +1244,46 @@ def main(env_cfg, _agent_cfg):
 
             return act_both
 
-        def _apply_coach_kinematic_assist() -> None:
-            """Layer 1b: bounded smooth horizontal velocity nudge on coach robots (never a position write)."""
-            if coach_buff is None or coach_cfg is None or n_coach == 0:
+        def _refresh_coach_plans(local_mask: torch.Tensor) -> None:
+            """Select per-court state-conditioned pre-contact targets for V2-VR+ Stage 2B/2C swings."""
+            if coach_buff is None or n_coach_v2 == 0:
                 return
-            origins_c = base.scene.env_origins[coach_courts]
-            coach_sides = 1 - learner_side[coach_courts]
+            v2_mask = local_mask[:n_coach_v2]
+            if not bool(v2_mask.any().item()):
+                return
+            loc = v2_mask.nonzero(as_tuple=False).squeeze(-1)
+            c_ids = coach_v2_courts[loc]
+            l_sides = learner_side[c_ids]
+            origins_c = base.scene.env_origins[c_ids]
+            r0 = base._robots[0].data
+            r1 = base._robots[1].data
+            l_is_0 = (l_sides == 0).unsqueeze(-1)
+            l_pos = torch.where(l_is_0, r0.root_pos_w[c_ids] - origins_c, r1.root_pos_w[c_ids] - origins_c)
+            l_vel = torch.where(l_is_0, r0.root_lin_vel_w[c_ids], r1.root_lin_vel_w[c_ids])
+            l_sgn = torch.where(l_sides == 0, 1.0, -1.0).unsqueeze(-1)
+            pelvis_xy_l = l_pos[:, :2] * l_sgn
+            pelvis_vel_l = l_vel[:, :2] * l_sgn
+            c_sides = 1 - l_sides
+            is_srv = (base.initial_hitter[c_ids] == c_sides) & (base.hit_count[c_ids, c_sides] == 0)
+            tgt_c, arc_c, _ = coach_buff.select_pre_contact_targets(
+                pelvis_xy_l, learner_pelvis_vel_l=pelvis_vel_l, court_slots=loc, is_serve=is_srv
+            )
+            coach_plan_xy[loc] = tgt_c
+            coach_plan_arc[loc] = arc_c
+            coach_plan_valid[loc] = True
+            coach_last_target_xy[loc] = tgt_c
+
+        def _apply_coach_kinematic_assist() -> None:
+            """Layer 1b: bounded smooth horizontal velocity nudge on V2-VR+ robots only (Champion-VR+ stays pure)."""
+            if coach_buff is None or coach_cfg is None or n_coach_v2 == 0:
+                return
+            origins_c = base.scene.env_origins[coach_v2_courts]
+            coach_sides = 1 - learner_side[coach_v2_courts]
             for s in (0, 1):
                 sel = (coach_sides == s).nonzero(as_tuple=False).squeeze(-1)
                 if len(sel) == 0:
                     continue
-                ids = coach_courts[sel]
+                ids = coach_v2_courts[sel]
                 rd = base._robots[s].data
                 vel_6d, modified = compute_coach_kinematic_assist(
                     root_pos_local=rd.root_pos_w[ids] - origins_c[sel],
@@ -1176,15 +1302,15 @@ def main(env_cfg, _agent_cfg):
                 # Write ONLY the modified rows so untouched coach robots keep exact physics.
                 base._robots[s].write_root_velocity_to_sim(vel_6d[modified], env_ids=m_ids)
 
-        def _apply_coach_aimbot(done_mask: torch.Tensor) -> None:
+        def _apply_coach_aimbot(done_mask: torch.Tensor) -> tuple[int, int]:
             """Layer 2 + 3: exact inverse-RK4 aimed launch velocity on the coach's genuine contact frame."""
             if coach_buff is None or coach_cfg is None or n_coach == 0:
-                return
+                return 0, 0
             coach_sides = 1 - learner_side[coach_courts]
             foul = base.serve_height_fault[coach_courts] | base.double_hit_fault[coach_courts]
             jh = base.just_hit[coach_courts, coach_sides] & (~done_mask[coach_courts]) & (~foul)
             if not bool(jh.any().item()):
-                return
+                return 0, 0
             hit_local = jh.nonzero(as_tuple=False).squeeze(-1)
             hit_courts = coach_courts[hit_local]
             hit_sides = coach_sides[hit_local]
@@ -1230,6 +1356,11 @@ def main(env_cfg, _agent_cfg):
                 )
             )
             is_opening = (base.initial_hitter[hit_courts] == hit_sides) & (base.hit_count[hit_courts, hit_sides] == 1)
+            planned_c = torch.where(
+                coach_plan_valid[hit_local].unsqueeze(-1),
+                coach_plan_xy[hit_local],
+                torch.full((len(hit_local), 2), float("nan"), device=dev),
+            )
 
             v_final_c, valid, _cells = coach_buff.sample_aimed_velocities(
                 p0_c,
@@ -1240,13 +1371,28 @@ def main(env_cfg, _agent_cfg):
                 racket_pos_l,
                 is_opening,
                 saveability_critic=saveability_critic,
+                court_slots=hit_local,
+                planned_target_xy_coach=planned_c,
             )
-            if not bool(valid.any().item()):
-                return
+            n_hits = int(len(hit_local))
+            n_val = int(valid.sum().item())
+            if n_val == 0:
+                return n_hits, 0
             v_xy = v_final_c[:, :2] * c_sgn
             v_world = torch.cat((v_xy, v_final_c[:, 2:3]), dim=-1)
             new_vel = torch.cat((v_world, base._shuttle.data.root_ang_vel_w[hit_courts]), dim=-1)
             base._shuttle.write_root_velocity_to_sim(new_vel[valid], env_ids=hit_courts[valid])
+            if n_coach_v2 > 0:
+                v2_hit_m = valid & (hit_local < n_coach_v2)
+                if bool(v2_hit_m.any().item()):
+                    v2_loc = hit_local[v2_hit_m]
+                    aimed_l = coach_buff._cell_centers_learner[_cells[v2_hit_m]].to(dev)
+                    coach_last_target_xy[v2_loc] = torch.stack((-aimed_l[:, 0], -aimed_l[:, 1]), dim=-1)
+            if saveability_tracker is None:
+                v_loc = hit_local[valid]
+                coach_pending_xy[v_loc] = coach_buff._cell_centers_learner[_cells[valid]].to(dev)
+                coach_pending_active[v_loc] = True
+            return n_hits, n_val
 
         def _compute_eval_score(
             win_v1: float,
@@ -1279,6 +1425,8 @@ def main(env_cfg, _agent_cfg):
                 incoming_save_valid.zero_()
             if saveability_tracker is not None:
                 saveability_tracker.reset_all()
+            coach_pending_active.zero_()
+            coach_plan_valid.zero_()
             student.eval()
             d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "coach": [0, 0], "v1": [0, 0]}
             d_rallies = 0
@@ -1361,6 +1509,10 @@ def main(env_cfg, _agent_cfg):
                     tout_mask = (~term_mask) & truncated
                     done_mask = term_mask | tout_mask
                     _apply_coach_aimbot(done_mask)
+                    if coach_buff is not None and n_coach > 0:
+                        l_jh_c_eval = base.just_hit[coach_courts, learner_side[coach_courts]] & (~done_mask[coach_courts])
+                        if bool(l_jh_c_eval.any().item()):
+                            _refresh_coach_plans(l_jh_c_eval)
 
                     if record:
                         l_jh_eval = base.just_hit[all_courts, learner_side]
@@ -1501,6 +1653,18 @@ def main(env_cfg, _agent_cfg):
                                 h_loc_all = done_ids[in_hist] - c_self_end
                                 hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
 
+                        if n_coach > 0:
+                            in_coach = (done_ids >= c_v2_end) & (done_ids < c_coach_end)
+                            if in_coach.any():
+                                c_loc_done = done_ids[in_coach] - c_v2_end
+                                coach_pending_active[c_loc_done] = False
+                                coach_plan_valid[c_loc_done] = False
+                                if n_coach_v2 > 0:
+                                    v2_done = c_loc_done[c_loc_done < n_coach_v2]
+                                    if len(v2_done) > 0:
+                                        coach_last_target_xy[v2_done, 0] = 3.5
+                                        coach_last_target_xy[v2_done, 1] = 0.0
+
                         if n_v1 > 0:
                             in_v1 = done_ids >= c_coach_end
                             if in_v1.any():
@@ -1562,8 +1726,13 @@ def main(env_cfg, _agent_cfg):
             )
             if start_iter == 0:
                 best_det_score = baseline_score
+            coach_champ_best_score = baseline_score
             baseline_label = "Phase1" if start_iter == 0 else f"resume-{start_iter - 1}"
-            coach_tag0 = f" winC={100 * det0['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}" if n_coach > 0 else ""
+            coach_tag0 = (
+                f" winC={100 * det0['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}"
+                if (n_coach > 0 and coach_buff is not None)
+                else (f" winC={100 * det0['win_coach']:.1f}%" if n_coach > 0 else "")
+            )
             print(
                 f"[RL-V3 DET-EVAL] baseline({baseline_label}) | rallies={int(det0['rallies'])} "
                 f"winV1={100 * det0['win_v1']:.1f}% winV2={100 * det0['win_v2']:.1f}% "
@@ -1641,6 +1810,8 @@ def main(env_cfg, _agent_cfg):
             ep_shot_rew_sum = 0.0
             ep_shot_clean = 0
             ep_shot_n = 0
+            ep_coach_aim_hits = 0
+            ep_coach_aim_valid = 0
             failure_events_this_iter = 0
             use_shot_shaping = (
                 args_cli.clean_shot_bonus != 0.0
@@ -1842,7 +2013,13 @@ def main(env_cfg, _agent_cfg):
                     done_mask = term_mask | tout_mask
                     # Layer 2 + 3 aimbot: rewrite ONLY the post-contact shuttle launch velocity on
                     # genuine coach hits, BEFORE saveability_tracker.step observes the trajectory.
-                    _apply_coach_aimbot(done_mask)
+                    _ca_h, _ca_v = _apply_coach_aimbot(done_mask)
+                    ep_coach_aim_hits += _ca_h
+                    ep_coach_aim_valid += _ca_v
+                    if coach_buff is not None and n_coach > 0:
+                        l_jh_c = learner_just_hit[coach_courts] & (~done_mask[coach_courts])
+                        if bool(l_jh_c.any().item()):
+                            _refresh_coach_plans(l_jh_c)
 
                     if term_mask.any():
                         loser = base.rally_loser
@@ -1889,6 +2066,7 @@ def main(env_cfg, _agent_cfg):
                                 sh_y_canon,
                                 coef=args_cli.miss_prox_coef,
                                 forehand_mult=args_cli.miss_prox_fh_mult,
+                                backhand_mult=args_cli.miss_prox_bh_mult,
                             )
 
                     # Store transition (before updating learner_last_a/learner_h)
@@ -1971,6 +2149,36 @@ def main(env_cfg, _agent_cfg):
                             saveability_critic.add_online_samples(
                                 emission.feats, emission.pol_ids, emission.clean_save, emission.contact
                             )
+                            # Unbiased hierarchical conditional heatmap update: records BOTH clean upright
+                            # saves (fail=False) and misses/shanks/falls (fail=True) keyed by (court, state, cell).
+                            if coach_buff is not None:
+                                m_l = emission.pol_ids == POL_LEARNER
+                                if bool(m_l.any().item()):
+                                    land_xy_l = torch.stack(
+                                        (
+                                            emission.feats[m_l, 3] * float(BS.COURT_HALF_LEN),
+                                            emission.feats[m_l, 4] * float(BS.SINGLES_HALF_W),
+                                        ),
+                                        dim=-1,
+                                    )
+                                    learner_pos_l = torch.stack(
+                                        (
+                                            emission.feats[m_l, 12] * float(BS.COURT_HALF_LEN),
+                                            emission.feats[m_l, 13] * float(BS.SINGLES_HALF_W),
+                                        ),
+                                        dim=-1,
+                                    )
+                                    c_slots: torch.Tensor | None = None
+                                    if emission.court_ids is not None and n_coach > 0:
+                                        em_cids = emission.court_ids[m_l]
+                                        is_c = (em_cids >= c_v2_end) & (em_cids < c_coach_end)
+                                        c_slots = torch.where(is_c, em_cids - c_v2_end, torch.full_like(em_cids, -1))
+                                    coach_buff.record_conditional_outcomes(
+                                        land_xy_l,
+                                        learner_pos_l,
+                                        emission.clean_save[m_l] < 0.5,
+                                        court_slots=c_slots,
+                                    )
                         if failure_ring is not None:
                             opp_live = opp_just_hit & (~done_mask)
                             if bool(opp_live.any().item()):
@@ -1978,6 +2186,17 @@ def main(env_cfg, _agent_cfg):
                                 o_ls = learner_side[o_ids]
                                 incoming_save_valid[o_ids] = saveability_tracker.active[o_ids, o_ls]
                                 incoming_save_feats[o_ids] = saveability_tracker.feats[o_ids, o_ls]
+
+                    # Fallback unbiased save tracking when saveability_tracker is disabled
+                    if coach_buff is not None and saveability_tracker is None and n_coach > 0:
+                        l_jh_coach = learner_just_hit[coach_courts] & coach_pending_active
+                        if bool(l_jh_coach.any().item()):
+                            s_loc = l_jh_coach.nonzero(as_tuple=False).squeeze(-1)
+                            s_courts = coach_courts[s_loc]
+                            s_fell = court_fell[s_courts, learner_side[s_courts]]
+                            s_foul = base.serve_height_fault[s_courts] | base.double_hit_fault[s_courts]
+                            coach_buff.record_learner_outcomes(coach_pending_xy[s_loc], s_fell | s_foul)
+                            coach_pending_active[s_loc] = False
 
                     # Record outcomes and reset finished courts
                     court_reset = done_mask.clone()
@@ -2029,9 +2248,9 @@ def main(env_cfg, _agent_cfg):
                                         wr = float(h_w[mk].float().mean().item())
                                         hist_win_ema[k_idx] = 0.90 * hist_win_ema[k_idx] + 0.10 * wr
 
-                            # Feed the coach's 3x5 weakness heatmap: every resolved incoming shot
-                            # that the coach sent into the learner's half and the learner failed.
-                            if coach_buff is not None:
+                            # Fallback failure recording when saveability_tracker is disabled (when enabled,
+                            # saveability_tracker emits unbiased saves + failures for every incoming shot).
+                            if coach_buff is not None and saveability_tracker is None:
                                 m_c = (v_ids >= c_v2_end) & (v_ids < c_coach_end)
                                 if bool(m_c.any().item()):
                                     c_ids = v_ids[m_c]
@@ -2045,6 +2264,7 @@ def main(env_cfg, _agent_cfg):
                                         land_local = base._shuttle.data.root_pos_w[t_ids] - origins[t_ids]
                                         land_xy = land_local[:, :2] * torch.where(t_ls == 0, 1.0, -1.0).unsqueeze(-1)
                                         coach_buff.record_learner_outcomes(land_xy, ~v_won[m_c][targeted])
+                                    coach_pending_active[c_ids - c_v2_end] = False
 
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
@@ -2062,6 +2282,18 @@ def main(env_cfg, _agent_cfg):
                             if in_hist.any():
                                 h_loc_all = done_ids[in_hist] - c_self_end
                                 hist_assign[h_loc_all] = _sample_hist_slots(len(h_loc_all))
+
+                        if n_coach > 0:
+                            in_coach = (done_ids >= c_v2_end) & (done_ids < c_coach_end)
+                            if in_coach.any():
+                                c_loc_done = done_ids[in_coach] - c_v2_end
+                                coach_pending_active[c_loc_done] = False
+                                coach_plan_valid[c_loc_done] = False
+                                if n_coach_v2 > 0:
+                                    v2_done = c_loc_done[c_loc_done < n_coach_v2]
+                                    if len(v2_done) > 0:
+                                        coach_last_target_xy[v2_done, 0] = 3.5
+                                        coach_last_target_xy[v2_done, 1] = 0.0
 
                         if n_v1 > 0:
                             in_v1 = done_ids >= c_coach_end
@@ -2383,6 +2615,8 @@ def main(env_cfg, _agent_cfg):
                 win_rate_coach = tally["coach"][0] / max(1, tally["coach"][1])
                 metrics.update(coach_buff.update_difficulty(win_rate_coach, tally["coach"][1]))
                 metrics["RL/win_vs_coach"] = float(win_rate_coach)
+                metrics["Coach/aim_valid_rate"] = float(ep_coach_aim_valid / max(1, ep_coach_aim_hits))
+                metrics["Coach/aim_hits"] = float(ep_coach_aim_hits)
 
             # Periodic zero-noise deterministic evaluation schedule (checked before GRPO so colliding iters desync fully)
             run_det_now = (
@@ -2486,6 +2720,13 @@ def main(env_cfg, _agent_cfg):
                     ref_h.zero_()
                     v3_opp_h.zero_()
                     v3_opp_last_a.zero_()
+                    coach_champ_h.zero_()
+                    coach_champ_last_a.zero_()
+                    coach_plan_valid.zero_()
+                    coach_pending_active.zero_()
+                    if n_coach_v2 > 0:
+                        coach_last_target_xy[:, 0] = 3.5
+                        coach_last_target_xy[:, 1] = 0.0
                     v1_last_a.zero_()
                     court_reset.fill_(True)
                     desync_steps = (
@@ -2565,9 +2806,14 @@ def main(env_cfg, _agent_cfg):
                         saveability_critic=saveability_critic,
                         coach_buff=coach_buff,
                     )
+                    if coach_champ_actor is not None and det_score > coach_champ_best_score:
+                        coach_champ_best_score = det_score
+                        coach_champ_actor.load_state_dict(student.state_dict(), strict=True)
                     improved_tag = " [NEW BEST]"
                 coach_tag_d = (
-                    f" winC={100 * det_m['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}" if n_coach > 0 else ""
+                    f" winC={100 * det_m['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}"
+                    if (n_coach > 0 and coach_buff is not None)
+                    else (f" winC={100 * det_m['win_coach']:.1f}%" if n_coach > 0 else "")
                 )
                 print(
                     f"[RL-V3 DET-EVAL] iter {it:03d}/{args_cli.max_iterations} | rallies={int(det_m['rallies'])} "
@@ -2604,7 +2850,7 @@ def main(env_cfg, _agent_cfg):
                     )
                 coach_tag_p = (
                     f" winC={100 * (tally['coach'][0] / max(1, tally['coach'][1])):.1f}% "
-                    f"lvl={coach_buff.coach_level:.2f}"
+                    f"lvl={coach_buff.coach_level:.2f} aim={100 * metrics.get('Coach/aim_valid_rate', 0.0):.0f}%"
                     if (n_coach > 0 and coach_buff is not None)
                     else ""
                 )

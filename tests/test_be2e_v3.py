@@ -354,6 +354,61 @@ def test_wide_save_bonus_and_miss_proximity_penalty() -> None:
     assert mp[2].item() == 0.0
     assert mp[3].item() == 0.0
 
+    # Backhand weighting prioritizes closing the wide-backhand gap without affecting center/forehand.
+    mp_bh = miss_proximity_penalty(
+        torch.tensor([True, True, True]),
+        torch.tensor([0.55, 0.55, 0.55]),
+        torch.tensor([-1.5, 0.0, 1.5]),
+        coef=-0.45,
+        forehand_mult=1.2,
+        backhand_mult=1.5,
+        dist_deadzone_m=0.15,
+    )
+    assert mp_bh[0].item() == pytest.approx(-0.45 * 1.2 * 0.40, rel=1e-5)
+    assert mp_bh[1].item() == pytest.approx(-0.45 * 1.0 * 0.40, rel=1e-5)
+    assert mp_bh[2].item() == pytest.approx(-0.45 * 1.5 * 0.40, rel=1e-5)
+
+
+def test_v7_pro_reward_recipe_rewards_legal_tight_shots_and_athletic_lunges() -> None:
+    """Verify V7 reward weights give strictly positive reward to legal tight drives/sidelines
+    and zero stability penalty to normal athletic lunges (tilt <= 0.52 rad, h >= 0.49 m)."""
+    from badmintonlab_game.be2e_v3.v2_coach_buff import solve_ballistic_launch_vel
+
+    # Legal tight drive clearing net by ~0.16 m and landing near sideline (y = 2.40 m).
+    p0 = torch.tensor([[-2.5, 0.0, 1.65]])
+    v_drive, ok = solve_ballistic_launch_vel(
+        p0, torch.tensor([[4.8, 2.40]]), torch.tensor([14.0]), max_speed=torch.tensor([24.0]), min_net_clearance=0.15
+    )
+    assert bool(ok.item())
+    r_drive, info = outgoing_shot_quality_reward(
+        p0,
+        v_drive,
+        clean_shot_bonus=0.18,
+        net_margin_m=0.20,
+        net_margin_coef=-0.30,
+        side_margin_m=0.25,
+        base_margin_m=0.25,
+        out_margin_coef=-0.25,
+        own_side_coef=-0.20,
+    )
+    assert bool(info["clean_legal"].item())
+    assert float(r_drive.item()) > 0.10, f"legal tight sideline drive must stay strongly positive, got {r_drive.item()}"
+
+    # Normal athletic lunge (tilt=0.48 rad ~27.5 deg, height=0.50 m) must incur zero pre-fall penalty.
+    stab = stability_margin_penalty(
+        h_rel=torch.tensor([0.50, 0.45]),
+        tilt_rad=torch.tensor([0.48, 0.90]),
+        ang_vel_xy_norm=torch.tensor([1.0, 5.0]),
+        already_fell=torch.tensor([False, False]),
+        tilt_margin_rad=0.52,
+        tilt_coef=-2.5,
+        height_margin_m=0.49,
+        height_coef=-2.5,
+        brake_angvel_coef=-0.12,
+    )
+    assert float(stab[0].item()) == 0.0
+    assert float(stab[1].item()) < 0.0
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Triton V2TeacherGPU parity check")
 def test_v2_teacher_gpu_matches_exported_stage4_v2() -> None:

@@ -326,13 +326,14 @@ def miss_proximity_penalty(
     coef: float = 0.0,
     forehand_y_thresh: float = 0.9,
     forehand_mult: float = 1.5,
+    backhand_mult: float = 1.0,
     dist_deadzone_m: float = 0.15,
     dist_clip_m: float = 2.0,
 ) -> torch.Tensor:
-    """Terminal distance-to-shuttle penalty on standing misses, weighted stronger on right forehand.
+    """Terminal distance-to-shuttle penalty on standing misses, with side-specific weighting.
 
-    Gives direct credit assignment to close the final ~30 cm gap on wide forehand sideline balls
-    without injecting per-step distance-shaping noise during normal swings.
+    Gives direct credit assignment to close the final ~30 cm gap on wide forehand/backhand
+    sideline balls without injecting per-step distance-shaping noise during normal swings.
     """
     if coef == 0.0:
         return torch.zeros_like(min_racket_dist, dtype=torch.float32)
@@ -340,6 +341,10 @@ def miss_proximity_penalty(
     weight = torch.where(
         land_y_canon < -float(forehand_y_thresh),
         torch.full_like(excess, float(forehand_mult)),
-        torch.ones_like(excess),
+        torch.where(
+            land_y_canon > float(forehand_y_thresh),
+            torch.full_like(excess, float(backhand_mult)),
+            torch.ones_like(excess),
+        ),
     )
     return float(coef) * missed_incoming.float() * weight * excess

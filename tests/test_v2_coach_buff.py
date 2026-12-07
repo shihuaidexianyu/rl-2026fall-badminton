@@ -21,11 +21,15 @@ from badmintonlab_game.be2e_v3.v2_coach_buff import (
     DEPTH_BOUNDS,
     LAT_BOUNDS,
     NUM_CELLS,
+    NUM_LEARNER_STATES,
     CoachBuffConfig,
     WeaknessTargetingCoach,
     compute_coach_kinematic_assist,
     compute_lead_target_xy,
+    compute_tactical_home_xy,
+    learner_pos_to_state,
     partition_5way_courts,
+    select_adaptive_intercept_anchor,
     solve_ballistic_launch_vel,
 )
 
@@ -559,10 +563,13 @@ def test_regret_gating_suppresses_dead_cells_and_focuses_high_regret() -> None:
         serve,
         saveability_critic=stub,  # type: ignore[arg-type]
     )
-    assert bool(valid.all().item())
+    assert float(valid.float().mean().item()) > 0.90
     assert stub.seen_shapes and stub.seen_shapes[0] == k * cfg.num_candidates
+    # Hard gate: ZERO dead (depth == 0) shots are ever accepted as valid, and all-dead batches keep v_raw.
+    assert not bool(((chosen[valid] // len(LAT_BOUNDS)) == 0).any().item())
+    assert torch.equal(_v[~valid], v_raw[~valid])
     depth = chosen // len(LAT_BOUNDS)
-    dead_share_regret = float((depth == 0).float().mean().item())
+    dead_share_regret = float((depth[valid] == 0).float().mean().item())
 
     # Baseline without the critic (same seed): the dead cells must attract a real share of shots
     # so the regret gate has something to suppress.
@@ -742,7 +749,7 @@ def test_partition_5way_sums_exactly_and_matches_4way_without_coach() -> None:
             five = partition_5way_courts(n, fracs[0], fracs[1], fracs[2], 0.0, fracs[3])
             assert five == (*four[:3], 0, four[3])
 
-    # The R7 mix on 512 courts must give exactly 25% coach = 128 courts.
+    # The V7 mix on 512 courts must give exactly 25% coach = 128 courts.
     counts = partition_5way_courts(512, 0.20, 0.12, 0.35, 0.25, 0.08)
     assert counts[3] == 128
 
@@ -876,3 +883,397 @@ def test_aimbot_canonicalization_preserves_z_for_both_sides() -> None:
     # The learner quaternion needs the dedicated 180-deg rotation, not a plain sign flip.
     q = torch.tensor([[0.0, 0.0, 0.0, 1.0]])
     assert torch.allclose(rot_z180_quat(q), torch.tensor([[-1.0, 0.0, 0.0, 0.0]]))
+
+
+# --------------------------------------------------------------------------------------------
+# VR+ upgrades: zero abrupt braking, hard dead-ball gate, time-aware lead, bounded aiming,
+# and per-court state-conditioned weakness memory
+# --------------------------------------------------------------------------------------------
+
+
+def test_kinematic_assist_high_speed_turn_never_abruptly_brakes() -> None:
+    """Regression: a robot sprinting perpendicular to target faster than v_cap must never brake > max_dv."""
+    cfg = CoachBuffConfig(v_cap_min=1.95, v_cap_max=2.55, assist_max_dv=0.12)
+    root = torch.tensor([[-3.0, 0.0, 0.66]])
+    # Sprinting sideways at 3.30 m/s (> v_cap=2.25) while target is straight ahead (+x)
+    lin = torch.tensor([[0.0, 3.30, -0.05]])
+    ang = torch.zeros(1, 3)
+    grav = torch.tensor([[0.0, 0.0, -1.0]])
+    target = torch.tensor([[-1.5, 0.0]])
+    vel, modified = compute_coach_kinematic_assist(
+        root, lin, ang, grav, target, torch.zeros(1, dtype=torch.long), torch.ones(1, dtype=torch.bool), 0.5, cfg
+    )
+    assert bool(modified.item())
+    dv = float((vel[0, :2] - lin[0, :2]).norm().item())
+    assert dv <= cfg.assist_max_dv + 1e-6, f"abrupt brake detected: dv={dv:.4f} > {cfg.assist_max_dv}"
+    # Must not speed up beyond current speed when already over v_cap, and must nudge toward +x.
+    assert float(vel[0, :2].norm().item()) <= float(lin[0, :2].norm().item()) + 1e-5
+    assert float(vel[0, 0].item()) > 0.0
+    assert float(vel[0, 2].item()) == pytest.approx(-0.05)
+
+
+def test_regret_gating_hard_gates_all_dead_candidates_to_raw_physics() -> None:
+    """Regression: when every candidate has p_feas < min_p_feas, raw velocity must stay untouched."""
+    cfg = CoachBuffConfig(min_p_feas=0.20, explore_pick_prob=0.5)
+    coach = WeaknessTargetingCoach(cfg)
+    k = 32
+    p0 = torch.tensor([[-2.6, 0.1, 1.6]]).expand(k, 3).contiguous()
+    v_raw = torch.tensor([[11.0, 0.5, 5.0]]).expand(k, 3).contiguous()
+    pelvis = torch.tensor([[-3.2, 0.0, 0.66]]).expand(k, 3).contiguous()
+    vel = torch.zeros(k, 3)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(k, 4).contiguous()
+    racket = torch.tensor([[-3.0, -0.3, 0.9]]).expand(k, 3).contiguous()
+    serve = torch.zeros(k, dtype=torch.bool)
+
+    class _AllDeadStub(torch.nn.Module):
+        def has_warm_head(self, head: str) -> bool:
+            return head == "pi"
+
+        def predict_scores(self, feats: torch.Tensor) -> dict[str, torch.Tensor]:
+            n = int(feats.shape[0])
+            return {"p_pi": torch.full((n,), 0.01), "p_feas": torch.full((n,), 0.01)}
+
+    v_out, valid, _cells = coach.sample_aimed_velocities(
+        p0,
+        v_raw,
+        pelvis,
+        vel,
+        quat,
+        racket,
+        serve,
+        saveability_critic=_AllDeadStub(),  # type: ignore[arg-type]
+    )
+    assert not bool(valid.any().item())
+    assert torch.equal(v_out, v_raw)
+
+
+def test_lead_target_time_aware_taper_converges_to_exact_strike_point() -> None:
+    pelvis = torch.tensor([[-4.5, 0.0]] * 3)
+    target = torch.tensor([[-2.0, 0.5]] * 3)
+    should_hit = torch.ones(3, dtype=torch.bool)
+    anchor_t = torch.tensor([0.80, 0.30, 0.10])
+
+    full_led = compute_lead_target_xy(pelvis, target, should_hit)
+    tapered = compute_lead_target_xy(pelvis, target, should_hit, anchor_t=anchor_t)
+
+    # Early in flight (0.80 s >= 0.47 s): full lead.
+    assert torch.allclose(tapered[0], full_led[0], atol=1e-6)
+    # Mid-flight (0.30 s): strictly partial lead.
+    d_full = float((full_led[0] - target[0]).norm().item())
+    d_mid = float((tapered[1] - target[1]).norm().item())
+    assert 0.2 * d_full < d_mid < 0.8 * d_full
+    # Near impact (0.10 s <= 0.12 s): zero overshoot, exact strike point.
+    assert torch.equal(tapered[2], target[2])
+
+
+def test_bounded_natural_aiming_polishes_in_bounds_and_rejects_wild_deflections() -> None:
+    cfg = CoachBuffConfig(
+        max_aim_angle_deg=14.0,
+        max_aim_speed_rel=0.22,
+        num_candidates=4,
+        explore_pick_prob=0.0,
+        anti_pos_prob=0.0,
+    )
+    coach = WeaknessTargetingCoach(cfg)
+    p0 = torch.tensor([[-2.5, 0.0, 1.8]])
+    pelvis = torch.tensor([[-3.2, 0.0, 0.66]])
+    vel = torch.zeros(1, 3)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    racket = torch.tensor([[-3.0, -0.3, 0.9]])
+    serve = torch.zeros(1, dtype=torch.bool)
+
+    # 1. Construct a physical raw shot heading slightly out of bounds (y = +2.80 > singles sideline 2.59).
+    v_wide, ok_wide = solve_ballistic_launch_vel(
+        p0, torch.tensor([[4.6, 2.80]]), torch.tensor([20.0]), max_speed=torch.tensor([24.0])
+    )
+    assert bool(ok_wide.item())
+    torch.manual_seed(7)
+    v_pol, ok_pol, _ = coach.sample_aimed_velocities(p0, v_wide, pelvis, vel, quat, racket, serve)
+    assert bool(ok_pol.item()), "near-raw in-bounds polish should rescue a slightly wide physical swing"
+    cos_a = float((v_pol * v_wide).sum() / (v_pol.norm() * v_wide.norm()).clamp_min(1e-6))
+    ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_a))))
+    rel_spd = abs(float(v_pol.norm().item()) - float(v_wide.norm().item())) / float(v_wide.norm().item())
+    assert ang_deg <= 14.0 + 1e-3, f"deflection {ang_deg:.2f} deg exceeded 14 deg"
+    assert rel_spd <= 0.22 + 1e-4, f"speed change {rel_spd:.3f} exceeded 0.22"
+    land, clearance = _reference_landing_and_net(p0, v_pol)
+    assert float(land[0, 0].item()) > 0.5 and float(land[0, 0].item()) < BS.COURT_HALF_LEN
+    assert abs(float(land[0, 1].item())) < BS.SINGLES_HALF_W
+    assert float(clearance[0].item()) >= cfg.min_net_clearance_m - 1e-3
+
+    # 2. Planned pre-contact target aligned with v_raw lands right on the planned target.
+    plan_c = torch.tensor([[4.4, -1.8]])
+    v_aligned, ok_al = solve_ballistic_launch_vel(
+        p0, torch.tensor([[4.7, -1.5]]), torch.tensor([22.0]), max_speed=torch.tensor([24.0])
+    )
+    assert bool(ok_al.item())
+    coach.cell_miss_ema.fill_(0.05)
+    plan_cell = int(coach.point_to_cell(torch.tensor([[-4.4, 1.8]])).item())
+    coach.cell_miss_ema[plan_cell] = 0.95
+    v_hit, ok_hit, _ = coach.sample_aimed_velocities(
+        p0, v_aligned, pelvis, vel, quat, racket, serve, planned_target_xy_coach=plan_c
+    )
+    assert bool(ok_hit.item())
+    land_h, _ = _reference_landing_and_net(p0, v_hit)
+    assert float((land_h[0, :2] - plan_c[0]).norm().item()) < 0.05
+
+    # 3. Backward shank and steep downward net-smash fault must NOT be rescued.
+    p0_bad = torch.tensor([[-2.5, 0.0, 1.6], [-2.5, 0.0, 0.8]])
+    v_bad = torch.tensor([[-4.0, 1.0, 2.0], [10.0, 0.0, -5.0]])
+    v_out, ok_bad, _ = coach.sample_aimed_velocities(
+        p0_bad,
+        v_bad,
+        pelvis.expand(2, 3),
+        vel.expand(2, 3),
+        quat.expand(2, 4),
+        racket.expand(2, 3),
+        serve.expand(2),
+    )
+    assert not bool(ok_bad.any().item())
+    assert torch.equal(v_out, v_bad)
+
+
+def test_per_court_conditional_memory_adapts_independently_and_round_trips() -> None:
+    cfg = CoachBuffConfig(anti_pos_prob=0.0, explore_eps=0.0, explore_pick_prob=0.0, court_cond_decay=0.80)
+    coach = WeaknessTargetingCoach(cfg, num_courts=2)
+
+    # Verify learner_pos_to_state covers all 6 (2 depth x 3 lateral) states cleanly.
+    probes = torch.tensor(
+        [
+            [-2.0, -1.5],  # front-fh -> 0
+            [-2.0, 0.0],  # front-mid -> 1
+            [-2.0, 1.5],  # front-bh -> 2
+            [-4.8, -1.5],  # back-fh -> 3
+            [-4.8, 0.0],  # back-mid -> 4
+            [-4.8, 1.5],  # back-bh -> 5
+        ]
+    )
+    assert learner_pos_to_state(probes).tolist() == list(range(NUM_LEARNER_STATES))
+
+    # Court 0: when learner is front-fh ([-2.8, -0.8]), fails cell 12 (deep-mid) and saves cell 10 (deep-fh).
+    # Court 1: opposite! Fails cell 10 and saves cell 12 from the exact same stance (both reachable <= v_req_cap).
+    # Court 0: when learner is back-bh ([-4.8, 1.5]), fails cell 8 (mid-bh).
+    n_rep = 12
+    front_fh = torch.tensor([[-2.8, -0.8]]).expand(n_rep, 2)
+    back_bh = torch.tensor([[-4.8, 1.5]]).expand(n_rep, 2)
+    xy_c12 = torch.tensor([[-5.3, 0.0]]).expand(n_rep, 2)
+    xy_c10 = torch.tensor([[-5.3, -2.0]]).expand(n_rep, 2)
+    xy_c8 = torch.tensor([[-3.4, 1.0]]).expand(n_rep, 2)
+    s0 = torch.zeros(n_rep, dtype=torch.long)
+    s1 = torch.ones(n_rep, dtype=torch.long)
+    trues = torch.ones(n_rep, dtype=torch.bool)
+    falses = torch.zeros(n_rep, dtype=torch.bool)
+
+    coach.record_conditional_outcomes(xy_c12, front_fh, trues, court_slots=s0)
+    coach.record_conditional_outcomes(xy_c10, front_fh, falses, court_slots=s0)
+    coach.record_conditional_outcomes(xy_c10, front_fh, trues, court_slots=s1)
+    coach.record_conditional_outcomes(xy_c12, front_fh, falses, court_slots=s1)
+    coach.record_conditional_outcomes(xy_c8, back_bh, trues, court_slots=s0)
+
+    eff = coach.effective_miss_ema(
+        torch.tensor([[-2.8, -0.8], [-2.8, -0.8], [-4.8, 1.5]]),
+        court_slots=torch.tensor([0, 1, 0]),
+    )
+    assert float(eff[0, 12].item()) > 0.75 and float(eff[0, 10].item()) < 0.15
+    assert float(eff[1, 10].item()) > 0.75 and float(eff[1, 12].item()) < 0.15
+    assert float(eff[2, 8].item()) > 0.75
+
+    # Pre-contact target selection obeys V2's tactical contract and respects per-court weaknesses.
+    torch.manual_seed(17)
+    k = 600
+    tgt_0, arc_0, cells_0 = coach.select_pre_contact_targets(
+        torch.tensor([[-2.8, -0.8]]).expand(k, 2), court_slots=torch.zeros(k, dtype=torch.long)
+    )
+    tgt_1, arc_1, cells_1 = coach.select_pre_contact_targets(
+        torch.tensor([[-2.8, -0.8]]).expand(k, 2), court_slots=torch.ones(k, dtype=torch.long)
+    )
+    for tgt, arc in ((tgt_0, arc_0), (tgt_1, arc_1)):
+        assert bool((tgt[:, 0] >= 0.80).all() and (tgt[:, 0] <= 6.20).all())
+        assert bool((tgt[:, 1].abs() <= 2.30).all())
+        assert bool((arc.abs() <= 1.0).all())
+    assert int((cells_0 == 12).sum().item()) > 2 * int((cells_1 == 12).sum().item())
+    assert int((cells_1 == 10).sum().item()) > 2 * int((cells_0 == 10).sum().item())
+
+    # State dict round-trip preserves exact conditional tables and handles mismatched num_courts safely.
+    sd = coach.state_dict()
+    same_n = WeaknessTargetingCoach(cfg, num_courts=2)
+    same_n.load_state_dict(sd)
+    assert torch.equal(same_n.cond_miss_ema, coach.cond_miss_ema)
+    assert torch.equal(same_n.cond_counts, coach.cond_counts)
+    assert torch.equal(same_n.court_cond_miss_ema, coach.court_cond_miss_ema)
+    assert torch.equal(same_n.court_cond_counts, coach.court_cond_counts)
+
+    diff_n = WeaknessTargetingCoach(cfg, num_courts=4)
+    diff_n.load_state_dict(sd)
+    assert torch.equal(diff_n.cond_miss_ema, coach.cond_miss_ema)
+    assert diff_n.court_cond_miss_ema.shape == (4, NUM_LEARNER_STATES, NUM_CELLS)
+
+
+# --------------------------------------------------------------------------------------------
+# Zero-obs-distortion teacher upgrades: tactical home_xy, adaptive 4-height intercept,
+# in-cone 8-candidate search, wrong-footing, and mixed pro serves + level-coupled aggression
+# --------------------------------------------------------------------------------------------
+
+
+def test_tactical_home_xy_shades_forward_after_drops_deep_after_clears_and_respects_mask() -> None:
+    targets = torch.tensor([[1.4, 1.8], [5.8, -1.8], [3.5, 0.0]])
+    ball_pos = torch.tensor([[-2.0, 0.0, 1.5], [-2.0, 0.0, 1.5], [-2.0, 0.0, 1.5]])
+    should_hit = torch.tensor([True, True, True])
+    default_home = torch.tensor([[-3.35, 0.0], [-3.35, 0.0], [-3.10, 0.25]])
+    mask = torch.tensor([True, True, False])
+
+    home = compute_tactical_home_xy(targets, ball_pos, should_hit, default_home_xy=default_home, mask=mask)
+    # Row 0 (front drop to +y): pushes forward and shades slightly toward +y straight line.
+    assert float(home[0, 0].item()) > -2.85 and float(home[0, 1].item()) > 0.25
+    # Row 1 (deep clear to -y): recovers deeper and shades slightly toward -y straight line.
+    assert float(home[1, 0].item()) < -3.65 and float(home[1, 1].item()) < -0.25
+    # Row 2 (mask=False): pure V2 slot remains bit-identical to default_home.
+    assert torch.equal(home[2], default_home[2])
+    # Strictly inside V2 Stage-3 tactical home range [-5.2, -1.5] x [-1.6, 1.6].
+    assert bool((home[:, 0] >= -5.2).all() and (home[:, 0] <= -1.5).all())
+    assert bool((home[:, 1].abs() <= 1.6).all())
+
+
+def test_adaptive_intercept_anchor_attacks_early_overhead_and_rescues_low_when_stretched() -> None:
+    # Row 0: coach is close -> can reach 1.65 m early overhead intercept.
+    # Row 1: coach is stretched far -> only 0.75 m low rescue fits the reach budget.
+    pelvis = torch.tensor([[-3.0, 0.0], [-5.5, -2.0]])
+    land_xy = torch.tensor([[-2.9, 0.1], [-2.0, 1.5]])
+    t_land = torch.tensor([0.90, 1.50])
+    preds_4h = {
+        1.65: {
+            "reached_target": torch.tensor([True, True]),
+            "p_imp": torch.tensor([[-2.9, 0.1, 1.65], [-2.4, 1.2, 1.65]]),
+            "t_imp": torch.tensor([0.45, 0.55]),
+        },
+        1.40: {
+            "reached_target": torch.tensor([True, True]),
+            "p_imp": torch.tensor([[-2.9, 0.1, 1.40], [-2.3, 1.3, 1.40]]),
+            "t_imp": torch.tensor([0.55, 0.70]),
+        },
+        1.05: {
+            "reached_target": torch.tensor([True, True]),
+            "p_imp": torch.tensor([[-2.9, 0.1, 1.05], [-2.2, 1.4, 1.05]]),
+            "t_imp": torch.tensor([0.68, 0.85]),
+        },
+        0.75: {
+            "reached_target": torch.tensor([True, True]),
+            "p_imp": torch.tensor([[-2.9, 0.1, 0.75], [-2.1, 1.5, 0.75]]),
+            "t_imp": torch.tensor([0.80, 2.20]),
+        },
+    }
+    anc, at = select_adaptive_intercept_anchor(preds_4h, pelvis, land_xy, t_land, v_reach=2.35)
+    assert float(at[0].item()) == pytest.approx(0.45), "close coach should attack early at 1.65 m"
+    assert torch.allclose(anc[0], preds_4h[1.65]["p_imp"][0, :2])
+    assert float(at[1].item()) == pytest.approx(2.20), "stretched coach should drop to 0.75 m low rescue"
+    assert torch.allclose(anc[1], preds_4h[0.75]["p_imp"][1, :2])
+
+
+def test_in_cone_8_candidate_search_steers_unplanned_champion_shot_within_14deg_cone() -> None:
+    """Champion-VR+ (no planned target) searches the <=14 deg wrist-flick cone toward weak zones."""
+    cfg = CoachBuffConfig(
+        num_candidates=8,
+        max_aim_angle_deg=14.0,
+        max_aim_speed_rel=0.22,
+        explore_pick_prob=0.0,
+        anti_pos_prob=0.0,
+        wrong_foot_weight=0.0,
+    )
+    coach = WeaknessTargetingCoach(cfg)
+    # Learner-side +y (lat indices 3,4 -> coach-side -y) is weak; center/forehand is strong.
+    coach.cell_miss_ema.fill_(0.05)
+    for d in range(3):
+        coach.cell_miss_ema[d * 5 + 3] = 0.95
+        coach.cell_miss_ema[d * 5 + 4] = 0.95
+
+    p0 = torch.tensor([[-2.5, 0.0, 1.8]])
+    v_center, ok_c = solve_ballistic_launch_vel(
+        p0, torch.tensor([[4.0, 0.0]]), torch.tensor([22.0]), max_speed=torch.tensor([24.0])
+    )
+    assert bool(ok_c.item())
+    pelvis = torch.tensor([[-3.2, 0.0, 0.66]])
+    vel = torch.zeros(1, 3)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]])
+    racket = torch.tensor([[-3.0, -0.3, 0.9]])
+    serve = torch.zeros(1, dtype=torch.bool)
+
+    torch.manual_seed(19)
+    v_out, ok_out, _ = coach.sample_aimed_velocities(p0, v_center, pelvis, vel, quat, racket, serve)
+    assert bool(ok_out.item())
+    cos_a = float((v_out * v_center).sum() / (v_out.norm() * v_center.norm()).clamp_min(1e-6))
+    ang_deg = math.degrees(math.acos(max(-1.0, min(1.0, cos_a))))
+    rel_spd = abs(float(v_out.norm().item()) - float(v_center.norm().item())) / float(v_center.norm().item())
+    assert ang_deg <= 14.0 + 1e-3
+    assert rel_spd <= 0.22 + 1e-4
+    land, clearance = _reference_landing_and_net(p0, v_out)
+    # Steered meaningfully toward coach -y (learner +y weak zone) while staying strictly inside 14 deg!
+    assert float(land[0, 1].item()) < -0.55, f"expected lateral steer toward weak side, got y={land[0, 1].item():.3f}"
+    assert float(clearance[0].item()) >= cfg.min_net_clearance_m - 1e-3
+
+
+def test_wrong_foot_bonus_exploits_learner_horizontal_momentum_symmetrically() -> None:
+    cfg = CoachBuffConfig(
+        num_candidates=8,
+        max_aim_angle_deg=14.0,
+        max_aim_speed_rel=0.22,
+        explore_pick_prob=0.0,
+        anti_pos_prob=0.0,
+        wrong_foot_weight=0.80,
+    )
+    coach = WeaknessTargetingCoach(cfg)
+    coach.cell_miss_ema.fill_(0.30)  # uniform heatmap -> wrong-foot bonus decides direction cleanly
+
+    p0 = torch.tensor([[-2.5, 0.0, 1.8]]).expand(2, 3).contiguous()
+    v_center, ok_c = solve_ballistic_launch_vel(
+        p0[:1], torch.tensor([[4.0, 0.0]]), torch.tensor([22.0]), max_speed=torch.tensor([24.0])
+    )
+    assert bool(ok_c.item())
+    v_raw = v_center.expand(2, 3).contiguous()
+    pelvis = torch.tensor([[-3.2, 0.0, 0.66]]).expand(2, 3).contiguous()
+    # Row 0: learner sprinting toward +y_l -> wrong-foot hits toward -y_l (coach +y).
+    # Row 1: learner sprinting toward -y_l -> wrong-foot hits toward +y_l (coach -y).
+    vel = torch.tensor([[0.0, 2.0, 0.0], [0.0, -2.0, 0.0]])
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(2, 4).contiguous()
+    racket = torch.tensor([[-3.0, -0.3, 0.9]]).expand(2, 3).contiguous()
+    serve = torch.zeros(2, dtype=torch.bool)
+
+    torch.manual_seed(23)
+    v_out, ok_out, _ = coach.sample_aimed_velocities(p0, v_raw, pelvis, vel, quat, racket, serve)
+    assert bool(ok_out.all().item())
+    land, _ = _reference_landing_and_net(p0, v_out)
+    assert float(land[0, 1].item()) > 0.50, f"expected wrong-foot to coach +y, got {land[0, 1].item():.3f}"
+    assert float(land[1, 1].item()) < -0.50, f"expected wrong-foot to coach -y, got {land[1, 1].item():.3f}"
+
+
+def test_mixed_pro_serves_cover_short_and_flick_zones_and_level_scales_aggression() -> None:
+    cfg = CoachBuffConfig(anti_pos_prob=0.30, anti_pos_prob_max=0.65, smash_prob=0.35, smash_prob_max=0.55)
+    coach = WeaknessTargetingCoach(cfg)
+    coach.coach_level = 0.0
+    assert coach.effective_anti_pos_prob == pytest.approx(0.30)
+    assert coach.effective_smash_prob == pytest.approx(0.35)
+    coach.coach_level = 1.0
+    assert coach.effective_anti_pos_prob == pytest.approx(0.65)
+    assert coach.effective_smash_prob == pytest.approx(0.55)
+
+    zero_coach = WeaknessTargetingCoach(CoachBuffConfig(anti_pos_prob=0.0, smash_prob=0.0, init_level=1.0))
+    assert zero_coach.effective_anti_pos_prob == 0.0
+    assert zero_coach.effective_smash_prob == 0.0
+
+    # Opening serves produce both short serves (x < 3.0) and deep flick serves (x > 4.2) inside legal box.
+    torch.manual_seed(31)
+    k = 300
+    p0 = torch.tensor([[-2.5, 0.0, 1.0]]).expand(k, 3).contiguous()
+    v_raw = torch.tensor([[6.0, 0.0, 4.0]]).expand(k, 3).contiguous()
+    pelvis = torch.tensor([[-3.2, 0.0, 0.66]]).expand(k, 3).contiguous()
+    vel = torch.zeros(k, 3)
+    quat = torch.tensor([[1.0, 0.0, 0.0, 0.0]]).expand(k, 4).contiguous()
+    racket = torch.tensor([[-3.0, -0.3, 0.9]]).expand(k, 3).contiguous()
+    serve = torch.ones(k, dtype=torch.bool)
+    v_srv, ok_srv, _ = coach.sample_aimed_velocities(p0, v_raw, pelvis, vel, quat, racket, serve)
+    assert float(ok_srv.float().mean().item()) > 0.70
+    land, clearance = _reference_landing_and_net(p0[ok_srv], v_srv[ok_srv])
+    assert bool((land[:, 0] >= 2.2 - 0.05).all() and (land[:, 0] <= 5.6 + 0.05).all())
+    assert bool((land[:, 1].abs() <= 2.1 + 0.05).all())
+    assert bool((clearance >= 0.12 - 1e-4).all())
+    n_short = int((land[:, 0] < 3.0).sum().item())
+    n_flick = int((land[:, 0] > 4.2).sum().item())
+    assert n_short > 30 and n_flick > 30, f"expected mixed short/flick serves, got short={n_short}, flick={n_flick}"

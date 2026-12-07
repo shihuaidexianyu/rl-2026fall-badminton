@@ -42,7 +42,8 @@
     "--epochs", "2",
     "--minibatch_seqs", "4",
     "--branch_upper_std_scale", "2.0",
-    "--branch_leg_std_scale", "1.0",
+    "--branch_leg_std_scale", "1.5",
+    "--exploration_policy", "balanced",
     "--freeze_log_std"
   ]
 }

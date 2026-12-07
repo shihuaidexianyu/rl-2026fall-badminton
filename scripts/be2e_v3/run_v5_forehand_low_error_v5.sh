@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Round-5 Forehand Reach + Deeper Low-Error upgrade from V5 (R4_iter959):
+# Round-5 Forehand Reach + Deeper Low-Error upgrade from V5 (V4_iter959):
 #   Directly calibrated from V5 390-rally spatial forensics:
 #   1. Right-hand forehand misses (y < -1.0 m) were 38% higher than backhand, with 82% missed by
 #      only ~34 cm (pelvis_end_y = -0.62 m vs +0.86 m on backhand):
@@ -23,8 +23,8 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT/source/badmintonlab_game${PYTHONPATH:+:$PYTHONPATH}"
 export OMNI_KIT_ACCEPT_EULA=YES
 
-RUN_TAG=${1:-v5_forehand_low_error_r5}
-RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_959.pt"}
+RUN_TAG=${1:-v5_forehand_low_error_v5}
+RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v4_low_error_v4_cont/model_959.pt"}
 RESUME_WARMUP=${RESUME_WARMUP:-4}
 MAX_ITERS=${MAX_ITERS:-1140}
 NUM_ENVS=${NUM_ENVS:-512}
@@ -39,9 +39,9 @@ exec python -u scripts/be2e_v3/train_rl_v3.py \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_resume209_local_8lmkgK/model_239.pt" \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_fault_rewards_200_w8c3qgqx/model_439.pt" \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_fault_rewards_overnight_zlnj51zt/train-620-709/model_709.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_709_upgrade_r1/model_final.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_929.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_959.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_709_upgrade_v1/model_final.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_v4_cont/model_929.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_v4_cont/model_959.pt" \
   --num_envs "$NUM_ENVS" --seed 146 --max_iterations "$MAX_ITERS" \
   --resume_critic_warmup_iters "$RESUME_WARMUP" \
   --horizon 256 --chunk_len 32 --epochs 3 --minibatch_seqs 512 \

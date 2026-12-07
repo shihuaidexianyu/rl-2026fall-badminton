@@ -39,9 +39,29 @@ Normal specialist iterations use three train-case phases plus held-out audits:
 4. `held_out`: evaluate without changing its split or review schedule.
 
 Training rollouts never call `record_evaluation`. The CLI `--eval_only` mode remains
-a controlled measurement tool and does not advance the spaced-review schedule.
-Review evaluation uses the current unscaled exploration std; directed upper-body
+a controlled measurement tool and does not advance the spaced-review schedule or UCB
+statistics. Review evaluation uses the current unscaled exploration std; directed
 exploration scales apply only to training branches.
+
+With `--exploration_policy balanced`, branch zero through three use `base`, amplified
+upper body, amplified legs, and amplified both, repeating if more branches are
+configured. Four branches per case therefore give every intervention equal weight.
+Balanced mode records outcomes for audit but does not adapt arm proportions or update
+UCB statistics.
+
+With `--exploration_policy ucb`, each training case has four intervention arms:
+`base`, amplified upper body, amplified legs, and amplified both. Every arm is tried
+once before UCB selection. Arm rewards are binary branch recoveries, with a UCB
+uncertainty bonus and per-branch exponential decay so outdated outcomes do not
+permanently dominate a changing policy. Counts and discounted successes are stored
+per case in the persistent pool; held-out cases never use this mechanism.
+
+PPO does not average these noise distributions. Each branch stores its behavior
+scale and behavior std, and the new-policy log-probability applies the same scale to
+the current std. Mixed-arm minibatches therefore keep the correct old/new Gaussian
+ratio for every sequence. UCB affects future branch allocation, not the neural-network
+gradient or independent evaluation distribution. See `exploration_events` and the
+`Counterfactual/exploration/*` metrics in `counterfactual_summary.json`.
 
 Each case persists `review_attempts`, lifetime evaluation branches/successes, latest
 recovery rate, last review step, consecutive successful reviews, and lifetime lapses.

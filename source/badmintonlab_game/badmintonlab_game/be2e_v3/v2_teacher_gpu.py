@@ -52,7 +52,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 
 from .e2e_gru_policy import AUX_TARGET_DIM, PRIV_CRITIC_EXTRA_DIM, RAW_OBS_DIM
-from .v2_coach_buff import compute_lead_target_xy
+from .v2_coach_buff import compute_lead_target_xy, select_adaptive_intercept_anchor
 
 
 def _quat_rotate_x(quat_wxyz: torch.Tensor) -> torch.Tensor:
@@ -323,12 +323,18 @@ class V2TeacherGPU:
         target_lead_min_dist: float = 0.55,
         target_lead_gain: float = 0.45,
         target_lead_max_m: float = 0.45,
+        override_target_xy: torch.Tensor | None = None,
+        override_arc: torch.Tensor | None = None,
+        override_home_xy: torch.Tensor | None = None,
+        override_mask: torch.Tensor | None = None,
+        smart_intercept_mask: torch.Tensor | None = None,
+        smart_intercept_v_reach: float = 2.35,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Advance V2-50Hz teacher on all ``M`` slots from 115-D raw obs.
 
-        ``target_lead_mask`` is an opt-in training-only coach buff: slots where it is False (or
-        when it is None) are **bit-identical** to the plain V2 teacher. Selected slots get a
-        lead-extended movement target so the coach starts chasing earlier.
+        ``target_lead_mask``, ``override_{target_xy,arc,home_xy,mask}``, and ``smart_intercept_mask``
+        are opt-in training-only coach buffs: slots where the masks are False (or None) are
+        **bit-identical** to the plain V2 teacher.
 
         Returns ``(action_23 (M, 23), aux_targets (M, 11), info_dict)``.
         """
@@ -404,6 +410,14 @@ class V2TeacherGPU:
         hl_obs = build_stage3_hl_obs(self._tactical_hist, hl_preview, *hl_flags)
         hl_raw = self.stage3_actor(hl_obs)
         hl_target, hl_arc, home_xy, _, _ = decode_tactical_action(hl_raw)
+        if override_mask is not None:
+            ov_m = override_mask.bool()
+            if override_target_xy is not None:
+                hl_target = torch.where(ov_m.unsqueeze(-1), override_target_xy.to(dtype=hl_target.dtype), hl_target)
+            if override_arc is not None:
+                hl_arc = torch.where(ov_m, override_arc.to(dtype=hl_arc.dtype), hl_arc)
+            if override_home_xy is not None:
+                home_xy = torch.where(ov_m.unsqueeze(-1), override_home_xy.to(dtype=home_xy.dtype), home_xy)
 
         # 2. Triton RK4 ballistic solver + exact should_hit gate
         decision = solve_shuttle_decision_fast(ball_pos, ball_vel, dt=0.02, max_steps=125)
@@ -456,6 +470,18 @@ class V2TeacherGPU:
                 vh = ph["reached_target"]
                 anc = torch.where(vh.unsqueeze(-1), ph["p_imp"][:, :2], anc)
                 at = torch.where(vh, ph["t_imp"], at)
+            if smart_intercept_mask is not None:
+                sm_ids = smart_intercept_mask.bool()[ids]
+                if bool(sm_ids.any().item()):
+                    anc_s, at_s = select_adaptive_intercept_anchor(
+                        preds_4h,
+                        pelvis_pos[ids, :2],
+                        land_xy[ids],
+                        t_land[ids],
+                        v_reach=float(smart_intercept_v_reach),
+                    )
+                    anc = torch.where(sm_ids.unsqueeze(-1), anc_s, anc)
+                    at = torch.where(sm_ids, at_s, at)
             anchor_xy[ids] = anc
             anchor_t[ids] = at
 
@@ -557,6 +583,7 @@ class V2TeacherGPU:
                 base_xy,
                 should_hit,
                 lead_mask=target_lead_mask,
+                anchor_t=anchor_t,
                 min_dist=target_lead_min_dist,
                 gain=target_lead_gain,
                 max_lead=target_lead_max_m,
@@ -632,6 +659,7 @@ class V2TeacherGPU:
             "anchor_t": anchor_t,
             "base_xy": base_xy,
             "tgt_xy": tgt_xy,
+            "eff_target": eff_target,
         }
         return action_23, aux_targets, info
 

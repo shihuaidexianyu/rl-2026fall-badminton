@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Round-6 V2-Specialist + Forehand-Reach + Low-Error upgrade from R5 (iter 1064):
+# Round-6 V2-Specialist + Forehand-Reach + Low-Error upgrade from V5 (iter 1064):
 #   Focuses 95% of rollout compute on beating V2-50Hz and strong self/historical play:
 #   - Opponent pool: 60% V2 (307 courts) + 20% Self (102) + 15% Hist (77) + 5% V1 (26 anti-forgetting)
 #   - Selection metric: --eval_v2_weight 0.85 --eval_own_err_weight 2.0 (prioritizes winV2 + ultra-low ownErr)
-#   - Retains all proven R5 zero-delay shot-quality & forehand-reach rewards (net 0.28m/-0.40,
+#   - Retains all proven V5 zero-delay shot-quality & forehand-reach rewards (net 0.28m/-0.40,
 #     side 0.50m/-0.40, own_side -0.38, clean +0.16, wide_fh +0.10 / wide_bh +0.08, miss_prox -0.25 x 1.4)
 set -euo pipefail
 
@@ -16,8 +16,8 @@ cd "$REPO_ROOT"
 export PYTHONPATH="$REPO_ROOT/source/badmintonlab_game${PYTHONPATH:+:$PYTHONPATH}"
 export OMNI_KIT_ACCEPT_EULA=YES
 
-RUN_TAG=${1:-v5_v2_specialist_r6}
-RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_r5_mon/model_best.pt"}
+RUN_TAG=${1:-v5_v2_specialist_v6}
+RESUME_CKPT=${RESUME_CKPT:-"$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_v5_mon/model_best.pt"}
 RESUME_WARMUP=${RESUME_WARMUP:-3}
 MAX_ITERS=${MAX_ITERS:-1240}
 NUM_ENVS=${NUM_ENVS:-512}
@@ -37,11 +37,11 @@ exec python -u scripts/be2e_v3/train_rl_v3.py \
   --resume "$RESUME_CKPT" \
   --v1_checkpoint "$REPO_ROOT/outputs/submissions/ready_to_submit/v1_be2e_iter75/policy.pt" \
   --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_fault_rewards_overnight_zlnj51zt/train-620-709/model_709.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_709_upgrade_r1/model_final.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_929.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_r4_cont/model_959.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_r5_mon/model_1039.pt" \
-  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_r5_mon/model_1059.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v3_709_upgrade_v1/model_final.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_v4_cont/model_929.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v4_low_error_v4_cont/model_959.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_v5_mon/model_1039.pt" \
+  --history_checkpoint "$REPO_ROOT/logs/be2e_v3/v5_forehand_low_error_v5_mon/model_1059.pt" \
   --num_envs "$NUM_ENVS" --seed 147 --max_iterations "$MAX_ITERS" \
   --resume_critic_warmup_iters "$RESUME_WARMUP" \
   --horizon 256 --chunk_len 32 --epochs 3 --minibatch_seqs 512 \
