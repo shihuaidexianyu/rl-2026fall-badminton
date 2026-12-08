@@ -86,9 +86,11 @@ def test_natural_both_sides_and_only_receiver_after_fork():
     case = dict(court=0, side=0, start=3)
     full, retry, rows = prepare(r, [case], r, [r, r, r, win])
     assert len(full) == 5 and (2, 1) not in [(t[1], t[2]) for t in full]
-    assert rows[0]["active"] and rows[0]["branches_with_opponent_response"] == 1
+    assert rows[0]["mixed"] and rows[0]["branches_with_opponent_response"] == 1
     assert len(retry) == 4 and all(t[2:4] == (0, 3) for t in retry)
-    assert not prepare(r, [case], win, [r, r, win, win])[1]  # already solved under neutral control
+    assert (
+        len(prepare(r, [case], win, [r, r, win, win])[1]) == 4
+    )  # neutral control is excluded from group normalization
     assert not prepare(r, [case], r, [win] * 4)[1]
     assert not prepare(r, [case], r, [r] * 4)[1]
 
@@ -214,7 +216,7 @@ def test_pilot_checkpoint_export_and_finished_restart(tmp_path, monkeypatch):
     driver.train(args)
     assert (args.out / "complete.json").is_file()
     checkpoint = torch.load(args.out / "round_01/checkpoint.pt", weights_only=False)
-    assert checkpoint["metrics"]["exact_groups"] >= 2 and checkpoint["metrics"]["active_groups"] == 0
+    assert checkpoint["metrics"]["exact_groups"] >= 2 and checkpoint["metrics"]["mixed_groups"] == 0
     before = list(calls)
     driver.train(args)
     assert calls == before

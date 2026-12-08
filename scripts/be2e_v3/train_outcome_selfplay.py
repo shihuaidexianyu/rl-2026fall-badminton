@@ -286,7 +286,6 @@ def train(args):
                     attempts=attempts,
                     exact_groups=sum(r["paired"] for r in rows),
                     mixed_groups=sum(r.get("mixed", False) for r in rows),
-                    active_groups=sum(r.get("active", False) for r in rows),
                     opportunities=observed,
                     natural_trajectories=len(full),
                     replay_trajectories=len(retry),

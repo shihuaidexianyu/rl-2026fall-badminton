@@ -232,8 +232,7 @@ def prepare(natural, cases, baseline, branches):
                 same_mean = np.all(branch["mean"][t:stop, c, other] == natural["mean"][t:stop, c, other], axis=-1)
                 reactions += int(np.any(~same_raw & ~same_mean))
             row["branches_with_opponent_response"] = reactions
-            row["active"] = bool(advantages.any() and base_scores[c, s] <= 0)
-            if row["active"]:
+            if row["mixed"]:
                 retry.extend(sequence(r, c, s, case["start"], a) for r, a in zip(branches, advantages, strict=True))
         report.append(row)
     return full, retry, report
