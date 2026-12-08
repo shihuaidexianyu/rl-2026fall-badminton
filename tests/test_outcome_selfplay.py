@@ -139,6 +139,7 @@ def test_an_untouched_out_is_not_a_receiving_opportunity():
 
 def test_repair_retries_only_unmatched_courts(tmp_path, monkeypatch):
     import json
+    from threading import Barrier
     from types import SimpleNamespace
 
     import train_outcome_selfplay as driver
@@ -146,15 +147,21 @@ def test_repair_retries_only_unmatched_courts(tmp_path, monkeypatch):
     r = trajectory()
     cases = [dict(court=0, side=0, start=2), dict(court=1, side=1, start=4)]
 
+    first_branches = Barrier(2, timeout=5)
+
     def capture(path, args, policy, opponent, seed, extra):
         group = json.loads(Path(extra[1]).read_text())
+        if len(group) > 1 and int(extra[3]) in (-1, 0):
+            first_branches.wait()
         data = trajectory()
         if len(group) > 1:
             data["raw"][3, 1, 1, 5] = 1
         return data
 
     monkeypatch.setattr(driver, "rollout", capture)
-    _, retry, rows, attempts = driver.collect_retries(tmp_path, SimpleNamespace(branches=2), None, None, 41, r, cases)
+    _, retry, rows, attempts = driver.collect_retries(
+        tmp_path, SimpleNamespace(branches=2, workers=2), None, None, 41, r, cases
+    )
     assert len(rows) == 2 and all(row["paired"] for row in rows)
     assert [a["exact"] for a in attempts] == [1, 1] and len(retry) == 0
 
@@ -201,6 +208,7 @@ def test_pilot_checkpoint_export_and_finished_restart(tmp_path, monkeypatch):
         rounds=1,
         cases=2,
         branches=4,
+        workers=2,
         courts=3,
         seed=41,
         eval_seed=60,
@@ -222,19 +230,25 @@ def test_pilot_checkpoint_export_and_finished_restart(tmp_path, monkeypatch):
     assert calls == before
 
 
-def test_side_swapped_validation_pairs_courts_and_fixed_opponent(tmp_path, monkeypatch):
+@pytest.mark.parametrize("workers", [1, 2])
+def test_side_swapped_validation_pairs_courts_and_fixed_opponent(tmp_path, monkeypatch, workers):
     import json
+    from threading import Barrier
     from types import SimpleNamespace
 
     import train_outcome_selfplay as driver
 
+    first_batch = Barrier(workers, timeout=5)
+
     def capture(path, args, policy, opponent, seed, extra):
+        if path.name.endswith("_candidate_vs_1561_0.npz"):
+            first_batch.wait()
         r = trajectory()
         r["frozen_side"] = (np.arange(3) + int(extra[1])) % 2
         return r
 
     monkeypatch.setattr(driver, "rollout", capture)
-    args = SimpleNamespace(out=tmp_path, eval_seed=17, courts=3, init="frozen", baseline="baseline")
+    args = SimpleNamespace(out=tmp_path, eval_seed=17, workers=workers, courts=3, init="frozen", baseline="baseline")
     driver.evaluate(args, "candidate")
     summary = json.loads((tmp_path / "validation/paired_summary.json").read_text())
     assert summary["score_vs_1561"] == dict(mean=0.5, ci95=[0.5, 0.5])

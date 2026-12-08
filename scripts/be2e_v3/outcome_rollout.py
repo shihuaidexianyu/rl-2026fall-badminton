@@ -178,6 +178,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("policy", "opponent", "spawn-dir", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--kit-log", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--cases", type=Path)
     parser.add_argument(
         "--target-only", action="store_true", help="Stop when every selected rally has a referee result."
@@ -189,7 +190,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
     from isaaclab.app import AppLauncher
 
-    app = AppLauncher(headless=True).app
+    kit_options = f"--/log/file={args.kit_log}" if args.kit_log else ""
+    app = AppLauncher(headless=True, kit_args=kit_options).app
     try:
         torch.set_num_threads(2)
         collect(args)

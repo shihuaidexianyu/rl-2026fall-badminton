@@ -13,9 +13,12 @@ import argparse
 import fcntl
 import hashlib
 import json
+import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
@@ -56,8 +59,14 @@ def rollout(path, args, policy, opponent, seed, extra=()):
         *extra,
     ]
     print("collect", path.relative_to(args.out), flush=True)
-    with path.with_suffix(".log").open("a") as log:
-        subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+    # A Kit process can exit Python during shutdown. Its parent owns the temporary log.
+    with TemporaryDirectory(prefix="outcome-kit-", dir="/tmp") as kit_dir, path.with_suffix(".log").open("a") as log:
+        kit_log = Path(kit_dir) / "kit.log"
+        try:
+            subprocess.run([*command, "--kit-log", str(kit_log)], stdout=log, stderr=subprocess.STDOUT, check=True)
+        finally:
+            if kit_log.is_file() and not path.is_file():
+                shutil.copyfile(kit_log, path.with_suffix(".kit.log"))
     return load_arrays(path)
 
 
@@ -76,8 +85,9 @@ def collect_retries(step, args, source, opponent, seed, natural, cases):
         if casefile.exists() and json.loads(casefile.read_text()) != group:
             raise ValueError("Case selection changed on resume")
         write_json(casefile, group)
-        recordings = [
-            rollout(
+
+        def record(b):
+            return rollout(
                 directory / ("control.npz" if b < 0 else f"branch_{b}.npz"),
                 args,
                 source,
@@ -85,8 +95,9 @@ def collect_retries(step, args, source, opponent, seed, natural, cases):
                 seed,
                 ["--cases", str(casefile), "--branch", str(b), "--target-only"],
             )
-            for b in range(-1, args.branches)
-        ]
+
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            recordings = list(pool.map(record, range(-1, args.branches)))
         _, accepted, checks = prepare(natural, group, recordings[0], recordings[1:])
         retry.extend(accepted)
         failed = [case for case, row in zip(group, checks, strict=True) if not row["paired"]]
@@ -154,8 +165,8 @@ def match_report(run, scores):
 def evaluate(args, candidate):
     directory = args.out / "validation"
     directory.mkdir(exist_ok=True)
-    report = {}
-    for seed in (args.eval_seed, args.eval_seed + 1):
+
+    def evaluate_seed(seed):
         entries = {}
         first = None
         for label, model, opponent in [
@@ -180,8 +191,13 @@ def evaluate(args, candidate):
                 individual = scores[np.arange(args.courts), s]
                 legs.append(dict(match_report(data, individual), outcomes=individual.tolist()))
             entries[label] = legs
-        report[seed] = entries
-        write_json(directory / "results.json", report)
+        return seed, entries
+
+    report = {}
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        for seed, entries in pool.map(evaluate_seed, (args.eval_seed, args.eval_seed + 1)):
+            report[seed] = entries
+            write_json(directory / "results.json", report)
 
     # Pair both legs and both candidates by source court. Resample whole courts within seed.
     rng = np.random.default_rng(5019)
@@ -205,6 +221,8 @@ def evaluate(args, candidate):
 
 
 def train(args):
+    if args.workers < 1:
+        raise ValueError("Workers must be positive")
     if min(args.courts, args.rounds, args.cases) < 1 or args.branches < 2:
         raise ValueError("Courts, cases, rounds must be positive; GRPO needs at least two branches")
     if {args.eval_seed, args.eval_seed + 1}.intersection(range(args.seed, args.seed + args.rounds)):
@@ -348,6 +366,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--cases", type=int, default=12)
     parser.add_argument("--branches", type=int, default=4)
+    parser.add_argument("--workers", type=int, default=2, help="Concurrent replay branches or validation seeds")
     parser.add_argument("--seed", type=int, default=634300)
     parser.add_argument("--eval-seed", type=int, default=635400)
     parser.add_argument("--evaluate", action="store_true", help="After export run seeded side-swapped matches.")
