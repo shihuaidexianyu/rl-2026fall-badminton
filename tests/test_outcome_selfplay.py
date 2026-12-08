@@ -220,3 +220,22 @@ def test_pilot_checkpoint_export_and_finished_restart(tmp_path, monkeypatch):
     before = list(calls)
     driver.train(args)
     assert calls == before
+
+
+def test_side_swapped_validation_pairs_courts_and_fixed_opponent(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import train_outcome_selfplay as driver
+
+    def capture(path, args, policy, opponent, seed, extra):
+        r = trajectory()
+        r["frozen_side"] = (np.arange(3) + int(extra[1])) % 2
+        return r
+
+    monkeypatch.setattr(driver, "rollout", capture)
+    args = SimpleNamespace(out=tmp_path, eval_seed=17, courts=3, init="frozen", baseline="baseline")
+    driver.evaluate(args, "candidate")
+    summary = json.loads((tmp_path / "validation/paired_summary.json").read_text())
+    assert summary["score_vs_1561"] == dict(mean=0.5, ci95=[0.5, 0.5])
+    assert summary["score_gain_vs_1559"] == dict(mean=0.0, ci95=[0.0, 0.0])
