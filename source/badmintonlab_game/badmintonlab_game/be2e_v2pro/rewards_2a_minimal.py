@@ -38,12 +38,16 @@ MINIMAL_2A_TERM_NAMES: tuple[str, ...] = (
     "task_pos",
     "task_prog",
     "task_arrive",
+    "task_gait",
     "task_yaw",
     "task_height",
     "task_fall",
     "attr_ready",
     "homeo_foot_safety",
     "diag_back_overhang_m",
+    "diag_double_flight_frac",
+    "diag_kangaroo_hop_frac",
+    "diag_alt_step_rate",
     "reg_action_rate",
     "reg_hard_limit",
 )
@@ -69,7 +73,12 @@ class Stage2AMinimalRewardWeights:
     arrive_speed: float = 2.0   # smooth whole-sprint avg_spd bonus from 0.8 m/s upward
     arrive_speed_floor: float = 0.80
     yaw: float = 4.2            # exp(-e_yaw^2 / 0.35) -> crushes crab-walk (20.3) & 180-deg back-turn (22.6)!
-    height: float = 1.8         # strict sigma^2=0.015 on lunge/near-goal; bounce-free collapse guard (>0.58m) during sprint
+    height: float = 1.8         # strict sigma^2=0.015 on lunge/near-goal; bidirectional [0.58, 0.685]m running band!
+    gait_single_stance: float = 2.0  # dense reward for clean single-foot support during active movement (kills double-stomp)
+    gait_alt_touch: float = 5.0      # strict L<->R alternating step-through touchdown reward (0 for kangaroo-hop / gallop!)
+    gait_hop_penalty: float = -6.0   # crushes IN-PHASE kangaroo hopping (|dLR|<0.14m in flight) & pogo >0.12s; 0 on scissored running!
+    gait_stomp_penalty: float = -2.5 # penalizes bilateral double-stance stomping (L+R glued) while actively sprinting (dist>0.45m)
+    gait_dual_land_penalty: float = -0.60  # event penalty for simultaneous L+R dual-foot slam touchdown during sprint
     fall_penalty: float = -28.0
 
     # --- Arrival zone constants (read by stage2a_env.py) ---
@@ -138,6 +147,11 @@ def compute_stage2a_minimal_rewards(
     fallen: torch.Tensor,
     cmd_init_dist: torch.Tensor | None = None,
     cmd_elapsed_s: torch.Tensor | None = None,
+    foot_contact: torch.Tensor | None = None,
+    both_air_time: torch.Tensor | None = None,
+    alt_touch_air: torch.Tensor | None = None,
+    dual_touchdown: torch.Tensor | None = None,
+    alt_fresh_gate: torch.Tensor | None = None,
     **_unused,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor], torch.Tensor]:
     """Compute first-principles minimal 6-term Stage 2A rewards (N,) + (N, 3) Multi-Critic heads."""
@@ -183,17 +197,69 @@ def compute_stage2a_minimal_rewards(
         r_arr = w.arrive_base * arrived_event.float() * alive
 
     r_yaw = dt * alive * upright * act_gate * w.yaw * yaw_k
-    # Running-bounce-free height tracking:
-    # - During open-court sprinting (dist > 0.40m & not lunge command): only prevent knee collapse below 0.58m
-    #   so natural +-5cm vertical running stride bounce is 100% penalty-free!
+    # Bidirectional running height band [0.58, 0.685]m:
+    # - Allows natural +-4cm vertical running stride bounce 100% penalty-free, while smoothly penalizing
+    #   both knee collapse (<0.58m) AND bunny-hop vertical jumping (>0.685m)!
     # - On lunge commands (|target_h - 0.655| > 0.015m) or near goal (dist <= 0.40m): strict sigma^2=0.015 tracking!
     is_lunge = ((target_h - 0.655).abs() / 0.015).clamp(0.0, 1.0)
     near_goal = torch.exp(-dist.square() / 0.16)
     h_strict_gate = torch.maximum(is_lunge, near_goal)
     h_kern_strict = torch.exp(-(root_z_local - target_h).square() / 0.015)
-    h_kern_run = torch.exp(-(0.58 - root_z_local).clamp_min(0.0).square() / 0.015)
+    h_band_err = (0.58 - root_z_local).clamp_min(0.0) + (root_z_local - 0.685).clamp_min(0.0)
+    h_kern_run = torch.exp(-h_band_err.square() / 0.015)
     h_kern = h_strict_gate * h_kern_strict + (1.0 - h_strict_gate) * h_kern_run
     r_height = dt * alive * upright * act_gate * w.height * h_kern
+
+    # 3. Physics-true Anti-Kangaroo Alternating Gait:
+    #    - ZERO penalty on textbook scissored athletic running flight (|lfoot_x - rfoot_x| >= 0.14m, flight <= 0.12s)!
+    #    - Rewards single-stance support + strict L<->R alternating step-through touchdowns.
+    #    - Crushes bilateral kangaroo hopping (in-phase both-feet-air |dLR|<0.14m, prolonged pogo >0.12s,
+    #      double-stance stomping L+R while sprinting, and simultaneous dual-foot slam touchdowns).
+    move_gait_gate = alive * upright * active_move.float() * (dist > 0.35).float() * (v_along > 0.40).float() * (yaw_k > 0.35).float()
+    if foot_contact is not None:
+        l_c = foot_contact[:, 0]
+        r_c = foot_contact[:, 1]
+    else:
+        l_c = left_sole_z < 0.025
+        r_c = right_sole_z < 0.025
+    single_stance = (l_c ^ r_c).float()
+    double_stance = (l_c & r_c).float()
+    both_air = ((~l_c) & (~r_c)).float()
+
+    spd_gait_scale = ((v_along - 0.35) / 1.25).clamp(0.0, 1.0)
+    # Gate dense single-stance credit by confirmed L<->R alternation freshness (0.20 bootstrap -> 1.00 when alternating!)
+    fresh_mult = (0.20 + 0.80 * alt_fresh_gate) if alt_fresh_gate is not None else 1.0
+    r_single = dt * move_gait_gate * w.gait_single_stance * single_stance * spd_gait_scale * fresh_mult
+    if alt_touch_air is not None:
+        r_alt = move_gait_gate * w.gait_alt_touch * (alt_touch_air - 0.08).clamp(0.0, 0.24)
+        alt_step_flag = (alt_touch_air > 0.08).float() * move_gait_gate
+    else:
+        r_alt = torch.zeros_like(r_single)
+        alt_step_flag = torch.zeros_like(r_single)
+
+    # Distinguish scissored running flight (|dLR_x| >= 0.14m, natural for >=1.8m/s) from in-phase kangaroo hopping!
+    foot_split_x = (lfoot_rel_p[:, 0] - rfoot_rel_p[:, 0]).abs()
+    vx_abs = pelvis_vel_p[:, 0].abs()
+    vy_abs = pelvis_vel_p[:, 1].abs()
+    is_sagittal = (vx_abs > 0.45) & (vx_abs > 0.70 * vy_abs)
+    in_phase_fac = ((0.14 - foot_split_x) / 0.10).clamp(0.0, 1.0)
+    in_phase_hop = both_air * is_sagittal.float() * in_phase_fac
+    if both_air_time is not None:
+        # Allow scissored running flight up to 0.12s (sagittal) or 0.06s (lateral chasse); crush pogo flight beyond!
+        pogo_allow = torch.where(is_sagittal, torch.full_like(both_air_time, 0.12), torch.full_like(both_air_time, 0.06))
+        pogo_exc = ((both_air_time - pogo_allow) / 0.06).clamp(0.0, 2.0)
+        hop_severity = torch.maximum(in_phase_hop, pogo_exc)
+    else:
+        hop_severity = in_phase_hop
+    sprint_gate = alive * active_move.float() * (dist > 0.45).float() * (speed_xy > 0.45).float()
+    r_no_hop = dt * alive * active_move.float() * w.gait_hop_penalty * hop_severity
+    r_no_stomp = dt * sprint_gate * w.gait_stomp_penalty * double_stance * spd_gait_scale
+    if dual_touchdown is not None:
+        r_no_dual_land = sprint_gate * w.gait_dual_land_penalty * dual_touchdown.float()
+    else:
+        r_no_dual_land = torch.zeros_like(r_single)
+
+    r_gait = r_single + r_alt + r_no_hop + r_no_stomp + r_no_dual_land
     r_fall = w.fall_penalty * fallen.float()
 
     # --- Head 1: Unified Dual Static + Dynamic Homeostasis ---
@@ -227,7 +293,7 @@ def compute_stage2a_minimal_rewards(
     r_rate = dt * w.action_rate * alive * (a_leg - prev_a_leg).square().sum(dim=-1)
     r_hard = dt * w.hard_limit * alive * hard_limit_excess_leg.square().sum(dim=-1)
 
-    g0 = r_speed + r_pos + r_prog + r_arr + r_yaw + r_height + r_fall
+    g0 = r_speed + r_pos + r_prog + r_arr + r_gait + r_yaw + r_height + r_fall
     g1 = r_ready + r_balance
     g2 = r_rate + r_hard
     groups = torch.stack((g0, g1, g2), dim=-1)
@@ -237,12 +303,16 @@ def compute_stage2a_minimal_rewards(
         "task_pos": r_pos,
         "task_prog": r_prog,
         "task_arrive": r_arr,
+        "task_gait": r_gait,
         "task_yaw": r_yaw,
         "task_height": r_height,
         "task_fall": r_fall,
         "attr_ready": r_ready,
         "homeo_foot_safety": r_balance,
         "diag_back_overhang_m": back_over,
+        "diag_double_flight_frac": both_air * active_move.float(),
+        "diag_kangaroo_hop_frac": (hop_severity > 0.25).float() * active_move.float(),
+        "diag_alt_step_rate": alt_step_flag,
         "reg_action_rate": r_rate,
         "reg_hard_limit": r_hard,
     }

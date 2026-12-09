@@ -37,6 +37,10 @@ parser.add_argument("--width", type=int, default=1280)
 parser.add_argument("--height", type=int, default=720)
 parser.add_argument("--fps", type=int, default=50)
 parser.add_argument("--seed", type=int, default=42)
+parser.add_argument("--audit", action="store_true", help="Also write full-scenario contact sheet & 120ms close-up leg-stride forensics PNGs.")
+parser.add_argument("--contact_sheet", default=None, help="Optional PNG path for 5-row multi-scenario contact sheet.")
+parser.add_argument("--stride_strip", default=None, help="Optional PNG path for 120ms close-up leg/foot stride forensics strip.")
+parser.add_argument("--no_video", action="store_true", help="Skip MP4 encoding (only write JSON + audit PNGs).")
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 args_cli.headless = True
@@ -94,14 +98,14 @@ _SKELETON_BONES: tuple[tuple[str, str, float, str], ...] = (
     ("AR1", "AR2", 0.048, "jersey"),
     ("AR2", "AR3", 0.042, "dark"),
     ("AR3", "right_hand_link", 0.036, "dark"),
-    ("Waist", "Hip_Pitch_Left", 0.068, "jersey"),
-    ("Hip_Pitch_Left", "Shank_Left", 0.058, "jersey"),
+    ("Waist", "Hip_Pitch_Left", 0.068, "leg_l"),
+    ("Hip_Pitch_Left", "Shank_Left", 0.058, "leg_l"),
     ("Shank_Left", "Ankle_Cross_Left", 0.046, "dark"),
-    ("Ankle_Cross_Left", "left_foot_link", 0.042, "foot"),
-    ("Waist", "Hip_Pitch_Right", 0.068, "jersey"),
-    ("Hip_Pitch_Right", "Shank_Right", 0.058, "jersey"),
+    ("Ankle_Cross_Left", "left_foot_link", 0.042, "foot_l"),
+    ("Waist", "Hip_Pitch_Right", 0.068, "leg_r"),
+    ("Hip_Pitch_Right", "Shank_Right", 0.058, "leg_r"),
     ("Shank_Right", "Ankle_Cross_Right", 0.046, "dark"),
-    ("Ankle_Cross_Right", "right_foot_link", 0.042, "foot"),
+    ("Ankle_Cross_Right", "right_foot_link", 0.042, "foot_r"),
 )
 
 _FONT_REG = (
@@ -151,6 +155,109 @@ def _pitch_deg_from_quat(q: np.ndarray) -> float:
     w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
     sinp = max(-1.0, min(1.0, 2.0 * (w * y - z * x)))
     return math.degrees(math.asin(sinp))
+
+
+def _roll_deg_from_quat(q: np.ndarray) -> float:
+    w, x, y, z = float(q[0]), float(q[1]), float(q[2]), float(q[3])
+    sinr = 2.0 * (w * x + y * z)
+    cosr = 1.0 - 2.0 * (x * x + y * y)
+    return math.degrees(math.atan2(sinr, cosr))
+
+
+def _crop_robot_closeup(
+    frame_clean: np.ndarray,
+    cam: FollowCamera3D,
+    body_pos_local: np.ndarray,
+    special_idx: dict[str, int],
+    out_w: int = 280,
+    out_h: int = 260,
+) -> np.ndarray:
+    """Tightly crop around the robot (head to ground shadow + feet) for frame-by-frame gait forensics."""
+    h, w = frame_clean.shape[:2]
+    key_pts = []
+    for k in ("H2", "Waist", "left_foot_link", "right_foot_link"):
+        if k in special_idx:
+            p = body_pos_local[special_idx[k]]
+            key_pts.append(p)
+            key_pts.append(np.array([p[0], p[1], 0.0], dtype=np.float32))
+    if not key_pts:
+        return cv2.resize(frame_clean, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    pts3 = np.stack(key_pts, axis=0).astype(np.float32)
+    uv, d = cam.project(pts3)
+    valid = d > 0.2
+    if not np.any(valid):
+        return cv2.resize(frame_clean, (out_w, out_h), interpolation=cv2.INTER_AREA)
+    uv = uv[valid]
+    u_min, v_min = float(uv[:, 0].min()), float(uv[:, 1].min())
+    u_max, v_max = float(uv[:, 0].max()), float(uv[:, 1].max())
+    cx = 0.5 * (u_min + u_max)
+    cy = 0.5 * (v_min + v_max)
+    span_h = max(v_max - v_min, 110.0) * 1.55
+    span_w = max(u_max - u_min, 110.0) * 1.65
+    aspect = out_w / float(out_h)
+    if span_w / span_h < aspect:
+        span_w = span_h * aspect
+    else:
+        span_h = span_w / aspect
+    span_w = min(span_w, float(w))
+    span_h = min(span_h, float(h))
+    x0 = int(round(max(0.0, min(w - span_w, cx - 0.5 * span_w))))
+    y0 = int(round(max(0.0, min(h - span_h, cy - 0.5 * span_h))))
+    x1 = min(w, max(x0 + 16, int(round(x0 + span_w))))
+    y1 = min(h, max(y0 + 16, int(round(y0 + span_h))))
+    crop = frame_clean[y0:y1, x0:x1]
+    return cv2.resize(crop, (out_w, out_h), interpolation=cv2.INTER_AREA)
+
+
+def _stamp_cell(img_bgr: np.ndarray, top_line: str, bot_line: str, alert_col: tuple[int, int, int] | None = None) -> np.ndarray:
+    """Attach a crisp non-overlapping 44px telemetry header above a contact-sheet tile."""
+    h, w = img_bgr.shape[:2]
+    hdr_h = 44
+    tile = np.zeros((h + hdr_h, w, 3), dtype=np.uint8)
+    tile[:hdr_h, :] = (20, 24, 34) if alert_col is None else (24, 22, 48)
+    tile[hdr_h:, :] = img_bgr
+    c1 = (245, 248, 255) if alert_col is None else alert_col
+    cv2.putText(tile, top_line, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.47, c1, 1, cv2.LINE_AA)
+    cv2.putText(tile, bot_line, (8, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.44, (190, 215, 235), 1, cv2.LINE_AA)
+    border = (90, 102, 122) if alert_col is None else alert_col
+    cv2.rectangle(tile, (0, 0), (w - 1, h + hdr_h - 1), border, 2)
+    return tile
+
+
+def _compose_grid_png(
+    rows: list[tuple[str, list[np.ndarray]]],
+    header_title: str,
+    header_sub: str,
+    out_path: Path,
+) -> None:
+    """Write a labeled multi-row PNG grid from equal-sized tile arrays."""
+    valid_rows = [(lbl, tiles) for lbl, tiles in rows if tiles]
+    if not valid_rows:
+        return
+    tile_h, tile_w = valid_rows[0][1][0].shape[:2]
+    max_cols = max(len(tiles) for _, tiles in valid_rows)
+    pad = 8
+    banner_h = 62
+    row_lbl_h = 30
+    total_w = pad + max_cols * (tile_w + pad)
+    total_h = banner_h + len(valid_rows) * (row_lbl_h + tile_h + pad) + pad
+    canvas = np.full((total_h, total_w, 3), (14, 17, 24), dtype=np.uint8)
+    cv2.putText(canvas, header_title, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (255, 255, 255), 2, cv2.LINE_AA)
+    cv2.putText(canvas, header_sub, (14, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (165, 210, 255), 1, cv2.LINE_AA)
+    y = banner_h
+    for lbl, tiles in valid_rows:
+        cv2.rectangle(canvas, (pad, y), (total_w - pad, y + row_lbl_h - 4), (26, 33, 48), -1)
+        cv2.putText(canvas, lbl, (pad + 10, y + 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (235, 242, 255), 1, cv2.LINE_AA)
+        y += row_lbl_h
+        for c_idx, tile in enumerate(tiles):
+            x = pad + c_idx * (tile_w + pad)
+            th, tw = tile.shape[:2]
+            if th != tile_h or tw != tile_w:
+                tile = cv2.resize(tile, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+            canvas[y : y + tile_h, x : x + tile_w] = tile
+        y += tile_h + pad
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_path), canvas)
 
 
 class FollowCamera3D:
@@ -364,10 +471,15 @@ def _draw_robot_3d(
     feet_contact_flags: tuple[bool, bool],
     fell: bool,
 ) -> None:
-    jersey_bgr = (242, 138, 44)  # Vibrant electric blue-cyan for V2-Pro
+    jersey_bgr = (232, 134, 46)  # Torso & arms: sleek blue
     jersey_hi = (255, 195, 108)
+    leg_l_bgr = (255, 200, 48)   # Left leg: bright cyan-blue (unmistakable L vs R in frame audit)
+    leg_l_hi = (255, 240, 145)
+    foot_l_bgr = (210, 145, 25)
+    leg_r_bgr = (52, 150, 255)   # Right leg: vivid orange-amber
+    leg_r_hi = (145, 212, 255)
+    foot_r_bgr = (30, 108, 225)
     dark_bgr = (54, 58, 68)
-    foot_bgr = (34, 38, 46)
     head_bgr = (216, 226, 238)
 
     # Ground shadow
@@ -382,17 +494,18 @@ def _draw_robot_3d(
         cv2.fillPoly(overlay, [np.round(uv_sh).astype(np.int32)], (22, 42, 18), lineType=cv2.LINE_AA)
         cv2.addWeighted(overlay, 0.45, frame, 0.55, 0.0, dst=frame)
 
-    # Foot contact rings
-    for fname, in_contact in zip(("left_foot_link", "right_foot_link"), feet_contact_flags):
+    # Foot contact rings (Cyan = Left foot grounded, Orange = Right foot grounded)
+    foot_ring_cols = ((255, 230, 70), (65, 180, 255))
+    for fname, in_contact, rcol in zip(("left_foot_link", "right_foot_link"), feet_contact_flags, foot_ring_cols):
         if in_contact and fname in special_idx:
             fp = body_pos[special_idx[fname]]
             ring = np.array(
-                [[fp[0] + 0.09 * math.cos(a), fp[1] + 0.09 * math.sin(a), 0.008] for a in np.linspace(0, 2 * math.pi, 14)],
+                [[fp[0] + 0.10 * math.cos(a), fp[1] + 0.10 * math.sin(a), 0.008] for a in np.linspace(0, 2 * math.pi, 14)],
                 dtype=np.float32,
             )
             uv_f, d_f = cam.project(ring)
             if np.all(d_f > 0.2):
-                cv2.polylines(frame, [np.round(uv_f).astype(np.int32)], True, (110, 255, 160), 2, cv2.LINE_AA)
+                cv2.polylines(frame, [np.round(uv_f).astype(np.int32)], True, rcol, 3, cv2.LINE_AA)
 
     uv_all, d_all = cam.project(body_pos)
     prims: list[tuple[float, str, tuple]] = []
@@ -404,8 +517,18 @@ def _draw_robot_3d(
         p0 = tuple(np.round(uv_all[ia]).astype(int))
         p1 = tuple(np.round(uv_all[ib]).astype(int))
         th = max(2, 2 * cam.px_radius(rad, depth))
-        col = jersey_bgr if grp == "jersey" else (foot_bgr if grp == "foot" else dark_bgr)
-        hi = jersey_hi if grp == "jersey" else (96, 102, 114)
+        if grp == "jersey":
+            col, hi = jersey_bgr, jersey_hi
+        elif grp == "leg_l":
+            col, hi = leg_l_bgr, leg_l_hi
+        elif grp == "foot_l":
+            col, hi = foot_l_bgr, leg_l_hi
+        elif grp == "leg_r":
+            col, hi = leg_r_bgr, leg_r_hi
+        elif grp == "foot_r":
+            col, hi = foot_r_bgr, leg_r_hi
+        else:
+            col, hi = dark_bgr, (96, 102, 114)
         prims.append((depth, "bone", (p0, p1, th, col, hi)))
 
     ih = special_idx["H2"]
@@ -672,24 +795,40 @@ def main() -> None:
 
     out_path = Path(args_cli.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-    cmd = [
-        ffmpeg_exe, "-y",
-        "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
-        "-s", f"{args_cli.width}x{args_cli.height}", "-r", str(args_cli.fps), "-i", "-",
-        "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "19",
-        str(out_path),
-    ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    assert proc.stdin is not None
+    sheet_path = (
+        Path(args_cli.contact_sheet).resolve()
+        if args_cli.contact_sheet
+        else (out_path.with_name(f"{out_path.stem}_sheet.png") if args_cli.audit else None)
+    )
+    stride_path = (
+        Path(args_cli.stride_strip).resolve()
+        if args_cli.stride_strip
+        else (out_path.with_name(f"{out_path.stem}_strides.png") if args_cli.audit else None)
+    )
+    need_visual_audit = (sheet_path is not None) or (stride_path is not None)
+
+    proc = None
+    if not args_cli.no_video:
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [
+            ffmpeg_exe, "-y",
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{args_cli.width}x{args_cli.height}", "-r", str(args_cli.fps), "-i", "-",
+            "-an", "-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "fast", "-crf", "19",
+            str(out_path),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        assert proc.stdin is not None
 
     cam = FollowCamera3D(args_cli.width, args_cli.height)
     phys_label = "1ms×20 (竞赛精确物理)" if args_cli.mode == "exact" else "5ms×4 (预训练物理)"
 
     scenarios = [
         {
+            "id": "s1_ready",
             "kind": "quiet_ready",
             "title": "1/7 原地准备姿态吸引子（静立稳态 2.5 s）",
+            "short": "S1 Ready",
             "start_xy": (-3.2, 0.0),
             "target_xy": (-3.2, 0.0),
             "target_yaw_rad": 0.0,
@@ -698,8 +837,10 @@ def main() -> None:
             "camera": "closeup",
         },
         {
+            "id": "s2_whip",
             "kind": "waist_whip",
             "title": "2/7 爆发挥拍抗扰动（上身全力挥拍下盘稳态 2.5 s）",
+            "short": "S2 Whip",
             "start_xy": (-3.2, 0.0),
             "target_xy": (-3.2, 0.0),
             "target_yaw_rad": 0.0,
@@ -708,8 +849,11 @@ def main() -> None:
             "camera": "closeup",
         },
         {
+            "id": "s3_fwd",
             "kind": "sprint",
+            "gait_axis": "fwd",
             "title": "3/7 前冲上网 3.2m 急停 → 自动锁回准备姿",
+            "short": "S3 Forward 3.2m",
             "start_xy": (-4.7, 0.0),
             "target_xy": (-1.5, 0.0),
             "target_yaw_rad": 0.0,
@@ -720,8 +864,11 @@ def main() -> None:
             "camera": "follow",
         },
         {
+            "id": "s4_lat",
             "kind": "sprint",
+            "gait_axis": "lat",
             "title": "4/7 纯侧向高速滑步防守 2.8m → 急停回正",
+            "short": "S4 Lateral 2.8m",
             "start_xy": (-3.2, -1.4),
             "target_xy": (-3.2, 1.4),
             "target_yaw_rad": 0.0,
@@ -732,8 +879,11 @@ def main() -> None:
             "camera": "follow",
         },
         {
+            "id": "s5_back",
             "kind": "sprint",
+            "gait_axis": "back",
             "title": "5/7 后退侧身急撤 3.1m → 急停不倒（核心防摔体检）",
+            "short": "S5 Backward+45deg 3.1m",
             "start_xy": (-2.0, 0.5),
             "target_xy": (-5.0, -0.4),
             "target_yaw_rad": math.radians(45.0),
@@ -744,8 +894,11 @@ def main() -> None:
             "camera": "follow",
         },
         {
+            "id": "s6_rev",
             "kind": "reversal",
+            "gait_axis": "rev",
             "title": "6/7 前冲中突然折返后撤（急停变向极限考验）",
+            "short": "S6 Mid-Sprint Reversal",
             "start_xy": (-4.8, -0.7),
             "target_xy": (-1.7, 0.5),
             "retarget_step": 65,
@@ -759,8 +912,10 @@ def main() -> None:
             "camera": "follow",
         },
         {
+            "id": "s7_height",
             "kind": "height_lunge",
             "title": "7/7 动态弓步高度跟踪（0.54m 低救 → 0.70m 高球 → 0.655m）",
+            "short": "S7 Height Lunge",
             "start_xy": (-3.2, 0.0),
             "target_xy": (-3.2, 0.0),
             "target_yaw_rad": 0.0,
@@ -772,12 +927,17 @@ def main() -> None:
     ]
 
     summary: list[dict] = []
+    sheet_rows: list[tuple[str, list[np.ndarray]]] = []
+    static_sheet_tiles: list[np.ndarray] = []
+    stride_rows: list[tuple[str, list[np.ndarray]]] = []
     frames_written = 0
 
     try:
         for sc in scenarios:
+            sc_id = sc["id"]
             kind = sc["kind"]
             title = sc["title"]
+            short_lbl = sc["short"]
             s_xy = sc["start_xy"]
             t_xy = sc["target_xy"]
             t_yaw = float(sc["target_yaw_rad"])
@@ -812,6 +972,8 @@ def main() -> None:
             peak_speed = 0.0
             max_xy_drift_cm = 0.0
             max_yaw_err_deg = 0.0
+            max_abs_pitch_deg = 0.0
+            max_abs_roll_deg = 0.0
             q_rms_list: list[float] = []
             h_err_sq_steady: list[float] = []
             arrived_t: float | None = None
@@ -820,6 +982,46 @@ def main() -> None:
             retargeted = False
             trail_xy: list[np.ndarray] = []
             last_frame: np.ndarray | None = None
+
+            # Biomechanical gait counters (evaluated over active motion steps)
+            active_steps = 0
+            both_air_steps = 0
+            in_phase_air_steps = 0
+            single_stance_steps = 0
+            double_stance_steps = 0
+            cur_both_air_steps = 0
+            max_both_air_steps = 0
+            l_air_steps = 0
+            r_air_steps = 0
+            max_stride_span_m = 0.0
+            active_speeds: list[float] = []
+            active_z: list[float] = []
+            active_yaw_errs: list[float] = []
+            fwd_lead_sign = 0
+            fwd_lead_switches = 0
+            vel_lead_sign = 0
+            vel_lead_switches = 0
+            prev_contact_lr = (True, True)
+            last_touch_foot = 0  # +1=L, -1=R
+            alt_touch_count = 0
+
+            sc_sheet_tiles: list[np.ndarray] = []
+            sc_stride_tiles: list[np.ndarray] = []
+            # Frame capture indices for contact sheet & 120ms close-up stride forensics
+            if kind == "sprint":
+                sheet_steps = [settle_steps + 10 + k * 10 for k in range(6)]       # every 0.20s
+                stride_steps = [settle_steps + 8 + k * 6 for k in range(8)]        # every 0.12s
+            elif kind == "reversal":
+                sheet_steps = [settle_steps + 14 + k * 16 for k in range(6)]       # every 0.32s across reversal
+                stride_steps = [settle_steps + 35 + k * 7 for k in range(8)]       # every 0.14s around reversal
+            else:
+                sheet_steps = []
+                stride_steps = []
+            static_capture_steps = {
+                "s1_ready": [90],
+                "s2_whip": [45, 95],
+                "s7_height": [50, 115, 180],
+            }.get(sc_id, [])
 
             tgt_tensor = torch.tensor([t_xy], device=dev, dtype=torch.float32)
 
@@ -865,6 +1067,9 @@ def main() -> None:
                 pyaw = float(yaw_from_quat(data.body_link_quat_w[:, env_u.waist_id])[0].cpu().item())
                 yaw_err_deg = math.degrees(float(wrap_to_pi(env_u.target_yaw - pyaw)[0].cpu().item()))
                 pitch_deg = _pitch_deg_from_quat(waist_quat)
+                roll_deg = _roll_deg_from_quat(waist_quat)
+                max_abs_pitch_deg = max(max_abs_pitch_deg, abs(pitch_deg))
+                max_abs_roll_deg = max(max_abs_roll_deg, abs(roll_deg))
                 q_rms = float(
                     (data.joint_pos[0, env_u.leg_idx] - env_u.contract.q_ready[env_u.leg_idx])
                     .square()
@@ -882,6 +1087,13 @@ def main() -> None:
                 )
                 fc = env_u.feet_contact.data.net_forces_w[0, env_u.feet_sensor_order, 2].cpu().numpy()
                 feet_flags = (bool(fc[0] > 8.0), bool(fc[1] > 8.0))
+                l_in, r_in = feet_flags
+                l_foot_xy = body_pos_local[special_idx["left_foot_link"], :2]
+                r_foot_xy = body_pos_local[special_idx["right_foot_link"], :2]
+                d_lr_xy = l_foot_xy - r_foot_xy
+                fwd_u = np.array([math.cos(pyaw), math.sin(pyaw)], dtype=np.float32)
+                lr_fwd_diff = float(np.dot(d_lr_xy, fwd_u))
+                lr_vel_diff = float(np.dot(d_lr_xy, vel_xy / speed)) if speed > 0.35 else lr_fwd_diff
 
                 max_xy_drift_cm = max(max_xy_drift_cm, drift_p0_cm)
                 max_yaw_err_deg = max(max_yaw_err_deg, abs(yaw_err_deg))
@@ -893,6 +1105,58 @@ def main() -> None:
                 if kind in ("sprint", "reversal") and step >= settle_steps:
                     t_move = (step - settle_steps) * DT
                     peak_speed = max(peak_speed, speed)
+                    if arrived_t is None and dist > 0.30 and not fell_now:
+                        active_steps += 1
+                        active_speeds.append(speed)
+                        active_z.append(root_z)
+                        active_yaw_errs.append(abs(yaw_err_deg))
+                        if (not l_in) and (not r_in):
+                            both_air_steps += 1
+                            if abs(lr_fwd_diff) < 0.14:
+                                in_phase_air_steps += 1
+                            cur_both_air_steps += 1
+                            max_both_air_steps = max(max_both_air_steps, cur_both_air_steps)
+                        else:
+                            cur_both_air_steps = 0
+                        max_stride_span_m = max(max_stride_span_m, abs(lr_fwd_diff))
+                        if l_in != r_in:
+                            single_stance_steps += 1
+                        elif l_in and r_in:
+                            double_stance_steps += 1
+                        if not l_in:
+                            l_air_steps += 1
+                        if not r_in:
+                            r_air_steps += 1
+                        # L<->R step-through lead switches (hysteresis +/- 0.06m)
+                        if lr_fwd_diff > 0.06:
+                            if fwd_lead_sign == -1:
+                                fwd_lead_switches += 1
+                            fwd_lead_sign = 1
+                        elif lr_fwd_diff < -0.06:
+                            if fwd_lead_sign == 1:
+                                fwd_lead_switches += 1
+                            fwd_lead_sign = -1
+                        if speed > 0.35:
+                            if lr_vel_diff > 0.06:
+                                if vel_lead_sign == -1:
+                                    vel_lead_switches += 1
+                                vel_lead_sign = 1
+                            elif lr_vel_diff < -0.06:
+                                if vel_lead_sign == 1:
+                                    vel_lead_switches += 1
+                                vel_lead_sign = -1
+                        # Alternating single-foot touchdowns
+                        l_touch = l_in and (not prev_contact_lr[0]) and (not r_in)
+                        r_touch = r_in and (not prev_contact_lr[1]) and (not l_in)
+                        if l_touch:
+                            if last_touch_foot == -1:
+                                alt_touch_count += 1
+                            last_touch_foot = 1
+                        elif r_touch:
+                            if last_touch_foot == 1:
+                                alt_touch_count += 1
+                            last_touch_foot = -1
+                    prev_contact_lr = feet_flags
                     if dist <= 0.16 and speed <= 0.25 and abs(math.radians(yaw_err_deg)) <= 0.22 and not fell_now:
                         stable_s += DT
                     else:
@@ -906,90 +1170,131 @@ def main() -> None:
                     if local_s >= sc["steps_per_h"] // 2:
                         h_err_sq_steady.append((root_z - tgt_cur_h) ** 2)
 
-                # Update smooth 3D camera
-                if sc["camera"] == "closeup":
-                    focus = np.array([pelvis_local[0] + 0.05, pelvis_local[1], 0.56], dtype=np.float32)
-                    eye = np.array([pelvis_local[0] - 1.65, pelvis_local[1] - 2.35, 1.48], dtype=np.float32)
-                else:
-                    vis_t = tgt_cur_xy if step >= settle_steps else np.array(t_xy, dtype=np.float32)
-                    mid = 0.68 * pelvis_local + 0.32 * np.array([vis_t[0], vis_t[1], 0.55], dtype=np.float32)
-                    cam_focus = 0.88 * cam_focus + 0.12 * mid
-                    focus = np.array([cam_focus[0] + 0.25, cam_focus[1], 0.52], dtype=np.float32)
-                    eye = np.array([cam_focus[0] - 2.55, cam_focus[1] - 3.65, 2.38], dtype=np.float32)
-                cam.look_at(eye, focus)
-
-                frame = _render_arena_and_court(cam)
-                vis_target_xy = tgt_cur_xy if (kind not in ("sprint", "reversal") or step >= settle_steps) else np.array(t_xy, dtype=np.float32)
-                _draw_floor_overlays(
-                    frame,
-                    cam,
-                    vis_target_xy,
-                    tgt_cur_yaw if step >= settle_steps else t_yaw,
-                    pelvis_local[:2],
-                    vel_xy,
-                    trail_xy,
-                    tgt_cur_h,
-                    arrived=(arrived_t is not None),
+                need_sheet_now = (sheet_path is not None) and (
+                    (step in sheet_steps) or (step in static_capture_steps) or (fell_now and len(sc_sheet_tiles) < 6)
                 )
-                _draw_robot_3d(frame, cam, body_pos_local, racket_quat, bone_idx, special_idx, feet_flags, fell_now)
-                _draw_minimap_and_speedbar(frame, pelvis_local[:2], pyaw, vis_target_xy, trail_xy, speed, peak_speed)
+                need_stride_now = (stride_path is not None) and (
+                    (step in stride_steps) or (fell_now and kind in ("sprint", "reversal") and len(sc_stride_tiles) < 8)
+                )
+                need_render = (proc is not None) or need_sheet_now or need_stride_now
 
-                # Build Chinese telemetry lines
-                badge = None
-                if fell_now:
-                    badge = ("跌倒!", (255, 85, 85))
-                elif kind in ("sprint", "reversal") and arrived_t is not None:
-                    badge = ("已锁稳准备姿!", (110, 255, 150))
-                elif kind == "reversal" and retargeted and (step - (settle_steps + sc["retarget_step"])) < 25:
-                    badge = ("紧急变向!", (255, 215, 80))
-
-                if kind == "quiet_ready":
-                    lines = [
-                        (title, F_TITLE, (255, 255, 255)),
-                        (f"准备态吸引子保持 (g_ready={g_r:.2f})  |  t={step * DT:.2f} s  |  俯仰 {pitch_deg:+.1f}°", F_BOLD, (125, 255, 155)),
-                        (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  腿关节误差 {q_rms:.3f} rad  |  质心高 {root_z:.3f} m", F_TEXT, (232, 238, 245)),
-                        (f"{args_cli.tag}  ·  {phys_label}  ·  右下角：俯视轨迹 + 速度条(满格4.5m/s)", F_SMALL, (185, 198, 212)),
-                    ]
-                elif kind == "waist_whip":
-                    lines = [
-                        (title, F_TITLE, (255, 255, 255)),
-                        (f"上身爆发挥拍扰动下脚底稳态  |  t={step * DT:.2f} s  |  骨盆偏角 {yaw_err_deg:+5.1f}°", F_BOLD, (255, 220, 120)),
-                        (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  俯仰 {pitch_deg:+.1f}°  |  质心高 {root_z:.3f} m", F_TEXT, (232, 238, 245)),
-                        (f"{args_cli.tag}  ·  {phys_label}  ·  脚底绿圈=稳定着地接触", F_SMALL, (185, 198, 212)),
-                    ]
-                elif kind in ("sprint", "reversal"):
-                    if step < settle_steps:
-                        st_txt, st_col = "起跑前稳态准备...", (210, 225, 240)
-                    elif arrived_t is not None:
-                        st_txt, st_col = f"已急停锁稳！(用时 {arrived_t:.2f} s · 峰值 {peak_speed:.2f} m/s)", (120, 255, 155)
-                    elif dist < 0.85:
-                        st_txt, st_col = f"急停制动区 · 距目标 {dist:.2f} m · 俯仰 {pitch_deg:+.1f}°", (255, 215, 110)
+                if need_render:
+                    # Update smooth 3D camera
+                    if sc["camera"] == "closeup":
+                        focus = np.array([pelvis_local[0] + 0.05, pelvis_local[1], 0.56], dtype=np.float32)
+                        eye = np.array([pelvis_local[0] - 1.65, pelvis_local[1] - 2.35, 1.48], dtype=np.float32)
                     else:
-                        st_txt, st_col = f"高速冲刺 · 实测 {speed:.2f} m/s (峰值 {peak_speed:.2f} m/s)", (110, 225, 255)
-                    lines = [
-                        (title, F_TITLE, (255, 255, 255)),
-                        (st_txt, F_BOLD, st_col),
-                        (f"距目标 {dist:4.2f} m  |  偏航误差 {yaw_err_deg:+5.1f}°  |  质心高 {root_z:.3f} m  |  g_ready={g_r:.2f}", F_TEXT, (232, 238, 245)),
-                        (f"{args_cli.tag}  ·  {phys_label}  ·  绿圈=0.16m目标  ·  青箭=速度矢量  ·  橙轨=骨盆轨迹", F_SMALL, (185, 198, 212)),
-                    ]
-                else:
-                    h_err_cm = 100.0 * abs(root_z - tgt_cur_h)
-                    lines = [
-                        (title, F_TITLE, (255, 255, 255)),
-                        (f"目标高 h={tgt_cur_h:.3f} m  |  实测 {root_z:.3f} m  |  跟踪误差 {h_err_cm:4.2f} cm", F_BOLD, (115, 230, 255)),
-                        (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  俯仰 {pitch_deg:+.1f}°  |  t={step * DT:.2f} s", F_TEXT, (232, 238, 245)),
-                        (f"{args_cli.tag}  ·  {phys_label}  ·  青色腰环=目标重心高度参考面", F_SMALL, (185, 198, 212)),
-                    ]
+                        vis_t = tgt_cur_xy if step >= settle_steps else np.array(t_xy, dtype=np.float32)
+                        mid = 0.68 * pelvis_local + 0.32 * np.array([vis_t[0], vis_t[1], 0.55], dtype=np.float32)
+                        cam_focus = 0.88 * cam_focus + 0.12 * mid
+                        focus = np.array([cam_focus[0] + 0.25, cam_focus[1], 0.52], dtype=np.float32)
+                        eye = np.array([cam_focus[0] - 2.55, cam_focus[1] - 3.65, 2.38], dtype=np.float32)
+                    cam.look_at(eye, focus)
 
-                frame = _draw_hud(frame, lines, badge=badge)
-                last_frame = frame
-                proc.stdin.write(frame.tobytes())
-                frames_written += 1
+                    frame_clean = _render_arena_and_court(cam)
+                    vis_target_xy = tgt_cur_xy if (kind not in ("sprint", "reversal") or step >= settle_steps) else np.array(t_xy, dtype=np.float32)
+                    _draw_floor_overlays(
+                        frame_clean,
+                        cam,
+                        vis_target_xy,
+                        tgt_cur_yaw if step >= settle_steps else t_yaw,
+                        pelvis_local[:2],
+                        vel_xy,
+                        trail_xy,
+                        tgt_cur_h,
+                        arrived=(arrived_t is not None),
+                    )
+                    _draw_robot_3d(frame_clean, cam, body_pos_local, racket_quat, bone_idx, special_idx, feet_flags, fell_now)
 
-                if fell_now:
-                    for _ in range(25):
-                        proc.stdin.write(frame.tobytes())
-                        frames_written += 1
+                    # Capture crisp pre-HUD audit tiles for frame-by-frame visual inspection
+                    if need_sheet_now or need_stride_now:
+                        foot_txt = "BOTH AIR!" if (not l_in and not r_in) else ("L+R" if (l_in and r_in) else ("L-only" if l_in else "R-only"))
+                        alert_c = (70, 90, 255) if (fell_now or (not l_in and not r_in)) else None
+                        t_disp = (step - settle_steps) * DT if kind in ("sprint", "reversal") else step * DT
+                        if need_sheet_now:
+                            if kind in ("sprint", "reversal"):
+                                top_l = f"t={t_disp:.2f}s v={speed:.2f} {foot_txt}"
+                                bot_l = f"z={root_z:.2f}m dLR={lr_fwd_diff:+.2f} yaw={yaw_err_deg:+.0f}d"
+                            elif kind == "height_lunge":
+                                top_l = f"S7 h={tgt_cur_h:.2f}->{root_z:.2f}m"
+                                bot_l = f"err={100*abs(root_z-tgt_cur_h):.1f}cm pit={pitch_deg:+.0f}d"
+                            else:
+                                top_l = f"{short_lbl} t={t_disp:.2f}s {foot_txt}"
+                                bot_l = f"drift={drift_p0_cm:.1f}cm yaw={yaw_err_deg:+.0f}d z={root_z:.2f}"
+                            tile_img = _crop_robot_closeup(frame_clean, cam, body_pos_local, special_idx, out_w=320, out_h=220)
+                            stamped = _stamp_cell(tile_img, top_l, bot_l, alert_col=alert_c)
+                            if kind in ("sprint", "reversal"):
+                                sc_sheet_tiles.append(stamped)
+                            else:
+                                static_sheet_tiles.append(stamped)
+                        if need_stride_now:
+                            top_l = f"t={t_disp:.2f}s {foot_txt} {'FALL!' if fell_now else ''}".strip()
+                            bot_l = f"v={speed:.2f} z={root_z:.2f} dLR={lr_fwd_diff:+.2f}"
+                            crop_img = _crop_robot_closeup(frame_clean, cam, body_pos_local, special_idx, out_w=240, out_h=230)
+                            sc_stride_tiles.append(_stamp_cell(crop_img, top_l, bot_l, alert_col=alert_c))
+
+                if proc is not None:
+                    frame = frame_clean.copy()
+                    _draw_minimap_and_speedbar(frame, pelvis_local[:2], pyaw, vis_target_xy, trail_xy, speed, peak_speed)
+
+                    # Build Chinese telemetry lines
+                    badge = None
+                    if fell_now:
+                        badge = ("跌倒!", (255, 85, 85))
+                    elif kind in ("sprint", "reversal") and arrived_t is not None:
+                        badge = ("已锁稳准备姿!", (110, 255, 150))
+                    elif kind == "reversal" and retargeted and (step - (settle_steps + sc["retarget_step"])) < 25:
+                        badge = ("紧急变向!", (255, 215, 80))
+
+                    if kind == "quiet_ready":
+                        lines = [
+                            (title, F_TITLE, (255, 255, 255)),
+                            (f"准备态吸引子保持 (g_ready={g_r:.2f})  |  t={step * DT:.2f} s  |  俯仰 {pitch_deg:+.1f}°", F_BOLD, (125, 255, 155)),
+                            (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  腿关节误差 {q_rms:.3f} rad  |  质心高 {root_z:.3f} m", F_TEXT, (232, 238, 245)),
+                            (f"{args_cli.tag}  ·  {phys_label}  ·  左腿青 / 右腿橙 · 脚底同色圈=着地", F_SMALL, (185, 198, 212)),
+                        ]
+                    elif kind == "waist_whip":
+                        lines = [
+                            (title, F_TITLE, (255, 255, 255)),
+                            (f"上身爆发挥拍扰动下脚底稳态  |  t={step * DT:.2f} s  |  骨盆偏角 {yaw_err_deg:+5.1f}°", F_BOLD, (255, 220, 120)),
+                            (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  俯仰 {pitch_deg:+.1f}°  |  质心高 {root_z:.3f} m", F_TEXT, (232, 238, 245)),
+                            (f"{args_cli.tag}  ·  {phys_label}  ·  左腿青 / 右腿橙 · 脚底同色圈=着地", F_SMALL, (185, 198, 212)),
+                        ]
+                    elif kind in ("sprint", "reversal"):
+                        if step < settle_steps:
+                            st_txt, st_col = "起跑前稳态准备...", (210, 225, 240)
+                        elif arrived_t is not None:
+                            st_txt, st_col = f"已急停锁稳！(用时 {arrived_t:.2f} s · 峰值 {peak_speed:.2f} m/s)", (120, 255, 155)
+                        elif dist < 0.85:
+                            st_txt, st_col = f"急停制动区 · 距目标 {dist:.2f} m · 俯仰 {pitch_deg:+.1f}°", (255, 215, 110)
+                        else:
+                            st_txt, st_col = f"高速冲刺 · 实测 {speed:.2f} m/s (峰值 {peak_speed:.2f} m/s)", (110, 225, 255)
+                        lines = [
+                            (title, F_TITLE, (255, 255, 255)),
+                            (st_txt, F_BOLD, st_col),
+                            (f"距目标 {dist:4.2f} m  |  偏航误差 {yaw_err_deg:+5.1f}°  |  质心高 {root_z:.3f} m  |  g_ready={g_r:.2f}", F_TEXT, (232, 238, 245)),
+                            (f"{args_cli.tag}  ·  {phys_label}  ·  左腿青 / 右腿橙 · 绿圈=0.16m目标 · 青箭=速度", F_SMALL, (185, 198, 212)),
+                        ]
+                    else:
+                        h_err_cm = 100.0 * abs(root_z - tgt_cur_h)
+                        lines = [
+                            (title, F_TITLE, (255, 255, 255)),
+                            (f"目标高 h={tgt_cur_h:.3f} m  |  实测 {root_z:.3f} m  |  跟踪误差 {h_err_cm:4.2f} cm", F_BOLD, (115, 230, 255)),
+                            (f"XY 漂移 {drift_p0_cm:4.2f} cm  |  俯仰 {pitch_deg:+.1f}°  |  t={step * DT:.2f} s", F_TEXT, (232, 238, 245)),
+                            (f"{args_cli.tag}  ·  {phys_label}  ·  青色腰环=目标重心高度参考面", F_SMALL, (185, 198, 212)),
+                        ]
+
+                    frame = _draw_hud(frame, lines, badge=badge)
+                    last_frame = frame
+                    proc.stdin.write(frame.tobytes())
+                    frames_written += 1
+
+                    if fell_now:
+                        for _ in range(25):
+                            proc.stdin.write(frame.tobytes())
+                            frames_written += 1
+                        break
+                elif fell_now:
                     break
 
                 if kind in ("sprint", "reversal") and arrived_t is not None:
@@ -997,36 +1302,129 @@ def main() -> None:
                     if post_arrive_hold >= sc["post_hold_steps"]:
                         break
 
-            if last_frame is not None and not fell:
+            if proc is not None and last_frame is not None and not fell:
                 for _ in range(12):
                     proc.stdin.write(last_frame.tobytes())
                     frames_written += 1
 
-            row: dict = {"scenario": title, "fell": fell}
+            flags: list[str] = []
+            if fell:
+                flags.append("FAIL_FALL")
+            row: dict = {
+                "id": sc_id,
+                "scenario": title,
+                "fell": fell,
+                "max_abs_pitch_deg": round(max_abs_pitch_deg, 1),
+                "max_abs_roll_deg": round(max_abs_roll_deg, 1),
+            }
             if kind == "quiet_ready":
                 row["max_xy_drift_cm"] = round(max_xy_drift_cm, 2)
                 row["mean_q_leg_rms_rad"] = round(sum(q_rms_list) / max(len(q_rms_list), 1), 4)
+                if max_xy_drift_cm > 10.0:
+                    flags.append("FAIL_READY_DRIFT")
             elif kind == "waist_whip":
                 row["max_xy_drift_cm"] = round(max_xy_drift_cm, 2)
                 row["max_pelvis_yaw_err_deg"] = round(max_yaw_err_deg, 2)
+                if max_xy_drift_cm > 18.0:
+                    flags.append("FAIL_WHIP_DRIFT")
             elif kind in ("sprint", "reversal"):
+                n_act = max(active_steps, 1)
+                both_air_pct = 100.0 * both_air_steps / n_act
+                in_phase_air_pct = 100.0 * in_phase_air_steps / n_act
+                single_stance_pct = 100.0 * single_stance_steps / n_act
+                double_stance_pct = 100.0 * double_stance_steps / n_act
+                max_both_air_s = max_both_air_steps * DT
+                sym_ratio = min(l_air_steps, r_air_steps) / max(l_air_steps, r_air_steps, 1)
+                lead_switches = max(fwd_lead_switches, vel_lead_switches)
+                z_min = min(active_z) if active_z else READY_ROOT_Z
+                z_max = max(active_z) if active_z else READY_ROOT_Z
+                v_p50 = float(np.median(active_speeds)) if active_speeds else 0.0
+                mean_yaw_move = sum(active_yaw_errs) / max(len(active_yaw_errs), 1)
                 row["peak_speed_mps"] = round(peak_speed, 3)
+                row["v_p50_mps"] = round(v_p50, 3)
                 row["arrived_s"] = round(arrived_t, 3) if arrived_t is not None else None
                 if kind == "sprint" and arrived_t is not None:
                     d_init = math.hypot(t_xy[0] - s_xy[0], t_xy[1] - s_xy[1])
                     row["avg_speed_mps"] = round(d_init / max(arrived_t - 0.25, 0.15), 3)
                 row["final_dist_cm"] = round(100.0 * dist, 1)
+                row["both_air_pct"] = round(both_air_pct, 1)
+                row["in_phase_air_pct"] = round(in_phase_air_pct, 1)
+                row["max_both_air_s"] = round(max_both_air_s, 3)
+                row["single_stance_pct"] = round(single_stance_pct, 1)
+                row["double_stance_pct"] = round(double_stance_pct, 1)
+                row["max_stride_span_m"] = round(max_stride_span_m, 3)
+                row["lead_switches"] = int(lead_switches)
+                row["fwd_lead_switches"] = int(fwd_lead_switches)
+                row["alt_touch_count"] = int(alt_touch_count)
+                row["lr_air_sym"] = round(sym_ratio, 2)
+                row["z_min_m"] = round(z_min, 3)
+                row["z_max_m"] = round(z_max, 3)
+                row["mean_yaw_err_move_deg"] = round(mean_yaw_move, 1)
+
+                # Physics-true gait verdicts (allows natural scissored athletic running flight |dLR|>=0.14m,
+                # while catching in-phase kangaroo hopping, double-stance stomping, galloping & limping!)
+                g_ax = sc.get("gait_axis")
+                if g_ax in ("fwd", "back", "rev"):
+                    if in_phase_air_pct > 8.0 or max_both_air_s >= 0.14 or z_max > 0.73:
+                        flags.append("FAIL_KANGAROO_HOP")
+                    if active_steps >= 35 and double_stance_pct > 32.0:
+                        flags.append("FAIL_DOUBLE_STOMP")
+                    if g_ax in ("fwd", "back") and active_steps >= 35 and (alt_touch_count < 3 or lead_switches < 3 or max_stride_span_m < 0.18):
+                        flags.append("FAIL_GALLOP_NO_ALT")
+                else:  # pure lateral badminton chasse
+                    if both_air_pct > 25.0 or max_both_air_s >= 0.12 or z_max > 0.73:
+                        flags.append("FAIL_KANGAROO_HOP")
+                    if active_steps >= 35 and double_stance_pct > 45.0:
+                        flags.append("FAIL_DOUBLE_STOMP")
+                if active_steps >= 35 and sym_ratio < 0.40:
+                    flags.append("FAIL_LIMP")
+                if g_ax in ("fwd", "lat") and mean_yaw_move > 28.0:
+                    flags.append("FAIL_CRAB_YAW")
+                if 100.0 * dist > 35.0:
+                    flags.append("FAIL_NO_ARRIVE")
+
+                row_hdr = (
+                    f"{short_lbl} | v_pk={peak_speed:.2f} v_p50={v_p50:.2f} | "
+                    f"KHop={in_phase_air_pct:.1f}% Air={both_air_pct:.0f}% L+R={double_stance_pct:.0f}% | "
+                    f"Span={max_stride_span_m:.2f}m AltT={alt_touch_count} Sym={sym_ratio:.2f} | "
+                    f"{'PASS' if not flags else ','.join(flags)}"
+                )
+                if sc_sheet_tiles:
+                    sheet_rows.append((row_hdr, sc_sheet_tiles))
+                if sc_stride_tiles:
+                    stride_rows.append((row_hdr, sc_stride_tiles))
             else:
                 rmse_cm = 100.0 * math.sqrt(sum(h_err_sq_steady) / max(len(h_err_sq_steady), 1))
                 row["steady_height_rmse_cm"] = round(rmse_cm, 2)
+                if rmse_cm > 5.0:
+                    flags.append("FAIL_HEIGHT_TRACK")
+
+            row["verdict"] = "PASS" if not flags else "FAIL"
+            row["flags"] = flags
             summary.append(row)
             print(f"[record_2a_pro] {row}", flush=True)
 
-        proc.stdin.close()
-        stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-        rc = proc.wait()
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg failed (rc={rc}): {stderr_out[-400:]}")
+        if proc is not None:
+            proc.stdin.close()
+            stderr_out = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            rc = proc.wait()
+            if rc != 0:
+                raise RuntimeError(f"ffmpeg failed (rc={rc}): {stderr_out[-400:]}")
+
+        all_flags = [f"{r['id']}:{fl}" for r in summary for fl in r.get("flags", [])]
+        overall_verdict = "PASS" if not all_flags else "FAIL"
+        banner_sub = (
+            f"Verdict: {overall_verdict} | Left leg=CYAN, Right leg=ORANGE | "
+            f"Flags: {', '.join(all_flags) if all_flags else 'NONE (ALL 7 SCENARIOS CLEAN)'}"
+        )
+        if sheet_path is not None:
+            if static_sheet_tiles:
+                sheet_rows.append(("S1 Ready / S2 Whip / S7 Height Lunge Snapshots", static_sheet_tiles))
+            _compose_grid_png(sheet_rows, f"Stage 2A Multi-Scenario Visual Audit - {args_cli.tag}", banner_sub, sheet_path)
+            print(f"[record_2a_pro] CONTACT_SHEET: {sheet_path}", flush=True)
+        if stride_path is not None:
+            _compose_grid_png(stride_rows, f"Stage 2A 120ms Close-Up Leg-Stride Forensics - {args_cli.tag}", banner_sub, stride_path)
+            print(f"[record_2a_pro] STRIDE_STRIP: {stride_path}", flush=True)
 
         json_path = out_path.with_suffix(".json")
         with open(json_path, "w", encoding="utf-8") as f:
@@ -1039,16 +1437,20 @@ def main() -> None:
                     "frames": frames_written,
                     "duration_s": round(frames_written / float(args_cli.fps), 2),
                     "elapsed_s": round(time.perf_counter() - t_start, 2),
+                    "overall_verdict": overall_verdict,
+                    "all_flags": all_flags,
+                    "contact_sheet": str(sheet_path) if sheet_path else None,
+                    "stride_strip": str(stride_path) if stride_path else None,
                     "scenarios": summary,
                 },
                 f,
                 indent=2,
                 ensure_ascii=False,
             )
-        size_mb = out_path.stat().st_size / 1e6
+        vid_msg = f"{out_path} ({out_path.stat().st_size / 1e6:.2f} MB)" if (proc is not None and out_path.exists()) else "(no_video)"
         print(
-            f"[record_2a_pro] DONE: {out_path} ({size_mb:.2f} MB, {frames_written} frames, "
-            f"{frames_written / args_cli.fps:.1f}s video in {time.perf_counter() - t_start:.1f}s)",
+            f"[record_2a_pro] DONE [{overall_verdict}]: {vid_msg} | flags={all_flags} | "
+            f"elapsed={time.perf_counter() - t_start:.1f}s",
             flush=True,
         )
     finally:

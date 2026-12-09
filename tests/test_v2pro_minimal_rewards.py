@@ -104,6 +104,55 @@ def test_2a_minimal_braking_envelope_and_anti_crab():
     assert tot[0] > 5.0 * tot[3]
 
 
+def test_2a_minimal_anti_bunny_hop_and_alternating_gait():
+    w = Stage2AMinimalRewardWeights()
+    # [0] clean alternating L<->R runner touchdown (single stance + alt touch + z=0.65m)
+    # [1] scissored athletic running flight (both air 0.08s, |dLR|=0.32m -> ZERO kangaroo hop penalty!)
+    # [2] in-phase kangaroo hop (both air 0.06s, |dLR|=0.02m, z=0.76m -> strong negative penalty!)
+    # [3] bilateral double-stance stomp + dual touchdown slam (L+R glued -> strong negative penalty!)
+    # [4] high-knee marching in place (v=0 -> exact 0 gait!)
+    tot, _, terms, _ = compute_stage2a_minimal_rewards(
+        w=w,
+        dt=0.02,
+        pelvis_vel_p=torch.tensor([[2.2, 0.0, 0.0], [2.2, 0.0, 0.0], [1.6, 0.0, 0.0], [1.4, 0.0, 0.0], [0.0, 0.0, 0.0]]),
+        e_pos_p=torch.tensor([[2.5, 0.0]] * 5),
+        pelvis_yaw=torch.zeros(5),
+        target_pelvis_yaw=torch.zeros(5),
+        root_z_local=torch.tensor([0.65, 0.65, 0.76, 0.64, 0.655]),
+        target_h=torch.full((5,), 0.655),
+        tilt_rad=torch.full((5,), 0.10),
+        trunk_pitch_rad=torch.full((5,), 0.10),
+        q_leg_actual=torch.zeros(5, 12),
+        q_leg_ready=torch.zeros(5, 12),
+        qd_leg=torch.zeros(5, 12),
+        hard_limit_excess_leg=torch.zeros(5, 12),
+        a_leg=torch.zeros(5, 12),
+        prev_a_leg=torch.zeros(5, 12),
+        left_sole_z=torch.tensor([0.0, 0.08, 0.10, 0.0, 0.0]),
+        right_sole_z=torch.tensor([0.08, 0.08, 0.10, 0.0, 0.10]),
+        lfoot_rel_p=torch.tensor([[0.15, 0.10, -0.65], [0.18, 0.10, -0.58], [0.01, 0.10, -0.58], [0.0, 0.10, -0.64], [0.0, 0.10, -0.65]]),
+        rfoot_rel_p=torch.tensor([[-0.15, -0.10, -0.65], [-0.14, -0.10, -0.58], [-0.01, -0.10, -0.58], [0.0, -0.10, -0.64], [0.0, -0.10, -0.65]]),
+        g_ready=torch.zeros(5),
+        active_move=torch.ones(5, dtype=torch.bool),
+        min_dist_so_far=torch.full((5,), 2.55),
+        arrived_event=torch.zeros(5, dtype=torch.bool),
+        fallen=torch.zeros(5, dtype=torch.bool),
+        foot_contact=torch.tensor([[True, False], [False, False], [False, False], [True, True], [True, False]]),
+        both_air_time=torch.tensor([0.0, 0.08, 0.06, 0.0, 0.0]),
+        alt_touch_air=torch.tensor([0.22, 0.0, 0.0, 0.0, 0.22]),
+        dual_touchdown=torch.tensor([False, False, False, True, False]),
+    )
+    assert terms["task_gait"][0].item() > 0.65
+    assert terms["task_gait"][1].item() == 0.0  # scissored Olympic running flight: 0 penalty!
+    assert terms["diag_kangaroo_hop_frac"][1].item() == 0.0
+    assert terms["task_gait"][2].item() < -0.10  # in-phase kangaroo hop: crushed!
+    assert terms["diag_kangaroo_hop_frac"][2].item() == 1.0
+    assert terms["task_gait"][3].item() < -0.60  # double-stance stomp + dual slam: crushed!
+    assert terms["task_gait"][4].item() == 0.0
+    assert terms["task_height"][0].item() > terms["task_height"][2].item()
+    assert tot[0].item() > tot[2].item() + 0.8
+
+
 def test_2b_m3_oob_letgo_hard_zero_and_unified_loss():
     kw = _base_2b_kwargs(2)
     kw["is_letgo"] = torch.tensor([True, True])

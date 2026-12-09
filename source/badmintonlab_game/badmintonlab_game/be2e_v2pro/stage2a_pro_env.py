@@ -101,12 +101,21 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         self._moving_tgt_vel = torch.zeros((self.num_envs, 2), device=self.device)
         self._moving_tgt_yaw_rate = torch.zeros(self.num_envs, device=self.device)
         self._moving_tgt_end_t = torch.zeros(self.num_envs, device=self.device)
+        # Strict L<->R alternating stride & double-flight trackers (eliminates bunny-hopping / galloping!)
+        self._last_touch_foot = torch.zeros(self.num_envs, dtype=torch.int8, device=self.device)  # -1=L, +1=R, 0=none
+        self._both_air_time = torch.zeros(self.num_envs, device=self.device)
+        self._prev_touchdown = torch.zeros((self.num_envs, 2), dtype=torch.bool, device=self.device)
+        self._alt_fresh_time = torch.zeros(self.num_envs, device=self.device)
 
     def _reset_task_state(self, env_ids: torch.Tensor) -> None:
         self._allow_running_swing[env_ids] = torch.rand(len(env_ids), device=self.device) < 0.50
         self._moving_tgt_vel[env_ids] = 0.0
         self._moving_tgt_yaw_rate[env_ids] = 0.0
         self._moving_tgt_end_t[env_ids] = 0.0
+        self._last_touch_foot[env_ids] = 0
+        self._both_air_time[env_ids] = 0.0
+        self._prev_touchdown[env_ids] = False
+        self._alt_fresh_time[env_ids] = 0.0
         super()._reset_task_state(env_ids)
         self.ep_sprint_avg_spd_sum[env_ids] = 0.0
         self.ep_sprint_avg_spd_cnt[env_ids] = 0.0
@@ -383,6 +392,62 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         )
         self.prev_foot_contact.copy_(foot_contact)
 
+        # Strict L<->R alternating step-through & double-flight tracking:
+        # - Simultaneous both-feet-airborne increments _both_air_time (crushes bunny-hopping!).
+        # - On forward sprint (v_x_p > 0.50 m/s), landing foot MUST step past stance foot (kills right-front galloping!).
+        # - On backward retreat (v_x_p < -0.50 m/s), landing foot MUST step behind stance foot; lateral chasse is unconstrained.
+        both_air_now = (~foot_contact[:, 0]) & (~foot_contact[:, 1])
+        self._both_air_time.copy_(
+            torch.where(both_air_now, self._both_air_time + self.step_dt, torch.zeros_like(self._both_air_time))
+        )
+        # Simultaneous dual-foot slam landing (same step or within 20ms = bilateral kangaroo landing, never normal running!)
+        dual_touchdown = (
+            (touchdown[:, 0] & touchdown[:, 1])
+            | (touchdown[:, 0] & self._prev_touchdown[:, 1])
+            | (touchdown[:, 1] & self._prev_touchdown[:, 0])
+        )
+        self._prev_touchdown.copy_(touchdown)
+        l_touch = touchdown[:, 0] & (~dual_touchdown)
+        r_touch = touchdown[:, 1] & (~dual_touchdown)
+        vx_p = pelvis_vel_p[:, 0]
+        fwd_run = vx_p > 0.50
+        back_run = vx_p < -0.50
+        l_step_ok = torch.where(
+            fwd_run,
+            lfoot_rel_p[:, 0] > rfoot_rel_p[:, 0] - 0.02,
+            torch.where(back_run, lfoot_rel_p[:, 0] < rfoot_rel_p[:, 0] + 0.02, torch.ones_like(l_touch)),
+        )
+        r_step_ok = torch.where(
+            fwd_run,
+            rfoot_rel_p[:, 0] > lfoot_rel_p[:, 0] - 0.02,
+            torch.where(back_run, rfoot_rel_p[:, 0] < lfoot_rel_p[:, 0] + 0.02, torch.ones_like(r_touch)),
+        )
+        l_alt = l_touch & (self._last_touch_foot != -1) & l_step_ok
+        r_alt = r_touch & (self._last_touch_foot != 1) & r_step_ok
+        # Confirmed L<->R switch (requires opposite foot to have stepped previously — galloping NEVER triggers this!)
+        true_alt = (l_alt & (self._last_touch_foot == 1)) | (r_alt & (self._last_touch_foot == -1))
+        first_step = (l_alt | r_alt) & (self._last_touch_foot == 0)
+        alt_scale = torch.where(true_alt, torch.ones_like(self._both_air_time), torch.where(first_step, torch.full_like(self._both_air_time, 0.30), torch.zeros_like(self._both_air_time)))
+        alt_touch_air = alt_scale * torch.where(
+            l_alt,
+            self.air_time_on_land[:, 0],
+            torch.where(r_alt, self.air_time_on_land[:, 1], torch.zeros_like(self._both_air_time)),
+        )
+        self._alt_fresh_time.copy_(
+            torch.where(true_alt, torch.full_like(self._alt_fresh_time, 0.65), (self._alt_fresh_time - self.step_dt).clamp_min(0.0))
+        )
+        # Advance alternating foot state ONLY on valid step-through touchdowns (reset to 0 if stopped/both-planted)
+        self._last_touch_foot.copy_(
+            torch.where(
+                l_alt,
+                torch.full_like(self._last_touch_foot, -1),
+                torch.where(r_alt, torch.full_like(self._last_touch_foot, 1), self._last_touch_foot),
+            )
+        )
+        done_or_idle = self.arrived_event | (~self.active_move)
+        self._last_touch_foot.copy_(torch.where(done_or_idle, torch.zeros_like(self._last_touch_foot), self._last_touch_foot))
+        self._alt_fresh_time.copy_(torch.where(done_or_idle, torch.zeros_like(self._alt_fresh_time), self._alt_fresh_time))
+
         brake_pitch_change = brake_progress_quality = completed_brake_quality = None
         brake_pitch_excess_sq = brake_support_impulse_loss = None
         cmd_elapsed = (self.clock - self.cmd_start_clock).clamp_min(0.0)
@@ -471,6 +536,11 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
             cmd_init_dist=self.cmd_init_dist,
             cmd_elapsed_s=cmd_elapsed,
             air_time_on_land=self.air_time_on_land,
+            foot_contact=foot_contact,
+            both_air_time=self._both_air_time,
+            alt_touch_air=alt_touch_air,
+            dual_touchdown=dual_touchdown,
+            alt_fresh_gate=(self._alt_fresh_time > 0.0).float(),
             brake_pitch_change=brake_pitch_change,
             brake_progress_quality=brake_progress_quality,
             completed_brake_quality=completed_brake_quality,
