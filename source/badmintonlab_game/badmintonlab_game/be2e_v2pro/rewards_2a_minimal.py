@@ -62,19 +62,20 @@ class Stage2AMinimalRewardWeights:
     with compact arrival completion + act_gate posture alignment.
     """
 
-    # --- Head 0: Task (B3-Drive-S: 200/200 +-20% robust, 0 CEM falls, mv/yaw=1.88x, arrStd=0.25, SUICIDE=-0.4) ---
-    speed_env: float = 5.5      # dense v_along clamped by physical braking envelope sqrt(2*a_brake*(d-0.04))
+    # --- Head 0: Task (B3-Turbo: super-linear braking-capped speed v + v^2 -> ∫v^2 dt = v_avg * D!) ---
+    speed_env: float = 3.2      # linear v_eff launch gradient (clamped by braking parabola sqrt(2*a_brake*(d-0.04)))
+    speed_quad: float = 2.2     # quadratic v_eff^2 -> ∫v^2 dt = v_avg * D (strictly rewards faster whole-sprint speed!)
     a_brake: float = 8.5        # m/s^2 physical stopping deceleration envelope (clamps to 0 as d -> 0!)
     speed_cap: float = 4.5      # m/s ceiling above T1 physical motor limit
     pos_near: float = 1.8       # exp(-d / 0.25) crisp target funnel (zero far-field statue cushion!)
     pos_stop: float = 1.2       # exp(-d / 0.20) * exp(-v^2 / 0.12) clean stop even when g_ready=0
     progress_best: float = 3.5  # yaw-aligned monotonic meter-by-meter best-distance progress
-    arrive_base: float = 4.5    # ultra-low-variance arrival bonus (arrStd=0.25 -> 4x lower than B2 -> EV_t >= 0.90!)
-    arrive_speed: float = 2.0   # smooth whole-sprint avg_spd bonus from 0.8 m/s upward
+    arrive_base: float = 4.5    # ultra-low-variance arrival bonus (keeps EV_t >= 0.90!)
+    arrive_speed: float = 4.0   # smooth whole-sprint avg_spd bonus from 0.8 m/s upward (rewards fast arrival!)
     arrive_speed_floor: float = 0.80
-    yaw: float = 4.2            # exp(-e_yaw^2 / 0.35) -> crushes crab-walk (20.3) & 180-deg back-turn (22.6)!
+    yaw: float = 4.2            # exp(-e_yaw^2 / 0.35) -> crushes crab-walk & 180-deg back-turn!
     height: float = 1.8         # strict sigma^2=0.015 on lunge/near-goal; bidirectional [0.58, 0.685]m running band!
-    gait_single_stance: float = 2.0  # dense reward for clean single-foot support during active movement (kills double-stomp)
+    gait_single_stance: float = 2.0  # dense reward for clean running stride (single-stance + scissored flight; 0 for hop/stomp)
     gait_alt_touch: float = 5.0      # strict L<->R alternating step-through touchdown reward (0 for kangaroo-hop / gallop!)
     gait_hop_penalty: float = -6.0   # crushes IN-PHASE kangaroo hopping (|dLR|<0.14m in flight) & pogo >0.12s; 0 on scissored running!
     gait_stomp_penalty: float = -2.5 # penalizes bilateral double-stance stomping (L+R glued) while actively sprinting (dist>0.45m)
@@ -171,12 +172,15 @@ def compute_stage2a_minimal_rewards(
     # ready-stand & height-lunge) OR actively moving toward goal (v_along >= 0.7 m/s).
     act_gate = 0.25 + 0.75 * torch.maximum(torch.exp(-dist / 0.50), (v_along / 0.70).clamp(0.0, 1.0))
 
-    # 1. Dense physical braking-envelope speed: instant every-step credit for fast launch & cruise,
-    #    clamping smoothly to 0 as d -> 0 so overshooting earns ZERO extra credit, and tightly yaw-gated
-    #    (0.15 + 0.85 * yaw_k) so crab-walking & 180-deg back-turning earn virtually no speed credit!
+    # 1. Dense super-linear physical braking-envelope speed:
+    #    - Linear v_eff gives steep launch gradient from 0 m/s; quadratic v_eff^2 gives ∫v^2 dt = v_avg * D
+    #      so faster whole-sprint running STRICTLY outscores slow jogging (eliminates speed-blind linear integral!),
+    #      while clamping strictly to sqrt(2*a_brake*(d-0.04)) so overshooting earns ZERO extra credit!
     v_ref = torch.sqrt(2.0 * w.a_brake * (dist - 0.04).clamp_min(0.0)).clamp_max(w.speed_cap)
     v_eff = torch.minimum(v_along.clamp_min(0.0), v_ref)
-    r_speed = dt * alive * upright * active_move.float() * (0.15 + 0.85 * yaw_k) * w.speed_env * v_eff
+    r_speed = dt * alive * upright * active_move.float() * (0.15 + 0.85 * yaw_k) * (
+        w.speed_env * v_eff + w.speed_quad * v_eff.square()
+    )
 
     # 2. Compact near-goal + stop well (zero far-field statue cushion!) + monotonic progress + compact arrival
     r_pos = dt * alive * upright * (
@@ -226,17 +230,6 @@ def compute_stage2a_minimal_rewards(
     double_stance = (l_c & r_c).float()
     both_air = ((~l_c) & (~r_c)).float()
 
-    spd_gait_scale = ((v_along - 0.35) / 1.25).clamp(0.0, 1.0)
-    # Gate dense single-stance credit by confirmed L<->R alternation freshness (0.20 bootstrap -> 1.00 when alternating!)
-    fresh_mult = (0.20 + 0.80 * alt_fresh_gate) if alt_fresh_gate is not None else 1.0
-    r_single = dt * move_gait_gate * w.gait_single_stance * single_stance * spd_gait_scale * fresh_mult
-    if alt_touch_air is not None:
-        r_alt = move_gait_gate * w.gait_alt_touch * (alt_touch_air - 0.08).clamp(0.0, 0.24) * spd_gait_scale
-        alt_step_flag = (alt_touch_air > 0.08).float() * move_gait_gate
-    else:
-        r_alt = torch.zeros_like(r_single)
-        alt_step_flag = torch.zeros_like(r_single)
-
     # Distinguish scissored running flight (|dLR_x| >= 0.14m, natural for >=1.8m/s) from in-phase kangaroo hopping!
     foot_split_x = (lfoot_rel_p[:, 0] - rfoot_rel_p[:, 0]).abs()
     vx_abs = pelvis_vel_p[:, 0].abs()
@@ -249,11 +242,28 @@ def compute_stage2a_minimal_rewards(
         pogo_allow = torch.where(is_sagittal, torch.full_like(both_air_time, 0.12), torch.full_like(both_air_time, 0.06))
         pogo_exc = ((both_air_time - pogo_allow) / 0.06).clamp(0.0, 2.0)
         hop_severity = torch.maximum(in_phase_hop, pogo_exc)
+        scissored_flight = both_air * is_sagittal.float() * (foot_split_x >= 0.14).float() * (both_air_time <= 0.12).float()
     else:
         hop_severity = in_phase_hop
+        scissored_flight = both_air * is_sagittal.float() * (foot_split_x >= 0.14).float()
+
+    # Scale clean-stride & alt-touch credit smoothly up to 3.0+ m/s (never rewards slowing down to jog!)
+    spd_gait_scale = ((v_along - 0.35) / 1.95).clamp(0.0, 1.35)
+    # Credit BOTH single-stance AND scissored athletic flight equally (eliminates jogging-over-sprinting bias!),
+    # strictly gated by confirmed L<->R alternation freshness so galloping earns minimal credit.
+    fresh_mult = (0.20 + 0.80 * alt_fresh_gate) if alt_fresh_gate is not None else 1.0
+    clean_stride = (single_stance + scissored_flight).clamp(0.0, 1.0)
+    r_single = dt * move_gait_gate * w.gait_single_stance * clean_stride * spd_gait_scale * fresh_mult
+    if alt_touch_air is not None:
+        r_alt = move_gait_gate * w.gait_alt_touch * (alt_touch_air - 0.08).clamp(0.0, 0.24) * spd_gait_scale
+        alt_step_flag = (alt_touch_air > 0.08).float() * move_gait_gate
+    else:
+        r_alt = torch.zeros_like(r_single)
+        alt_step_flag = torch.zeros_like(r_single)
+
     sprint_gate = alive * active_move.float() * (dist > 0.45).float() * (speed_xy > 0.45).float()
     r_no_hop = dt * alive * active_move.float() * w.gait_hop_penalty * hop_severity
-    r_no_stomp = dt * sprint_gate * w.gait_stomp_penalty * double_stance * spd_gait_scale
+    r_no_stomp = dt * sprint_gate * w.gait_stomp_penalty * double_stance * spd_gait_scale.clamp_max(1.0)
     if dual_touchdown is not None:
         r_no_dual_land = sprint_gate * w.gait_dual_land_penalty * dual_touchdown.float()
     else:

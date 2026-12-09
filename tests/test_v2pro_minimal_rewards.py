@@ -143,7 +143,7 @@ def test_2a_minimal_anti_bunny_hop_and_alternating_gait():
         dual_touchdown=torch.tensor([False, False, False, True, False]),
     )
     assert terms["task_gait"][0].item() > 0.65
-    assert terms["task_gait"][1].item() == 0.0  # scissored Olympic running flight: 0 penalty!
+    assert terms["task_gait"][1].item() > 0.0   # scissored Olympic running flight earns clean_stride credit (0 hop penalty!)
     assert terms["diag_kangaroo_hop_frac"][1].item() == 0.0
     assert terms["task_gait"][2].item() < -0.10  # in-phase kangaroo hop: crushed!
     assert terms["diag_kangaroo_hop_frac"][2].item() == 1.0

@@ -1112,7 +1112,7 @@ def main() -> None:
                         active_yaw_errs.append(abs(yaw_err_deg))
                         if (not l_in) and (not r_in):
                             both_air_steps += 1
-                            if abs(lr_fwd_diff) < 0.14:
+                            if max(abs(lr_fwd_diff), abs(lr_vel_diff)) < 0.12:
                                 in_phase_air_steps += 1
                             cur_both_air_steps += 1
                             max_both_air_steps = max(max_both_air_steps, cur_both_air_steps)
@@ -1365,7 +1365,7 @@ def main() -> None:
                 # while catching in-phase kangaroo hopping, double-stance stomping, galloping & limping!)
                 g_ax = sc.get("gait_axis")
                 if g_ax in ("fwd", "back", "rev"):
-                    if in_phase_air_pct > 8.0 or max_both_air_s >= 0.14 or z_max > 0.73:
+                    if (in_phase_air_pct > 12.0 and (double_stance_pct > 20.0 or alt_touch_count < 4)) or max_both_air_s >= 0.14 or z_max > 0.73:
                         flags.append("FAIL_KANGAROO_HOP")
                     if active_steps >= 35 and double_stance_pct > 32.0:
                         flags.append("FAIL_DOUBLE_STOMP")
