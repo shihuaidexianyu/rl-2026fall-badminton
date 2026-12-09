@@ -93,6 +93,8 @@ class V2ProStage2BFlatActor(nn.Module):
 
     def __init__(self, action_dim: int = NUM_UPPER_JOINTS + 4, hidden_dims: tuple[int, ...] = (512, 256, 128)) -> None:
         super().__init__()
+        self.body_dim: int = int(STAGE2B_PRO_BODY_DIM)
+        self.strip_end: int = int(STAGE2B_PRO_BODY_DIM + TRAJ_STRIP_DIM)
         self.core = V2ProStage2BActor(
             V2ProStage2BConfig(
                 body_obs_dim=STAGE2B_PRO_BODY_DIM,
@@ -105,9 +107,9 @@ class V2ProStage2BFlatActor(nn.Module):
         )
 
     def forward(self, obs: torch.Tensor) -> torch.Tensor:
-        body_obs = obs[:, :STAGE2B_PRO_BODY_DIM]
-        strip_flat = obs[:, STAGE2B_PRO_BODY_DIM : STAGE2B_PRO_BODY_DIM + TRAJ_STRIP_DIM]
-        opt_feat = obs[:, STAGE2B_PRO_BODY_DIM + TRAJ_STRIP_DIM :]
+        body_obs = obs[:, : self.body_dim]
+        strip_flat = obs[:, self.body_dim : self.strip_end]
+        opt_feat = obs[:, self.strip_end :]
         return self.core(body_obs, strip_flat, opt_feat)
 
 

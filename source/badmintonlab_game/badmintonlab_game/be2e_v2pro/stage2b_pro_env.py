@@ -110,6 +110,7 @@ def make_stage2b_pro_env_cfg(
     cfg.task.subtask_weights = (0.20, 0.45, 0.35) if not use_2c else (0.15, 0.40, 0.45)
     cfg.task.receive_spawn_bounds = feeder_cfg.spawn_bounds
     cfg.task.receive_target_bounds = feeder_cfg.court_bounds
+    cfg.task.receive_dist_init = 5.80 if use_2c else 1.20
     cfg.task.receive_dist_min = 0.0
     cfg.task.receive_dist_max = 5.80
     cfg.task.receive_dist_step = 0.40
@@ -154,6 +155,9 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._shot_legal_in = torch.zeros(n, dtype=torch.bool, device=dev)
         self._shot_fault_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         self._recover_paid = torch.zeros(n, device=dev)
+        self.ep_letgo_total = torch.zeros(n, device=dev)
+        self.ep_letgo_clean = torch.zeros(n, device=dev)
+        self.ep_letgo_touch = torch.zeros(n, device=dev)
         # Re-load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
         if self.cfg.stage2b_base_checkpoint:
             ckpt = torch.load(self.cfg.stage2b_base_checkpoint, map_location=dev, weights_only=False)
@@ -227,6 +231,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
 
         is_letgo = feed["is_letgo"]
         self._is_letgo_shot[ids] = is_letgo
+        self.ep_letgo_total[ids] += is_letgo.float()
         self.i_non_strike[ids] = is_letgo  # Let-go shots (OOB long/wide + opp into-net) -> brake & recover home!
 
         # Estimate incoming velocity near contact target for symmetric target face normal
@@ -240,6 +245,9 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.min_chase_dist[ids] = (self.intercept_anchor_xy[ids] - pelvis_xy).norm(dim=-1)
 
     def _reset_robot_and_task(self, ids: torch.Tensor) -> None:
+        self.ep_letgo_total[ids] = 0.0
+        self.ep_letgo_clean[ids] = 0.0
+        self.ep_letgo_touch[ids] = 0.0
         super()._reset_robot_and_task(ids)
         # 30% dynamic moving/angled opening pose on non-serve receive/rally episodes (cures static-spawn OOD!)
         non_serve = self.subtask[ids] != SUBTASK_2B_SERVE
@@ -270,6 +278,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             self.sim.physics_sim_view.update_articulations_kinematic()
         # Re-sample opening shot aligned with dynamic heading (so body-jam & FH/BH balance stay exact!)
         self.ep_shots_total[d_ids] = (self.ep_shots_total[d_ids] - 1.0).clamp_min(0.0)
+        self.ep_letgo_total[d_ids] = (self.ep_letgo_total[d_ids] - self._is_letgo_shot[d_ids].float()).clamp_min(0.0)
         self._start_receive_shot(d_ids)
         self._refresh_ball_predictions()
 
@@ -553,6 +562,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
 
         letgo_touch = self._is_letgo_shot & self.contact_new & (~self._letgo_paid)
         letgo_clean = self._is_letgo_shot & self.has_landed & (~self.has_contact) & (~self._letgo_paid)
+        self.ep_letgo_clean += letgo_clean.float()
+        self.ep_letgo_touch += letgo_touch.float()
         self._letgo_paid |= letgo_clean | letgo_touch
 
         pelvis_pos_w = data.body_link_pos_w[:, self.waist_id]
@@ -682,6 +693,30 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                     self.ep_up_res_rms_cnt += strike_mask.float()
 
         return total_rew, reward_groups
+
+    def _log_episodes(self, ids: torch.Tensor) -> None:
+        # Temporarily add clean OOB let-go passes to ep_net_clears ONLY for base curriculum advancement so
+        # 12% OOB let-go drills never artificially cap cur_receive_dist, then restore exact hit metrics!
+        saved_clears = self.ep_net_clears[ids].clone()
+        self.ep_net_clears[ids] = saved_clears + self.ep_letgo_clean[ids]
+        super()._log_episodes(ids)
+        self.ep_net_clears[ids] = saved_clears
+
+        log = self._step_log
+        shots = self.ep_shots_total[ids].clamp_min(1.0)
+        log["Hit/net_clear_rate"] = (saved_clears / shots).mean()
+        hittable = (self.ep_shots_total[ids] - self.ep_letgo_total[ids]).clamp_min(0.0)
+        if (hittable > 0.5).any():
+            mh = hittable > 0.5
+            h_den = hittable[mh]
+            log["Hit/hittable_contact_rate"] = (self.ep_contacts[ids][mh] / h_den).mean()
+            log["Hit/hittable_net_clear_rate"] = (saved_clears[mh] / h_den).mean()
+            log["Hit/hittable_land_in_rate"] = (self.ep_land_ins[ids][mh] / h_den).mean()
+        if (self.ep_letgo_total[ids] > 0.5).any():
+            ml = self.ep_letgo_total[ids] > 0.5
+            l_den = self.ep_letgo_total[ids][ml]
+            log["Hit/letgo_clean_rate"] = (self.ep_letgo_clean[ids][ml] / l_den).mean()
+            log["Hit/letgo_touch_rate"] = (self.ep_letgo_touch[ids][ml] / l_den).mean()
 
     def _compute_obs_idx(self, env_ids: torch.Tensor | None) -> dict[str, torch.Tensor]:
         base = super()._compute_obs_idx(env_ids)

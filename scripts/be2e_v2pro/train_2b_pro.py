@@ -248,6 +248,15 @@ def main() -> None:
         if args_cli.resume:
             print(f"[{stage_tag}] Resuming full state from {args_cli.resume}", flush=True)
             runner.load(args_cli.resume)
+            if args_cli.lr is not None:
+                lr_ov = float(args_cli.lr)
+                runner.alg.learning_rate = lr_ov
+                runner.alg.actor_target_lr = lr_ov
+                runner.alg.optimizer.meta["actor_lr"] = lr_ov
+                runner.alg.optimizer.meta["actor_target_lr"] = lr_ov
+                for pg in runner.alg.actor_optimizer.param_groups:
+                    pg["lr"] = lr_ov
+                print(f"[{stage_tag}] Overrode resumed actor LR -> {lr_ov:.5g}", flush=True)
             if args_cli.std_profile is not None:
                 runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
         elif args_cli.init_checkpoint:
