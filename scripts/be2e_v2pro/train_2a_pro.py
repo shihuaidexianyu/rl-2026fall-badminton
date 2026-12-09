@@ -284,14 +284,14 @@ def main() -> None:
     agent_cfg.max_iterations = int(args_cli.max_iterations)
     agent_cfg.save_interval = int(args_cli.save_interval)
     agent_cfg.experiment_name = "v2pro_s1_2a_pro"
-    # Keep Head-0 Task dominant enough to shatter standing-still trap early, while Head-1 protects dual homeostasis
-    agent_cfg.algorithm.head_adv_weights = (1.0, 0.45, 0.06) if (fast_5ms and not args_cli.init_checkpoint) else (1.0, 0.60, 0.08)
+    # Keep Head-0 Task dominant in 5ms pretrain (shatters speed ceilings), tighten Head-1 homeostasis in 1ms exact polish
+    agent_cfg.algorithm.head_adv_weights = (1.0, 0.45, 0.06) if fast_5ms else (1.0, 0.60, 0.08)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
     # Cap adaptive actor LR tightly so converged policies never suffer late-run KL spikes!
-    agent_cfg.algorithm.max_actor_lr = 4.0e-4 if (fast_5ms and not args_cli.init_checkpoint) else 2.2e-4
-    agent_cfg.algorithm.desired_kl = 0.015 if (fast_5ms and not args_cli.init_checkpoint) else 0.010
-    agent_cfg.algorithm.max_kl = 0.040 if (fast_5ms and not args_cli.init_checkpoint) else 0.030
+    agent_cfg.algorithm.max_actor_lr = 4.0e-4 if fast_5ms else 2.2e-4
+    agent_cfg.algorithm.desired_kl = 0.015 if fast_5ms else 0.010
+    agent_cfg.algorithm.max_kl = 0.040 if fast_5ms else 0.030
     if args_cli.critic_warmup_iters is not None:
         agent_cfg.algorithm.critic_warmup_max_iterations = int(args_cli.critic_warmup_iters)
 

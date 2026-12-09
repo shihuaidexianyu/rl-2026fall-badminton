@@ -25,6 +25,7 @@ from dataclasses import dataclass
 import torch
 
 from badmintonlab_game.be2e_v2.rewards_2a import Stage2ARewardWeights, compute_stage2a_rewards
+from badmintonlab_game.skill.contract import wrap_to_pi
 
 
 @dataclass
@@ -36,6 +37,8 @@ class Stage2AProRewardWeights(Stage2ARewardWeights):
     smooth_sprint_braking: bool = False  # avoid premature 2.7m cap^2 braking; rely on anti-whip penalties inside 1.2m
     vel_raw_speed: float = 10.0  # strong monotonic linear gradient all the way from 0 -> 5.5 m/s
     progress_best: float = 8.0  # strong meter-by-meter displacement reward (shatters standing-still trap!)
+    pelvis_yaw_narrow: float = 3.5  # keep yaw discipline proportional to unleashed speed rewards (prevents crab-walking!)
+    pelvis_yaw_wide: float = 1.5
     vel_track_narrow: float = 2.0
     vel_track_wide: float = 2.0
     vel_sigma_frac: float = 0.45
@@ -183,11 +186,19 @@ def compute_stage2a_pro_rewards(
     lean_delta = new_lean - old_lean
     terms["task_lean"] = new_lean
 
-    # 3. Lateral sprint boost (cures 33% lateral speed deficit, applies to both base & unleashed cruise speed!)
-    lat_frac = (e_pos_p[:, 1].abs() / dist.clamp_min(1e-6)).clamp(0.0, 1.0)
+    # 3. Unhackable command-frame lateral sprint boost!
+    #    Compute lateral fraction in the COMMANDED target_pelvis_yaw frame (NOT current pelvis_yaw!)
+    #    and gate by yaw alignment so rotating sideways ~90 deg to "crab-walk" forward sprints earns ZERO bonus.
+    pelvis_yaw = kwargs["pelvis_yaw"]
+    target_pelvis_yaw = kwargs["target_pelvis_yaw"]
+    yaw_err = wrap_to_pi(target_pelvis_yaw - pelvis_yaw)
+    e_cmd_y = -torch.sin(yaw_err) * e_pos_p[:, 0] + torch.cos(yaw_err) * e_pos_p[:, 1]
+    cmd_lat_frac = (e_cmd_y.abs() / dist.clamp_min(1e-6)).clamp(0.0, 1.0)
+    yaw_align = torch.exp(-2.0 * yaw_err.square())
     lat_bonus = (
         w.lateral_speed_boost
-        * lat_frac
+        * cmd_lat_frac
+        * yaw_align
         * active_move.float()
         * (terms["task_vel"].clamp_min(0.0) + t_unleashed.clamp_min(0.0))
     )
