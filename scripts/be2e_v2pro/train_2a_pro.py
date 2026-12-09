@@ -290,13 +290,14 @@ def main() -> None:
     agent_cfg.algorithm.head_adv_weights = (1.0, 0.60, 0.08) if is_polish else (1.0, 0.45, 0.06)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
-    # Auto-scale mini-batches for small local env counts (keeps 16 on rl 16k/32k envs, 4 on local 1k envs)
-    # so small-batch KL noise never crushes adaptive actor_lr down to 1e-5 during local smoke tests.
-    agent_cfg.algorithm.num_mini_batches = max(4, min(16, num_envs // 256))
-    # Cap adaptive actor LR tightly so converged policies never suffer late-run KL spikes!
+    # Keep ~49,152 samples per mini-batch (32k->16, 16k->8, 1k->4) so 16k direct-1ms runs match
+    # 32k gradient variance and do not suffer single-minibatch KL spikes that throttle actor_lr to 1e-4.
+    agent_cfg.algorithm.num_mini_batches = max(4, min(16, num_envs // 2048))
+    # Cap adaptive actor LR at 4e-4 for late-run stability while keeping desired_kl=0.022 / max_kl=0.055
+    # for from-scratch training so adaptive KL does not prematurely cap actor_lr below 4e-4.
     agent_cfg.algorithm.max_actor_lr = 2.2e-4 if (is_polish and args_cli.lr is None) else 4.0e-4
-    agent_cfg.algorithm.desired_kl = 0.010 if (is_polish and args_cli.lr is None) else 0.015
-    agent_cfg.algorithm.max_kl = 0.030 if (is_polish and args_cli.lr is None) else 0.040
+    agent_cfg.algorithm.desired_kl = 0.010 if (is_polish and args_cli.lr is None) else 0.022
+    agent_cfg.algorithm.max_kl = 0.030 if (is_polish and args_cli.lr is None) else 0.055
     if args_cli.critic_warmup_iters is not None:
         agent_cfg.algorithm.critic_warmup_max_iterations = int(args_cli.critic_warmup_iters)
 
@@ -322,6 +323,15 @@ def main() -> None:
         if args_cli.resume:
             print(f"[V2Pro-2A] Resuming full state from {args_cli.resume}", flush=True)
             runner.load(args_cli.resume)
+            if args_cli.lr is not None:
+                lr_ov = float(args_cli.lr)
+                runner.alg.learning_rate = lr_ov
+                runner.alg.actor_target_lr = lr_ov
+                runner.alg.optimizer.meta["actor_lr"] = lr_ov
+                runner.alg.optimizer.meta["actor_target_lr"] = lr_ov
+                for pg in runner.alg.actor_optimizer.param_groups:
+                    pg["lr"] = lr_ov
+                print(f"[V2Pro-2A] Overrode resumed actor LR -> {lr_ov:.5g}", flush=True)
             if args_cli.std_profile is not None:
                 runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
         elif args_cli.init_checkpoint:
