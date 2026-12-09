@@ -81,6 +81,8 @@ def make_stage2b_pro_env_cfg(
     leg_residual_scale: float = 0.0,
     upper_residual_scale: float = 0.0,
     offset_residual_scale: float = 0.0,
+    feeder_cruise_speed: float = 1.75,
+    feeder_react_s: float = 0.32,
 ) -> T1Be2eV2Stage2BEnvCfg:
     """Create production strictly-1ms Stage 2B-Pro / 2C-Pro env config."""
     cfg = T1Be2eV2Stage2BEnvCfg()
@@ -99,7 +101,12 @@ def make_stage2b_pro_env_cfg(
 
     # Richer badminton shot distribution: 20% serve, 45% single receive, 35% chained 2-4 shot multi-rally!
     # Full singles half-court spawn & target bounds + 5.8 m full-diagonal curriculum ceiling (zero OOD!).
-    feeder_cfg = UniversalFeederCfg()
+    feeder_cfg = UniversalFeederCfg(
+        cruise_avg_speed_mps=float(feeder_cruise_speed),
+        react_swing_s=float(feeder_react_s),
+    )
+    cfg.feeder_cruise_speed = float(feeder_cruise_speed)
+    cfg.feeder_react_s = float(feeder_react_s)
     cfg.task.subtask_weights = (0.20, 0.45, 0.35) if not use_2c else (0.15, 0.40, 0.45)
     cfg.task.receive_spawn_bounds = feeder_cfg.spawn_bounds
     cfg.task.receive_target_bounds = feeder_cfg.court_bounds
@@ -129,7 +136,10 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         super()._init_buffers()
         n, dev = self.num_envs, self.device
         self._minimal_rewards = isinstance(self.cfg.rewards, Stage2BMinimalRewardWeights)
-        self.feeder_cfg = UniversalFeederCfg()
+        self.feeder_cfg = UniversalFeederCfg(
+            cruise_avg_speed_mps=float(getattr(self.cfg, "feeder_cruise_speed", 1.75)),
+            react_swing_s=float(getattr(self.cfg, "feeder_react_s", 0.32)),
+        )
         if self._minimal_rewards:
             self.reward_stats = RewardStatsTracker(MINIMAL_2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self._traj_strip_35 = torch.zeros((n, TRAJ_STRIP_DIM), device=dev)
@@ -200,10 +210,12 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
 
         pelvis_xy = self._pelvis_pos_local()[ids, :2]
         pelvis_yaw = self._pelvis_yaw()[ids]
+        pelvis_vel_xy = self.robot.data.body_com_lin_vel_w[ids, self.waist_id, :2]
         feed = sample_universal_badminton_feed(
             pelvis_xy,
             pelvis_yaw,
             self.cur_receive_dist,
+            robot_vel_xy=pelvis_vel_xy,
             cfg=self.feeder_cfg,
         )
         self._launch_shuttle(ids, feed["start"], feed["velocity"])

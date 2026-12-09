@@ -57,9 +57,16 @@ class UniversalFeederCfg:
     court_bounds: tuple[float, float, float, float] = (-6.65, -0.25, -2.58, 2.58)
     # Full singles half-court robot spawn bounds (corners, net, baseline, sidelines)
     spawn_bounds: tuple[float, float, float, float] = (-6.50, -0.65, -2.55, 2.55)
-    # Physical reachability speed guard (preserves 0.38-0.65s blistering shots when close!)
-    max_req_move_speed: float = 2.65
-    min_time_margin: float = 0.22
+    # Real frozen-chassis physical reachability envelope:
+    #   R_reach(t_f) = reach_arm_m + cruise_avg_speed_mps * max(0, t_f - react_swing_s)
+    # Guarantees 97%+ of hitting shots are physically returnable by frozen Booster T1 at true match speed
+    # (no slow-down distortion on 0.45s smashes, zero dead-ball -8 penalty gradient waste!),
+    # plus 3% edge-stretch drills at 1.12 * R_reach for heroic diving saves.
+    reach_arm_m: float = 0.55
+    cruise_avg_speed_mps: float = 1.75
+    react_swing_s: float = 0.32
+    edge_stretch_prob: float = 0.03
+    edge_stretch_mult: float = 1.12
     max_launch_speed: float = 65.0
     # Dynamic receive-spawn perturbation (trains ambushed mid-recovery shots)
     dynamic_spawn_prob: float = 0.30
@@ -138,6 +145,7 @@ def sample_universal_badminton_feed(
     robot_yaw: torch.Tensor,
     cur_receive_dist: float,
     *,
+    robot_vel_xy: torch.Tensor | None = None,
     cfg: UniversalFeederCfg = UniversalFeederCfg(),
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -190,7 +198,28 @@ def sample_universal_badminton_feed(
 
     d_hi_val = max(0.45, float(cur_receive_dist))
     dist_lo = torch.full((n,), 0.15, device=dev, dtype=dtype)
-    dist_hi = torch.full((n,), d_hi_val, device=dev, dtype=dtype)
+    dist_hi_curr = torch.full((n,), d_hi_val, device=dev, dtype=dtype)
+    # Shift reach center slightly along carry-over momentum when robot spawns moving (prevents unfair opposite bullets!)
+    reach_xy = robot_xy if robot_vel_xy is None else (robot_xy + 0.25 * robot_vel_xy)
+    reach_xy = torch.stack(
+        (
+            reach_xy[:, 0].clamp(cfg.court_bounds[0] + 0.15, cfg.court_bounds[1] - 0.15),
+            reach_xy[:, 1].clamp(cfg.court_bounds[2] + 0.15, cfg.court_bounds[3] - 0.15),
+        ),
+        dim=-1,
+    )
+    edge_mult = torch.where(
+        torch.rand(n, device=dev, generator=generator) < float(cfg.edge_stretch_prob),
+        torch.full((n,), float(cfg.edge_stretch_mult), device=dev, dtype=dtype),
+        torch.ones(n, device=dev, dtype=dtype),
+    )
+
+    def _r_reach(tf_sub: torch.Tensor, idx_sub: torch.Tensor, cap: float | None = None) -> torch.Tensor:
+        r_phys = float(cfg.reach_arm_m) + float(cfg.cruise_avg_speed_mps) * (tf_sub - float(cfg.react_swing_s)).clamp_min(0.0)
+        r = torch.minimum(dist_hi_curr[idx_sub], r_phys * edge_mult[idx_sub])
+        if cap is not None:
+            r = r.clamp_max(float(cap))
+        return r.clamp_min(0.35)
 
     start = torch.zeros((n, 3), device=dev, dtype=dtype)
     target = torch.zeros((n, 3), device=dev, dtype=dtype)
@@ -202,9 +231,10 @@ def sample_universal_badminton_feed(
     if m0.any():
         idx = m0.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        d0_hi = dist_hi[idx].clamp_max(2.60)
+        tf0 = _uni(k, 0.55, 1.05, dev, generator)
+        d0_hi = _r_reach(tf0, idx, cap=2.20)
         tx, ty = _select_reachable_target(
-            robot_xy[idx], robot_yaw[idx], (-2.30, -0.25), (-2.58, 2.58),
+            reach_xy[idx], robot_yaw[idx], (-2.30, -0.25), (-2.58, 2.58),
             dist_lo[idx], d0_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
         )
         tz = _uni(k, 0.38, 1.05, dev, generator)
@@ -213,16 +243,17 @@ def sample_universal_badminton_feed(
         sz = _uni(k, 0.55, 1.75, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
-        t_flight[idx] = _uni(k, 0.52, 1.00, dev, generator)
+        t_flight[idx] = tf0
 
-    # ---- Archetype 1: Fast Flat Drive (blistering mid-court exchange within 1-2 steps!) ----
+    # ---- Archetype 1: Fast Flat Drive (true blistering speed, reach-coupled to frozen chassis!) ----
     m1 = arch == ARCH_FAST_DRIVE
     if m1.any():
         idx = m1.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        d1_hi = dist_hi[idx].clamp_max(1.45)
+        tf1 = _uni(k, 0.42, 0.78, dev, generator)
+        d1_hi = _r_reach(tf1, idx, cap=1.45)
         tx, ty = _select_reachable_target(
-            robot_xy[idx], robot_yaw[idx], (-5.80, -1.10), (-2.58, 2.58),
+            reach_xy[idx], robot_yaw[idx], (-5.80, -1.10), (-2.58, 2.58),
             dist_lo[idx], d1_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
         )
         tz = _uni(k, 0.75, 1.65, dev, generator)
@@ -231,16 +262,17 @@ def sample_universal_badminton_feed(
         sz = _uni(k, 1.00, 1.85, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
-        t_flight[idx] = _uni(k, 0.42, 0.76, dev, generator)
+        t_flight[idx] = tf1
 
-    # ---- Archetype 2: Power Steep Smash (reaction defense within 1-2 steps!) ----
+    # ---- Archetype 2: Power Steep Smash (true blistering speed, reach-coupled to frozen chassis!) ----
     m2 = arch == ARCH_POWER_SMASH
     if m2.any():
         idx = m2.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        d2_hi = dist_hi[idx].clamp_max(1.45)
+        tf2 = _uni(k, 0.40, 0.72, dev, generator)
+        d2_hi = _r_reach(tf2, idx, cap=1.35)
         tx, ty = _select_reachable_target(
-            robot_xy[idx], robot_yaw[idx], (-5.80, -1.30), (-2.58, 2.58),
+            reach_xy[idx], robot_yaw[idx], (-5.80, -1.30), (-2.58, 2.58),
             dist_lo[idx], d2_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
         )
         tz = _uni(k, 0.42, 1.25, dev, generator)
@@ -249,19 +281,18 @@ def sample_universal_badminton_feed(
         sz = _uni(k, 1.75, 2.40, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
-        t_flight[idx] = _uni(k, 0.40, 0.72, dev, generator)
+        t_flight[idx] = tf2
 
     # ---- Archetype 3: Body-Jam (Directly at Robot Torso/Midline, free FH/BH) ----
     m3 = arch == ARCH_BODY_JAM
     if m3.any():
         idx = m3.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        # Target directly in front of / on robot chest in heading frame: local_x in [-0.20, +0.42], |local_y| <= 0.22
         lx = _uni(k, -0.20, 0.42, dev, generator)
         ly = _uni(k, -0.22, 0.22, dev, generator)
         cy, sy_r = robot_yaw[idx].cos(), robot_yaw[idx].sin()
-        tx = (robot_xy[idx, 0] + cy * lx - sy_r * ly).clamp(cfg.court_bounds[0], cfg.court_bounds[1])
-        ty = (robot_xy[idx, 1] + sy_r * lx + cy * ly).clamp(cfg.court_bounds[2], cfg.court_bounds[3])
+        tx = (reach_xy[idx, 0] + cy * lx - sy_r * ly).clamp(cfg.court_bounds[0], cfg.court_bounds[1])
+        ty = (reach_xy[idx, 1] + sy_r * lx + cy * ly).clamp(cfg.court_bounds[2], cfg.court_bounds[3])
         tz = _uni(k, 0.65, 1.55, dev, generator)
         sx = _uni(k, 1.20, 5.50, dev, generator)
         sy = _uni(k, -2.55, 2.55, dev, generator)
@@ -270,14 +301,17 @@ def sample_universal_badminton_feed(
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
         t_flight[idx] = _uni(k, 0.42, 0.85, dev, generator)
 
-    # ---- Archetype 4: Deep High Clear / Defensive Lift (steep near-vertical descent) ----
+    # ---- Archetype 4: Deep High Clear / Defensive Lift (long 1.35-2.10s -> 1.5-3.6m cross-court chases!) ----
     m4 = arch == ARCH_HIGH_CLEAR
     if m4.any():
         idx = m4.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
+        tf4 = _uni(k, 1.35, 2.10, dev, generator)
+        d4_hi = _r_reach(tf4, idx)
+        d4_lo = (0.50 * d4_hi).clamp_min(0.15)
         tx, ty = _select_reachable_target(
-            robot_xy[idx], robot_yaw[idx], (-6.65, -3.60), (-2.58, 2.58),
-            dist_lo[idx], dist_hi[idx], side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            reach_xy[idx], robot_yaw[idx], (-6.65, -3.60), (-2.58, 2.58),
+            d4_lo, d4_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
         )
         tz = _uni(k, 1.05, 1.92, dev, generator)
         sx = _uni(k, 0.45, 6.65, dev, generator)
@@ -285,17 +319,20 @@ def sample_universal_badminton_feed(
         sz = _uni(k, 0.42, 1.65, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
-        t_flight[idx] = _uni(k, 1.30, 2.10, dev, generator)
+        t_flight[idx] = tf4
 
-    # ---- Archetype 5: Omnidirectional All-Court Free-3D ----
+    # ---- Archetype 5: Omnidirectional All-Court Free-3D (reach-coupled to true flight time!) ----
     m5 = arch == ARCH_ALL_COURT
     if m5.any():
         idx = m5.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
+        tf5 = _uni(k, 0.65, 1.85, dev, generator)
+        d5_hi = _r_reach(tf5, idx)
+        d5_lo = (0.35 * d5_hi).clamp_min(0.15)
         tx, ty = _select_reachable_target(
-            robot_xy[idx], robot_yaw[idx], (cfg.court_bounds[0], cfg.court_bounds[1]),
+            reach_xy[idx], robot_yaw[idx], (cfg.court_bounds[0], cfg.court_bounds[1]),
             (cfg.court_bounds[2], cfg.court_bounds[3]),
-            dist_lo[idx], dist_hi[idx], side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            d5_lo, d5_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
         )
         tz = _uni(k, 0.38, 1.92, dev, generator)
         sx = _uni(k, 0.40, 6.70, dev, generator)
@@ -303,7 +340,7 @@ def sample_universal_badminton_feed(
         sz = _uni(k, 0.45, 2.40, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
-        t_flight[idx] = _uni(k, 0.48, 1.65, dev, generator)
+        t_flight[idx] = tf5
 
     # ---- Archetype 6: Complete Let-Go Drills (OOB Long + OOB Wide L/R + Opp Into-Net) ----
     m6 = arch == ARCH_LETGO
@@ -357,12 +394,12 @@ def sample_universal_badminton_feed(
             torch.where(is_wide, torch.full((k,), 2, device=dev, dtype=torch.long), torch.full((k,), 3, device=dev, dtype=torch.long)),
         )
 
-    # Physical reachability guard for hitting archetypes: preserves fast 0.38-0.65s shots when close!
+    # Safety floor: ensure even wall-clamped / repaired hitting shots stay inside physical reachability
     is_hit = ~is_letgo
-    actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)
-    if cfg.max_req_move_speed > 0.0:
-        min_t = actual_dist / float(cfg.max_req_move_speed) + float(cfg.min_time_margin)
-        t_flight = torch.where(is_hit, torch.maximum(t_flight, min_t).clamp(0.36, 2.35), t_flight)
+    actual_dist = (target[:, :2] - reach_xy).norm(dim=-1)
+    d_run = (actual_dist - float(cfg.reach_arm_m)).clamp_min(0.0)
+    min_t_phys = float(cfg.react_swing_s) + d_run / max(float(cfg.cruise_avg_speed_mps) * 1.15, 0.5)
+    t_flight = torch.where(is_hit, torch.maximum(t_flight, min_t_phys).clamp(0.38, 2.25), t_flight)
 
     # Exact aerodynamic inverse-ballistics solve
     vel, res = solve_launch(start, target, t_flight, iters=5, dt=0.04)
@@ -382,15 +419,14 @@ def sample_universal_badminton_feed(
         s_fix = start[b_ids].clone()
         s_fix[:, 2] = s_fix[:, 2].clamp_min(1.75)
         horiz = (target[b_ids, :2] - s_fix[:, :2]).norm(dim=-1)
-        t_fix = torch.maximum(t_flight[b_ids] + 0.28, horiz / 8.5).clamp(max=2.35)
+        t_fix = torch.maximum(t_flight[b_ids] + 0.25, horiz / 8.5).clamp(max=2.25)
         v_fix, r_fix = solve_launch(s_fix, target[b_ids], t_fix, iters=5, dt=0.04)
         start[b_ids] = s_fix
         t_flight[b_ids] = t_fix
         vel[b_ids] = v_fix
         res[b_ids] = r_fix
 
-        # Second safety repair: pull into the minimum-energy aerodynamic flight window [0.85, 1.55]s
-        # (under shuttle drag, both too-short AND too-long >1.9s flights require >55 m/s launch speed!)
+        # Second safety repair: pull into minimum-energy window while NEVER shrinking below min_t_phys!
         clear2, _ = _net_clear_incoming(start[b_ids], vel[b_ids])
         spd2 = vel[b_ids].norm(dim=-1)
         still_bad = (
@@ -405,7 +441,8 @@ def sample_universal_badminton_feed(
             s_fix2[:, 0] = s_fix2[:, 0].clamp(1.40, 6.20)
             s_fix2[:, 2] = 2.05
             horiz2 = (target[sb_ids, :2] - s_fix2[:, :2]).norm(dim=-1)
-            t_fix2 = (horiz2 / 7.8).clamp(0.85, 1.55)
+            t_aero = (horiz2 / 7.8).clamp(0.85, 1.65)
+            t_fix2 = torch.where(is_hit[sb_ids], torch.maximum(t_aero, min_t_phys[sb_ids]).clamp(max=2.25), t_aero)
             v_fix2, r_fix2 = solve_launch(s_fix2, target[sb_ids], t_fix2, iters=6, dt=0.04)
             start[sb_ids] = s_fix2
             t_flight[sb_ids] = t_fix2

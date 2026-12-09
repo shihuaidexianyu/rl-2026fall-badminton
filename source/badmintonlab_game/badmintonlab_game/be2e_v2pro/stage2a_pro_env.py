@@ -67,8 +67,8 @@ def make_stage2a_pro_env_cfg(
 
     # Uncap speed ceiling above Booster T1's physical actuator limit so motor/kinematics set true max speed!
     cfg.task.speed_caps = (5.5, 5.5, 5.5)
-    # Badminton-realistic task mix: 62% sprint/brake/retarget, 20% height-lunge (0.52-0.72m), 18% ready-stand
-    cfg.task.subtask_weights = (0.62, 0.20, 0.18)
+    # Full anti-OOD badminton task mix: 64% sprint/micro/moving-target, 20% wide-yaw lunge, 16% ready-stand
+    cfg.task.subtask_weights = (0.64, 0.20, 0.16)
     cfg.task.face_net_prob = 0.30
     cfg.task.face_travel_prob = 0.50
     cfg.task.retarget_prob = 0.45
@@ -96,11 +96,74 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         self.reward_stats = RewardStatsTracker(term_names, GROUP_NAMES, self.device)
         self.ep_sprint_avg_spd_sum = torch.zeros(self.num_envs, device=self.device)
         self.ep_sprint_avg_spd_cnt = torch.zeros(self.num_envs, device=self.device)
+        # Anti-OOD footwork buffers: running-swing disturbance flag + continuous moving-target tracking
+        self._allow_running_swing = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self._moving_tgt_vel = torch.zeros((self.num_envs, 2), device=self.device)
+        self._moving_tgt_yaw_rate = torch.zeros(self.num_envs, device=self.device)
+        self._moving_tgt_end_t = torch.zeros(self.num_envs, device=self.device)
 
     def _reset_task_state(self, env_ids: torch.Tensor) -> None:
+        self._allow_running_swing[env_ids] = torch.rand(len(env_ids), device=self.device) < 0.50
+        self._moving_tgt_vel[env_ids] = 0.0
+        self._moving_tgt_yaw_rate[env_ids] = 0.0
+        self._moving_tgt_end_t[env_ids] = 0.0
         super()._reset_task_state(env_ids)
         self.ep_sprint_avg_spd_sum[env_ids] = 0.0
         self.ep_sprint_avg_spd_cnt[env_ids] = 0.0
+
+    def _pre_physics_step(self, actions: torch.Tensor) -> None:
+        self.prev_a_leg.copy_(self.a_leg)
+        self.a_leg.copy_(actions)
+        q_leg = self.contract.leg_action_to_target(self.a_leg)
+        q_upper = self.upper_disturb.step(self.clock)
+        dist_now = (self.target_xy - self._pelvis_pos_local()[:, :2]).norm(dim=-1)
+        # 50% of far sprints keep static anchor for maximum unobstructed speed;
+        # 50% keep live running-swing upper-body torque even at dist > 0.85m (eliminates running-windup OOD!).
+        far_freeze = (self.subtask == SUBTASK_SPRINT_STOP) & (dist_now > 0.85) & (~self._allow_running_swing)
+        if far_freeze.any():
+            anchor = self.upper_disturb.q_anchor_upper.unsqueeze(0)
+            q_upper = torch.where(far_freeze.unsqueeze(-1), anchor, q_upper)
+        self.q_upper_target.copy_(q_upper)
+        self.q_target.copy_(self.contract.compose_full_targets(q_leg, q_upper))
+
+    def _update_commands(self) -> None:
+        # Advance continuous moving-target trajectories (simulates Stage 2B 50 Hz 4D offset tracking)
+        moving = (self.subtask == SUBTASK_SPRINT_STOP) & (self.clock < self._moving_tgt_end_t) & (~self.fallen)
+        if moving.any():
+            m_ids = moving.nonzero(as_tuple=False).squeeze(-1)
+            x_lo, x_hi, y_lo, y_hi = self.cfg.task.sprint_bounds
+            nxt_xy = self.target_xy[m_ids] + self._moving_tgt_vel[m_ids] * self.step_dt
+            # Reflect smoothly off court bounds so moving target never sticks on a wall
+            hit_x = (nxt_xy[:, 0] < x_lo + 0.3) | (nxt_xy[:, 0] > x_hi - 0.3)
+            hit_y = (nxt_xy[:, 1] < y_lo + 0.3) | (nxt_xy[:, 1] > y_hi - 0.3)
+            self._moving_tgt_vel[m_ids, 0] = torch.where(hit_x, -self._moving_tgt_vel[m_ids, 0], self._moving_tgt_vel[m_ids, 0])
+            self._moving_tgt_vel[m_ids, 1] = torch.where(hit_y, -self._moving_tgt_vel[m_ids, 1], self._moving_tgt_vel[m_ids, 1])
+            nxt_xy[:, 0] = nxt_xy[:, 0].clamp(x_lo + 0.2, x_hi - 0.2)
+            nxt_xy[:, 1] = nxt_xy[:, 1].clamp(y_lo + 0.2, y_hi - 0.2)
+            self.target_xy[m_ids] = nxt_xy
+            self.target_yaw[m_ids] = wrap_to_pi(self.target_yaw[m_ids] + self._moving_tgt_yaw_rate[m_ids] * self.step_dt)
+            cur_d = (nxt_xy - self._pelvis_pos_local()[m_ids, :2]).norm(dim=-1)
+            self.min_dist_so_far[m_ids] = torch.maximum(self.min_dist_so_far[m_ids], cur_d)
+        super()._update_commands()
+
+    def _sample_lunge_target(self, ids: torch.Tensor) -> None:
+        super()._sample_lunge_target(ids)
+        # Upgrade lunge coverage: extend reach up to 2.2 m and widen yaw to +-1.55 rad (+-89 deg)
+        # to match Stage 2B-Pro's widened +-95 deg 4D offset & height-linked net/backhand lunges!
+        k, dev = len(ids), self.device
+        tcfg = self.cfg.task
+        pelvis_xy = self._pelvis_pos_local()[ids, :2]
+        x_lo, x_hi, y_lo, y_hi = tcfg.sprint_bounds
+        dist = torch.rand(k, device=dev) * 2.20
+        ang = torch.rand(k, device=dev) * (2.0 * math.pi)
+        target = pelvis_xy + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
+        target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
+        target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
+        self.target_xy[ids] = target
+        self.target_yaw[ids] = (torch.rand(k, device=dev) * 2.0 - 1.0) * 1.55
+        init_dist = (target - pelvis_xy).norm(dim=-1)
+        self.min_dist_so_far[ids] = init_dist
+        self.cmd_init_dist[ids] = init_dist
 
     def _log_episodes(self, env_ids: torch.Tensor) -> None:
         super()._log_episodes(env_ids)
@@ -118,12 +181,12 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
 
     def _reset_robot(self, env_ids: torch.Tensor) -> None:
         super()._reset_robot(env_ids)
-        # 30% dynamic moving/angled start on non-stand episodes (trains instant recovery from any 360-deg pose & velocity!)
+        # 25% dynamic moving/angled start on non-stand episodes (trains instant recovery from any 360-deg pose & velocity!)
         non_stand = self.subtask[env_ids] != SUBTASK_READY_STAND
         if not non_stand.any():
             return
         ns_ids = env_ids[non_stand]
-        dyn_mask = torch.rand(len(ns_ids), device=self.device) < 0.30
+        dyn_mask = torch.rand(len(ns_ids), device=self.device) < 0.25
         if not dyn_mask.any():
             return
         d_ids = ns_ids[dyn_mask]
@@ -148,22 +211,40 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         pelvis_xy = self._pelvis_pos_local()[ids, :2]
         x_lo, x_hi, y_lo, y_hi = tcfg.sprint_bounds
 
-        # Fresh sprint mix: 20% micro-adjustment (0.25-1.0m), 25% pure-lateral, 55% full-court omnidirectional
-        # Mid-sprint retarget mix: 25% emergency-stop, 25% pure-lateral, 15% micro-adjust, 35% full-court reversal
+        # Fresh sprint mix (64% subtask):
+        #   16% micro-adjust + pivot-in-place (0.00-1.00m), 10% continuous moving target,
+        #   24% pure-lateral (1.8-3.6m), 50% full-court omnidirectional sprint (1.0-6.5m).
+        # Mid-sprint retarget mix:
+        #   25% emergency dead-stop, 25% pure-lateral cut, 15% micro-adjust/pivot, 35% full-court reversal.
+        self._moving_tgt_vel[ids] = 0.0
+        self._moving_tgt_yaw_rate[ids] = 0.0
+        self._moving_tgt_end_t[ids] = 0.0
+
         u_mode = torch.rand(k, device=dev)
         if allow_retarget:
             is_emergency_stop = torch.zeros(k, dtype=torch.bool, device=dev)
-            is_micro_adj = u_mode < 0.20
-            is_pure_lat = (~is_micro_adj) & (u_mode < 0.45)
+            is_micro_adj = u_mode < 0.16
+            is_moving_tgt = (~is_micro_adj) & (u_mode < 0.26)
+            is_pure_lat = (~is_micro_adj) & (~is_moving_tgt) & (u_mode < 0.50)
         else:
             is_emergency_stop = u_mode < 0.25
             is_pure_lat = (~is_emergency_stop) & (u_mode < 0.50)
             is_micro_adj = (~is_emergency_stop) & (~is_pure_lat) & (u_mode < 0.65)
+            is_moving_tgt = torch.zeros(k, dtype=torch.bool, device=dev)
 
         d_lo, d_hi = tcfg.sprint_dist_range
         dist = d_lo + torch.rand(k, device=dev) * (d_hi - d_lo)
-        micro_dist = 0.25 + torch.rand(k, device=dev) * 0.75  # 0.25 - 1.00 m crisp footwork micro-adjustments!
+        # Split micro_adjust into 30% pivot-in-place (0.00-0.25m, +-45..180 deg) + 70% micro-step (0.25-1.00m)
+        is_pivot = is_micro_adj & (torch.rand(k, device=dev) < 0.30)
+        micro_dist = torch.where(
+            is_pivot,
+            torch.rand(k, device=dev) * 0.25,
+            0.25 + torch.rand(k, device=dev) * 0.75,
+        )
         dist = torch.where(is_micro_adj, micro_dist, dist)
+        # Moving targets start 0.4-1.6m away and drift continuously for 1.5-2.5s before stopping cleanly
+        mv_init_d = 0.40 + torch.rand(k, device=dev) * 1.20
+        dist = torch.where(is_moving_tgt, mv_init_d, dist)
         ang = torch.rand(k, device=dev) * (2.0 * math.pi)
         target = pelvis_xy + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
 
@@ -177,6 +258,15 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         target = torch.where(is_emergency_stop.unsqueeze(-1), pelvis_xy, target)
         target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
         target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
+
+        if is_moving_tgt.any():
+            m_ids = ids[is_moving_tgt]
+            km = len(m_ids)
+            mv_spd = 0.40 + torch.rand(km, device=dev) * 0.90  # 0.40 - 1.30 m/s smooth target drift
+            mv_ang = (torch.rand(km, device=dev) * 2.0 - 1.0) * math.pi
+            self._moving_tgt_vel[m_ids] = torch.stack((mv_spd * mv_ang.cos(), mv_spd * mv_ang.sin()), dim=-1)
+            self._moving_tgt_yaw_rate[m_ids] = (torch.rand(km, device=dev) * 2.0 - 1.0) * 0.45
+            self._moving_tgt_end_t[m_ids] = self.clock[m_ids] + 1.50 + torch.rand(km, device=dev) * 1.00
 
         delta = target - pelvis_xy
         delta_dist = delta.norm(dim=-1)
@@ -204,20 +294,32 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
             side_shuffle_yaw,
             torch.where(u_yaw < 0.80, torch.zeros_like(rand_yaw), travel_yaw),
         )
-        # Micro-adjustments: 60% face-net (quick split-step), 40% angled strike stance (+-32..85 deg)
+        # Pivot-in-place: crisp large-angle turn (+-45..180 deg); Micro-step: 60% face-net, 40% strike stance (+-32..85 deg)
         micro_side = torch.where(torch.rand(k, device=dev) < 0.5, 1.0, -1.0)
-        micro_yaw = torch.where(
+        pivot_yaw = wrap_to_pi(self._pelvis_yaw()[ids] + micro_side * (0.78 + torch.rand(k, device=dev) * 2.36))
+        micro_step_yaw = torch.where(
             u_yaw < 0.60,
             torch.zeros_like(rand_yaw),
             micro_side * (0.55 + torch.rand(k, device=dev) * 0.90),
         )
+        micro_yaw = torch.where(is_pivot, pivot_yaw, micro_step_yaw)
         target_yaw = torch.where(is_micro_adj, micro_yaw, torch.where(long_retreat, retreat_yaw, default_yaw))
         target_yaw = torch.where(is_emergency_stop, torch.zeros_like(target_yaw), target_yaw)
 
+        # Sprint + dynamic height coupling (20% of sprints carry active low-lunge or high-prep target_h!)
+        h_lo, h_hi = tcfg.height_range
+        dyn_h_mask = (~is_emergency_stop) & (torch.rand(k, device=dev) < 0.20)
+        low_lunge_h = h_lo + torch.rand(k, device=dev) * (0.60 - h_lo)
+        high_prep_h = 0.68 + torch.rand(k, device=dev) * (h_hi - 0.68)
+        dyn_h = torch.where(torch.rand(k, device=dev) < 0.65, low_lunge_h, high_prep_h)
+        target_h = torch.where(dyn_h_mask, dyn_h, torch.full((k,), tcfg.nominal_height, device=dev))
+
         self.target_xy[ids] = target
         self.target_yaw[ids] = target_yaw
-        self.target_h[ids] = tcfg.nominal_height
-        self.i_non_strike[ids] = torch.rand(k, device=dev) < tcfg.sprint_non_strike_prob
+        self.target_h[ids] = target_h
+        # Keep i_non_strike=False whenever target_h deviates from READY_ROOT_Z so ready attractor never fights lunges!
+        base_non_strike = torch.rand(k, device=dev) < tcfg.sprint_non_strike_prob
+        self.i_non_strike[ids] = base_non_strike & ((target_h - tcfg.nominal_height).abs() <= 0.01) & (~is_moving_tgt)
         init_dist = (target - pelvis_xy).norm(dim=-1)
         self.min_dist_so_far[ids] = init_dist
         self.cmd_init_dist[ids] = init_dist

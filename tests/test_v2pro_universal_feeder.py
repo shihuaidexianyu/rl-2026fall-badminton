@@ -70,9 +70,13 @@ def test_universal_feeder_full_court_3d_coverage_and_physics():
     assert float((target[hit, 0] > -0.60).float().mean().item()) > 0.02
     assert float((target[hit, 0] < -6.20).float().mean().item()) > 0.03
     assert float((target[hit, 1].abs() > 2.35).float().mean().item()) > 0.05
-    # Full-court diagonal sprints (>4.0m) covered!
+    # Full-court long chases (>2.5m) covered AND strictly inside frozen-chassis physical reachability!
     d_hit = (target[hit, :2] - robot_xy[hit]).norm(dim=-1)
-    assert float((d_hit > 4.0).float().mean().item()) > 0.06
+    assert float((d_hit > 2.5).float().mean().item()) > 0.05
+    # Physical reachability invariant: >=95% of hitting shots require <= 2.10 m/s avg chassis speed (zero dead balls!)
+    d_run = (d_hit - cfg.reach_arm_m).clamp_min(0.0)
+    req_spd = d_run / (tf[hit] - cfg.react_swing_s).clamp_min(0.05)
+    assert float((req_spd <= 2.10).float().mean().item()) >= 0.95, f"Too many unreachable shots: {(req_spd<=2.10).float().mean():.3f}"
 
     # 4. Blistering fast shots (<0.70s) AND high clears (>1.40s) BOTH covered!
     assert float((tf[hit] < 0.70).float().mean().item()) > 0.10
