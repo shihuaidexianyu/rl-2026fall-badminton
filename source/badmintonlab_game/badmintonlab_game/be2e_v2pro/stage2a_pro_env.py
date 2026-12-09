@@ -16,7 +16,9 @@ from __future__ import annotations
 import math
 
 import torch
+from isaaclab.utils.math import quat_from_euler_xyz
 
+from badmintonlab_game.be2e_v2.ready_anchor import READY_PITCH_RAD
 from badmintonlab_game.be2e_v2.rewards_2a import (
     RewardStatsTracker,
     anticipated_brake_quality,
@@ -27,6 +29,7 @@ from badmintonlab_game.be2e_v2.rewards_2a import (
 )
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2a_cfg import (
+    SUBTASK_READY_STAND,
     SUBTASK_SPRINT_STOP,
     T1Be2eV2Stage2AEnvCfg,
     T1Be2eV2Stage2AFastEnvCfg,
@@ -113,19 +116,54 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
                 self.ep_sprint_avg_spd_sum[ran][has_avg] / self.ep_sprint_avg_spd_cnt[ran][has_avg]
             ).mean()
 
+    def _reset_robot(self, env_ids: torch.Tensor) -> None:
+        super()._reset_robot(env_ids)
+        # 30% dynamic moving/angled start on non-stand episodes (trains instant recovery from any 360-deg pose & velocity!)
+        non_stand = self.subtask[env_ids] != SUBTASK_READY_STAND
+        if not non_stand.any():
+            return
+        ns_ids = env_ids[non_stand]
+        dyn_mask = torch.rand(len(ns_ids), device=self.device) < 0.30
+        if not dyn_mask.any():
+            return
+        d_ids = ns_ids[dyn_mask]
+        m, dev = len(d_ids), self.device
+        state = self.robot.data.root_state_w[d_ids].clone()
+        roll = (torch.rand(m, device=dev) * 2.0 - 1.0) * 0.03
+        pitch = READY_PITCH_RAD + (torch.rand(m, device=dev) * 2.0 - 1.0) * 0.04
+        yaw = (torch.rand(m, device=dev) * 2.0 - 1.0) * math.pi  # full 360-deg heading!
+        z_local = 0.59 + torch.rand(m, device=dev) * 0.08  # safe athletic crouch range [0.59, 0.67] m
+        v_spd = 0.20 + torch.rand(m, device=dev) * 0.65  # 0.20 - 0.85 m/s recoverable carry-over momentum
+        v_ang = (torch.rand(m, device=dev) * 2.0 - 1.0) * math.pi
+        state[:, 2] = self.scene.env_origins[d_ids, 2] + z_local
+        state[:, 3:7] = quat_from_euler_xyz(roll, pitch, yaw)
+        state[:, 7] = v_spd * v_ang.cos()
+        state[:, 8] = v_spd * v_ang.sin()
+        state[:, 9:] = 0.0
+        self.robot.write_root_state_to_sim(state, env_ids=d_ids)
+
     def _sample_sprint_target(self, ids: torch.Tensor, *, allow_retarget: bool) -> None:
         k, dev = len(ids), self.device
         tcfg = self.cfg.task
         pelvis_xy = self._pelvis_pos_local()[ids, :2]
         x_lo, x_hi, y_lo, y_hi = tcfg.sprint_bounds
 
-        # 25% dedicated pure-lateral drills, 20% emergency-stop on retarget, 55% full-court omnidirectional
+        # Fresh sprint mix: 20% micro-adjustment (0.25-1.0m), 25% pure-lateral, 55% full-court omnidirectional
+        # Mid-sprint retarget mix: 25% emergency-stop, 25% pure-lateral, 15% micro-adjust, 35% full-court reversal
         u_mode = torch.rand(k, device=dev)
-        is_emergency_stop = (not allow_retarget) & (u_mode < 0.25)
-        is_pure_lat = (~is_emergency_stop) & (u_mode < (0.50 if not allow_retarget else 0.28))
+        if allow_retarget:
+            is_emergency_stop = torch.zeros(k, dtype=torch.bool, device=dev)
+            is_micro_adj = u_mode < 0.20
+            is_pure_lat = (~is_micro_adj) & (u_mode < 0.45)
+        else:
+            is_emergency_stop = u_mode < 0.25
+            is_pure_lat = (~is_emergency_stop) & (u_mode < 0.50)
+            is_micro_adj = (~is_emergency_stop) & (~is_pure_lat) & (u_mode < 0.65)
 
         d_lo, d_hi = tcfg.sprint_dist_range
         dist = d_lo + torch.rand(k, device=dev) * (d_hi - d_lo)
+        micro_dist = 0.25 + torch.rand(k, device=dev) * 0.75  # 0.25 - 1.00 m crisp footwork micro-adjustments!
+        dist = torch.where(is_micro_adj, micro_dist, dist)
         ang = torch.rand(k, device=dev) * (2.0 * math.pi)
         target = pelvis_xy + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
 
@@ -166,7 +204,14 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
             side_shuffle_yaw,
             torch.where(u_yaw < 0.80, torch.zeros_like(rand_yaw), travel_yaw),
         )
-        target_yaw = torch.where(long_retreat, retreat_yaw, default_yaw)
+        # Micro-adjustments: 60% face-net (quick split-step), 40% angled strike stance (+-32..85 deg)
+        micro_side = torch.where(torch.rand(k, device=dev) < 0.5, 1.0, -1.0)
+        micro_yaw = torch.where(
+            u_yaw < 0.60,
+            torch.zeros_like(rand_yaw),
+            micro_side * (0.55 + torch.rand(k, device=dev) * 0.90),
+        )
+        target_yaw = torch.where(is_micro_adj, micro_yaw, torch.where(long_retreat, retreat_yaw, default_yaw))
         target_yaw = torch.where(is_emergency_stop, torch.zeros_like(target_yaw), target_yaw)
 
         self.target_xy[ids] = target

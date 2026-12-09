@@ -17,9 +17,13 @@ Upgrades ``T1Be2eV2Stage2BEnv`` (strictly 1 ms x 20 ``eval-play`` physics) with:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
+from isaaclab.utils.math import quat_from_euler_xyz
 
+from badmintonlab_game.be2e import ball_feeder as BF
 from badmintonlab_game.be2e import ball_state as BS
 from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e_v2.obs_2b import (
@@ -29,11 +33,15 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     decode_dual_residual,
     decode_leg_residual,
 )
-from badmintonlab_game.be2e_v2.ready_anchor import READY_ROOT_Z
+from badmintonlab_game.be2e_v2.ready_anchor import READY_PITCH_RAD, READY_ROOT_Z
 from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
 from badmintonlab_game.be2e_v2.rewards_2b import STAGE2B_GROUP_NAMES
 from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi
-from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import SUBTASK_2B_RALLY, T1Be2eV2Stage2BEnvCfg
+from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import (
+    SUBTASK_2B_RALLY,
+    SUBTASK_2B_SERVE,
+    T1Be2eV2Stage2BEnvCfg,
+)
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_env import T1Be2eV2Stage2BEnv
 
 from .continuous_intercept import (
@@ -41,6 +49,7 @@ from .continuous_intercept import (
     compute_height_linked_pelvis_z,
     evaluate_continuous_intercept,
 )
+from .universal_feeder import UniversalFeederCfg, sample_universal_badminton_feed
 from .networks import (
     STAGE2B_PRO_ACTOR_DIM,
     STAGE2B_PRO_BODY_DIM,
@@ -89,8 +98,15 @@ def make_stage2b_pro_env_cfg(
     cfg.rewards = Stage2BMinimalRewardWeights() if reward_mode == "minimal" else Stage2BProRewardWeights()
 
     # Richer badminton shot distribution: 20% serve, 45% single receive, 35% chained 2-4 shot multi-rally!
+    # Full singles half-court spawn & target bounds + 5.8 m full-diagonal curriculum ceiling (zero OOD!).
+    feeder_cfg = UniversalFeederCfg()
     cfg.task.subtask_weights = (0.20, 0.45, 0.35) if not use_2c else (0.15, 0.40, 0.45)
-    cfg.task.receive_hit_height = (0.38, 1.88)
+    cfg.task.receive_spawn_bounds = feeder_cfg.spawn_bounds
+    cfg.task.receive_target_bounds = feeder_cfg.court_bounds
+    cfg.task.receive_dist_min = 0.0
+    cfg.task.receive_dist_max = 5.80
+    cfg.task.receive_dist_step = 0.40
+    cfg.task.receive_hit_height = (0.38, 1.92)
     cfg.task.high_intercept_prob = 0.22
     cfg.task.high_intercept_height = (1.50, 1.92)
     cfg.task.latch_time_s = 0.35
@@ -113,6 +129,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         super()._init_buffers()
         n, dev = self.num_envs, self.device
         self._minimal_rewards = isinstance(self.cfg.rewards, Stage2BMinimalRewardWeights)
+        self.feeder_cfg = UniversalFeederCfg()
         if self._minimal_rewards:
             self.reward_stats = RewardStatsTracker(MINIMAL_2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self._traj_strip_35 = torch.zeros((n, TRAJ_STRIP_DIM), device=dev)
@@ -175,37 +192,74 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 self.shot_done_clock[e_ids] = self.clock[e_ids] + tcfg.single_post_hit_s
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
-        super()._start_receive_shot(ids)
-        # 10% deliberate OOB-long emergency let-go drills (trains clean stop-and-watch discipline!)
+        """Universal anti-OOD 3D ball feeder covering all 7 badminton shot archetypes + full-court 3D launches."""
         k, dev = len(ids), self.device
-        letgo_mask = torch.rand(k, device=dev) < 0.10
-        if letgo_mask.any():
-            lg_ids = ids[letgo_mask]
-            m = len(lg_ids)
-            from badmintonlab_game.be2e import ball_state as BS
-            from badmintonlab_game.be2e.ball_feeder import solve_launch
+        tcfg = self.cfg.task
+        self._clear_shot(ids)
+        self.ep_shots_total[ids] += 1.0
 
-            start = torch.stack(
-                (
-                    3.0 + torch.rand(m, device=dev) * 1.4,
-                    (torch.rand(m, device=dev) * 2.0 - 1.0) * 1.3,
-                    1.90 + torch.rand(m, device=dev) * 0.35,
-                ),
-                dim=-1,
-            )
-            tgt = torch.stack(
-                (
-                    -(7.00 + torch.rand(m, device=dev) * 0.75),  # strictly OOB long!
-                    (torch.rand(m, device=dev) * 2.0 - 1.0) * 1.6,
-                    torch.full((m,), BS.LANDING_Z, device=dev),
-                ),
-                dim=-1,
-            )
-            tf = 1.35 + torch.rand(m, device=dev) * 0.25
-            vel, _ = solve_launch(start, tgt, tf, iters=6, dt=0.01)
-            self._launch_shuttle(lg_ids, start, vel)
-            self._is_letgo_shot[lg_ids] = True
-            self.i_non_strike[lg_ids] = True  # L0 should_hit=False -> brake & recover home!
+        pelvis_xy = self._pelvis_pos_local()[ids, :2]
+        pelvis_yaw = self._pelvis_yaw()[ids]
+        feed = sample_universal_badminton_feed(
+            pelvis_xy,
+            pelvis_yaw,
+            self.cur_receive_dist,
+            cfg=self.feeder_cfg,
+        )
+        self._launch_shuttle(ids, feed["start"], feed["velocity"])
+
+        tgt, arc = BF.sample_target_command(k, dev, tcfg.target_x_range, tcfg.target_y_abs_max, tcfg.arc_range)
+        self.target_landing_court[ids] = tgt
+        self.shot_arc[ids] = arc
+        self.required_face[ids] = feed["required_face"]
+
+        is_letgo = feed["is_letgo"]
+        self._is_letgo_shot[ids] = is_letgo
+        self.i_non_strike[ids] = is_letgo  # Let-go shots (OOB long/wide + opp into-net) -> brake & recover home!
+
+        # Estimate incoming velocity near contact target for symmetric target face normal
+        v_in_est = (feed["target"] - feed["start"]) / feed["flight_time"].clamp_min(0.25).unsqueeze(-1)
+        v_in_est[:, 2] = (v_in_est[:, 2] - 3.5).clamp(-14.0, -0.5)
+        net_z = RW.arc_net_height(arc, tempo=True)
+        self._plan_target_normal(ids, feed["target"], v_in_est, net_z)
+        self.intercept_anchor_xy[ids] = torch.where(
+            is_letgo.unsqueeze(-1), self.home_xy[ids], feed["target"][:, :2]
+        )
+        self.min_chase_dist[ids] = (self.intercept_anchor_xy[ids] - pelvis_xy).norm(dim=-1)
+
+    def _reset_robot_and_task(self, ids: torch.Tensor) -> None:
+        super()._reset_robot_and_task(ids)
+        # 30% dynamic moving/angled opening pose on non-serve receive/rally episodes (cures static-spawn OOD!)
+        non_serve = self.subtask[ids] != SUBTASK_2B_SERVE
+        if not non_serve.any() or self.feeder_cfg.dynamic_spawn_prob <= 0.0:
+            return
+        ns_ids = ids[non_serve]
+        dyn_mask = torch.rand(len(ns_ids), device=self.device) < float(self.feeder_cfg.dynamic_spawn_prob)
+        if not dyn_mask.any():
+            return
+        d_ids = ns_ids[dyn_mask]
+        m, dev = len(d_ids), self.device
+        rs = self.robot.data.root_state_w[d_ids].clone()
+        dyn_yaw = (torch.rand(m, device=dev) * 2.0 - 1.0) * float(self.feeder_cfg.dynamic_yaw_max_rad)
+        v_lo, v_hi = self.feeder_cfg.dynamic_speed_range
+        spd = v_lo + torch.rand(m, device=dev) * (v_hi - v_lo)
+        v_ang = (torch.rand(m, device=dev) * 2.0 - 1.0) * math.pi
+        rs[:, 3:7] = quat_from_euler_xyz(
+            torch.zeros(m, device=dev),
+            torch.full((m,), READY_PITCH_RAD, device=dev),
+            dyn_yaw,
+        )
+        rs[:, 7] = spd * v_ang.cos()
+        rs[:, 8] = spd * v_ang.sin()
+        rs[:, 9:] = 0.0
+        self.robot.write_root_state_to_sim(rs, d_ids)
+        self.scene.write_data_to_sim()
+        if self.sim.physics_sim_view is not None and self.sim.is_playing():
+            self.sim.physics_sim_view.update_articulations_kinematic()
+        # Re-sample opening shot aligned with dynamic heading (so body-jam & FH/BH balance stay exact!)
+        self.ep_shots_total[d_ids] = (self.ep_shots_total[d_ids] - 1.0).clamp_min(0.0)
+        self._start_receive_shot(d_ids)
+        self._refresh_ball_predictions()
 
     def _refresh_ball_predictions(self) -> None:
         """Single-pass continuous RK4 intercept (0.35-2.00m) + 5-frame local strip + height-linked lunge."""

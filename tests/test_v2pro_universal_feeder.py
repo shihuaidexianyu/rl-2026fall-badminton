@@ -1,0 +1,128 @@
+"""Unit tests & full-court coverage verification for V2-Pro Universal Anti-OOD 3D Ball Feeder."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from badmintonlab_game.be2e_v2pro.universal_feeder import (
+    ARCH_ALL_COURT,
+    ARCH_BODY_JAM,
+    ARCH_FAST_DRIVE,
+    ARCH_HIGH_CLEAR,
+    ARCH_LETGO,
+    ARCH_POWER_SMASH,
+    ARCH_TIGHT_NET,
+    UniversalFeederCfg,
+    sample_universal_badminton_feed,
+)
+
+
+def test_universal_feeder_full_court_3d_coverage_and_physics():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=dev).manual_seed(20261210)
+    n = 16384
+    cfg = UniversalFeederCfg()
+
+    x_lo, x_hi, y_lo, y_hi = cfg.spawn_bounds
+    robot_xy = torch.stack(
+        (
+            x_lo + (x_hi - x_lo) * torch.rand(n, device=dev, generator=gen),
+            y_lo + (y_hi - y_lo) * torch.rand(n, device=dev, generator=gen),
+        ),
+        dim=-1,
+    )
+    robot_yaw = (torch.rand(n, device=dev, generator=gen) * 2.0 - 1.0) * 1.30
+
+    feed = sample_universal_badminton_feed(robot_xy, robot_yaw, cur_receive_dist=5.80, cfg=cfg, generator=gen)
+
+    start = feed["start"]
+    vel = feed["velocity"]
+    target = feed["target"]
+    tf = feed["flight_time"]
+    res = feed["residual"]
+    arch = feed["archetype"]
+    is_letgo = feed["is_letgo"]
+    lg_kind = feed["letgo_kind"]
+    req_face = feed["required_face"]
+    net_clear = feed["net_clear"]
+
+    assert torch.isfinite(start).all()
+    assert torch.isfinite(vel).all()
+    assert torch.isfinite(target).all()
+    assert torch.isfinite(tf).all()
+
+    # 1. All 7 archetypes populated
+    for a in range(7):
+        frac = float((arch == a).float().mean().item())
+        assert frac > 0.08, f"Archetype {a} under-sampled: {frac:.3f}"
+
+    # 2. Full opponent 3D launch coverage: tight net (<1.0m), deep baseline (>6.0m), low (<0.6m), overhead (>2.2m)
+    assert float((start[:, 0] < 1.0).float().mean().item()) > 0.03
+    assert float((start[:, 0] > 6.0).float().mean().item()) > 0.03
+    assert float((start[:, 1].abs() > 2.3).float().mean().item()) > 0.05
+    assert float((start[:, 2] < 0.65).float().mean().item()) > 0.02
+    assert float((start[:, 2] > 2.20).float().mean().item()) > 0.05
+
+    # 3. Full our-court hitting target coverage: tight net (>-0.6m), baseline (<-6.2m), sidelines (|y|>2.35m)
+    hit = ~is_letgo
+    assert float((target[hit, 0] > -0.60).float().mean().item()) > 0.02
+    assert float((target[hit, 0] < -6.20).float().mean().item()) > 0.03
+    assert float((target[hit, 1].abs() > 2.35).float().mean().item()) > 0.05
+    # Full-court diagonal sprints (>4.0m) covered!
+    d_hit = (target[hit, :2] - robot_xy[hit]).norm(dim=-1)
+    assert float((d_hit > 4.0).float().mean().item()) > 0.06
+
+    # 4. Blistering fast shots (<0.70s) AND high clears (>1.40s) BOTH covered!
+    assert float((tf[hit] < 0.70).float().mean().item()) > 0.10
+    assert float((tf[hit] > 1.40).float().mean().item()) > 0.15
+
+    # 5. Body-jam midline shots directly at chest with free face (required_face == 0)
+    bj = arch == ARCH_BODY_JAM
+    assert (req_face[bj] == 0).all()
+    bj_dx = target[bj, 0] - robot_xy[bj, 0]
+    bj_dy = target[bj, 1] - robot_xy[bj, 1]
+    bj_local_y = bj_dy * robot_yaw[bj].cos() - bj_dx * robot_yaw[bj].sin()
+    assert float((bj_local_y.abs() <= 0.28).float().mean().item()) > 0.90
+
+    # 6. Strict 50/50 FH/BH balance on non-body-jam hitting archetypes
+    non_bj_hit = hit & (~bj)
+    fh_frac = float((req_face[non_bj_hit] == 1).float().mean().item())
+    bh_frac = float((req_face[non_bj_hit] == -1).float().mean().item())
+    assert 0.47 < fh_frac < 0.53 and 0.47 < bh_frac < 0.53
+
+    # 7. All 3 let-go fault kinds present (OOB long, OOB wide L/R, opponent into-net)
+    assert (lg_kind == 1).sum().item() > 300
+    assert (lg_kind == 2).sum().item() > 300
+    assert (lg_kind == 3).sum().item() > 100
+    wide = lg_kind == 2
+    assert float((target[wide, 1] > 2.75).float().mean().item()) > 0.40
+    assert float((target[wide, 1] < -2.75).float().mean().item()) > 0.40
+
+    # 8. High physical validity: >=98% net-clearing on must-clear shots, tiny ballistic residual, sane speeds
+    must_clear = lg_kind != 3
+    clear_rate = float(net_clear[must_clear].float().mean().item())
+    assert clear_rate >= 0.985, f"Net clear rate too low: {clear_rate:.4f}"
+    assert float((res[must_clear] < 0.08).float().mean().item()) >= 0.99
+    assert float((vel.norm(dim=-1) <= cfg.max_launch_speed + 1.0).float().mean().item()) >= 0.99
+
+
+def test_universal_feeder_early_curriculum_reachability():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=dev).manual_seed(7)
+    n = 4096
+    cfg = UniversalFeederCfg()
+    robot_xy = torch.stack(
+        (
+            -5.5 + 4.5 * torch.rand(n, device=dev, generator=gen),
+            -2.2 + 4.4 * torch.rand(n, device=dev, generator=gen),
+        ),
+        dim=-1,
+    )
+    robot_yaw = torch.zeros(n, device=dev)
+    feed = sample_universal_badminton_feed(robot_xy, robot_yaw, cur_receive_dist=0.75, cfg=cfg, generator=gen)
+    hit = ~feed["is_letgo"]
+    d = (feed["target"][hit, :2] - robot_xy[hit]).norm(dim=-1)
+    # In early curriculum (0.75 m), >=98% of hitting targets must stay within comfortable reach (<= 1.05 m)!
+    assert float((d <= 1.05).float().mean().item()) >= 0.98

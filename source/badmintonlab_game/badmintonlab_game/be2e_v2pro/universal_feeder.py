@@ -1,0 +1,434 @@
+"""Universal Anti-OOD 3D Ball Feeder for ``V2-Pro`` Stage 2B-Pro / 2C-Pro.
+
+First-principles badminton shuttle generator designed to eliminate every real-match
+Out-Of-Distribution (OOD) gap:
+  - Opponent 3D launch ``start = (x_s, y_s, z_s)`` spans the ENTIRE opponent half-court
+    (``x_s in [0.35, 6.70] m``, ``y_s in [-2.65, +2.65] m``, ``z_s in [0.42, 2.40] m``),
+    covering tight net hairpins, low defensive lifts, midcourt flat drives, and deep jump smashes.
+  - Our-court intercept/landing ``target = (x_t, y_t, z_t)`` spans the ENTIRE singles court
+    including net tape drips (``-0.25 m``), baseline painters (``-6.65 m``), and sideline painters
+    (``+-2.58 m``), with curriculum distance unlocking all the way to full-court diagonals (``5.80 m``).
+  - Covers ALL 7 real badminton shot archetypes in a single vectorized GPU/CPU pass:
+      0 (13%) Tight Net Drop / Cross-Court Hairpin   (opp net -> our frontcourt, low 0.38-1.05 m)
+      1 (15%) Fast Flat Drive                        (opp mid -> our mid/back, fast 0.40-0.78 s)
+      2 (15%) Power Steep Smash                      (opp overhead -> our mid/sideline, 0.38-0.72 s)
+      3 (11%) Body-Jam Chest/Midline Attack          (directly at robot torso |y_p|<=0.22 m, free FH/BH)
+      4 (14%) Deep High Clear / Defensive Lift       (opp low/deep -> our backcourt, lob 1.30-2.10 s)
+      5 (20%) Omnidirectional Free-3D All-Court      (arbitrary 3D launch -> arbitrary court point)
+      6 (12%) Complete Let-Go Drills                 (5% OOB long + 5% OOB wide L/R + 2% opp into-net)
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e.ball_feeder import _net_clear_incoming, solve_launch
+
+ARCH_TIGHT_NET: int = 0
+ARCH_FAST_DRIVE: int = 1
+ARCH_POWER_SMASH: int = 2
+ARCH_BODY_JAM: int = 3
+ARCH_HIGH_CLEAR: int = 4
+ARCH_ALL_COURT: int = 5
+ARCH_LETGO: int = 6
+
+ARCHETYPE_NAMES: tuple[str, ...] = (
+    "tight_net",
+    "fast_drive",
+    "power_smash",
+    "body_jam",
+    "high_clear",
+    "all_court",
+    "letgo",
+)
+
+
+@dataclass(frozen=True)
+class UniversalFeederCfg:
+    """Full-court 3D shot archetype proportions and physical bounds."""
+
+    # (tight_net, fast_drive, power_smash, body_jam, high_clear, all_court, letgo)
+    archetype_weights: tuple[float, ...] = (0.13, 0.15, 0.15, 0.11, 0.14, 0.20, 0.12)
+    # Full singles half-court target bounds: covers net drips (-0.25m), baseline (-6.65m), sidelines (+-2.58m)
+    court_bounds: tuple[float, float, float, float] = (-6.65, -0.25, -2.58, 2.58)
+    # Full singles half-court robot spawn bounds (corners, net, baseline, sidelines)
+    spawn_bounds: tuple[float, float, float, float] = (-6.50, -0.65, -2.55, 2.55)
+    # Physical reachability speed guard (preserves 0.38-0.65s blistering shots when close!)
+    max_req_move_speed: float = 2.65
+    min_time_margin: float = 0.22
+    max_launch_speed: float = 65.0
+    # Dynamic receive-spawn perturbation (trains ambushed mid-recovery shots)
+    dynamic_spawn_prob: float = 0.30
+    dynamic_yaw_max_rad: float = 1.30  # +-74.5 deg
+    dynamic_speed_range: tuple[float, float] = (0.15, 0.75)
+
+
+def _uni(n: int, lo: float, hi: float, dev: torch.device, gen: torch.Generator | None) -> torch.Tensor:
+    return lo + (hi - lo) * torch.rand(n, device=dev, generator=gen)
+
+
+def _select_reachable_target(
+    robot_xy: torch.Tensor,
+    robot_yaw: torch.Tensor,
+    box_x: tuple[float, float],
+    box_y: tuple[float, float],
+    dist_lo: torch.Tensor,
+    dist_hi: torch.Tensor,
+    side: torch.Tensor,
+    *,
+    court_bounds: tuple[float, float, float, float],
+    k_cand: int = 24,
+    gen: torch.Generator | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select an in-court target inside ``box`` (falling back smoothly to reachable ring if box is beyond curriculum)."""
+    n, dev, dtype = robot_xy.shape[0], robot_xy.device, robot_xy.dtype
+    desired_d = dist_lo + (dist_hi - dist_lo) * torch.rand(n, device=dev, generator=gen, dtype=dtype)
+
+    # Half candidates inside archetype's natural court box, half polar-ring around robot within full court
+    k_box = k_cand // 2
+    k_ring = k_cand - k_box
+
+    bx = box_x[0] + (box_x[1] - box_x[0]) * torch.rand((n, k_box), device=dev, generator=gen, dtype=dtype)
+    by = box_y[0] + (box_y[1] - box_y[0]) * torch.rand((n, k_box), device=dev, generator=gen, dtype=dtype)
+
+    ang = (torch.rand((n, k_ring), device=dev, generator=gen, dtype=dtype) * 2.0 - 1.0) * math.pi
+    # Bias half of ring candidates toward the requested FH/BH side when side != 0
+    side_ang = robot_yaw.unsqueeze(1) + side.unsqueeze(1) * (math.pi / 2.0) + ang * 0.35
+    use_side = (side != 0).unsqueeze(1) & (torch.arange(k_ring, device=dev).unsqueeze(0) < (k_ring // 2))
+    ang = torch.where(use_side, side_ang, ang)
+    r_d = dist_lo.unsqueeze(1) + (dist_hi - dist_lo).unsqueeze(1) * torch.rand(
+        (n, k_ring), device=dev, generator=gen, dtype=dtype
+    )
+    rx = (robot_xy[:, 0:1] + r_d * ang.cos()).clamp(court_bounds[0], court_bounds[1])
+    ry = (robot_xy[:, 1:2] + r_d * ang.sin()).clamp(court_bounds[2], court_bounds[3])
+
+    cand_x = torch.cat((bx, rx), dim=1)
+    cand_y = torch.cat((by, ry), dim=1)
+    dx = cand_x - robot_xy[:, 0:1]
+    dy = cand_y - robot_xy[:, 1:2]
+    cand_d = (dx.square() + dy.square()).sqrt()
+
+    # Prefer archetype-box candidates whenever they lie within curriculum max distance
+    in_reach = cand_d <= (dist_hi.unsqueeze(1) + 0.15)
+    is_box = torch.zeros((1, k_cand), device=dev, dtype=torch.bool)
+    is_box[:, :k_box] = True
+
+    cost = (cand_d - desired_d.unsqueeze(1)).abs()
+    # Slight bonus (-0.35 m) for staying inside the archetype's signature court zone when reachable!
+    cost = cost - torch.where(is_box & in_reach, 0.35, 0.0)
+    # Strongly penalize candidates outside curriculum max distance
+    cost = cost + torch.where(in_reach, 0.0, 10.0 + (cand_d - dist_hi.unsqueeze(1)).clamp_min(0.0))
+
+    # Enforce requested FH/BH side when side != 0 (preserving 50/50 FH/BH balance without blocking body-jams!)
+    local_y = dy * robot_yaw.cos().unsqueeze(1) - dx * robot_yaw.sin().unsqueeze(1)
+    wrong_side = (side.unsqueeze(1) != 0) & (local_y * side.unsqueeze(1) < 0.10)
+    has_valid_side = (~wrong_side).any(dim=1, keepdim=True)
+    cost = cost + torch.where(wrong_side & has_valid_side, 50.0, 0.0)
+
+    best = cost.argmin(dim=1, keepdim=True)
+    return cand_x.gather(1, best).squeeze(1), cand_y.gather(1, best).squeeze(1)
+
+
+def sample_universal_badminton_feed(
+    robot_xy: torch.Tensor,
+    robot_yaw: torch.Tensor,
+    cur_receive_dist: float,
+    *,
+    cfg: UniversalFeederCfg = UniversalFeederCfg(),
+    generator: torch.Generator | None = None,
+) -> dict[str, torch.Tensor]:
+    """Sample a full-court, zero-OOD batch of incoming 3D badminton shots.
+
+    Returns a dict with:
+      - ``start`` (N, 3): 3D launch coordinate anywhere on opponent half-court
+      - ``velocity`` (N, 3): exact aerodynamic 3D launch velocity
+      - ``target`` (N, 3): intended 3D intercept (or OOB landing / net-hit) point
+      - ``flight_time`` (N,): intended flight time (s)
+      - ``residual`` (N,): Newton ballistic solver residual (m)
+      - ``archetype`` (N, int64): archetype id in ``0..6``
+      - ``is_letgo`` (N, bool): True for OOB-long, OOB-wide, and opponent-into-net drills
+      - ``letgo_kind`` (N, int64): 0=hit, 1=oob_long, 2=oob_wide, 3=into_net
+      - ``required_face`` (N, int8): +1 FH, -1 BH, 0 free (body-jam / letgo)
+      - ``net_clear`` (N, bool): verified incoming net clearance
+    """
+    n, dev, dtype = robot_xy.shape[0], robot_xy.device, robot_xy.dtype
+    if n == 0:
+        z3 = torch.zeros((0, 3), device=dev, dtype=dtype)
+        z1 = torch.zeros(0, device=dev, dtype=dtype)
+        zi = torch.zeros(0, device=dev, dtype=torch.long)
+        zb = torch.zeros(0, device=dev, dtype=torch.bool)
+        return {
+            "start": z3,
+            "velocity": z3,
+            "target": z3,
+            "flight_time": z1,
+            "residual": z1,
+            "archetype": zi,
+            "is_letgo": zb,
+            "letgo_kind": zi,
+            "required_face": torch.zeros(0, device=dev, dtype=torch.int8),
+            "net_clear": zb,
+        }
+
+    w = torch.tensor(cfg.archetype_weights, device=dev, dtype=dtype)
+    w = w / w.sum().clamp_min(1e-8)
+    arch = torch.multinomial(w, n, replacement=True, generator=generator)
+
+    # Strict 50/50 FH/BH side assignment for non-body-jam hitting archetypes; side=0 for body-jam & let-go
+    side = torch.where(
+        torch.rand(n, device=dev, generator=generator) < 0.5,
+        torch.ones(n, device=dev, dtype=dtype),
+        -torch.ones(n, device=dev, dtype=dtype),
+    )
+    is_body = arch == ARCH_BODY_JAM
+    is_letgo = arch == ARCH_LETGO
+    side = torch.where(is_body | is_letgo, torch.zeros_like(side), side)
+
+    d_hi_val = max(0.45, float(cur_receive_dist))
+    dist_lo = torch.full((n,), 0.15, device=dev, dtype=dtype)
+    dist_hi = torch.full((n,), d_hi_val, device=dev, dtype=dtype)
+
+    start = torch.zeros((n, 3), device=dev, dtype=dtype)
+    target = torch.zeros((n, 3), device=dev, dtype=dtype)
+    t_flight = torch.full((n,), 0.90, device=dev, dtype=dtype)
+    letgo_kind = torch.zeros(n, device=dev, dtype=torch.long)
+
+    # ---- Archetype 0: Tight Net Drop / Cross-Court Hairpin ----
+    m0 = arch == ARCH_TIGHT_NET
+    if m0.any():
+        idx = m0.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        d0_hi = dist_hi[idx].clamp_max(2.60)
+        tx, ty = _select_reachable_target(
+            robot_xy[idx], robot_yaw[idx], (-2.30, -0.25), (-2.58, 2.58),
+            dist_lo[idx], d0_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+        )
+        tz = _uni(k, 0.38, 1.05, dev, generator)
+        sx = _uni(k, 0.35, 1.90, dev, generator)
+        sy = _uni(k, -2.55, 2.55, dev, generator)
+        sz = _uni(k, 0.55, 1.75, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 0.52, 1.00, dev, generator)
+
+    # ---- Archetype 1: Fast Flat Drive (blistering mid-court exchange within 1-2 steps!) ----
+    m1 = arch == ARCH_FAST_DRIVE
+    if m1.any():
+        idx = m1.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        d1_hi = dist_hi[idx].clamp_max(1.45)
+        tx, ty = _select_reachable_target(
+            robot_xy[idx], robot_yaw[idx], (-5.80, -1.10), (-2.58, 2.58),
+            dist_lo[idx], d1_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+        )
+        tz = _uni(k, 0.75, 1.65, dev, generator)
+        sx = _uni(k, 1.10, 4.60, dev, generator)
+        sy = _uni(k, -2.55, 2.55, dev, generator)
+        sz = _uni(k, 1.00, 1.85, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 0.42, 0.76, dev, generator)
+
+    # ---- Archetype 2: Power Steep Smash (reaction defense within 1-2 steps!) ----
+    m2 = arch == ARCH_POWER_SMASH
+    if m2.any():
+        idx = m2.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        d2_hi = dist_hi[idx].clamp_max(1.45)
+        tx, ty = _select_reachable_target(
+            robot_xy[idx], robot_yaw[idx], (-5.80, -1.30), (-2.58, 2.58),
+            dist_lo[idx], d2_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+        )
+        tz = _uni(k, 0.42, 1.25, dev, generator)
+        sx = _uni(k, 1.60, 5.60, dev, generator)
+        sy = _uni(k, -2.55, 2.55, dev, generator)
+        sz = _uni(k, 1.75, 2.40, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 0.40, 0.72, dev, generator)
+
+    # ---- Archetype 3: Body-Jam (Directly at Robot Torso/Midline, free FH/BH) ----
+    m3 = arch == ARCH_BODY_JAM
+    if m3.any():
+        idx = m3.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        # Target directly in front of / on robot chest in heading frame: local_x in [-0.20, +0.42], |local_y| <= 0.22
+        lx = _uni(k, -0.20, 0.42, dev, generator)
+        ly = _uni(k, -0.22, 0.22, dev, generator)
+        cy, sy_r = robot_yaw[idx].cos(), robot_yaw[idx].sin()
+        tx = (robot_xy[idx, 0] + cy * lx - sy_r * ly).clamp(cfg.court_bounds[0], cfg.court_bounds[1])
+        ty = (robot_xy[idx, 1] + sy_r * lx + cy * ly).clamp(cfg.court_bounds[2], cfg.court_bounds[3])
+        tz = _uni(k, 0.65, 1.55, dev, generator)
+        sx = _uni(k, 1.20, 5.50, dev, generator)
+        sy = _uni(k, -2.55, 2.55, dev, generator)
+        sz = _uni(k, 1.00, 2.35, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 0.42, 0.85, dev, generator)
+
+    # ---- Archetype 4: Deep High Clear / Defensive Lift (steep near-vertical descent) ----
+    m4 = arch == ARCH_HIGH_CLEAR
+    if m4.any():
+        idx = m4.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        tx, ty = _select_reachable_target(
+            robot_xy[idx], robot_yaw[idx], (-6.65, -3.60), (-2.58, 2.58),
+            dist_lo[idx], dist_hi[idx], side[idx], court_bounds=cfg.court_bounds, gen=generator,
+        )
+        tz = _uni(k, 1.05, 1.92, dev, generator)
+        sx = _uni(k, 0.45, 6.65, dev, generator)
+        sy = _uni(k, -2.60, 2.60, dev, generator)
+        sz = _uni(k, 0.42, 1.65, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 1.30, 2.10, dev, generator)
+
+    # ---- Archetype 5: Omnidirectional All-Court Free-3D ----
+    m5 = arch == ARCH_ALL_COURT
+    if m5.any():
+        idx = m5.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        tx, ty = _select_reachable_target(
+            robot_xy[idx], robot_yaw[idx], (cfg.court_bounds[0], cfg.court_bounds[1]),
+            (cfg.court_bounds[2], cfg.court_bounds[3]),
+            dist_lo[idx], dist_hi[idx], side[idx], court_bounds=cfg.court_bounds, gen=generator,
+        )
+        tz = _uni(k, 0.38, 1.92, dev, generator)
+        sx = _uni(k, 0.40, 6.70, dev, generator)
+        sy = _uni(k, -2.65, 2.65, dev, generator)
+        sz = _uni(k, 0.45, 2.40, dev, generator)
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = _uni(k, 0.48, 1.65, dev, generator)
+
+    # ---- Archetype 6: Complete Let-Go Drills (OOB Long + OOB Wide L/R + Opp Into-Net) ----
+    m6 = arch == ARCH_LETGO
+    if m6.any():
+        idx = m6.nonzero(as_tuple=False).squeeze(-1)
+        k = len(idx)
+        u = torch.rand(k, device=dev, generator=generator)
+        # 5/12 OOB long, 5/12 OOB wide (L/R), 2/12 opponent into-net / short own-side drop
+        is_long = u < (5.0 / 12.0)
+        is_wide = (~is_long) & (u < (10.0 / 12.0))
+        is_net = (~is_long) & (~is_wide)
+
+        sx = _uni(k, 1.00, 6.20, dev, generator)
+        sy = _uni(k, -2.50, 2.50, dev, generator)
+        sz = _uni(k, 0.70, 2.30, dev, generator)
+
+        # Long OOB landing
+        lx_t = -_uni(k, 6.95, 7.85, dev, generator)
+        ly_t = _uni(k, -2.40, 2.40, dev, generator)
+        lz_t = torch.full((k,), BS.LANDING_Z, device=dev, dtype=dtype)
+        lt_f = _uni(k, 1.15, 1.65, dev, generator)
+
+        # Wide OOB landing (50/50 left & right sideline out-of-bounds)
+        w_sign = torch.where(torch.rand(k, device=dev, generator=generator) < 0.5, 1.0, -1.0)
+        wx_t = -_uni(k, 1.20, 6.40, dev, generator)
+        wy_t = w_sign * _uni(k, 2.78, 3.65, dev, generator)
+        wz_t = torch.full((k,), BS.LANDING_Z, device=dev, dtype=dtype)
+        wt_f = _uni(k, 0.70, 1.40, dev, generator)
+
+        # Opponent into-net / fails to cross x=0 (lands on opponent side x in [0.15, 1.20])
+        nx_s = _uni(k, 1.20, 4.50, dev, generator)
+        nz_s = _uni(k, 0.60, 1.45, dev, generator)
+        nx_t = _uni(k, 0.15, 1.10, dev, generator)
+        ny_t = _uni(k, -2.20, 2.20, dev, generator)
+        nz_t = torch.full((k,), BS.LANDING_Z, device=dev, dtype=dtype)
+        nt_f = _uni(k, 0.50, 0.90, dev, generator)
+
+        sx = torch.where(is_net, nx_s, sx)
+        sz = torch.where(is_net, nz_s, sz)
+        tx = torch.where(is_long, lx_t, torch.where(is_wide, wx_t, nx_t))
+        ty = torch.where(is_long, ly_t, torch.where(is_wide, wy_t, ny_t))
+        tz = torch.where(is_long, lz_t, torch.where(is_wide, wz_t, nz_t))
+        tf = torch.where(is_long, lt_f, torch.where(is_wide, wt_f, nt_f))
+
+        start[idx] = torch.stack((sx, sy, sz), dim=-1)
+        target[idx] = torch.stack((tx, ty, tz), dim=-1)
+        t_flight[idx] = tf
+        letgo_kind[idx] = torch.where(
+            is_long,
+            torch.ones(k, device=dev, dtype=torch.long),
+            torch.where(is_wide, torch.full((k,), 2, device=dev, dtype=torch.long), torch.full((k,), 3, device=dev, dtype=torch.long)),
+        )
+
+    # Physical reachability guard for hitting archetypes: preserves fast 0.38-0.65s shots when close!
+    is_hit = ~is_letgo
+    actual_dist = (target[:, :2] - robot_xy).norm(dim=-1)
+    if cfg.max_req_move_speed > 0.0:
+        min_t = actual_dist / float(cfg.max_req_move_speed) + float(cfg.min_time_margin)
+        t_flight = torch.where(is_hit, torch.maximum(t_flight, min_t).clamp(0.36, 2.35), t_flight)
+
+    # Exact aerodynamic inverse-ballistics solve
+    vel, res = solve_launch(start, target, t_flight, iters=5, dt=0.04)
+
+    # Two-pass vectorized repair for shots that must clear the net (all hitting shots + OOB long/wide)
+    must_clear = letgo_kind != 3
+    clear, _ = _net_clear_incoming(start, vel)
+    spd = vel.norm(dim=-1)
+    bad = (
+        (must_clear & (~clear))
+        | (spd > float(cfg.max_launch_speed))
+        | (res > 0.06)
+        | (~torch.isfinite(vel).all(dim=-1))
+    )
+    if bad.any():
+        b_ids = bad.nonzero(as_tuple=False).squeeze(-1)
+        s_fix = start[b_ids].clone()
+        s_fix[:, 2] = s_fix[:, 2].clamp_min(1.75)
+        horiz = (target[b_ids, :2] - s_fix[:, :2]).norm(dim=-1)
+        t_fix = torch.maximum(t_flight[b_ids] + 0.28, horiz / 8.5).clamp(max=2.35)
+        v_fix, r_fix = solve_launch(s_fix, target[b_ids], t_fix, iters=5, dt=0.04)
+        start[b_ids] = s_fix
+        t_flight[b_ids] = t_fix
+        vel[b_ids] = v_fix
+        res[b_ids] = r_fix
+
+        # Second safety repair: pull into the minimum-energy aerodynamic flight window [0.85, 1.55]s
+        # (under shuttle drag, both too-short AND too-long >1.9s flights require >55 m/s launch speed!)
+        clear2, _ = _net_clear_incoming(start[b_ids], vel[b_ids])
+        spd2 = vel[b_ids].norm(dim=-1)
+        still_bad = (
+            (must_clear[b_ids] & (~clear2))
+            | (spd2 > float(cfg.max_launch_speed))
+            | (res[b_ids] > 0.08)
+            | (~torch.isfinite(vel[b_ids]).all(dim=-1))
+        )
+        if still_bad.any():
+            sb_ids = b_ids[still_bad]
+            s_fix2 = start[sb_ids].clone()
+            s_fix2[:, 0] = s_fix2[:, 0].clamp(1.40, 6.20)
+            s_fix2[:, 2] = 2.05
+            horiz2 = (target[sb_ids, :2] - s_fix2[:, :2]).norm(dim=-1)
+            t_fix2 = (horiz2 / 7.8).clamp(0.85, 1.55)
+            v_fix2, r_fix2 = solve_launch(s_fix2, target[sb_ids], t_fix2, iters=6, dt=0.04)
+            start[sb_ids] = s_fix2
+            t_flight[sb_ids] = t_fix2
+            vel[sb_ids] = v_fix2
+            res[sb_ids] = r_fix2
+
+    clear_final, _ = _net_clear_incoming(start, vel)
+    # Required face: side < 0 (right, -Y) -> FOREHAND (+1); side > 0 (left, +Y) -> BACKHAND (-1); 0 -> free
+    req_face = torch.where(
+        side < 0.0,
+        torch.ones(n, device=dev, dtype=torch.int8),
+        torch.where(side > 0.0, -torch.ones(n, device=dev, dtype=torch.int8), torch.zeros(n, device=dev, dtype=torch.int8)),
+    )
+
+    return {
+        "start": start,
+        "velocity": vel,
+        "target": target,
+        "flight_time": t_flight,
+        "residual": res,
+        "archetype": arch,
+        "is_letgo": is_letgo,
+        "letgo_kind": letgo_kind,
+        "required_face": req_face,
+        "net_clear": clear_final,
+    }
