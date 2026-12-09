@@ -528,6 +528,8 @@ def main() -> None:
         upper_residual_scale=float(infos.get("upper_residual_scale", 0.0)),
         offset_residual_scale=float(infos.get("offset_residual_scale", 0.0)),
         leg_residual_scale=float(infos.get("leg_residual_scale", 0.0)),
+        feeder_cruise_speed=float(infos.get("feeder_cruise_speed", infos.get("v_reach", 1.75))),
+        feeder_react_s=float(infos.get("feeder_react_s", 0.32)),
     )
     cfg.episode_length_s = 60.0
     cfg.seed = args_cli.seed
