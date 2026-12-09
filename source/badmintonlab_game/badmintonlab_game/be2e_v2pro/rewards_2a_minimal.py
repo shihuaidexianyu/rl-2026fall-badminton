@@ -231,7 +231,7 @@ def compute_stage2a_minimal_rewards(
     fresh_mult = (0.20 + 0.80 * alt_fresh_gate) if alt_fresh_gate is not None else 1.0
     r_single = dt * move_gait_gate * w.gait_single_stance * single_stance * spd_gait_scale * fresh_mult
     if alt_touch_air is not None:
-        r_alt = move_gait_gate * w.gait_alt_touch * (alt_touch_air - 0.08).clamp(0.0, 0.24)
+        r_alt = move_gait_gate * w.gait_alt_touch * (alt_touch_air - 0.08).clamp(0.0, 0.24) * spd_gait_scale
         alt_step_flag = (alt_touch_air > 0.08).float() * move_gait_gate
     else:
         r_alt = torch.zeros_like(r_single)

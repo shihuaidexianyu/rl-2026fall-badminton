@@ -104,6 +104,7 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         # Strict L<->R alternating stride & double-flight trackers (eliminates bunny-hopping / galloping!)
         self._last_touch_foot = torch.zeros(self.num_envs, dtype=torch.int8, device=self.device)  # -1=L, +1=R, 0=none
         self._both_air_time = torch.zeros(self.num_envs, device=self.device)
+        self._prev_both_air = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self._prev_touchdown = torch.zeros((self.num_envs, 2), dtype=torch.bool, device=self.device)
         self._alt_fresh_time = torch.zeros(self.num_envs, device=self.device)
 
@@ -114,6 +115,7 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         self._moving_tgt_end_t[env_ids] = 0.0
         self._last_touch_foot[env_ids] = 0
         self._both_air_time[env_ids] = 0.0
+        self._prev_both_air[env_ids] = False
         self._prev_touchdown[env_ids] = False
         self._alt_fresh_time[env_ids] = 0.0
         super()._reset_task_state(env_ids)
@@ -400,12 +402,15 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         self._both_air_time.copy_(
             torch.where(both_air_now, self._both_air_time + self.step_dt, torch.zeros_like(self._both_air_time))
         )
-        # Simultaneous dual-foot slam landing (same step or within 20ms = bilateral kangaroo landing, never normal running!)
-        dual_touchdown = (
+        # Simultaneous dual-foot kangaroo slam: landing FROM both-feet-airborne with both feet hitting together
+        # (zero false positives on normal walking/chasse roll-over where one foot stays planted!)
+        was_both_air = self._prev_both_air
+        dual_touchdown = was_both_air & (
             (touchdown[:, 0] & touchdown[:, 1])
             | (touchdown[:, 0] & self._prev_touchdown[:, 1])
             | (touchdown[:, 1] & self._prev_touchdown[:, 0])
         )
+        self._prev_both_air.copy_(both_air_now)
         self._prev_touchdown.copy_(touchdown)
         l_touch = touchdown[:, 0] & (~dual_touchdown)
         r_touch = touchdown[:, 1] & (~dual_touchdown)
