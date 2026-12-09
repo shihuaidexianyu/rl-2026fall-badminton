@@ -20,6 +20,8 @@ from __future__ import annotations
 import torch
 import torch.nn as nn
 
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import rewards as RW
 from badmintonlab_game.be2e_v2.obs_2b import (
     STAGE2B_ACTION_DIM,
     STAGE2B_ACTOR_SLICES,
@@ -28,8 +30,10 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     decode_leg_residual,
 )
 from badmintonlab_game.be2e_v2.ready_anchor import READY_ROOT_Z
+from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
+from badmintonlab_game.be2e_v2.rewards_2b import STAGE2B_GROUP_NAMES
 from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi
-from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import T1Be2eV2Stage2BEnvCfg
+from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import SUBTASK_2B_RALLY, T1Be2eV2Stage2BEnvCfg
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_env import T1Be2eV2Stage2BEnv
 
 from .continuous_intercept import (
@@ -49,6 +53,11 @@ from .networks import (
     V2ProStage2BFlatActor,
     decode_v2pro_offset,
 )
+from .rewards_2b_minimal import (
+    MINIMAL_2B_TERM_NAMES,
+    Stage2BMinimalRewardWeights,
+    compute_stage2b_minimal_rewards,
+)
 from .rewards_2b_pro import Stage2BProRewardWeights, compute_stage2b_pro_additions
 
 _LEGACY_4H_SLICE: slice = STAGE2B_ACTOR_SLICES["intercepts_4h"]
@@ -58,6 +67,7 @@ def make_stage2b_pro_env_cfg(
     *,
     stage2a_checkpoint: str,
     num_envs: int = 16384,
+    reward_mode: str = "minimal",
     stage2b_base_checkpoint: str = "",
     leg_residual_scale: float = 0.0,
     upper_residual_scale: float = 0.0,
@@ -76,7 +86,7 @@ def make_stage2b_pro_env_cfg(
     cfg.action_space = STAGE2C_ACTION_DIM if use_2c else STAGE2B_ACTION_DIM
     cfg.observation_space = STAGE2B_PRO_ACTOR_DIM
     cfg.state_space = STAGE2B_PRO_CRITIC_DIM
-    cfg.rewards = Stage2BProRewardWeights()
+    cfg.rewards = Stage2BMinimalRewardWeights() if reward_mode == "minimal" else Stage2BProRewardWeights()
 
     # Richer badminton shot distribution: 20% serve, 45% single receive, 35% chained 2-4 shot multi-rally!
     cfg.task.subtask_weights = (0.20, 0.45, 0.35) if not use_2c else (0.15, 0.40, 0.45)
@@ -102,6 +112,9 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
     def _init_buffers(self):
         super()._init_buffers()
         n, dev = self.num_envs, self.device
+        self._minimal_rewards = isinstance(self.cfg.rewards, Stage2BMinimalRewardWeights)
+        if self._minimal_rewards:
+            self.reward_stats = RewardStatsTracker(MINIMAL_2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self._traj_strip_35 = torch.zeros((n, TRAJ_STRIP_DIM), device=dev)
         self._opt_feat_5 = torch.zeros((n, STAGE2B_PRO_OPT_DIM), device=dev)
         self._target_h_base = torch.full((n,), READY_ROOT_Z, device=dev)
@@ -111,6 +124,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._is_letgo_shot = torch.zeros(n, dtype=torch.bool, device=dev)
         self._letgo_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         self._prev_pred40_done = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._shot_legal_in = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._shot_fault_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         # Re-load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
         if self.cfg.stage2b_base_checkpoint:
             ckpt = torch.load(self.cfg.stage2b_base_checkpoint, map_location=dev, weights_only=False)
@@ -129,6 +144,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._is_letgo_shot[ids] = False
         self._letgo_paid[ids] = False
         self._prev_pred40_done[ids] = False
+        self._shot_legal_in[ids] = False
+        self._shot_fault_paid[ids] = False
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         super()._start_receive_shot(ids)
@@ -290,6 +307,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.q_target.copy_(self.contract.compose_full_targets(q_leg, q_upper))
 
     def _compute_and_track_rewards(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._minimal_rewards:
+            return self._compute_and_track_rewards_minimal()
         prev_clears = self.ep_net_clears.clone()
         prev_ins = self.ep_land_ins.clone()
         total_rew, reward_groups = super()._compute_and_track_rewards()
@@ -354,6 +373,219 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         reward_groups[:, 0] = reward_groups[:, 0] + dg0
         reward_groups[:, 1] = reward_groups[:, 1] + dg1
         total_rew = total_rew + dg0 + dg1
+        return total_rew, reward_groups
+
+    def _compute_and_track_rewards_minimal(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """4-Pillar verified minimal 6-term Stage 2B/2C reward path (zero OOB leak, zero double-fault)."""
+        w = self.rew_weights
+        tcfg = self.cfg.task
+        data = self.robot.data
+        n, dev = self.num_envs, self.device
+
+        in_win = (
+            self.ball_active
+            & (~self.has_contact)
+            & (~self.has_landed)
+            & (~self.i_non_strike)
+            & (~self._is_letgo_shot)
+            & (self.intercept_t_imp <= tcfg.approach_window_s)
+        )
+        step_min_d = self._sub_rb_dist.amin(dim=0)
+        self.min_rb_dist.copy_(torch.where(in_win, torch.minimum(self.min_rb_dist, step_min_d), self.min_rb_dist))
+
+        sub_axis_x = RW.quat_axis_x(self._rec["racket_quat"])
+        req_active = (self.required_face != 0) & (~self.is_serve_shot)
+        free_score = RW.racket_target_step(
+            self._sub_rb_dist,
+            sub_axis_x,
+            self.required_face,
+            self.shot_target_normal,
+            sigma=w.approach_sigma,
+            sigma_wide=w.approach_sigma_wide,
+            normal_sigma=w.normal_sigma,
+            normal_sigma_wide=w.normal_sigma_wide,
+        )
+        correct_score, wrong_score = RW.racket_face_approach_step(
+            self._sub_rb_dist,
+            sub_axis_x,
+            self.required_face,
+            self.shot_target_normal,
+            sigma=w.approach_sigma,
+            sigma_wide=w.approach_sigma_wide,
+            normal_sigma=w.normal_sigma,
+            normal_sigma_wide=w.normal_sigma_wide,
+        )
+        approach_step_score = torch.where(req_active, correct_score, free_score)
+
+        # 40 ms post-contact RK4 settlement (2 RL ticks after contact)
+        due_40 = (
+            self.has_contact
+            & (~self.pred40_done)
+            & (~self.fault)
+            & (~self.fallen)
+            & (~self._is_letgo_shot)
+            & (self.episode_length_buf >= self.contact_step + 2)
+        )
+        pred_land_p = torch.zeros((n, 3), device=dev)
+        pred_net_z = torch.zeros(n, device=dev)
+        pred_net_clear = torch.zeros(n, dtype=torch.bool, device=dev)
+        pred_land_in = torch.zeros(n, dtype=torch.bool, device=dev)
+        pred_t_land = torch.zeros(n, device=dev)
+        bv = self.shuttle.data.root_lin_vel_w
+        if due_40.any():
+            ids = due_40.nonzero(as_tuple=False).squeeze(-1)
+            bp_local = self.shuttle.data.root_pos_w[ids] - self.scene.env_origins[ids]
+            pv = BS.preview_ball_trajectory_fast(bp_local, bv[ids])
+            pred_land_p[ids] = pv["land_p"]
+            pred_net_z[ids] = pv["net_z_out"]
+            pred_net_clear[ids] = pv["net_clear"]
+            pred_land_in[ids] = pv["land_in_opp"]
+            pred_t_land[ids] = pv["t_land"]
+            self.pred40_done[ids] = True
+            self._shot_legal_in[ids] = pv["net_clear"] & pv["land_in_opp"] & self.shot_face_match[ids]
+
+            self.ep_legal_hits[ids] += 1.0
+            self.ep_sweet_hits[ids] += self.sweet_hit[ids].float()
+            self.ep_net_clears[ids] += pv["net_clear"].float()
+            self.ep_land_ins[ids] += pv["land_in_opp"].float()
+            err_m = (pv["land_p"][:, :2] - self.target_landing_court[ids]).norm(dim=-1)
+            ok_land = pv["net_clear"]
+            self.ep_land_err_sum[ids] += torch.where(ok_land, err_m, torch.zeros_like(err_m))
+            self.ep_land_err_cnt[ids] += ok_land.float()
+            self.ep_rally_hits[ids] += (self.subtask[ids] == SUBTASK_2B_RALLY).float()
+
+        legal_contact_new = self.contact_new & (~self.fault) & (~self.fallen)
+        fault_new = self.fault & (~self.prev_fault)
+        high_serve_new = self.contact_new & self.high_serve_fault
+
+        letgo_touch = self._is_letgo_shot & self.contact_new & (~self._letgo_paid)
+        letgo_clean = self._is_letgo_shot & self.has_landed & (~self.has_contact) & (~self._letgo_paid)
+        self._letgo_paid |= letgo_clean | letgo_touch
+
+        pelvis_pos_w = data.body_link_pos_w[:, self.waist_id]
+        pelvis_vel_w = data.body_com_lin_vel_w[:, self.waist_id]
+        pelvis_xy = self._pelvis_pos_local()[:, :2]
+        pyaw = self._pelvis_yaw()
+        pv_p = world_to_heading(pelvis_vel_w, pyaw)
+        fp = data.body_link_pos_w[:, self.foot_ids]
+        lf_p = world_to_heading(fp[:, 0] - pelvis_pos_w, pyaw)
+        rf_p = world_to_heading(fp[:, 1] - pelvis_pos_w, pyaw)
+        gx, gy, gz = data.projected_gravity_b.unbind(-1)
+        trunk_pitch = torch.atan2(gx, torch.hypot(gy, gz).clamp_min(1e-6))
+        tilt_rad = torch.acos((-gz).clamp(-1.0, 1.0))
+
+        chase_dist = (self.intercept_anchor_xy - pelvis_xy).norm(dim=-1)
+        chase_active = self.ball_active & (~self.has_contact) & (~self.has_landed) & (~self.i_non_strike)
+        home_dist = (self.home_xy - pelvis_xy).norm(dim=-1)
+        # Strictly legal-return-gated center recovery (NEVER paid after net/OOB fault!)
+        recover_active = self.i_non_strike & (self._shot_legal_in | (self._is_letgo_shot & (~self.has_contact))) & (~self.fallen)
+
+        q_upper = data.joint_pos[:, self.upper_idx]
+        qd_upper = data.joint_vel[:, self.upper_idx]
+        q_upper_ready = self.contract.q_ready[self.upper_idx]
+        hard_exc_upper = self.contract.hard_limit_excess(
+            q_upper, joint_indices=self.upper_idx, margin_frac=w.hard_limit_margin_frac
+        )
+        hard_exc_leg = (
+            self.contract.hard_limit_excess(
+                data.joint_pos[:, self.leg_idx], joint_indices=self.leg_idx, margin_frac=w.hard_limit_margin_frac
+            )
+            if self.use_leg_residual
+            else None
+        )
+        if self.use_dual_residual:
+            res_cur = torch.cat((self.delta_a_2b, self.delta_a_leg), dim=-1)
+            res_prev = torch.cat((self.prev_delta_a_2b, self.prev_delta_a_leg), dim=-1)
+        elif self.use_leg_residual:
+            res_cur = self.delta_a_leg
+            res_prev = self.prev_delta_a_leg
+        else:
+            res_cur = None
+            res_prev = None
+
+        total_rew, reward_groups, terms, new_best_app, new_min_chase, new_min_home, newly_paid = (
+            compute_stage2b_minimal_rewards(
+                w=w,
+                dt=self.step_dt,
+                approach_step_score=approach_step_score,
+                wrong_face_score=wrong_score,
+                required_stroke_active=req_active,
+                in_approach_window=in_win,
+                best_approach_kern=self.best_approach_kern,
+                legal_contact_new=legal_contact_new,
+                sweet_hit=self.sweet_hit,
+                contact_face_score=self.shot_face_score,
+                contact_face_mult=self.shot_face_mult,
+                contact_face_match=self.shot_face_match,
+                is_serve=self.is_serve_shot,
+                is_letgo=self._is_letgo_shot,
+                contact_z_w=self.contact_z_w,
+                tilt_rad=tilt_rad,
+                due_40=due_40,
+                pred_land_p=pred_land_p,
+                pred_net_z_out=pred_net_z,
+                pred_net_clear=pred_net_clear,
+                pred_land_in_opp=pred_land_in,
+                pred_t_land=pred_t_land,
+                ball_vel_out_x=bv[:, 0],
+                ball_vel_out_z=bv[:, 2],
+                target_landing_court=self.target_landing_court,
+                shot_arc=self.shot_arc,
+                chase_dist=chase_dist,
+                min_chase_dist=self.min_chase_dist,
+                chase_active=chase_active,
+                home_dist=home_dist,
+                min_home_dist=self._min_home_dist,
+                recover_active=recover_active,
+                miss_event=self.miss_event,
+                fault_new=fault_new,
+                high_serve_fault_new=high_serve_new,
+                letgo_clean_event=letgo_clean,
+                letgo_touch_event=letgo_touch,
+                fallen=self.fallen,
+                shot_paid=self.shot_paid,
+                shot_fault_paid=self._shot_fault_paid,
+                g_ready=self.g_ready,
+                q_upper_actual=q_upper,
+                q_upper_ready=q_upper_ready,
+                qd_upper=qd_upper,
+                a_2b=self.a_2b,
+                prev_a_2b=self.prev_a_2b,
+                hard_limit_excess_upper=hard_exc_upper,
+                pelvis_vel_p=pv_p,
+                lfoot_rel_p=lf_p,
+                rfoot_rel_p=rf_p,
+                trunk_pitch_rad=trunk_pitch,
+                anchor_dist=chase_dist,
+                bridge_scale=self.bridge_scale,
+                delta_a_leg=res_cur,
+                prev_delta_a_leg=res_prev,
+                hard_limit_excess_leg=hard_exc_leg,
+            )
+        )
+        self.best_approach_kern.copy_(new_best_app)
+        self.min_chase_dist.copy_(new_min_chase)
+        self._min_home_dist.copy_(new_min_home)
+        self.shot_paid += newly_paid
+        self._shot_fault_paid |= (due_40 & (~pred_land_in)) | (fault_new & (~high_serve_new))
+        self.reward_stats.record(terms, reward_groups)
+
+        ready_mask = (self.g_ready > 0.70) & (~self.fallen)
+        if ready_mask.any():
+            u_rms = (q_upper - q_upper_ready).square().mean(dim=-1).sqrt()
+            self.ep_ready_upper_rms_sum += torch.where(ready_mask, u_rms, torch.zeros_like(u_rms))
+            self.ep_ready_upper_rms_cnt += ready_mask.float()
+        if self.use_leg_residual:
+            strike_mask = (~self.i_non_strike) & (~self.fallen)
+            if strike_mask.any():
+                lr_rms = self.delta_a_leg.square().mean(dim=-1).sqrt()
+                self.ep_leg_res_rms_sum += torch.where(strike_mask, lr_rms, torch.zeros_like(lr_rms))
+                self.ep_leg_res_rms_cnt += strike_mask.float()
+                if self.use_dual_residual:
+                    ur_rms = self.delta_a_2b.square().mean(dim=-1).sqrt()
+                    self.ep_up_res_rms_sum += torch.where(strike_mask, ur_rms, torch.zeros_like(ur_rms))
+                    self.ep_up_res_rms_cnt += strike_mask.float()
+
         return total_rew, reward_groups
 
     def _compute_obs_idx(self, env_ids: torch.Tensor | None) -> dict[str, torch.Tensor]:

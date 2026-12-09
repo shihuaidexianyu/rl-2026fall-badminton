@@ -42,6 +42,7 @@ sys.path.insert(0, str(REPO / "scripts/rsl_rl"))
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--stage2a_checkpoint", required=True, help="Frozen verified Stage 2A-Pro checkpoint (.pt)")
+parser.add_argument("--reward_mode", choices=("minimal", "legacy"), default="minimal", help="minimal = M2-Strike 6-term 4-pillar verified reward; legacy = 21-term wrapper")
 parser.add_argument("--stage2b_base_checkpoint", default="", help="Optional frozen Stage 2B-Pro base for Stage 2C-Pro")
 parser.add_argument("--upper_residual_scale", type=float, default=0.0)
 parser.add_argument("--offset_residual_scale", type=float, default=0.0)
@@ -172,6 +173,7 @@ def main() -> None:
     env_cfg = make_stage2b_pro_env_cfg(
         stage2a_checkpoint=os.path.abspath(args_cli.stage2a_checkpoint),
         num_envs=int(args_cli.num_envs),
+        reward_mode=args_cli.reward_mode,
         stage2b_base_checkpoint=os.path.abspath(args_cli.stage2b_base_checkpoint) if use_dual_res else "",
         leg_residual_scale=float(args_cli.leg_residual_scale),
         upper_residual_scale=float(args_cli.upper_residual_scale),
@@ -189,12 +191,13 @@ def main() -> None:
         agent_cfg.algorithm.head_adv_weights = (1.0, 0.25, 0.04)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
+    agent_cfg.algorithm.num_mini_batches = max(4, min(16, int(args_cli.num_envs) // 256))
     agent_cfg.algorithm.max_actor_lr = 3.5e-4 if not use_leg_res else 2.2e-4
     agent_cfg.algorithm.desired_kl = 0.015 if not use_leg_res else 0.012
     agent_cfg.algorithm.max_kl = 0.040 if not use_leg_res else 0.032
 
     print(
-        f"[{stage_tag}] envs={args_cli.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "
+        f"[{stage_tag}] reward={args_cli.reward_mode} envs={args_cli.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "
         f"act_dim={action_dim} obs_dim={env_cfg.observation_space} iters={agent_cfg.max_iterations} log_dir={log_dir}",
         flush=True,
     )
