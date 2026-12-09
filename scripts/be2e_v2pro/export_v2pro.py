@@ -52,17 +52,26 @@ def _load_2b(ckpt_path: str) -> tuple[V2ProStage2BFlatActor, dict]:
     return actor.eval(), infos
 
 
-def _load_brain(ckpt_path: str | None) -> torch.nn.Module:
+def _load_brain_or_hl76(ckpt_path: str | None) -> tuple[torch.nn.Module | None, torch.nn.Module | None, str]:
+    """Load either a 76-D Stage 4 PFSP LN-MLP (train_l2_pro.py), 74-D V2ProBrainMLP, or RuleTacticalBrainV2Pro."""
     if not ckpt_path:
-        return RuleTacticalBrainV2Pro().eval()
+        return RuleTacticalBrainV2Pro().eval(), None, "RuleTacticalBrainV2Pro"
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload)
     actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
     if not actor_sd:
         actor_sd = sd
+    if "0.weight" in actor_sd:
+        in_dim = int(actor_sd["0.weight"].shape[1])
+        hdims = infer_ln_mlp_hidden_dims(actor_sd, prefix="")
+        last_idx = max(int(k.split(".")[0]) for k in actor_sd if k.endswith(".weight"))
+        out_dim = int(actor_sd[f"{last_idx}.weight"].shape[0])
+        hl76 = build_ln_mlp(in_dim, out_dim, hdims).eval()
+        hl76.load_state_dict(actor_sd, strict=True)
+        return None, hl76, f"HL76-LNMLP({in_dim}->{hdims}->{out_dim})"
     brain = V2ProBrainMLP()
     brain.load_state_dict(actor_sd, strict=True)
-    return brain.eval()
+    return brain.eval(), None, "V2ProBrainMLP(74->5)"
 
 
 def main() -> None:
@@ -70,9 +79,15 @@ def main() -> None:
     parser.add_argument("--stage2a_checkpoint", required=True)
     parser.add_argument("--stage2b_checkpoint", required=True, help="Stage 2B (13-D) or Stage 2C (25-D) checkpoint.")
     parser.add_argument("--stage2b_base_checkpoint", default=None, help="Explicit Stage 2B base if Stage 2C infos path differs.")
-    parser.add_argument("--brain_checkpoint", default=None, help="Optional learned V2ProBrainMLP checkpoint; uses RuleTacticalBrainV2Pro if omitted.")
-    parser.add_argument("--v_reach", type=float, default=2.25)
-    parser.add_argument("--t_react", type=float, default=0.08)
+    parser.add_argument(
+        "--brain_checkpoint",
+        "--stage4_checkpoint",
+        dest="brain_checkpoint",
+        default=None,
+        help="Optional learned Stage 4 76-D PFSP actor or 74-D V2ProBrainMLP checkpoint; uses RuleTacticalBrainV2Pro if omitted.",
+    )
+    parser.add_argument("--v_reach", type=float, default=None, help="Override L0 v_reach (auto-read from Stage 2B infos or 2.25).")
+    parser.add_argument("--t_react", type=float, default=None, help="Override L0 t_react (auto-read from Stage 2B infos or 0.08).")
     parser.add_argument("--output", required=True, help="Output TorchScript policy.pt path.")
     args = parser.parse_args()
 
@@ -86,23 +101,27 @@ def main() -> None:
     leg_s = float(infos.get("leg_residual_scale", 0.0))
 
     if base_2b_path:
-        stage2b_actor, _ = _load_2b(base_2b_path)
+        stage2b_actor, base_infos = _load_2b(base_2b_path)
         residual_actor = loaded_2b
         if upper_s <= 0.0 and offset_s <= 0.0 and leg_s <= 0.0:
             upper_s, offset_s, leg_s = 0.25, 0.25, 0.25
     else:
         stage2b_actor = loaded_2b
+        base_infos = {}
 
-    brain = _load_brain(args.brain_checkpoint)
+    v_reach = float(args.v_reach if args.v_reach is not None else infos.get("v_reach", base_infos.get("v_reach", 2.25)))
+    t_react = float(args.t_react if args.t_react is not None else infos.get("t_react", base_infos.get("t_react", 0.08)))
+    brain, hl76, brain_desc = _load_brain_or_hl76(args.brain_checkpoint)
     contract = V2ActionContract()
     policy = Stage4V2ProHierarchicalPolicy(
         stage2a_actor=actor_2a,
         stage2b_actor=stage2b_actor,
         brain_actor=brain,
+        hl76_actor=hl76,
         contract=contract,
         residual_actor=residual_actor,
-        v_reach=float(args.v_reach),
-        t_react=float(args.t_react),
+        v_reach=v_reach,
+        t_react=t_react,
         upper_residual_scale=upper_s,
         offset_residual_scale=offset_s,
         leg_residual_scale=leg_s,
@@ -119,12 +138,14 @@ def main() -> None:
     raw = torch.zeros((2, 115), dtype=torch.float32)
     raw[:, 1:4] = torch.tensor([[-3.2, 0.2, 0.655], [3.2, -0.2, 0.655]])
     raw[:, 0] = torch.tensor([0.0, 1.0])
+    raw[:, 7:11] = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
     raw[:, 11:14] = torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]])
     raw[:, 63:66] = raw[:, 1:4]
     raw[:, 69:73] = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
     raw[:, 85:88] = torch.tensor([[-2.9, -0.1, 1.0], [2.9, 0.1, 1.0]])
     raw[:, 91:95] = torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]])
     raw[:, 95:98] = torch.tensor([[3.5, 0.5, 0.655], [-3.5, -0.5, 0.655]])
+    raw[:, 101:105] = torch.tensor([[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 0.0]])
     raw[:, 105:108] = torch.tensor([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]])
     raw[:, 108:111] = torch.tensor([[2.0, -0.4, 2.2], [-2.0, 0.4, 2.2]])
     raw[:, 111:114] = torch.tensor([[-7.5, 0.5, 1.2], [7.5, -0.5, 1.2]])
@@ -144,8 +165,9 @@ def main() -> None:
         "stage2b_checkpoint": os.path.abspath(args.stage2b_checkpoint),
         "stage2b_base_checkpoint": os.path.abspath(base_2b_path) if base_2b_path else None,
         "brain_checkpoint": os.path.abspath(args.brain_checkpoint) if args.brain_checkpoint else "RuleTacticalBrainV2Pro",
-        "v_reach": args.v_reach,
-        "t_react": args.t_react,
+        "brain_arch": brain_desc,
+        "v_reach": v_reach,
+        "t_react": t_react,
         "scales": [upper_s, offset_s, leg_s],
         "ts_parity_max_err": parity_err,
         "side180_sym_max_err": sym_err,

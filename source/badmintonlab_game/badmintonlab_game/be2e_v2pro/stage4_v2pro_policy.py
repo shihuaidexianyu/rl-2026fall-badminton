@@ -23,6 +23,13 @@ import math
 import torch
 from torch import nn
 
+from badmintonlab_game.be2e import ball_state as BS
+from badmintonlab_game.be2e import obs_layout as OL
+from badmintonlab_game.be2e.tactical import (
+    decode_tactical_action,
+    pack_agent_frame_7d,
+    pack_ball_frame_6d,
+)
 from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import (
     HEAD_JOINT_INDICES,
@@ -110,6 +117,13 @@ class ZeroResidualActorV2Pro(nn.Module):
         return torch.zeros((obs_2b.shape[0], 25), device=obs_2b.device, dtype=obs_2b.dtype)
 
 
+class ZeroHL76ActorV2Pro(nn.Module):
+    """TorchScriptable placeholder when Stage 4 76-D tactical actor is disabled."""
+
+    def forward(self, hl_obs: torch.Tensor) -> torch.Tensor:
+        return torch.zeros((hl_obs.shape[0], 6), device=hl_obs.device, dtype=hl_obs.dtype)
+
+
 class Stage4V2ProHierarchicalPolicy(nn.Module):
     """Production single-file TorchScript ``V2-Pro`` policy (``(N, 115) -> (N, 23)``)."""
 
@@ -117,9 +131,10 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         self,
         stage2a_actor: nn.Module,
         stage2b_actor: nn.Module,
-        brain_actor: nn.Module,
+        brain_actor: nn.Module | None = None,
         *,
         contract: V2ActionContract,
+        hl76_actor: nn.Module | None = None,
         residual_actor: nn.Module | None = None,
         brain_decimation: int = 10,
         latch_time_s: float = 0.35,
@@ -131,7 +146,9 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
     ) -> None:
         super().__init__()
         self.l0 = V2ProContinuousIntercept(latch_time_s=latch_time_s, v_reach=v_reach, t_react=t_react)
-        self.brain = brain_actor
+        self.brain: nn.Module = brain_actor if brain_actor is not None else RuleTacticalBrainV2Pro()
+        self.use_hl76 = hl76_actor is not None
+        self.hl76_actor: nn.Module = hl76_actor if hl76_actor is not None else ZeroHL76ActorV2Pro()
         self.stage2b_actor = stage2b_actor
         self.stage2a_actor = stage2a_actor
         self.use_dual_residual = residual_actor is not None
@@ -165,6 +182,10 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
 
         self.register_buffer("brain_step_cnt", torch.zeros(0, dtype=torch.long))
         self.register_buffer("brain_hist", torch.zeros(0, L2_BRAIN_HIST_FRAMES, L2_BRAIN_FRAME_DIM))
+        self.register_buffer("self_hist76", torch.zeros(0, 2, 7))
+        self.register_buffer("opp_hist76", torch.zeros(0, 2, 7))
+        self.register_buffer("ball_hist76", torch.zeros(0, 5, 6))
+        self.register_buffer("hl76_action", torch.zeros(0, 6))
         self.register_buffer("hl_target", torch.zeros(0, 2))
         self.register_buffer("hl_arc", torch.zeros(0))
         self.register_buffer("hl_home", torch.zeros(0, 2))
@@ -182,6 +203,10 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         self.last_a_2b = torch.zeros((n, 13), device=dev, dtype=dt)
         self.brain_step_cnt = torch.zeros((n,), device=dev, dtype=torch.long)
         self.brain_hist = torch.zeros((n, 4, 16), device=dev, dtype=dt)
+        self.self_hist76 = torch.zeros((n, 2, 7), device=dev, dtype=dt)
+        self.opp_hist76 = torch.zeros((n, 2, 7), device=dev, dtype=dt)
+        self.ball_hist76 = torch.zeros((n, 5, 6), device=dev, dtype=dt)
+        self.hl76_action = torch.zeros((n, 6), device=dev, dtype=dt)
         self.hl_target = torch.zeros((n, 2), device=dev, dtype=dt)
         self.hl_target[:, 0] = 3.5
         self.hl_arc = torch.zeros((n,), device=dev, dtype=dt)
@@ -206,6 +231,8 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
 
         side = raw_cpu[:, 0]
         root_pos_w = raw_cpu[:, 1:4]
+        root_vel_w = raw_cpu[:, 4:7]
+        root_quat_w = raw_cpu[:, 7:11]
         gravity_b = raw_cpu[:, 11:14]
         ang_vel_b = raw_cpu[:, 14:17]
         q_rel_default = raw_cpu[:, 17:40]
@@ -222,6 +249,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         racket_quat_w = raw_cpu[:, 91:95]
         opp_pos_w = raw_cpu[:, 95:98]
         opp_vel_w = raw_cpu[:, 98:101]
+        opp_quat_w = raw_cpu[:, 101:105]
         opp_gravity_b = raw_cpu[:, 105:108]
         ball_pos_w = raw_cpu[:, 108:111]
         ball_vel_w = raw_cpu[:, 111:114]
@@ -230,6 +258,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         s_sign = (1.0 - 2.0 * side).unsqueeze(-1)
         xy_scale = torch.cat((s_sign, s_sign, torch.ones_like(s_sign)), dim=-1)
         root_pos = root_pos_w * xy_scale
+        root_vel = root_vel_w * xy_scale
         pelvis_pos = pelvis_pos_w * xy_scale
         pelvis_vel = pelvis_vel_w * xy_scale
         lfoot_pos = lfoot_pos_w * xy_scale
@@ -243,51 +272,98 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         opp_vel = opp_vel_w * xy_scale
         ball_pos = ball_pos_w * xy_scale
         ball_vel = ball_vel_w * xy_scale
-        pelvis_yaw = wrap_to_pi(yaw_from_quat(pelvis_quat_w) - side * math.pi)
+        yaw_trio = yaw_from_quat(torch.stack((root_quat_w, pelvis_quat_w, opp_quat_w), dim=1).reshape(3 * n, 4)).reshape(n, 3)
+        yaw_canon = wrap_to_pi(yaw_trio - side.unsqueeze(-1) * math.pi)
+        root_yaw = yaw_canon[:, 0]
+        pelvis_yaw = yaw_canon[:, 1]
+        opp_yaw = yaw_canon[:, 2]
 
         # 1. L0-Front: Strictly objective RK4 physics scan & OOB/net-fault gate
         l0_obj, should_hit, is_serve, land_xy, t_land = self.l0.step_front(
             ball_pos, ball_vel, racket_pos, pelvis_pos[:, :2], pelvis_yaw, reset
         )
 
-        # 2. L2 Brain (5 Hz): 4-frame explicit motion history + 10-D objective L0 summary -> 74-D
-        self_tilt = torch.acos((-gravity_b[:, 2]).clamp(-1.0, 1.0))
-        opp_tilt = torch.acos((-opp_gravity_b[:, 2]).clamp(-1.0, 1.0))
-        cur_frame = torch.cat(
-            (
-                (pelvis_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
-                (pelvis_vel[:, :2] / 4.0).clamp(-2.0, 2.0),
-                torch.cos(pelvis_yaw).unsqueeze(-1),
-                torch.sin(pelvis_yaw).unsqueeze(-1),
-                (self_tilt / 1.5).unsqueeze(-1),
-                (opp_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
-                (opp_vel[:, :2] / 4.0).clamp(-2.0, 2.0),
-                (opp_tilt / 1.5).unsqueeze(-1),
-                (ball_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
-                (ball_vel[:, :2] / 15.0).clamp(-2.0, 2.0),
-            ),
-            dim=-1,
-        )
+        # 2. L2 Brain (5 Hz): either learned 76-D Stage 4 PFSP actor or 74-D Rule/V2ProBrainMLP
         if bool(reset.any()):
             self.brain_step_cnt = torch.where(reset, torch.zeros_like(self.brain_step_cnt), self.brain_step_cnt)
             self.shot_was_active = torch.where(reset, torch.zeros_like(self.shot_was_active), self.shot_was_active)
             self.shot_req_face = torch.where(reset, torch.zeros_like(self.shot_req_face), self.shot_req_face)
-            rep_f = cur_frame.unsqueeze(1).expand(n, 4, 16)
-            self.brain_hist = torch.where(reset.unsqueeze(-1).unsqueeze(-1), rep_f, self.brain_hist)
 
         brain_tick = reset | ((self.brain_step_cnt % self.brain_decimation) == 0)
-        if bool(brain_tick.any()):
-            shifted = torch.cat((self.brain_hist[:, 1:, :], cur_frame.unsqueeze(1)), dim=1)
-            self.brain_hist = torch.where(brain_tick.unsqueeze(-1).unsqueeze(-1), shifted, self.brain_hist)
-            b_obs = torch.cat((self.brain_hist.reshape(n, -1), l0_obj), dim=-1).to(inference_device)
-            b_tgt_d, b_arc_d, b_home_d = self.brain(b_obs)
-            self.hl_target = torch.where(brain_tick.unsqueeze(-1), b_tgt_d.cpu(), self.hl_target)
-            self.hl_arc = torch.where(brain_tick, b_arc_d.cpu(), self.hl_arc)
-            self.hl_home = torch.where(brain_tick.unsqueeze(-1), b_home_d.cpu(), self.hl_home)
+        if self.use_hl76:
+            self_f = pack_agent_frame_7d(root_pos, root_vel, root_yaw, gravity_b)
+            opp_f = pack_agent_frame_7d(opp_pos, opp_vel, opp_yaw, opp_gravity_b)
+            ball_f = pack_ball_frame_6d(ball_pos, ball_vel)
+            reset_3 = reset[:, None, None]
+            self.self_hist76 = torch.where(
+                reset_3,
+                self_f.unsqueeze(1).expand(-1, 2, -1),
+                torch.cat((self_f.unsqueeze(1), self.self_hist76[:, :-1]), dim=1),
+            )
+            self.opp_hist76 = torch.where(
+                reset_3,
+                opp_f.unsqueeze(1).expand(-1, 2, -1),
+                torch.cat((opp_f.unsqueeze(1), self.opp_hist76[:, :-1]), dim=1),
+            )
+            self.ball_hist76 = torch.where(
+                reset_3,
+                ball_f.unsqueeze(1).expand(-1, 5, -1),
+                torch.cat((ball_f.unsqueeze(1), self.ball_hist76[:, :-1]), dim=1),
+            )
+            if bool(brain_tick.any()):
+                hl_flags = BS.compute_ball_flags(ball_pos, ball_vel)
+                hl_preview = BS.preview_ball_trajectory_export(ball_pos, ball_vel)
+                hl_obs = OL.build_hl_obs(
+                    self_hist=self.self_hist76.reshape(n, -1),
+                    opp_hist=self.opp_hist76.reshape(n, -1),
+                    ball_hist=self.ball_hist76.reshape(n, -1),
+                    preview=hl_preview,
+                    ball_incoming=hl_flags[0],
+                    is_serve=hl_flags[1],
+                    opp_is_serve=hl_flags[2],
+                    ball_outgoing=hl_flags[3],
+                )
+                hl_new = self.hl76_actor(hl_obs.to(inference_device)).cpu()
+                if hl_new.shape[1] == 5:
+                    hl_new = torch.cat((hl_new, torch.full((n, 1), 0.85, dtype=hl_new.dtype)), dim=-1)
+                self.hl76_action = torch.where(brain_tick.unsqueeze(-1), hl_new, self.hl76_action)
+                b_tgt, b_arc, b_home, _, _ = decode_tactical_action(self.hl76_action)
+                self.hl_target = torch.where(brain_tick.unsqueeze(-1), b_tgt, self.hl_target)
+                self.hl_arc = torch.where(brain_tick, b_arc, self.hl_arc)
+                self.hl_home = torch.where(brain_tick.unsqueeze(-1), b_home, self.hl_home)
+        else:
+            self_tilt = torch.acos((-gravity_b[:, 2]).clamp(-1.0, 1.0))
+            opp_tilt = torch.acos((-opp_gravity_b[:, 2]).clamp(-1.0, 1.0))
+            cur_frame = torch.cat(
+                (
+                    (pelvis_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
+                    (pelvis_vel[:, :2] / 4.0).clamp(-2.0, 2.0),
+                    torch.cos(pelvis_yaw).unsqueeze(-1),
+                    torch.sin(pelvis_yaw).unsqueeze(-1),
+                    (self_tilt / 1.5).unsqueeze(-1),
+                    (opp_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
+                    (opp_vel[:, :2] / 4.0).clamp(-2.0, 2.0),
+                    (opp_tilt / 1.5).unsqueeze(-1),
+                    (ball_pos[:, :2] / 6.7).clamp(-2.0, 2.0),
+                    (ball_vel[:, :2] / 15.0).clamp(-2.0, 2.0),
+                ),
+                dim=-1,
+            )
+            if bool(reset.any()):
+                rep_f = cur_frame.unsqueeze(1).expand(n, 4, 16)
+                self.brain_hist = torch.where(reset.unsqueeze(-1).unsqueeze(-1), rep_f, self.brain_hist)
+            if bool(brain_tick.any()):
+                shifted = torch.cat((self.brain_hist[:, 1:, :], cur_frame.unsqueeze(1)), dim=1)
+                self.brain_hist = torch.where(brain_tick.unsqueeze(-1).unsqueeze(-1), shifted, self.brain_hist)
+                b_obs = torch.cat((self.brain_hist.reshape(n, -1), l0_obj), dim=-1).to(inference_device)
+                b_tgt_d, b_arc_d, b_home_d = self.brain(b_obs)
+                self.hl_target = torch.where(brain_tick.unsqueeze(-1), b_tgt_d.cpu(), self.hl_target)
+                self.hl_arc = torch.where(brain_tick, b_arc_d.cpu(), self.hl_arc)
+                self.hl_home = torch.where(brain_tick.unsqueeze(-1), b_home_d.cpu(), self.hl_home)
         self.brain_step_cnt = self.brain_step_cnt + 1
 
         # 3. L0-Back: Continuous 0.35-2.00m intercept + 0.35s latch + 5-frame strip + height-linked lunge
-        p_star, t_star, strip_flat, target_h_base, eff_target, eff_arc, latched = self.l0.step_back(
+        p_star, t_star, slack_star, strip_flat, target_h_base, eff_target, eff_arc, latched = self.l0.step_back(
             ball_pos, ball_vel, pelvis_pos[:, :2], pelvis_yaw, should_hit, self.hl_target, self.hl_arc
         )
         i_non_strike = ~should_hit
@@ -392,7 +468,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
                     (opt_dp / 3.0).clamp(-3.0, 3.0),
                     ((p_star[:, 2] - 1.0) / 1.0).clamp(-2.0, 2.0).unsqueeze(-1),
                     (t_star / 2.0).clamp(0.0, 2.0).unsqueeze(-1),
-                    l0_obj[:, 9:10],
+                    (slack_star / 2.5).clamp(-1.5, 1.5).unsqueeze(-1),
                 ),
                 dim=-1,
             )

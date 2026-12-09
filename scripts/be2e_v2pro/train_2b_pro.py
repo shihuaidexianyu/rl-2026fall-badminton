@@ -274,11 +274,16 @@ def main() -> None:
             merged.update(
                 {
                     "arch": "v2pro_dual_stream_conv1d",
+                    "residual_mode": "dual_frozen" if use_dual_res else ("leg_only" if use_leg_res else "none"),
                     "stage2a_checkpoint": env_cfg.stage2a_checkpoint,
                     "stage2b_base_checkpoint": env_cfg.stage2b_base_checkpoint,
                     "upper_residual_scale": float(env_cfg.upper_residual_scale),
                     "offset_residual_scale": float(env_cfg.offset_residual_scale),
                     "leg_residual_scale": float(env_cfg.leg_residual_scale),
+                    "v_reach": float(raw_env.v_reach_l0),
+                    "t_react": float(raw_env.t_react_l0),
+                    "feeder_cruise_speed": float(args_cli.feeder_cruise_speed),
+                    "feeder_react_s": float(args_cli.feeder_react_s),
                 }
             )
             orig_save(path, infos=merged)

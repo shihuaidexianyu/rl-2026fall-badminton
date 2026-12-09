@@ -151,17 +151,22 @@ def _integrate_rk4_curve(
     t_land = torch.where(landed, t_land, torch.full_like(t_land, float(max_steps) * dt))
     land_xy = land_p[:, :2]
 
+    in_air = ball_pos[:, 2] > 0.04
     speed_xy = torch.linalg.vector_norm(ball_vel[:, :2], dim=-1)
-    is_serve = (
-        (ball_pos[:, 0] < -0.5)
-        & (ball_pos[:, 2] > 0.30)
-        & (speed_xy < 0.85)
-        & (ball_vel[:, 2] <= 0.35)
-    )
-    incoming = (ball_vel[:, 0] < -0.25) & (land_xy[:, 0] < 0.0) & (~is_serve)
-    legal_land = (land_xy[:, 0] >= -(half_len + out_margin_m)) & (land_xy[:, 0] <= 0.0) & (
+    legal_land = (land_xy[:, 0] >= -(half_len + out_margin_m)) & (land_xy[:, 0] <= 0.05) & (
         land_xy[:, 1].abs() <= singles_w + out_margin_m
     )
+    is_serve = (
+        in_air
+        & (ball_pos[:, 0] < -0.2)
+        & (ball_pos[:, 2] > 0.30)
+        & (speed_xy < 0.35)
+        & (ball_vel[:, 2] <= 0.25)
+        & (land_xy[:, 0] >= -half_len)
+        & (land_xy[:, 0] <= 0.0)
+        & (land_xy[:, 1].abs() <= singles_w)
+    )
+    incoming = in_air & (~is_serve) & ((ball_vel[:, 0] < -0.15) | ((ball_pos[:, 0] < 0.0) & (ball_vel[:, 0] < 0.35)))
     should_hit = is_serve | (incoming & (~will_net_fault) & (~will_out_fault) & legal_land)
     return p_curve, v_curve, live_curve, land_xy, t_land, should_hit, is_serve, incoming
 
@@ -469,8 +474,22 @@ class V2ProContinuousIntercept(nn.Module):
         should_hit: torch.Tensor,
         hl_target: torch.Tensor,
         hl_arc: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """L0-Back: reuses cached RK4 curve from step_front (ZERO duplicate RK4!) + 0.35 s latch + 5-frame strip."""
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        """L0-Back: reuses cached RK4 curve from step_front (ZERO duplicate RK4!) + 0.35 s latch + 5-frame strip.
+
+        Returns ``(p_star, t_star, slack_star, strip_flat, target_h_base, eff_target, eff_arc, latched)``.
+        Latches ``(eff_target, eff_arc)`` for the final ``latch_time_s`` and evaluates continuous ``(p*, t*, strip)``
+        live with ``eff_arc``, matching ``T1V2ProStage2BEnv`` and ``V2ProSelfPlayHierarchicalVecEnv`` bit-for-bit!
+        """
         n = ball_pos.shape[0]
         dev = ball_pos.device
         dtype = ball_pos.dtype
@@ -492,42 +511,51 @@ class V2ProContinuousIntercept(nn.Module):
         any_valid = cand_valid.any(dim=1)
         dist_xy = torch.linalg.vector_norm(p_curve[:, :, :2] - pelvis_xy.unsqueeze(1), dim=-1)
         reach_slack = self.v_reach * (t_mat - self.t_react).clamp_min(0.0) + _arm_reach_at_z(pz) - dist_xy
+        neg_inf = torch.full((n, t_steps), -1e6, device=dev, dtype=dtype)
+        slack_best = torch.where(
+            any_valid,
+            torch.where(cand_valid, reach_slack, neg_inf).max(dim=1).values,
+            torch.full((n,), -3.0, device=dev, dtype=dtype),
+        )
 
-        z_pref = (1.32 - 0.28 * hl_arc.clamp(-1.0, 1.0)).unsqueeze(1)
+        # Use already-latched arc if latched, else live hl_arc, to score continuous intercept
+        arc_for_eval = torch.where(self._latched, self._latched_arc, hl_arc)
+        z_pref = (1.32 - 0.28 * arc_for_eval.clamp(-1.0, 1.0)).unsqueeze(1)
         z_pref = torch.where(is_serve.unsqueeze(1), torch.full_like(z_pref, 0.90), z_pref)
         reach_score = torch.where(reach_slack >= 0.0, 2.0 + 0.6 * (reach_slack / 0.50).clamp(0.0, 1.0), 2.0 * reach_slack)
         height_score = -1.2 * (pz - z_pref).square()
         descend_bonus = torch.where(v_curve[:, :, 2] <= 0.8, 0.15, 0.0)
-        neg_inf = torch.full((n, t_steps), -1e6, device=dev, dtype=dtype)
         idx_star = torch.where(cand_valid, reach_score + height_score + descend_bonus, neg_inf).argmax(dim=1)
         b_idx = torch.arange(n, device=dev)
-        raw_p_star = torch.where(
+        p_star = torch.where(
             any_valid.unsqueeze(-1),
             p_curve[b_idx, idx_star],
             torch.cat((land_xy, torch.full((n, 1), 0.35, device=dev, dtype=dtype)), dim=-1),
         )
-        raw_t_star = torch.where(any_valid, t_mat[b_idx, idx_star], t_land)
+        t_star = torch.where(any_valid, t_mat[b_idx, idx_star], t_land)
+        slack_star = torch.where(any_valid, reach_slack[b_idx, idx_star], slack_best)
 
-        # Decrement latched countdown smoothly by 0.02 s (50 Hz control step)
-        self._latched_t_star = (self._latched_t_star - 0.02).clamp_min(0.0)
-        entering = should_hit & (~self._latched) & (raw_t_star <= self.latch_time_s)
-        self._latched_p_star = torch.where(entering.unsqueeze(-1), raw_p_star, self._latched_p_star)
-        self._latched_t_star = torch.where(entering, raw_t_star, self._latched_t_star)
+        # 0.35 s final-phase tactical command latch (freezes target_xy & shot_arc until contact/non-strike)
+        entering = should_hit & (~self._latched) & (t_star <= self.latch_time_s)
+        self._latched_p_star = torch.where(entering.unsqueeze(-1), p_star, self._latched_p_star)
+        self._latched_t_star = torch.where(entering, t_star, self._latched_t_star)
         self._latched_tgt = torch.where(entering.unsqueeze(-1), hl_target, self._latched_tgt)
         self._latched_arc = torch.where(entering, hl_arc, self._latched_arc)
         self._latched = (self._latched | entering) & should_hit
         self._was_active = should_hit.clone()
 
-        p_star = torch.where(self._latched.unsqueeze(-1), self._latched_p_star, raw_p_star)
-        t_star = torch.where(self._latched, self._latched_t_star, raw_t_star)
         eff_target = torch.where(self._latched.unsqueeze(-1), self._latched_tgt, hl_target)
         eff_arc = torch.where(self._latched, self._latched_arc, hl_arc)
         target_h_base = compute_height_linked_pelvis_z(p_star[:, 2], should_hit)
 
-        # Extract 5-frame continuous local strip around latched/live t* ([-0.16, -0.08, 0, +0.08, +0.16] s at dt=0.04 -> [-4,-2,0,2,4])
-        idx_center = torch.where(self._latched, (t_star / self.dt).round().to(torch.long).clamp(0, t_steps - 1), idx_star)
-        step_offs = torch.tensor([-4, -2, 0, 2, 4], device=dev, dtype=torch.long)
-        strip_idx = (idx_center.unsqueeze(1) + step_offs.unsqueeze(0)).clamp(0, t_steps - 1)
+        # Extract 5-frame continuous local strip centered on t* ([-0.16, -0.08, 0, +0.08, +0.16] s)
+        s_per_08 = int(round(0.08 / self.dt))
+        if s_per_08 < 1:
+            s_per_08 = 1
+        step_offs = torch.tensor(
+            [-2 * s_per_08, -s_per_08, 0, s_per_08, 2 * s_per_08], device=dev, dtype=torch.long
+        )
+        strip_idx = (idx_star.unsqueeze(1) + step_offs.unsqueeze(0)).clamp(0, t_steps - 1)
         p_strip = p_curve[b_idx.unsqueeze(1), strip_idx]
         v_strip = v_curve[b_idx.unsqueeze(1), strip_idx]
         t_strip = t_mat[b_idx.unsqueeze(1), strip_idx]
@@ -545,4 +573,4 @@ class V2ProContinuousIntercept(nn.Module):
             dim=-1,
         ).reshape(n, 35)
         strip_flat = torch.where(should_hit.unsqueeze(-1), strip_flat, torch.zeros_like(strip_flat))
-        return p_star, t_star, strip_flat, target_h_base, eff_target, eff_arc, self._latched.clone()
+        return p_star, t_star, slack_star, strip_flat, target_h_base, eff_target, eff_arc, self._latched.clone()

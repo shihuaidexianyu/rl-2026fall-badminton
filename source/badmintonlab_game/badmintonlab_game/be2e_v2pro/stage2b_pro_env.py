@@ -134,13 +134,20 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
     """Stage 2B-Pro / 2C-Pro 1 ms hitting environment with continuous 0.35-2.00m intercept & height-linked lunge."""
 
     def _init_buffers(self):
+        # Prevent base T1Be2eV2Stage2BEnv from trying to load a legacy 185-D MLP for V2-Pro 205-D dual-stream Stage 2B!
+        saved_2b_base = str(getattr(self.cfg, "stage2b_base_checkpoint", "") or "")
+        if saved_2b_base:
+            self.cfg.stage2b_base_checkpoint = ""
         super()._init_buffers()
+        self.cfg.stage2b_base_checkpoint = saved_2b_base
         n, dev = self.num_envs, self.device
         self._minimal_rewards = isinstance(self.cfg.rewards, Stage2BMinimalRewardWeights)
         self.feeder_cfg = UniversalFeederCfg(
             cruise_avg_speed_mps=float(getattr(self.cfg, "feeder_cruise_speed", 1.75)),
             react_swing_s=float(getattr(self.cfg, "feeder_react_s", 0.32)),
         )
+        self.v_reach_l0 = float(getattr(self.cfg, "feeder_cruise_speed", 1.75))
+        self.t_react_l0 = 0.08
         if self._minimal_rewards:
             self.reward_stats = RewardStatsTracker(MINIMAL_2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self._traj_strip_35 = torch.zeros((n, TRAJ_STRIP_DIM), device=dev)
@@ -158,9 +165,9 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.ep_letgo_total = torch.zeros(n, device=dev)
         self.ep_letgo_clean = torch.zeros(n, device=dev)
         self.ep_letgo_touch = torch.zeros(n, device=dev)
-        # Re-load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
-        if self.cfg.stage2b_base_checkpoint:
-            ckpt = torch.load(self.cfg.stage2b_base_checkpoint, map_location=dev, weights_only=False)
+        # Load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
+        if saved_2b_base:
+            ckpt = torch.load(saved_2b_base, map_location=dev, weights_only=False)
             sd = ckpt["model_state_dict"]
             base_2b = V2ProStage2BFlatActor(action_dim=STAGE2B_ACTION_DIM).to(dev)
             actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
@@ -169,6 +176,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             for p in base_2b.parameters():
                 p.requires_grad_(False)
             self.stage2b_base_actor = base_2b
+            self.use_dual_residual = True
+            self.use_leg_residual = True
 
     def _clear_shot(self, ids: torch.Tensor) -> None:
         super()._clear_shot(ids)
@@ -302,6 +311,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 pelvis_xy,
                 pyaw,
                 self.shot_arc[ids],
+                v_reach=self.v_reach_l0,
+                t_react=self.t_react_l0,
                 dt=0.04,
                 max_steps=60,
             )

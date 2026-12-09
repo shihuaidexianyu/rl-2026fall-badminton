@@ -64,7 +64,43 @@ def main() -> None:
         print("[TAIL]\n" + "\n".join(txt.splitlines()[-10:]))
         return
 
+    is_stage4 = "SelfPlay/win_rate" in blocks[-1] or "Rally/mean_hits" in blocks[-1] or "SelfPlay/phase" in blocks[-1]
     is_stage2b = "Hit/contact_rate" in blocks[-1] or "Hit/legal_hit_rate" in blocks[-1]
+
+    if is_stage4:
+        print("Iter |   Rew  | EpLen | Win%  | Rally | Fall% | SrvF% | OOBLv% | Pool | Phase")
+        rows4 = []
+        for b in blocks[1:]:
+            it = int(b.split("/")[0])
+            win = _g(b, "SelfPlay/win_rate")
+            if win != win:
+                win = _g(b, "Rally/win_rate")
+            rh = _g(b, "Rally/mean_hits")
+            if rh != rh:
+                rh = _g(b, "SelfPlay/rally_hits")
+            fl = _g(b, "SelfPlay/fall_rate")
+            if fl != fl:
+                fl = _g(b, "Rally/fall_rate")
+            sf = _g(b, "SelfPlay/serve_fault_rate")
+            if sf != sf:
+                sf = _g(b, "Rally/serve_fault_rate")
+            ol = _g(b, "SelfPlay/oob_leave_rate")
+            pl = _g(b, "SelfPlay/pool_size")
+            ph = _g(b, "SelfPlay/phase")
+            rows4.append((it, _g(b, "Mean reward"), _g(b, "Mean episode length"), win * 100.0, rh, fl * 100.0, sf * 100.0, ol * 100.0, pl, ph))
+        step = max(10, (rows4[-1][0] // 10) // 10 * 10 or 10)
+        show = set([0] + [i for i in range(len(rows4)) if rows4[i][0] % step == 0] + list(range(max(0, len(rows4) - 5), len(rows4))))
+        for i in sorted(show):
+            r = rows4[i]
+            print(
+                f"{r[0]:4d} | {r[1]:6.2f} | {r[2]:5.1f} | {r[3]:5.1f} | {r[4]:5.2f} | {r[5]:5.1f} | "
+                f"{r[6]:5.1f} | {r[7]:6.1f} | {r[8]:4.0f} | {r[9]:5.1f}"
+            )
+        flags4: list[str] = []
+        if physx_errs:
+            flags4.append(f"PHYSX_ERR({len(physx_errs)})")
+        print("[HEALTH]", "ALERTS: " + ", ".join(flags4) if flags4 else "ALL_NOMINAL")
+        return
 
     if is_stage2b:
         print(
