@@ -173,13 +173,20 @@ def compute_stage2a_pro_rewards(
     t_anti_stall = dt * w.anti_stall_penalty * need_move.float() * stall_deficit
     t_launch = dt * w.low_speed_bootstrap * upright_gate * need_move.float() * (v_along / 0.80).clamp(-0.5, 1.0)
 
-    # 2b. Whole-Sprint Average-Speed & Urgency Shaping (eliminates slow launch & slow final-0.6m creep!):
+    # 2b. Whole-Sprint Average-Speed & Urgency Shaping (eliminates slow launch, final creep, AND 82-deg crab-walk local optimum!):
+    #     - yaw_speed_gate: 1.0 for |yaw_err| <= 26 deg (allows natural athletic hip twist), smoothly -> 0.0 at >= 74 deg
+    #       so crab-walking sideways 82 deg on a straight sprint earns ZERO quadratic/unleashed/fast-arrival jackpot!
     #     - Quadratic speed reward ∫ v_eff^2 dt = v_avg * D (capped by exact a_brake parabola -> zero overshoot!)
     #     - Per-second time-urgency cost while active sprint is outside arrival circle
     #     - Smooth zero-deadzone whole-sprint average-speed arrival bonus starting from 1.0 m/s
+    pelvis_yaw = kwargs["pelvis_yaw"]
+    target_pelvis_yaw = kwargs["target_pelvis_yaw"]
+    yaw_err = wrap_to_pi(target_pelvis_yaw - pelvis_yaw)
+    yaw_speed_gate = (1.0 - ((yaw_err.abs() - 0.45) / 0.85).clamp(0.0, 1.0))
+
     v_brake_env = torch.sqrt(2.0 * w.a_brake * (dist - w.r_dead).clamp_min(0.0))
     v_eff = v_along.clamp(0.0, 5.0).minimum(v_brake_env)
-    t_quad_spd = dt * w.quad_speed_bonus * upright_gate * (active_move & (~fallen)).float() * v_eff.square()
+    t_quad_spd = dt * w.quad_speed_bonus * upright_gate * yaw_speed_gate * (active_move & (~fallen)).float() * v_eff.square()
 
     in_arrival_hold = (dist <= w.arrive_pos_radius) & (speed_xy <= w.arrive_speed_thresh)
     t_time_cost = dt * w.sprint_time_cost * (active_move & (~in_arrival_hold) & (~fallen)).float()
@@ -191,7 +198,7 @@ def compute_stage2a_pro_rewards(
         + t_launch
         + t_quad_spd
         + t_time_cost
-        + dt * w.unleashed_speed_bonus * upright_gate * cruise_open.float() * excess_spd
+        + dt * w.unleashed_speed_bonus * upright_gate * yaw_speed_gate * cruise_open.float() * excess_spd
     )
     if cmd_init_dist is not None and cmd_elapsed_s is not None:
         avg_spd = cmd_init_dist / (cmd_elapsed_s - w.arrive_hold_s).clamp_min(0.20)
@@ -211,9 +218,6 @@ def compute_stage2a_pro_rewards(
     # 3. Unhackable command-frame lateral sprint boost!
     #    Compute lateral fraction in the COMMANDED target_pelvis_yaw frame (NOT current pelvis_yaw!)
     #    and gate by yaw alignment so rotating sideways ~90 deg to "crab-walk" forward sprints earns ZERO bonus.
-    pelvis_yaw = kwargs["pelvis_yaw"]
-    target_pelvis_yaw = kwargs["target_pelvis_yaw"]
-    yaw_err = wrap_to_pi(target_pelvis_yaw - pelvis_yaw)
     e_cmd_y = -torch.sin(yaw_err) * e_pos_p[:, 0] + torch.cos(yaw_err) * e_pos_p[:, 1]
     cmd_lat_frac = (e_cmd_y.abs() / dist.clamp_min(1e-6)).clamp(0.0, 1.0)
     yaw_align = torch.exp(-2.0 * yaw_err.square())
@@ -226,7 +230,13 @@ def compute_stage2a_pro_rewards(
     )
     terms["task_lat_boost"] = lat_bonus
 
-    g0 = groups[:, 0] + lean_delta + t_unleashed + lat_bonus
+    # Dampen positive task_vel by 50% when pelvis twists > 74 deg off target_yaw (zero penalty inside +-26 deg!).
+    # Guarantees even a 1.2 m/s straight-ahead run strictly beats a 2.5 m/s 82-deg crab-walk -> breaks local optimum!
+    old_vel = terms["task_vel"]
+    vel_delta = old_vel.clamp_min(0.0) * (0.50 * (yaw_speed_gate - 1.0))
+    terms["task_vel"] = old_vel + vel_delta
+
+    g0 = groups[:, 0] + vel_delta + lean_delta + t_unleashed + lat_bonus
     g1 = groups[:, 1] + t_foot_safety
     g2 = groups[:, 2]
 
