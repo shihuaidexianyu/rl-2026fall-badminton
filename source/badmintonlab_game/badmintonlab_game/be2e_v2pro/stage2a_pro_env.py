@@ -37,6 +37,11 @@ from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2a_env import (
     T1Be2eV2Stage2AEnv,
 )
 
+from .rewards_2a_minimal import (
+    MINIMAL_2A_TERM_NAMES,
+    Stage2AMinimalRewardWeights,
+    compute_stage2a_minimal_rewards,
+)
 from .rewards_2a_pro import Stage2AProRewardWeights, compute_stage2a_pro_rewards
 
 PRO_2A_TERM_NAMES: tuple[str, ...] = TERM_NAMES + (
@@ -49,11 +54,13 @@ PRO_2A_TERM_NAMES: tuple[str, ...] = TERM_NAMES + (
 )
 
 
-def make_stage2a_pro_env_cfg(*, fast_5ms: bool, num_envs: int) -> T1Be2eV2Stage2AEnvCfg:
+def make_stage2a_pro_env_cfg(
+    *, fast_5ms: bool, num_envs: int, reward_mode: str = "legacy"
+) -> T1Be2eV2Stage2AEnvCfg:
     """Create production Stage 2A-Pro env config (5 ms fast pretrain or exact 1 ms eval-play polish)."""
     cfg = T1Be2eV2Stage2AFastEnvCfg() if fast_5ms else T1Be2eV2Stage2AEnvCfg()
     cfg.scene.num_envs = int(num_envs)
-    cfg.rewards = Stage2AProRewardWeights()
+    cfg.rewards = Stage2AMinimalRewardWeights() if reward_mode == "minimal" else Stage2AProRewardWeights()
 
     # Uncap speed ceiling above Booster T1's physical actuator limit so motor/kinematics set true max speed!
     cfg.task.speed_caps = (5.5, 5.5, 5.5)
@@ -81,7 +88,9 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
     def _init_buffers(self):
         super()._init_buffers()
         self.rew_weights = self.cfg.rewards
-        self.reward_stats = RewardStatsTracker(PRO_2A_TERM_NAMES, GROUP_NAMES, self.device)
+        self._minimal_rewards = isinstance(self.rew_weights, Stage2AMinimalRewardWeights)
+        term_names = MINIMAL_2A_TERM_NAMES if self._minimal_rewards else PRO_2A_TERM_NAMES
+        self.reward_stats = RewardStatsTracker(term_names, GROUP_NAMES, self.device)
         self.ep_sprint_avg_spd_sum = torch.zeros(self.num_envs, device=self.device)
         self.ep_sprint_avg_spd_cnt = torch.zeros(self.num_envs, device=self.device)
 
@@ -282,7 +291,8 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
                         fallen=self.fallen,
                     )
 
-        total_rew, reward_groups, terms, new_min_dist = compute_stage2a_pro_rewards(
+        rew_fn = compute_stage2a_minimal_rewards if self._minimal_rewards else compute_stage2a_pro_rewards
+        total_rew, reward_groups, terms, new_min_dist = rew_fn(
             w=self.rew_weights,
             lfoot_rel_p=lfoot_rel_p,
             rfoot_rel_p=rfoot_rel_p,

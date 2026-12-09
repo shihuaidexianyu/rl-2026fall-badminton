@@ -62,7 +62,8 @@ def _safe_get_urdf_import_config(self):
     return cfg
 
 
-_uc.UrdfConverter._get_urdf_import_config = _safe_get_urdf_import_config
+if hasattr(_uc, "_urdf"):
+    _uc.UrdfConverter._get_urdf_import_config = _safe_get_urdf_import_config
 
 import badmintonlab_game.tasks  # noqa: E402, F401
 import cv2  # noqa: E402

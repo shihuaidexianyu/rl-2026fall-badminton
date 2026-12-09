@@ -34,6 +34,7 @@ sys.path.insert(0, str(REPO / "scripts/rsl_rl"))
 
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("--mode", choices=("fast", "exact"), default="fast", help="fast = 5ms x 4 pretrain; exact = 1ms x 20 eval-play physics")
+parser.add_argument("--reward_mode", choices=("minimal", "legacy"), default="legacy", help="minimal = B2-LHS 6-term first-principles reward; legacy = 28-term pro wrapper")
 parser.add_argument("--num_envs", type=int, default=None, help="Defaults to 32768 (fast) or 16384 (exact)")
 parser.add_argument("--max_iterations", type=int, default=1500)
 parser.add_argument("--save_interval", type=int, default=100)
@@ -275,28 +276,32 @@ def main() -> None:
     log_dir = Path(args_cli.log_dir).expanduser().resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    env_cfg = make_stage2a_pro_env_cfg(fast_5ms=fast_5ms, num_envs=num_envs)
+    env_cfg = make_stage2a_pro_env_cfg(fast_5ms=fast_5ms, num_envs=num_envs, reward_mode=args_cli.reward_mode)
     env_cfg.seed = int(args_cli.seed)
     env_cfg.log_dir = str(log_dir)
 
-    agent_cfg = V2Stage2AFastPPORunnerCfg() if fast_5ms else V2Stage2APolishPPORunnerCfg()
+    is_polish = (not fast_5ms) and bool(args_cli.init_checkpoint)
+    agent_cfg = V2Stage2APolishPPORunnerCfg() if is_polish else V2Stage2AFastPPORunnerCfg()
     agent_cfg.seed = int(args_cli.seed)
     agent_cfg.max_iterations = int(args_cli.max_iterations)
     agent_cfg.save_interval = int(args_cli.save_interval)
     agent_cfg.experiment_name = "v2pro_s1_2a_pro"
-    # Keep Head-0 Task dominant in 5ms pretrain (shatters speed ceilings), tighten Head-1 homeostasis in 1ms exact polish
-    agent_cfg.algorithm.head_adv_weights = (1.0, 0.45, 0.06) if fast_5ms else (1.0, 0.60, 0.08)
+    # From-scratch (both 5ms and direct 1ms!) keeps Head-0 Task dominant + full exploration; 1ms polish tightens Head-1 & LR
+    agent_cfg.algorithm.head_adv_weights = (1.0, 0.60, 0.08) if is_polish else (1.0, 0.45, 0.06)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
+    # Auto-scale mini-batches for small local env counts (keeps 16 on rl 16k/32k envs, 4 on local 1k envs)
+    # so small-batch KL noise never crushes adaptive actor_lr down to 1e-5 during local smoke tests.
+    agent_cfg.algorithm.num_mini_batches = max(4, min(16, num_envs // 256))
     # Cap adaptive actor LR tightly so converged policies never suffer late-run KL spikes!
-    agent_cfg.algorithm.max_actor_lr = 4.0e-4 if fast_5ms else 2.2e-4
-    agent_cfg.algorithm.desired_kl = 0.015 if fast_5ms else 0.010
-    agent_cfg.algorithm.max_kl = 0.040 if fast_5ms else 0.030
+    agent_cfg.algorithm.max_actor_lr = 2.2e-4 if (is_polish and args_cli.lr is None) else 4.0e-4
+    agent_cfg.algorithm.desired_kl = 0.010 if (is_polish and args_cli.lr is None) else 0.015
+    agent_cfg.algorithm.max_kl = 0.030 if (is_polish and args_cli.lr is None) else 0.040
     if args_cli.critic_warmup_iters is not None:
         agent_cfg.algorithm.critic_warmup_max_iterations = int(args_cli.critic_warmup_iters)
 
     print(
-        f"[V2Pro-2A] mode={args_cli.mode} envs={num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "
+        f"[V2Pro-2A] mode={args_cli.mode} reward={args_cli.reward_mode} envs={num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "
         f"iters={agent_cfg.max_iterations} lr={agent_cfg.algorithm.learning_rate} log_dir={log_dir}",
         flush=True,
     )
@@ -309,7 +314,7 @@ def main() -> None:
         vec_env = Be2eVecEnv(raw_env)
         runner = V2ProOnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=str(log_dir), device=str(raw_env.device))
 
-        std_profile = args_cli.std_profile or ("polish" if (args_cli.init_checkpoint or not fast_5ms) else "default")
+        std_profile = args_cli.std_profile or ("polish" if is_polish else "default")
         init_s, min_s, max_s = per_leg_std_bounds(std_profile)
         if not args_cli.resume:
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
