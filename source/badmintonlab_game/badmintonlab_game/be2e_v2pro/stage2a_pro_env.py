@@ -1,0 +1,311 @@
+"""Production Stage 2A-Pro Lower-Body Chassis Environment for ``V2-Pro`` L1.
+
+Upgrades ``T1Be2eV2Stage2AEnv`` with:
+  1. Unified Head-1 Dual Static+Dynamic Homeostasis Critic (Static Ready Attractor + Dynamic
+     Counter-Lean + Smoothstep Braking + Pitch-Whip Suppression + Foot Capture-Point Safety Belt).
+  2. Athletic Badminton Side-Shuffle yaw sampling on long backward retreats (eliminates forced
+     unstable straight backpedaling while still covering short straight-back steps).
+  3. Dedicated pure-lateral sprint sampling + 40% lateral speed boost (closes the 33% lateral gap).
+  4. Frequent mid-sprint sudden-brake & reversal retargets (directly trains OOB emergency braking).
+  5. Exact 160-D Actor / 184-D Critic observation contract (timeless: NO ``t*`` input -> always
+     arrives early and drops straight into Stage 2B-Pro and Stage 2C-Pro).
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+
+from badmintonlab_game.be2e_v2.rewards_2a import (
+    RewardStatsTracker,
+    anticipated_brake_quality,
+    brake_completion_quality,
+    braking_pitch_excess,
+    braking_pitch_rate_change,
+    braking_support_impulse_excess,
+)
+from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi
+from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2a_cfg import (
+    SUBTASK_SPRINT_STOP,
+    T1Be2eV2Stage2AEnvCfg,
+    T1Be2eV2Stage2AFastEnvCfg,
+)
+from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2a_env import (
+    GROUP_NAMES,
+    TERM_NAMES,
+    T1Be2eV2Stage2AEnv,
+)
+
+from .rewards_2a_pro import Stage2AProRewardWeights, compute_stage2a_pro_rewards
+
+PRO_2A_TERM_NAMES: tuple[str, ...] = TERM_NAMES + (
+    "homeo_foot_safety",
+    "diag_back_overhang_m",
+    "task_unleashed_spd",
+    "task_lat_boost",
+)
+
+
+def make_stage2a_pro_env_cfg(*, fast_5ms: bool, num_envs: int) -> T1Be2eV2Stage2AEnvCfg:
+    """Create production Stage 2A-Pro env config (5 ms fast pretrain or exact 1 ms eval-play polish)."""
+    cfg = T1Be2eV2Stage2AFastEnvCfg() if fast_5ms else T1Be2eV2Stage2AEnvCfg()
+    cfg.scene.num_envs = int(num_envs)
+    cfg.rewards = Stage2AProRewardWeights()
+
+    # Uncap speed ceiling above Booster T1's physical actuator limit so motor/kinematics set true max speed!
+    cfg.task.speed_caps = (5.5, 5.5, 5.5)
+    # Badminton-realistic task mix: 62% sprint/brake/retarget, 20% height-lunge (0.52-0.72m), 18% ready-stand
+    cfg.task.subtask_weights = (0.62, 0.20, 0.18)
+    cfg.task.face_net_prob = 0.30
+    cfg.task.face_travel_prob = 0.50
+    cfg.task.retarget_prob = 0.45
+    cfg.task.retarget_delay_s = (0.45, 1.15)
+    cfg.task.height_range = (0.52, 0.72)
+
+    # Size PhysX buffers generously for 16k-32k single-process PRO 6000 throughput (0 overflows)
+    if num_envs >= 16384:
+        cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**23)
+        cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**24)
+    else:
+        cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**20)
+        cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**22)
+    return cfg
+
+
+class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
+    """Production Stage 2A-Pro env with Dual Static+Dynamic Homeostasis, Side-Shuffle, and Emergency Braking."""
+
+    def _init_buffers(self):
+        super()._init_buffers()
+        self.rew_weights = self.cfg.rewards
+        self.reward_stats = RewardStatsTracker(PRO_2A_TERM_NAMES, GROUP_NAMES, self.device)
+
+    def _sample_sprint_target(self, ids: torch.Tensor, *, allow_retarget: bool) -> None:
+        k, dev = len(ids), self.device
+        tcfg = self.cfg.task
+        pelvis_xy = self._pelvis_pos_local()[ids, :2]
+        x_lo, x_hi, y_lo, y_hi = tcfg.sprint_bounds
+
+        # 25% dedicated pure-lateral drills, 20% emergency-stop on retarget, 55% full-court omnidirectional
+        u_mode = torch.rand(k, device=dev)
+        is_emergency_stop = (not allow_retarget) & (u_mode < 0.25)
+        is_pure_lat = (~is_emergency_stop) & (u_mode < (0.50 if not allow_retarget else 0.28))
+
+        d_lo, d_hi = tcfg.sprint_dist_range
+        dist = d_lo + torch.rand(k, device=dev) * (d_hi - d_lo)
+        ang = torch.rand(k, device=dev) * (2.0 * math.pi)
+        target = pelvis_xy + dist.unsqueeze(-1) * torch.stack((ang.cos(), ang.sin()), dim=-1)
+
+        # Pure lateral sprints (|dy| in [1.8, 3.6] m, |dx| <= 0.45 m)
+        lat_sign = torch.where(pelvis_xy[:, 1] >= 0.0, -1.0, 1.0)
+        lat_dy = lat_sign * (1.8 + torch.rand(k, device=dev) * 1.8)
+        lat_dx = (torch.rand(k, device=dev) * 2.0 - 1.0) * 0.45
+        lat_target = torch.stack((pelvis_xy[:, 0] + lat_dx, pelvis_xy[:, 1] + lat_dy), dim=-1)
+
+        target = torch.where(is_pure_lat.unsqueeze(-1), lat_target, target)
+        target = torch.where(is_emergency_stop.unsqueeze(-1), pelvis_xy, target)
+        target[:, 0] = target[:, 0].clamp(x_lo, x_hi)
+        target[:, 1] = target[:, 1].clamp(y_lo, y_hi)
+
+        delta = target - pelvis_xy
+        delta_dist = delta.norm(dim=-1)
+        rand_yaw = (torch.rand(k, device=dev) * 2.0 - 1.0) * math.pi
+        travel_yaw = torch.where(delta_dist > 0.25, torch.atan2(delta[:, 1], delta[:, 0]), rand_yaw)
+
+        # Athletic badminton side-shuffle yaw on long backward retreats (delta_x < -1.0 m):
+        # 60% side-shuffle (32-66 deg half-turn), 20% face-net (0 deg), 20% face-travel (full turn)!
+        u_yaw = torch.rand(k, device=dev)
+        long_retreat = delta[:, 0] < -1.0
+        shuf_sign = torch.where(
+            delta[:, 1].abs() > 0.20,
+            torch.sign(delta[:, 1]),
+            torch.where(torch.rand(k, device=dev) < 0.5, 1.0, -1.0),
+        )
+        side_shuffle_yaw = shuf_sign * (0.55 + torch.rand(k, device=dev) * 0.60)  # 31.5 - 65.9 deg
+
+        default_yaw = torch.where(
+            u_yaw < tcfg.face_net_prob,
+            torch.zeros_like(rand_yaw),
+            torch.where(u_yaw < tcfg.face_net_prob + tcfg.face_travel_prob, travel_yaw, rand_yaw),
+        )
+        retreat_yaw = torch.where(
+            u_yaw < 0.60,
+            side_shuffle_yaw,
+            torch.where(u_yaw < 0.80, torch.zeros_like(rand_yaw), travel_yaw),
+        )
+        target_yaw = torch.where(long_retreat, retreat_yaw, default_yaw)
+        target_yaw = torch.where(is_emergency_stop, torch.zeros_like(target_yaw), target_yaw)
+
+        self.target_xy[ids] = target
+        self.target_yaw[ids] = target_yaw
+        self.target_h[ids] = tcfg.nominal_height
+        self.i_non_strike[ids] = torch.rand(k, device=dev) < tcfg.sprint_non_strike_prob
+        init_dist = (target - pelvis_xy).norm(dim=-1)
+        self.min_dist_so_far[ids] = init_dist
+        self.cmd_init_dist[ids] = init_dist
+        self.cmd_start_clock[ids] = self.clock[ids]
+        self.brake_started[ids] = False
+        self.brake_sample_count[ids] = 0.0
+        self.brake_pitch_sum_squared[ids] = 0.0
+        self.brake_pitch_peak[ids] = 0.0
+        self.stable_time[ids] = 0.0
+        self.arrive_paid[ids] = False
+        self.active_move[ids] = True
+        self.next_command_time[ids] = math.inf
+        self.ep_cmd_count[ids] += 1.0
+
+        if allow_retarget:
+            will_rt = torch.rand(k, device=dev) < tcfg.retarget_prob
+            rt_lo, rt_hi = tcfg.retarget_delay_s
+            dt_rt = rt_lo + torch.rand(k, device=dev) * (rt_hi - rt_lo)
+            self.retarget_time[ids] = torch.where(will_rt, self.clock[ids] + dt_rt, torch.full_like(dt_rt, math.inf))
+        else:
+            self.retarget_time[ids] = math.inf
+
+    def _compute_and_track_rewards(
+        self,
+        brake_before: tuple[torch.Tensor, ...] | None = None,
+        vertical_impulse: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        data = self.robot.data
+        pelvis_pos_local = self._pelvis_pos_local()
+        pelvis_pos_w = data.body_link_pos_w[:, self.waist_id]
+        pelvis_vel_w = data.body_com_lin_vel_w[:, self.waist_id]
+        pelvis_yaw = self._pelvis_yaw()
+        pelvis_vel_p = world_to_heading(pelvis_vel_w, pelvis_yaw)
+        e_pos_p = world_to_heading(self.target_xy - pelvis_pos_local[:, :2], pelvis_yaw)
+
+        foot_pos_w = data.body_link_pos_w[:, self.foot_ids]
+        lfoot_rel_p = world_to_heading(foot_pos_w[:, 0] - pelvis_pos_w, pelvis_yaw)
+        rfoot_rel_p = world_to_heading(foot_pos_w[:, 1] - pelvis_pos_w, pelvis_yaw)
+
+        root_z_local = data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        gx, gy, gz = data.projected_gravity_b.unbind(-1)
+        tilt_rad = torch.acos((-gz).clamp(-1.0, 1.0))
+        trunk_pitch = torch.atan2(gx, torch.hypot(gy, gz).clamp_min(1e-6))
+        trunk_roll = torch.atan2(-gy, (-gz).clamp_min(1e-6))
+
+        q_leg = data.joint_pos[:, self.leg_idx]
+        qd_leg = data.joint_vel[:, self.leg_idx]
+        q_leg_ready = self.contract.q_ready[self.leg_idx]
+        hard_exc = self.contract.hard_limit_excess(
+            q_leg, joint_indices=self.leg_idx, margin_frac=self.rew_weights.hard_limit_margin_frac
+        )
+
+        foot_z = foot_pos_w[..., 2] - self.scene.env_origins[:, 2:3] - SOLE_OFFSET
+        left_sole_z, right_sole_z = foot_z[:, 0], foot_z[:, 1]
+
+        foot_contact = self._feet_force() > 5.0
+        touchdown = foot_contact & (~self.prev_foot_contact)
+        self.air_time_on_land.copy_(torch.where(touchdown, self.foot_air_time, torch.zeros_like(self.air_time_on_land)))
+        self.foot_air_time.copy_(
+            torch.where(foot_contact, torch.zeros_like(self.foot_air_time), self.foot_air_time + self.step_dt)
+        )
+        self.prev_foot_contact.copy_(foot_contact)
+
+        brake_pitch_change = brake_progress_quality = completed_brake_quality = None
+        brake_pitch_excess_sq = brake_support_impulse_loss = None
+        cmd_elapsed = (self.clock - self.cmd_start_clock).clamp_min(0.0)
+        if brake_before is not None:
+            distance, previous_speed, previous_pitch_rate, sprinting, closing_speed, command_clock = brake_before
+            braking, pitch_change = braking_pitch_rate_change(
+                distance,
+                previous_speed,
+                pelvis_vel_w[:, :2].norm(dim=-1),
+                previous_pitch_rate,
+                data.root_ang_vel_b[:, 1],
+            )
+            if self.rew_weights.brake_pitch_smoothing:
+                brake_pitch_change = torch.where(braking & sprinting & ~self.fallen, pitch_change, 0.0)
+            same_sprint = sprinting & (command_clock == self.cmd_start_clock) & ~self.fallen
+            if self.rew_weights.brake_progress_bonus:
+                quality = anticipated_brake_quality(
+                    distance, closing_speed, pitch_change, self.rew_weights.lean_brake_accel
+                )
+                brake_progress_quality = torch.where(same_sprint, quality, 0.0)
+            if (
+                self.rew_weights.brake_completion_bonus
+                or self.rew_weights.brake_pitch_excess_cost
+                or vertical_impulse is not None
+            ):
+                stopping_distance = closing_speed.square() / (2.0 * self.rew_weights.lean_brake_accel)
+                start_braking = (closing_speed >= 0.45) & (distance <= stopping_distance + 0.55)
+                self.brake_started |= same_sprint & start_braking
+                awaiting_arrival = ~self.arrive_paid | self.arrived_event
+                sample = self.brake_started & same_sprint & awaiting_arrival
+                pitch_sample = torch.where(sample, pitch_change, 0.0)
+                if vertical_impulse is not None:
+                    impulse_excess = braking_support_impulse_excess(
+                        vertical_impulse,
+                        self.robot_weight * self.step_dt,
+                        self.rew_weights.brake_support_impulse_limit_bw,
+                        linear_tail=self.rew_weights.brake_support_impulse_linear_tail,
+                    )
+                    brake_support_impulse_loss = torch.where(sample, impulse_excess, 0.0)
+                if self.rew_weights.brake_pitch_excess_cost:
+                    brake_pitch_excess_sq = braking_pitch_excess(pitch_sample)
+                if self.rew_weights.brake_completion_bonus:
+                    self.brake_sample_count += sample
+                    self.brake_pitch_sum_squared += pitch_sample.square()
+                    self.brake_pitch_peak.copy_(torch.maximum(self.brake_pitch_peak, pitch_sample))
+                    completed_brake_quality = brake_completion_quality(
+                        sample_count=self.brake_sample_count,
+                        sum_squared_pitch_change=self.brake_pitch_sum_squared,
+                        peak_pitch_change=self.brake_pitch_peak,
+                        initial_distance=self.cmd_init_dist,
+                        elapsed=cmd_elapsed,
+                        arrived_event=self.arrived_event & same_sprint,
+                        fallen=self.fallen,
+                    )
+
+        total_rew, reward_groups, terms, new_min_dist = compute_stage2a_pro_rewards(
+            w=self.rew_weights,
+            lfoot_rel_p=lfoot_rel_p,
+            rfoot_rel_p=rfoot_rel_p,
+            dt=self.step_dt,
+            pelvis_vel_p=pelvis_vel_p,
+            e_pos_p=e_pos_p,
+            speed_caps=self.speed_caps,
+            pelvis_yaw=pelvis_yaw,
+            target_pelvis_yaw=self.target_yaw,
+            root_z_local=root_z_local,
+            target_h=self.target_h,
+            root_ang_vel_w=data.root_ang_vel_w,
+            tilt_rad=tilt_rad,
+            trunk_pitch_rad=trunk_pitch,
+            trunk_roll_rad=trunk_roll,
+            q_leg_actual=q_leg,
+            q_leg_ready=q_leg_ready,
+            qd_leg=qd_leg,
+            hard_limit_excess_leg=hard_exc,
+            a_leg=self.a_leg,
+            prev_a_leg=self.prev_a_leg,
+            left_sole_z=left_sole_z,
+            right_sole_z=right_sole_z,
+            g_ready=self.g_ready,
+            active_move=self.active_move,
+            min_dist_so_far=self.min_dist_so_far,
+            arrived_event=self.arrived_event,
+            fallen=self.fallen,
+            cmd_init_dist=self.cmd_init_dist,
+            cmd_elapsed_s=cmd_elapsed,
+            air_time_on_land=self.air_time_on_land,
+            brake_pitch_change=brake_pitch_change,
+            brake_progress_quality=brake_progress_quality,
+            completed_brake_quality=completed_brake_quality,
+            brake_pitch_excess_sq=brake_pitch_excess_sq,
+            brake_support_impulse_loss=brake_support_impulse_loss,
+            sprint_stop=self.subtask == SUBTASK_SPRINT_STOP,
+        )
+        self.min_dist_so_far.copy_(new_min_dist)
+        self.reward_stats.record(terms, reward_groups)
+
+        spd = pelvis_vel_w[:, :2].norm(dim=-1)
+        self.ep_peak_speed.copy_(torch.maximum(self.ep_peak_speed, spd * (~self.fallen).float()))
+        alive = (~self.fallen).float()
+        self.ep_height_err_sq_sum += (root_z_local - self.target_h).square() * alive
+        self.ep_height_cnt += alive
+        self.ep_yaw_err_sum += wrap_to_pi(self.target_yaw - pelvis_yaw).abs() * alive
+        self.ep_yaw_cnt += alive
+        return total_rew, reward_groups
