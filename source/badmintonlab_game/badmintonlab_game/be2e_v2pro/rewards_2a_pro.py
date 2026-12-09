@@ -54,12 +54,15 @@ class Stage2AProRewardWeights(Stage2ARewardWeights):
     brake_progress_bonus: float = 1.5
     brake_completion_bonus: float = 2.0
 
-    # New V2-Pro Anti-Stall, Unleashed-Speed & Context-Gated Safety Belt terms
+    # New V2-Pro Anti-Stall, Whole-Sprint Average-Speed & Context-Gated Safety Belt terms
     anti_stall_penalty: float = -3.0  # penalizes standing still when active sprint target is > 0.50 m away!
     low_speed_bootstrap: float = 3.5  # steep 0 -> 0.8 m/s launch gradient so from-scratch bipedal gait starts fast!
+    quad_speed_bonus: float = 1.6  # ∫ v_eff^2 dt = v_avg * dist (doubles total reward when avg speed doubles!), braking-capped
+    sprint_time_cost: float = -3.2  # per-second urgency penalty while active sprint is outside arrival circle (kills creeping!)
     unleashed_speed_bonus: float = 3.5  # extra linear bonus above 2.2 m/s during open-court cruise (dist > 1.35 m)
     unleashed_speed_floor_mps: float = 2.2
-    unleashed_arrive_bonus: float = 3.5  # bonus for high avg sprint-to-stop speed (> 2.5 m/s)
+    unleashed_arrive_bonus: float = 6.0  # smooth whole-sprint avg-speed arrival jackpot (zero deadzone from 1.0 m/s!)
+    unleashed_arrive_floor_mps: float = 1.0
     foot_com_safety_coef: float = -3.0  # penalizes Capture Point drifting past heel/foot envelope during brake/tip
     foot_com_tau_s: float = 0.13  # capture-point velocity lookahead (s)
     foot_com_heel_margin_m: float = 0.16  # allowed backward heel overhang before safety penalty engages
@@ -170,14 +173,33 @@ def compute_stage2a_pro_rewards(
     t_anti_stall = dt * w.anti_stall_penalty * need_move.float() * stall_deficit
     t_launch = dt * w.low_speed_bootstrap * upright_gate * need_move.float() * (v_along / 0.80).clamp(-0.5, 1.0)
 
+    # 2b. Whole-Sprint Average-Speed & Urgency Shaping (eliminates slow launch & slow final-0.6m creep!):
+    #     - Quadratic speed reward ∫ v_eff^2 dt = v_avg * D (capped by exact a_brake parabola -> zero overshoot!)
+    #     - Per-second time-urgency cost while active sprint is outside arrival circle
+    #     - Smooth zero-deadzone whole-sprint average-speed arrival bonus starting from 1.0 m/s
+    v_brake_env = torch.sqrt(2.0 * w.a_brake * (dist - w.r_dead).clamp_min(0.0))
+    v_eff = v_along.clamp(0.0, 5.0).minimum(v_brake_env)
+    t_quad_spd = dt * w.quad_speed_bonus * upright_gate * (active_move & (~fallen)).float() * v_eff.square()
+
+    in_arrival_hold = (dist <= w.arrive_pos_radius) & (speed_xy <= w.arrive_speed_thresh)
+    t_time_cost = dt * w.sprint_time_cost * (active_move & (~in_arrival_hold) & (~fallen)).float()
+
     cruise_open = active_move & (dist > w.foot_com_brake_dist_m) & (~fallen)
     excess_spd = (v_along - w.unleashed_speed_floor_mps).clamp_min(0.0)
-    t_unleashed = t_anti_stall + t_launch + dt * w.unleashed_speed_bonus * upright_gate * cruise_open.float() * excess_spd
+    t_unleashed = (
+        t_anti_stall
+        + t_launch
+        + t_quad_spd
+        + t_time_cost
+        + dt * w.unleashed_speed_bonus * upright_gate * cruise_open.float() * excess_spd
+    )
     if cmd_init_dist is not None and cmd_elapsed_s is not None:
-        avg_spd = cmd_init_dist / (cmd_elapsed_s - w.arrive_hold_s).clamp_min(0.18)
-        fast_arr = ((avg_spd - 2.5) / 2.0).clamp(0.0, 1.5)
+        avg_spd = cmd_init_dist / (cmd_elapsed_s - w.arrive_hold_s).clamp_min(0.20)
+        fast_arr = ((avg_spd - w.unleashed_arrive_floor_mps) / 1.5).clamp(0.0, 2.5) * (cmd_init_dist >= 0.80).float()
         t_unleashed = t_unleashed + w.unleashed_arrive_bonus * fast_arr * arrived_event.float() * (~fallen).float()
     terms["task_unleashed_spd"] = t_unleashed
+    terms["task_quad_spd"] = t_quad_spd
+    terms["task_time_cost"] = t_time_cost
 
     # Gate base task_lean by actual movement speed so standing glued to floor & tilting torso cannot farm Head-1!
     move_lean_gate = (speed_xy / 0.60).clamp(0.0, 1.0)

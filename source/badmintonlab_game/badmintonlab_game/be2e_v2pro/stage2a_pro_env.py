@@ -43,6 +43,8 @@ PRO_2A_TERM_NAMES: tuple[str, ...] = TERM_NAMES + (
     "homeo_foot_safety",
     "diag_back_overhang_m",
     "task_unleashed_spd",
+    "task_quad_spd",
+    "task_time_cost",
     "task_lat_boost",
 )
 
@@ -80,6 +82,27 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         super()._init_buffers()
         self.rew_weights = self.cfg.rewards
         self.reward_stats = RewardStatsTracker(PRO_2A_TERM_NAMES, GROUP_NAMES, self.device)
+        self.ep_sprint_avg_spd_sum = torch.zeros(self.num_envs, device=self.device)
+        self.ep_sprint_avg_spd_cnt = torch.zeros(self.num_envs, device=self.device)
+
+    def _reset_task_state(self, env_ids: torch.Tensor) -> None:
+        super()._reset_task_state(env_ids)
+        self.ep_sprint_avg_spd_sum[env_ids] = 0.0
+        self.ep_sprint_avg_spd_cnt[env_ids] = 0.0
+
+    def _log_episodes(self, env_ids: torch.Tensor) -> None:
+        super()._log_episodes(env_ids)
+        ran = env_ids[self.episode_length_buf[env_ids] > 0]
+        if len(ran) == 0:
+            return
+        spr = self.subtask[ran] == SUBTASK_SPRINT_STOP
+        if spr.any():
+            self._step_log["Task/sprint_peak_speed_mps"] = self.ep_peak_speed[ran][spr].mean()
+        has_avg = self.ep_sprint_avg_spd_cnt[ran] > 0.5
+        if has_avg.any():
+            self._step_log["Task/sprint_avg_speed_mps"] = (
+                self.ep_sprint_avg_spd_sum[ran][has_avg] / self.ep_sprint_avg_spd_cnt[ran][has_avg]
+            ).mean()
 
     def _sample_sprint_target(self, ids: torch.Tensor, *, allow_retarget: bool) -> None:
         k, dev = len(ids), self.device
@@ -303,6 +326,11 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
 
         spd = pelvis_vel_w[:, :2].norm(dim=-1)
         self.ep_peak_speed.copy_(torch.maximum(self.ep_peak_speed, spd * (~self.fallen).float()))
+        arr_long = self.arrived_event & (~self.fallen) & (self.cmd_init_dist >= 0.80)
+        if arr_long.any():
+            avg_v = self.cmd_init_dist / (cmd_elapsed - self.rew_weights.arrive_hold_s).clamp_min(0.20)
+            self.ep_sprint_avg_spd_sum += avg_v * arr_long.float()
+            self.ep_sprint_avg_spd_cnt += arr_long.float()
         alive = (~self.fallen).float()
         self.ep_height_err_sq_sum += (root_z_local - self.target_h).square() * alive
         self.ep_height_cnt += alive

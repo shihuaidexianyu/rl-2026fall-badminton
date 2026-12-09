@@ -1011,6 +1011,9 @@ def main() -> None:
             elif kind in ("sprint", "reversal"):
                 row["peak_speed_mps"] = round(peak_speed, 3)
                 row["arrived_s"] = round(arrived_t, 3) if arrived_t is not None else None
+                if kind == "sprint" and arrived_t is not None:
+                    d_init = math.hypot(t_xy[0] - s_xy[0], t_xy[1] - s_xy[1])
+                    row["avg_speed_mps"] = round(d_init / max(arrived_t - 0.25, 0.15), 3)
                 row["final_dist_cm"] = round(100.0 * dist, 1)
             else:
                 rmse_cm = 100.0 * math.sqrt(sum(h_err_sq_steady) / max(len(h_err_sq_steady), 1))
