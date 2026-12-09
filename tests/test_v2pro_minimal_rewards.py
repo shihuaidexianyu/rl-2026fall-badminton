@@ -117,7 +117,7 @@ def test_2b_m3_oob_letgo_hard_zero_and_unified_loss():
     assert set(terms.keys()) == set(MINIMAL_2B_TERM_NAMES)
     assert grp.shape == (2, 3)
     assert terms["task_approach"][1].item() == 0.0
-    assert tot[0].item() == 14.0 and tot[1].item() == -7.0
+    assert tot[0].item() == 14.0 and tot[1].item() == -8.0
 
 
 def test_2b_m3_anti_bunt_anti_kamikaze_single_fault_and_recover_cap():
@@ -130,8 +130,8 @@ def test_2b_m3_anti_bunt_anti_kamikaze_single_fault_and_recover_cap():
     kw["shot_paid"] = torch.tensor([0.0, 0.0, 20.0])
     tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
     assert tot[0].item() > 25.0
-    # Full approach (+2.5) + contact bridge (+1.2) + unified point_loss (-7.0) = -3.30 (strictly negative!)
-    assert tot[1].item() < -3.0
+    # Full approach (+4.5) + contact bridge (+1.2) + unified point_loss (-8.0) = -2.30 (strictly negative!)
+    assert tot[1].item() < -2.0
     assert tot[2].item() <= -35.0
 
     # Single-pay fault guard

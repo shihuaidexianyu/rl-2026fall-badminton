@@ -149,6 +149,31 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._shot_fault_paid[ids] = False
         self._recover_paid[ids] = 0.0
 
+    def _update_task_state(self) -> None:
+        super()._update_task_state()
+        # Handle OOB let-go shot completion cleanly: since _start_receive_shot sets i_non_strike=True on
+        # frame 0 of let-go drills, base stage2b_env's `shot_finished` (~i_non_strike) never fires for them.
+        # Properly advance multi-rally or schedule shot_done_clock so let-go episodes never farm 500 empty steps!
+        letgo_done = (
+            self._is_letgo_shot
+            & (self.has_landed | self.has_contact)
+            & torch.isinf(self.shot_done_clock)
+            & torch.isinf(self.next_feed_clock)
+        )
+        if letgo_done.any():
+            tcfg = self.cfg.task
+            lg_ids = letgo_done.nonzero(as_tuple=False).squeeze(-1)
+            clean_lg = ~self.has_contact[lg_ids]
+            more_rally = (self.subtask[lg_ids] == SUBTASK_2B_RALLY) & (self.rally_shots_rem[lg_ids] > 0) & clean_lg
+            if more_rally.any():
+                m_ids = lg_ids[more_rally]
+                lo_r, hi_r = tcfg.rally_recover_s
+                self.next_feed_clock[m_ids] = self.clock[m_ids] + lo_r + torch.rand(len(m_ids), device=self.device) * (hi_r - lo_r)
+            end_lg = ~more_rally
+            if end_lg.any():
+                e_ids = lg_ids[end_lg]
+                self.shot_done_clock[e_ids] = self.clock[e_ids] + tcfg.single_post_hit_s
+
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         super()._start_receive_shot(ids)
         # 10% deliberate OOB-long emergency let-go drills (trains clean stop-and-watch discipline!)

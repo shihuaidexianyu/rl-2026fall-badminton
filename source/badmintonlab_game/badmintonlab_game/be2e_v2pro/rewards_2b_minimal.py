@@ -65,12 +65,13 @@ class Stage2BMinimalRewardWeights:
     """4-Pillar verified M3-UltraClean weights (16/16 red-team, 6/6 CEM, 200/200 +-20% robust)."""
 
     # --- 1. Monotonic Approach (NO r_chase — frozen 2A chases; hard-zero on is_letgo!) ---
-    approach_weight: float = 2.5       # strictly < |point_loss| -> hover-no-swing nets -2.59!
+    approach_weight: float = 4.5       # strong cold-start ball-finding (decays via bridge_scale), still < |point_loss| -> hover nets -1.95!
     approach_sigma: float = 0.30
     approach_sigma_wide: float = 0.95
     normal_sigma: float = 0.50
     normal_sigma_wide: float = 1.60
     wrong_face_approach: float = 3.0
+    wrong_face_reward_scale: float = 0.0  # read by stage2b_env._latch_ball_events() (0.0 => strict FH/BH face!)
 
     # --- 2. Unified Win / Loss Outcome Settlement ---
     contact_bridge: float = 1.2        # tiny upright sweet-hit bootstrap (frame = 0.5x); strictly < |point_loss|
@@ -79,8 +80,8 @@ class Stage2BMinimalRewardWeights:
     land_acc_sigma: float = 1.35
     tempo_weight: float = 5.5          # exp(-(t_land - t_target(shot_arc))^2 / sigma_t^2)
     tempo_sigma_t: float = 0.30
-    cleared_oob_partial: float = 1.5   # stepping stone from into-net (-7.0) -> cleared-OOB (-5.5) -> legal-in (+14..+26)
-    point_loss: float = -7.0           # ONE unified penalty for miss / net / own-court / OOB / letgo-touch / wrong-face hit!
+    cleared_oob_partial: float = 1.5   # stepping stone from into-net (-8.0) -> cleared-OOB (-6.5) -> legal-in (+14..+26)
+    point_loss: float = -8.0           # ONE unified penalty for miss / net / own-court / OOB / letgo-touch / wrong-face hit!
     serve_warn_z: float = 1.08
     serve_limit_z: float = 1.15
     serve_warn_max: float = 2.0
@@ -273,7 +274,9 @@ def compute_stage2b_minimal_rewards(
     r_fall = w.fall_penalty * fallen.float() + clawback
 
     # --- Head 1: Dual Static + Dynamic Homeostasis ---
-    g_r = g_ready * alive_f
+    # Never pay ready-statue credit during the post-miss/post-fault termination tail!
+    fault_free = (~(shot_fault_paid | raw_point_loss)).float() if shot_fault_paid is not None else (~raw_point_loss).float()
+    g_r = g_ready * alive_f * fault_free
     q_err_sq = (q_upper_actual - q_upper_ready).square().mean(dim=-1)
     pose_kern = 0.40 * RW.gauss(q_err_sq, 0.45) + 0.60 * RW.gauss(q_err_sq, 0.08)
     qd_sq = qd_upper.square().mean(dim=-1)
