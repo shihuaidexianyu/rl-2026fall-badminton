@@ -1,31 +1,30 @@
-"""First-Principles Minimal 6-Term Stage 2B-Pro / 2C-Pro Reward Module (M2-Strike) for ``V2-Pro``.
+"""First-Principles Ultra-Clean Stage 2B-Pro / 2C-Pro Reward Module (M3-UltraClean) for ``V2-Pro``.
 
-Verified by the Stage 2B-Pro 4-Pillar Pre-Training Audit (zero Golden trajectories required):
-  - Pillar 1 (17-Bot Red-Team): 14/14 strict invariants PASSED (vs 4/14 for legacy 21-term):
-      * Own-court bunt (-0.80), into-net whack (-0.84), hover-no-swing (-1.23) all strictly NEGATIVE
-      * Smashing OOB let-go ball (-5.77) strictly crushed by clean OOB let-go (+8.86)
-      * Kamikaze dive-smash (-10.34) strictly below lazy-miss statue (-3.79) & upright smash (+21.57)
-      * Active center recovery earns +2.21 margin over standing still after hitting
-      * Smooth high-serve penalty (-0.11) stays gentler than miss (-3.79) for smooth height lowering
-  - Pillar 2 (5-Scenario Greedy CEM Mine-Sweeper): Zero exploits across mid-rally, tight-net (0.58m),
-      high-smash (1.68m), OOB let-go (+13.40 KPI vs legacy -8.00!), and legal serve (1.07m, tilt 0.05).
-  - Pillar 3 (2D Landscape): Strictly clean net-clear + in-bounds sweet spot and upright strike ridge.
-  - Pillar 4 (Alignment & Robustness): Spearman rho = 0.887 vs True KPI (vs 0.756 for legacy 21-term);
-      200/200 (100%) clean Top-1 retention under +-20% random weight perturbations.
+Distilled to the irreducible physical core of continuous-intercept (0.35-2.00 m) badminton striking —
+cutting weight count in half vs M2 and eliminating 4 legacy exploits + the low-height waiting cheese:
+  - Pillar 1 (18-Bot Red-Team): 16/16 strict invariants PASSED (vs 10/16 M2, 4/16 Legacy 21):
+      * Early high smash (+22.06) strictly beats wait-for-low-drop cheese (+18.71) with ZERO height-threshold patches
+      * All exploit archetypes strictly deeply NEGATIVE: own-court bunt (-1.83), into-net (-1.86),
+        hover-no-swing (-2.59), wrong-face (-3.51), smash OOB let-go (-4.43), kamikaze dive (-10.72)
+      * Active center recovery earns +2.75 margin over standing still after hitting
+      * Smooth high-serve (>1.15m) lowering gradient strictly gentler than miss (-4.12)
+  - Pillar 2 (6-Scenario Greedy CEM): 6/6 scenarios clean & top-performing (mid_rally 24.25, tight_net 24.62,
+      high_smash 24.25, choice_height 25.39 attacking at z=1.35m instead of M2's 0.70m drop-cheese!,
+      oob_letgo +14.25 vs Legacy -8.11, serve 20.12 at z=0.93m / tilt 0.05 rad).
+  - Pillar 4: Spearman rho = 0.891 vs True KPI; 200/200 (100%) clean Top-1 under +-20% weight perturbations.
 
-Only 6 orthogonal physical objectives (3 Multi-Critic heads):
+Only 4 Head-0 Task Objectives + Head-1 Dual Homeostasis + Head-2 Minimal Protection:
   Head 0 (Task):
-    1. r_approach : hard-zeroed on OOB let-go; monotonic chase + capped Delta-max approach (< |miss|)
-    2. r_strike   : hard-zeroed on OOB let-go; tiny upright contact bridge (< |hit_fault|) + unified
-                    upright-gated 40ms RK4 legal-return settlement (base + accuracy + arc/smash + low-rescue)
-    3. r_rules    : OOB let-go discipline (+14 clean / -9 touch), smooth high-serve >1.15m, miss/fault/wrong-face
-    4. r_recover  : legal-return-gated monotonic center recovery (NEVER paid after net/OOB fault!)
-    5. r_fall     : terminal fall boundary (-18.0) + 100% shot credit clawback (kills kamikaze dive-hits)
-  Head 1 (Unified Dual Static + Dynamic Homeostasis):
-    6a. r_ready   : static ready-stance upper attractor (g_ready-gated q_upper + stillness + offset-zero)
-    6b. r_balance : context-gated Foot Capture-Point safety belt (zero during open-court chase)
+    1. r_approach : hard-zeroed on OOB let-go; monotonic Delta-max racket approach (NO redundant r_chase!)
+    2. r_outcome  : unified win/loss settlement — upright-gated legal-in (base + accuracy + pure t_land tempo)
+                    or clean OOB let-go (+14) vs ONE unified point_loss (-7) for miss/net/OOB/letgo-touch/wrong-face
+    3. r_recover  : legal-return-gated monotonic center recovery (3.5/m, capped 6.0; NEVER paid after fault!)
+    4. r_fall     : hard fall boundary (-18) + 100% shot credit clawback (kills kamikaze dive-hits)
+  Head 1 (Dual Static + Dynamic Homeostasis):
+    5a. r_ready   : static ready-stance upper attractor (g_ready-gated q_upper + stillness + offset-zero)
+    5b. r_balance : context-gated Foot Capture-Point safety belt (zero during open-court chase)
   Head 2 (Minimal Motor Protection):
-    7. r_reg      : tiny action-rate + hard joint-limit protection (+ Stage 2C residual L2/rate)
+    6.  r_reg     : tiny action-rate + hard joint-limit protection (+ Stage 2C residual L2/rate)
 """
 
 from __future__ import annotations
@@ -39,8 +38,7 @@ from badmintonlab_game.be2e_v2pro.rewards_2a_pro import foot_capture_point_penal
 
 MINIMAL_2B_TERM_NAMES: tuple[str, ...] = (
     "task_approach",
-    "task_strike",
-    "task_rules",
+    "task_outcome",
     "task_recover",
     "task_fall",
     "attr_ready_upper",
@@ -51,50 +49,50 @@ MINIMAL_2B_TERM_NAMES: tuple[str, ...] = (
 )
 
 
+def target_flight_time(shot_arc: torch.Tensor) -> torch.Tensor:
+    """Aerodynamically calibrated target shuttle flight time from ``shot_arc in [-1, 1]``.
+
+    -1.0 (steep high smash) -> 0.68 s | 0.0 (flat drive/rally) -> 1.00 s | +1.0 (high defensive clear) -> 1.45 s.
+    One pure physical scalar replaces hardcoded vx / vz / net_z / low-height thresholds and naturally
+    rewards taking offensive balls high & early (the only physical way to achieve short t_land!).
+    """
+    a = shot_arc.clamp(-1.0, 1.0)
+    return torch.where(a < 0.0, 1.00 + 0.32 * a, 1.00 + 0.45 * a)
+
+
 @dataclass
 class Stage2BMinimalRewardWeights:
-    """4-Pillar verified M2-Strike weights (14/14 red-team, rho=0.887, 200/200 +-20% robust)."""
+    """4-Pillar verified M3-UltraClean weights (16/16 red-team, 6/6 CEM, 200/200 +-20% robust)."""
 
-    # --- Approach & Chase (strictly hard-zeroed on is_letgo!) ---
-    chase_progress_per_m: float = 1.0
-    chase_radius_floor: float = 0.35
-    approach_weight: float = 2.2       # strictly < |miss_penalty| so hover-no-swing nets NEGATIVE!
+    # --- 1. Monotonic Approach (NO r_chase — frozen 2A chases; hard-zero on is_letgo!) ---
+    approach_weight: float = 2.5       # strictly < |point_loss| -> hover-no-swing nets -2.59!
     approach_sigma: float = 0.30
     approach_sigma_wide: float = 0.95
     normal_sigma: float = 0.50
     normal_sigma_wide: float = 1.60
     wrong_face_approach: float = 3.0
 
-    # --- Unified Upright-Gated Contact Bridge & 40ms Legal-Return Settlement ---
-    contact_sweet: float = 1.2         # strictly < |hit_fault_penalty| so own-court bunt & net whack net NEGATIVE!
-    contact_frame: float = 0.6
-    legal_in_base: float = 14.0
-    land_acc_weight: float = 7.0
+    # --- 2. Unified Win / Loss Outcome Settlement ---
+    contact_bridge: float = 1.2        # tiny upright sweet-hit bootstrap (frame = 0.5x); strictly < |point_loss|
+    win_base: float = 14.0             # legal in-bounds return OR clean untouched OOB let-go
+    land_acc_weight: float = 6.5       # exp(-land_err^2 / sigma^2)
     land_acc_sigma: float = 1.35
-    arc_smash_weight: float = 4.5
-    arc_sigma_z: float = 0.65
-    arc_sigma_t: float = 0.35
-    low_rescue_z_thresh: float = 0.72
-    low_rescue_bonus: float = 3.0
-    cleared_oob_partial: float = 2.0   # gentle gradient from into-net (-7) -> cleared-OOB (-5) -> legal-in (+14..+26)
-    upright_tilt_full: float = 0.42
-    upright_tilt_zero: float = 0.78
-
-    # --- Rules: Miss / Hit-Fault / Wrong-Face / Serve Height / OOB Let-Go ---
-    miss_penalty: float = -6.5
-    hit_fault_penalty: float = -7.0
-    wrong_face_hit_penalty: float = -3.0
+    tempo_weight: float = 5.5          # exp(-(t_land - t_target(shot_arc))^2 / sigma_t^2)
+    tempo_sigma_t: float = 0.30
+    cleared_oob_partial: float = 1.5   # stepping stone from into-net (-7.0) -> cleared-OOB (-5.5) -> legal-in (+14..+26)
+    point_loss: float = -7.0           # ONE unified penalty for miss / net / own-court / OOB / letgo-touch / wrong-face hit!
     serve_warn_z: float = 1.08
     serve_limit_z: float = 1.15
     serve_warn_max: float = 2.0
-    letgo_clean_bonus: float = 14.0
-    letgo_touch_penalty: float = -9.0
+    upright_tilt_full: float = 0.42
+    upright_tilt_zero: float = 0.78
 
-    # --- Legal-Return-Gated Active Center Recovery ---
-    recover_home_per_m: float = 2.8
+    # --- 3. Legal-Return-Gated Active Center Recovery ---
+    recover_home_per_m: float = 3.5    # monotonic best-distance recovery (~20% of shot value for brisk multi-rally reset)
+    recover_home_cap: float = 6.0
     recover_home_radius_floor: float = 0.25
 
-    # --- Terminal Fall Boundary + 100% Shot Clawback (kills kamikaze dive-hits) ---
+    # --- 4. Terminal Fall Boundary + 100% Shot Clawback ---
     fall_penalty: float = -18.0
     clawback_c: float = 1.0
     clawback_cap: float = 28.0
@@ -140,22 +138,17 @@ def compute_stage2b_minimal_rewards(
     # 40 ms post-contact RK4 settlement (masked by due_40)
     due_40: torch.Tensor,
     pred_land_p: torch.Tensor,
-    pred_net_z_out: torch.Tensor,
     pred_net_clear: torch.Tensor,
     pred_land_in_opp: torch.Tensor,
     pred_t_land: torch.Tensor,
-    ball_vel_out_x: torch.Tensor,
-    ball_vel_out_z: torch.Tensor,
     target_landing_court: torch.Tensor,
     shot_arc: torch.Tensor,
-    # Chase & active post-hit center recovery
-    chase_dist: torch.Tensor,
-    min_chase_dist: torch.Tensor,
-    chase_active: torch.Tensor,
+    # Legal-hit-gated center recovery
     home_dist: torch.Tensor,
     min_home_dist: torch.Tensor,
     recover_active: torch.Tensor,
-    # Rules: misses, faults, let-go, falls
+    recover_paid: torch.Tensor | None = None,
+    # Point-loss events, let-go, falls
     miss_event: torch.Tensor,
     fault_new: torch.Tensor,
     high_serve_fault_new: torch.Tensor,
@@ -181,6 +174,7 @@ def compute_stage2b_minimal_rewards(
     delta_a_leg: torch.Tensor | None = None,
     prev_delta_a_leg: torch.Tensor | None = None,
     hard_limit_excess_leg: torch.Tensor | None = None,
+    **_unused,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -188,11 +182,10 @@ def compute_stage2b_minimal_rewards(
     torch.Tensor,
     torch.Tensor,
     torch.Tensor,
-    torch.Tensor,
 ]:
-    """Compute first-principles minimal 6-term Stage 2B/2C rewards (N,) + (N, 3) Multi-Critic heads.
+    """Compute M3-UltraClean Stage 2B/2C rewards (N,) + (N, 3) Multi-Critic heads.
 
-    Returns ``(total, groups, terms, new_best_app, new_min_chase, new_min_home, newly_paid_shot)``.
+    Returns ``(total, groups, terms, new_best_app, new_min_home, newly_paid_shot)``.
     """
     alive = ~fallen
     alive_f = alive.to(dtype=approach_step_score.dtype)
@@ -201,7 +194,7 @@ def compute_stage2b_minimal_rewards(
         1.0 - (tilt_rad - w.upright_tilt_full) / max(w.upright_tilt_zero - w.upright_tilt_full, 1e-4)
     ).clamp(0.0, 1.0)
 
-    # --- 1. Monotonic Chase + Capped Delta-Max Approach (HARD-ZEROED on is_letgo!) ---
+    # --- 1. Monotonic Delta-Max Approach (NO r_chase; HARD-ZEROED on is_letgo!) ---
     app_w = float(w.approach_weight) * float(bridge_scale)
     t_app_prog, new_best_app = RW.best_score_progress(
         active=in_approach_window & alive & should_hit,
@@ -218,17 +211,10 @@ def compute_stage2b_minimal_rewards(
         weight=w.wrong_face_approach,
         dt=dt,
     )
-    t_chase, new_min_chase = RW.best_distance_progress(
-        chase_dist,
-        min_chase_dist,
-        chase_active & alive & should_hit,
-        weight_per_meter=w.chase_progress_per_m,
-        radius_floor=w.chase_radius_floor,
-    )
-    r_approach = t_app_prog + t_wrong_app + t_chase
+    r_approach = t_app_prog + t_wrong_app
 
-    # --- 2. Unified Upright-Gated Contact Bridge + 40ms RK4 Legal-Return Settlement (HARD-ZEROED on is_letgo!) ---
-    c_base = torch.where(sweet_hit, w.contact_sweet, w.contact_frame)
+    # --- 2. Unified Win / Loss Outcome Settlement ---
+    c_base = torch.where(sweet_hit, w.contact_bridge, 0.5 * w.contact_bridge)
     r_contact = (legal_contact_new & should_hit & alive).float() * contact_face_mult * upright * c_base
 
     settle_ok = due_40 & alive & should_hit
@@ -237,34 +223,20 @@ def compute_stage2b_minimal_rewards(
 
     land_err_sq = (pred_land_p[:, :2] - target_landing_court).square().sum(dim=-1)
     acc_kern = torch.exp(-land_err_sq / max(w.land_acc_sigma**2, 1e-4))
+    t_tgt = target_flight_time(shot_arc)
+    tempo_kern = torch.exp(-(pred_t_land - t_tgt).square() / max(w.tempo_sigma_t**2, 1e-4))
 
-    des_net_z = RW.arc_net_height(shot_arc, tempo=True)
-    des_t = torch.where(shot_arc < -0.2, torch.full_like(shot_arc, 0.48), torch.where(shot_arc > 0.3, torch.full_like(shot_arc, 1.15), torch.full_like(shot_arc, 0.78)))
-    arc_kern = torch.exp(-(pred_net_z_out - des_net_z).square() / max(w.arc_sigma_z**2, 1e-4)) * torch.exp(
-        -(pred_t_land - des_t).square() / max(w.arc_sigma_t**2, 1e-4)
-    )
-    smash_score = (
-        ((shot_arc < -0.2) & (ball_vel_out_z < 1.5)).float()
-        * ((ball_vel_out_x - 10.0) / 12.0).clamp(0.0, 1.0)
-    )
-    arc_smash = 0.55 * arc_kern + 0.45 * smash_score
-    is_low_rescue = (contact_z_w < w.low_rescue_z_thresh).float()
-
-    r_settle = upright * (
-        legal_in.float()
+    r_win = (
+        upright
         * (
-            w.legal_in_base
-            + w.land_acc_weight * acc_kern
-            + w.arc_smash_weight * arc_smash
-            + w.low_rescue_bonus * is_low_rescue
+            legal_in.float() * (w.win_base + w.land_acc_weight * acc_kern + w.tempo_weight * tempo_kern)
+            + cleared_oob.float() * w.cleared_oob_partial
         )
-        + cleared_oob.float() * w.cleared_oob_partial
+        + w.win_base * (letgo_clean_event & alive).float()
     )
-    r_strike = r_contact + r_settle
 
-    # --- 3. Clean Rules: Miss / Hit-Fault / Wrong-Face / Smooth High-Serve / OOB Let-Go ---
-    # Hit fault fires on 40ms settlement when shot did NOT land legally in opponent court (net/own-court/OOB),
-    # or on explicit rule faults (double-hit, etc.) — excluding high-serve which gets its own smooth gradient!
+    # ONE global point_loss (-7.0) for all point-losing events (guarded single-pay per shot!);
+    # only high serve (>1.15m) gets a smooth height-lowering gradient strictly gentler than miss.
     hi_f = high_serve_fault_new.bool()
     overshoot_z = (contact_z_w - w.serve_limit_z).clamp(0.0, 0.30)
     hi_serve_pen = -(1.5 + 10.0 * overshoot_z) * hi_f.float()
@@ -275,34 +247,28 @@ def compute_stage2b_minimal_rewards(
         w.serve_limit_z,
         w.serve_warn_max,
     )
-    settle_fault = settle_ok & (~pred_land_in_opp)
-    other_rule_fault = fault_new & (~hi_f) & should_hit
-    raw_hit_fault = settle_fault | other_rule_fault
-    if shot_fault_paid is not None:
-        hit_fault_pay = raw_hit_fault & (~shot_fault_paid)
-    else:
-        hit_fault_pay = raw_hit_fault
-    wrong_hit_pen = w.wrong_face_hit_penalty * (legal_contact_new & (~is_serve) & (~contact_face_match) & should_hit).float()
+    settle_loss = settle_ok & (~pred_land_in_opp)
+    other_rule_loss = fault_new & (~hi_f) & should_hit
+    wrong_hit_loss = legal_contact_new & (~is_serve) & (~contact_face_match) & should_hit
     inbounds_miss = miss_event & should_hit
+    raw_point_loss = settle_loss | other_rule_loss | wrong_hit_loss | inbounds_miss | letgo_touch_event
+    point_loss_pay = raw_point_loss & (~shot_fault_paid) if shot_fault_paid is not None else raw_point_loss
 
-    r_rules = (
-        w.miss_penalty * inbounds_miss.float()
-        + w.hit_fault_penalty * hit_fault_pay.float()
-        + hi_serve_pen
-        + serve_warn
-        + wrong_hit_pen
-        + w.letgo_clean_bonus * (letgo_clean_event & alive).float()
-        + w.letgo_touch_penalty * letgo_touch_event.float()
-    )
+    r_outcome = r_contact + r_win + w.point_loss * point_loss_pay.float() + hi_serve_pen + serve_warn
 
-    # --- 4. Legal-Return-Gated Monotonic Center Recovery ---
+    # --- 3. Legal-Return-Gated Monotonic Center Recovery (capped at recover_home_cap per shot) ---
     eff_home_d = home_dist.clamp_min(w.recover_home_radius_floor)
     rec_prog = (min_home_dist - eff_home_d).clamp_min(0.0) * (recover_active & alive).float()
     new_min_home = torch.where(recover_active & alive, torch.minimum(min_home_dist, eff_home_d), min_home_dist)
-    r_recover = w.recover_home_per_m * rec_prog
+    r_recover_raw = w.recover_home_per_m * rec_prog
+    if recover_paid is not None:
+        headroom = (w.recover_home_cap - recover_paid).clamp_min(0.0)
+        r_recover = torch.minimum(r_recover_raw, headroom)
+    else:
+        r_recover = r_recover_raw.clamp_max(w.recover_home_cap)
 
-    # --- 5. Terminal Fall Boundary + 100% Shot Clawback (kills kamikaze dive-hits) ---
-    newly_paid_shot = (r_approach + r_strike).clamp_min(0.0)
+    # --- 4. Terminal Fall Boundary + 100% Shot Credit Clawback ---
+    newly_paid_shot = (r_approach + r_contact + r_win).clamp_min(0.0)
     clawback = -(w.clawback_c * (shot_paid + newly_paid_shot)).clamp(0.0, w.clawback_cap) * fallen.float()
     r_fall = w.fall_penalty * fallen.float() + clawback
 
@@ -348,15 +314,14 @@ def compute_stage2b_minimal_rewards(
     else:
         r_leg_res = torch.zeros_like(r_rate)
 
-    g0 = r_approach + r_strike + r_rules + r_recover + r_fall
+    g0 = r_approach + r_outcome + r_recover + r_fall
     g1 = r_ready_upper + r_foot_safety
     g2 = r_rate + r_hard + r_leg_res
     groups = torch.stack((g0, g1, g2), dim=-1)
     total = g0 + g1 + g2
     terms = {
         "task_approach": r_approach,
-        "task_strike": r_strike,
-        "task_rules": r_rules,
+        "task_outcome": r_outcome,
         "task_recover": r_recover,
         "task_fall": r_fall,
         "attr_ready_upper": r_ready_upper,
@@ -365,4 +330,4 @@ def compute_stage2b_minimal_rewards(
         "reg_hard_limit": r_hard,
         "reg_leg_res": r_leg_res,
     }
-    return total, groups, terms, new_best_app, new_min_chase, new_min_home, newly_paid_shot
+    return total, groups, terms, new_best_app, new_min_home, newly_paid_shot

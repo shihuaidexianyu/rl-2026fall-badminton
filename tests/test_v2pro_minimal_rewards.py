@@ -1,4 +1,4 @@
-"""Unit tests for 4-pillar verified minimal 6-term V2-Pro Stage 2A & Stage 2B/2C rewards."""
+"""Unit tests for 4-pillar verified minimal V2-Pro Stage 2A (B3-Drive-S) & Stage 2B/2C (M3-UltraClean) rewards."""
 
 from __future__ import annotations
 
@@ -36,20 +36,15 @@ def _base_2b_kwargs(n: int = 4) -> dict:
         "tilt_rad": torch.full((n,), 0.15),
         "due_40": torch.zeros(n, dtype=torch.bool),
         "pred_land_p": torch.tensor([[4.2, 0.5, 0.0]] * n),
-        "pred_net_z_out": torch.full((n,), 2.15),
         "pred_net_clear": torch.ones(n, dtype=torch.bool),
         "pred_land_in_opp": torch.ones(n, dtype=torch.bool),
-        "pred_t_land": torch.full((n,), 0.78),
-        "ball_vel_out_x": torch.full((n,), 16.0),
-        "ball_vel_out_z": torch.full((n,), 4.0),
+        "pred_t_land": torch.full((n,), 1.00),
         "target_landing_court": torch.tensor([[4.2, 0.5]] * n),
-        "shot_arc": torch.full((n,), 0.10),
-        "chase_dist": torch.full((n,), 1.5),
-        "min_chase_dist": torch.full((n,), 1.5),
-        "chase_active": torch.zeros(n, dtype=torch.bool),
+        "shot_arc": torch.full((n,), 0.0),
         "home_dist": torch.full((n,), 1.5),
         "min_home_dist": torch.full((n,), 1.5),
         "recover_active": torch.zeros(n, dtype=torch.bool),
+        "recover_paid": torch.zeros(n),
         "miss_event": torch.zeros(n, dtype=torch.bool),
         "fault_new": torch.zeros(n, dtype=torch.bool),
         "high_serve_fault_new": torch.zeros(n, dtype=torch.bool),
@@ -75,7 +70,6 @@ def _base_2b_kwargs(n: int = 4) -> dict:
 
 def test_2a_minimal_braking_envelope_and_anti_crab():
     w = Stage2AMinimalRewardWeights()
-    # Env 0: fast aligned sprint; Env 1: 90-deg crab walk; Env 2: overshooting at d=0.04; Env 3: frozen statue at d=3m
     tot, grp, terms, _ = compute_stage2a_minimal_rewards(
         w=w,
         dt=0.02,
@@ -105,15 +99,13 @@ def test_2a_minimal_braking_envelope_and_anti_crab():
     )
     assert set(terms.keys()) == set(MINIMAL_2A_TERM_NAMES)
     assert grp.shape == (4, 3) and torch.isfinite(tot).all()
-    # Aligned sprint dominates crab-walk (>3x speed credit) and statue (>5x total)
     assert terms["task_speed"][0] > 3.0 * terms["task_speed"][1]
-    assert terms["task_speed"][2].item() == 0.0  # Braking envelope clamps to 0 at d=0.04m!
+    assert terms["task_speed"][2].item() == 0.0
     assert tot[0] > 5.0 * tot[3]
 
 
-def test_2b_minimal_oob_letgo_hard_zero_and_clean_bonus():
+def test_2b_m3_oob_letgo_hard_zero_and_unified_loss():
     kw = _base_2b_kwargs(2)
-    # Env 0: clean OOB let-go; Env 1: tries to smash OOB let-go ball (even if it lands in opponent court!)
     kw["is_letgo"] = torch.tensor([True, True])
     kw["in_approach_window"] = torch.tensor([True, True])
     kw["approach_step_score"] = torch.tensor([0.0, 0.95])
@@ -124,43 +116,57 @@ def test_2b_minimal_oob_letgo_hard_zero_and_clean_bonus():
     tot, grp, terms, *_ = compute_stage2b_minimal_rewards(**kw)
     assert set(terms.keys()) == set(MINIMAL_2B_TERM_NAMES)
     assert grp.shape == (2, 3)
-    # All approach & strike rewards MUST be strictly 0 on OOB let-go!
     assert terms["task_approach"][1].item() == 0.0
-    assert terms["task_strike"][1].item() == 0.0
-    assert tot[0].item() > 10.0 and tot[1].item() < -5.0
+    assert tot[0].item() == 14.0 and tot[1].item() == -7.0
 
 
-def test_2b_minimal_anti_bunt_anti_kamikaze_and_single_fault_pay():
+def test_2b_m3_anti_bunt_anti_kamikaze_single_fault_and_recover_cap():
     kw = _base_2b_kwargs(3)
-    # Env 0: legal upright return; Env 1: into-net / own-court bunt; Env 2: kamikaze dive-hit falling with shot_paid=20
     kw["due_40"] = torch.tensor([True, True, False])
     kw["pred_net_clear"] = torch.tensor([True, False, True])
     kw["pred_land_in_opp"] = torch.tensor([True, False, True])
     kw["legal_contact_new"] = torch.tensor([True, True, False])
     kw["fallen"] = torch.tensor([False, False, True])
     kw["shot_paid"] = torch.tensor([0.0, 0.0, 20.0])
-    tot, _, terms, *_ = compute_stage2b_minimal_rewards(**kw)
-    assert tot[0].item() > 20.0
-    # Full approach (+2.2) + sweet contact (+1.2) + hit_fault (-7.0) = -3.60 (strictly negative -> zero bunt profit!)
+    tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
+    assert tot[0].item() > 25.0
+    # Full approach (+2.5) + contact bridge (+1.2) + unified point_loss (-7.0) = -3.30 (strictly negative!)
     assert tot[1].item() < -3.0
-    assert tot[2].item() <= -35.0  # Fall (-18) + 100% clawback (-20) = -38!
+    assert tot[2].item() <= -35.0
 
-    # Single-pay fault guard: subsequent physical fault_new MUST NOT double-penalize!
+    # Single-pay fault guard
     kw2 = _base_2b_kwargs(1)
     kw2["fault_new"] = torch.tensor([True])
     kw2["shot_fault_paid"] = torch.tensor([True])
     tot2, _, terms2, *_ = compute_stage2b_minimal_rewards(**kw2)
-    assert terms2["task_rules"].item() == 0.0 and tot2.item() == 0.0
+    assert terms2["task_outcome"].item() == 0.0 and tot2.item() == 0.0
+
+    # Recovery cap check
+    kw3 = _base_2b_kwargs(1)
+    kw3["recover_active"] = torch.tensor([True])
+    kw3["min_home_dist"] = torch.tensor([3.5])
+    kw3["home_dist"] = torch.tensor([0.25])
+    kw3["recover_paid"] = torch.tensor([4.5])
+    _, _, terms3, *_ = compute_stage2b_minimal_rewards(**kw3)
+    assert abs(terms3["task_recover"].item() - 1.5) < 1e-5  # capped at 6.0 - 4.5 = 1.5!
 
 
-def test_2b_minimal_high_serve_smooth_gradient():
+def test_2b_m3_early_high_smash_beats_wait_drop_low_and_smooth_high_serve():
+    # Pure t_land tempo beats waiting for low drop (ZERO low_rescue_bonus cheese!)
     kw = _base_2b_kwargs(2)
-    # Env 0: slightly high serve (1.20m) vs Env 1: full miss
-    kw["is_serve"] = torch.tensor([True, True])
-    kw["high_serve_fault_new"] = torch.tensor([True, False])
-    kw["fault_new"] = torch.tensor([True, False])
-    kw["contact_z_w"] = torch.tensor([1.20, 0.0])
-    kw["miss_event"] = torch.tensor([False, True])
+    kw["due_40"] = torch.tensor([True, True])
+    kw["shot_arc"] = torch.tensor([-0.70, -0.70])
+    kw["contact_z_w"] = torch.tensor([1.68, 0.65])
+    kw["pred_t_land"] = torch.tensor([0.78, 1.38])  # fast high smash vs slow lifted low drop
     tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
-    assert tot[0].item() < 0.0
-    assert tot[0].item() > tot[1].item()  # Smooth serve-lowering gradient gentler than miss!
+    assert tot[0].item() > tot[1].item() + 4.0
+
+    # Smooth high-serve gradient strictly gentler than miss
+    kw_s = _base_2b_kwargs(2)
+    kw_s["is_serve"] = torch.tensor([True, True])
+    kw_s["high_serve_fault_new"] = torch.tensor([True, False])
+    kw_s["fault_new"] = torch.tensor([True, False])
+    kw_s["contact_z_w"] = torch.tensor([1.20, 0.0])
+    kw_s["miss_event"] = torch.tensor([False, True])
+    tot_s, _, _, *_ = compute_stage2b_minimal_rewards(**kw_s)
+    assert tot_s[0].item() < 0.0 and tot_s[0].item() > tot_s[1].item()

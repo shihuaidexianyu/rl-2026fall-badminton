@@ -126,6 +126,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._prev_pred40_done = torch.zeros(n, dtype=torch.bool, device=dev)
         self._shot_legal_in = torch.zeros(n, dtype=torch.bool, device=dev)
         self._shot_fault_paid = torch.zeros(n, dtype=torch.bool, device=dev)
+        self._recover_paid = torch.zeros(n, device=dev)
         # Re-load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
         if self.cfg.stage2b_base_checkpoint:
             ckpt = torch.load(self.cfg.stage2b_base_checkpoint, map_location=dev, weights_only=False)
@@ -146,6 +147,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._prev_pred40_done[ids] = False
         self._shot_legal_in[ids] = False
         self._shot_fault_paid[ids] = False
+        self._recover_paid[ids] = 0.0
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         super()._start_receive_shot(ids)
@@ -503,7 +505,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             res_cur = None
             res_prev = None
 
-        total_rew, reward_groups, terms, new_best_app, new_min_chase, new_min_home, newly_paid = (
+        total_rew, reward_groups, terms, new_best_app, new_min_home, newly_paid = (
             compute_stage2b_minimal_rewards(
                 w=w,
                 dt=self.step_dt,
@@ -523,20 +525,15 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 tilt_rad=tilt_rad,
                 due_40=due_40,
                 pred_land_p=pred_land_p,
-                pred_net_z_out=pred_net_z,
                 pred_net_clear=pred_net_clear,
                 pred_land_in_opp=pred_land_in,
                 pred_t_land=pred_t_land,
-                ball_vel_out_x=bv[:, 0],
-                ball_vel_out_z=bv[:, 2],
                 target_landing_court=self.target_landing_court,
                 shot_arc=self.shot_arc,
-                chase_dist=chase_dist,
-                min_chase_dist=self.min_chase_dist,
-                chase_active=chase_active,
                 home_dist=home_dist,
                 min_home_dist=self._min_home_dist,
                 recover_active=recover_active,
+                recover_paid=self._recover_paid,
                 miss_event=self.miss_event,
                 fault_new=fault_new,
                 high_serve_fault_new=high_serve_new,
@@ -564,10 +561,17 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             )
         )
         self.best_approach_kern.copy_(new_best_app)
-        self.min_chase_dist.copy_(new_min_chase)
         self._min_home_dist.copy_(new_min_home)
         self.shot_paid += newly_paid
-        self._shot_fault_paid |= (due_40 & (~pred_land_in)) | (fault_new & (~high_serve_new))
+        self._recover_paid += terms["task_recover"].clamp_min(0.0)
+        wrong_hit_now = legal_contact_new & (~self.is_serve_shot) & (~self.shot_face_match) & (~self._is_letgo_shot)
+        self._shot_fault_paid |= (
+            (due_40 & (~pred_land_in))
+            | (fault_new & (~high_serve_new) & (~self._is_letgo_shot))
+            | wrong_hit_now
+            | (self.miss_event & (~self._is_letgo_shot))
+            | letgo_touch
+        )
         self.reward_stats.record(terms, reward_groups)
 
         ready_mask = (self.g_ready > 0.70) & (~self.fallen)
