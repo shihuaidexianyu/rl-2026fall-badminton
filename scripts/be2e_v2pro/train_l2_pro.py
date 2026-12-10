@@ -160,6 +160,12 @@ def main(env_cfg, agent_cfg):
     elif env_cfg.scene.num_envs >= 2048:
         env_cfg.sim.physx.gpu_max_rigid_patch_count = max(env_cfg.sim.physx.gpu_max_rigid_patch_count, 2**23)
         env_cfg.sim.physx.gpu_max_rigid_contact_count = max(env_cfg.sim.physx.gpu_max_rigid_contact_count, 2**24)
+    elif env_cfg.scene.num_envs < 512:
+        env_cfg.sim.physx.gpu_max_rigid_patch_count = min(env_cfg.sim.physx.gpu_max_rigid_patch_count, 2**19)
+        env_cfg.sim.physx.gpu_max_rigid_contact_count = min(env_cfg.sim.physx.gpu_max_rigid_contact_count, 2**20)
+        env_cfg.sim.physx.gpu_found_lost_pairs_capacity = min(env_cfg.sim.physx.gpu_found_lost_pairs_capacity, 2**20)
+        env_cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity = min(env_cfg.sim.physx.gpu_found_lost_aggregate_pairs_capacity, 2**20)
+        env_cfg.sim.physx.gpu_total_aggregate_pairs_capacity = min(env_cfg.sim.physx.gpu_total_aggregate_pairs_capacity, 2**20)
     if args_cli.max_iterations is not None:
         agent_cfg.max_iterations = args_cli.max_iterations
     if args_cli.device is not None:
@@ -171,6 +177,15 @@ def main(env_cfg, agent_cfg):
     env_cfg.selfplay.min_warmup_rallies = args_cli.min_warmup_rallies
     env_cfg.selfplay.archive_interval = args_cli.archive_interval
     env_cfg.selfplay.latch_time_s = 0.35
+    # Enable role-aware robust spawns covering 100% of official eval-play serve box + full-court receives!
+    env_cfg.selfplay.role_aware_spawn = True
+    env_cfg.selfplay.role_aware_spawn_probability = 1.0
+    env_cfg.selfplay.serve_spawn_x = (-3.70, -2.55)
+    env_cfg.selfplay.serve_spawn_y = (-0.65, 0.65)
+    env_cfg.selfplay.serve_spawn_yaw = (-0.30, 0.30)
+    env_cfg.selfplay.receive_spawn_x = (-5.20, -1.60)
+    env_cfg.selfplay.receive_spawn_y = (-1.80, 1.80)
+    env_cfg.selfplay.receive_spawn_yaw = (-0.35, 0.35)
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", "v2pro_s4_l2_pro"))
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{agent_cfg.run_name}" if agent_cfg.run_name else "")

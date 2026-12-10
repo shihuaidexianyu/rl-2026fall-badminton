@@ -103,9 +103,7 @@ def main() -> None:
         return
 
     if is_stage2b:
-        print(
-            "Iter |   Rew  | EpLen | Fall% | HCont% | HNet% | HIn%  | LndEr | SrvL% | LetG% | DistM |  LR    | KLst | EV_t"
-        )
+        print("Iter|  Rew |EpLen|Fall%|HCon%|HNet%|HIn% |LndE|Srv%|LtG%|DstM|  LR  |KLst|EV_t")
         rows = []
         for b in blocks[1:]:
             it = int(b.split("/")[0])
@@ -141,8 +139,8 @@ def main() -> None:
         for i in sorted(show):
             r = rows[i]
             print(
-                f"{r[0]:4d} | {r[1]:6.1f} | {r[2]:5.1f} | {r[3]:5.1f} | {r[4]:6.1f} | {r[5]:5.1f} | {r[6]:5.1f} | "
-                f"{r[7]:5.2f} | {r[8]:5.1f} | {r[9]:5.1f} | {r[10]:5.2f} | {r[11]:.4f} | {r[12]:4.2f} | {r[13]:.2f}"
+                f"{r[0]:4d}|{r[1]:6.1f}|{r[2]:5.1f}|{r[3]:5.1f}|{r[4]:5.1f}|{r[5]:5.1f}|{r[6]:5.1f}|"
+                f"{r[7]:4.2f}|{r[8]:4.1f}|{r[9]:4.1f}|{r[10]:4.2f}|{r[11]:.4f}|{r[12]:4.2f}|{r[13]:.2f}"
             )
         flags: list[str] = []
         if physx_errs:
@@ -160,9 +158,7 @@ def main() -> None:
         print("[HEALTH]", "ALERTS: " + ", ".join(flags) if flags else "ALL_NOMINAL")
         return
 
-    print(
-        "Iter |   Rew  | EpLen | Fall% | SprFl% | Arr%  | SprPk | AvgSp | rGait  | KHop%  | AltSt  | YawDg | Hcm  |  LR    | KLst | EV_t"
-    )
+    print("Iter|  Rew |EpLen|Fall%|SpFl%|Arr% |SpPk|AvSp|rGait |KHop%|AltSt |Yaw |Hcm|  LR  |KLst|EV_t")
     rows = []
     for b in blocks[1:]:
         it = int(b.split("/")[0])
@@ -199,9 +195,9 @@ def main() -> None:
     for i in sorted(show):
         r = rows[i]
         print(
-            f"{r[0]:4d} | {r[1]:6.1f} | {r[2]:5.1f} | {r[3]:5.1f} | {r[4]:6.1f} | {r[5]:5.1f} | "
-            f"{r[6]:5.2f} | {r[7]:5.2f} | {r[8]:6.4f} | {r[9]:6.2f} | {r[10]:6.4f} | "
-            f"{r[11]:5.1f} | {r[12]:4.1f} | {r[13]:.4f} | {r[14]:4.2f} | {r[15]:4.2f}"
+            f"{r[0]:4d}|{r[1]:6.1f}|{r[2]:5.1f}|{r[3]:5.1f}|{r[4]:5.1f}|{r[5]:5.1f}|"
+            f"{r[6]:4.2f}|{r[7]:4.2f}|{r[8]:6.4f}|{r[9]:5.2f}|{r[10]:6.4f}|"
+            f"{r[11]:4.1f}|{r[12]:3.1f}|{r[13]:.4f}|{r[14]:4.2f}|{r[15]:4.2f}"
         )
 
     flags = []

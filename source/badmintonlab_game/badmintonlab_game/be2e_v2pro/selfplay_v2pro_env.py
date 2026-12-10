@@ -43,10 +43,16 @@ class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
         self.latch_time_s = float(getattr(getattr(self.env.unwrapped.cfg, "selfplay", None), "latch_time_s", 0.35))
 
     @torch.no_grad()
-    def _compute_low_level_actions(
+    def _step_v2_low_level_both(
         self,
-        hl_cmds: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        tgt0: torch.Tensor,
+        arc0: torch.Tensor,
+        home0: torch.Tensor,
+        tgt1: torch.Tensor,
+        arc1: torch.Tensor,
+        home1: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        hl_cmds = ((tgt0, arc0, home0), (tgt1, arc1, home1))
         base = self.env.unwrapped
         origins = base.scene.env_origins
         sh = self._shuttle.data
