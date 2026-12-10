@@ -34,10 +34,10 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     decode_leg_residual,
 )
 from badmintonlab_game.be2e_v2.obs_v2 import build_stage2a_actor_obs
-from badmintonlab_game.be2e_v2.ready_anchor import DEFAULT_ROOT_Z, READY_PITCH_RAD, READY_ROOT_Z, SOLE_OFFSET
+from badmintonlab_game.be2e_v2.ready_anchor import DEFAULT_ROOT_Z, READY_PITCH_RAD, READY_ROOT_Z
 from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
 from badmintonlab_game.be2e_v2.rewards_2b import STAGE2B_GROUP_NAMES
-from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi, yaw_from_quat
+from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import (
     SUBTASK_2B_RALLY,
     SUBTASK_2B_SERVE,
