@@ -272,7 +272,13 @@ def run_2a_pro_stress_battery(env: T1V2ProStage2AEnv, actor: torch.nn.Module, la
 def main() -> None:
     t0 = time.perf_counter()
     fast_5ms = args_cli.mode == "fast"
-    num_envs = int(args_cli.num_envs or (32768 if fast_5ms else 16384))
+    gpu_gb = (
+        torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+        if torch.cuda.is_available()
+        else 0.0
+    )
+    default_exact_envs = 32768 if gpu_gb >= 48.0 else 16384
+    num_envs = int(args_cli.num_envs or (32768 if fast_5ms else default_exact_envs))
     log_dir = Path(args_cli.log_dir).expanduser().resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
 
@@ -293,11 +299,19 @@ def main() -> None:
     # Keep ~49,152 samples per mini-batch (32k->16, 16k->8, 1k->4) so 16k direct-1ms runs match
     # 32k gradient variance and do not suffer single-minibatch KL spikes that throttle actor_lr to 1e-4.
     agent_cfg.algorithm.num_mini_batches = max(4, min(16, num_envs // 2048))
-    # Cap adaptive actor LR at 4e-4 for late-run stability while keeping desired_kl=0.022 / max_kl=0.055
-    # for from-scratch training so adaptive KL does not prematurely cap actor_lr below 4e-4.
-    agent_cfg.algorithm.max_actor_lr = 2.2e-4 if (is_polish and args_cli.lr is None) else 4.0e-4
-    agent_cfg.algorithm.desired_kl = 0.010 if (is_polish and args_cli.lr is None) else 0.022
-    agent_cfg.algorithm.max_kl = 0.030 if (is_polish and args_cli.lr is None) else 0.055
+    # Cap adaptive actor LR for late-run stability while scaling KL/LR cleanly for >=24k PRO 6000 batches.
+    if is_polish and args_cli.lr is None:
+        agent_cfg.algorithm.max_actor_lr = 2.2e-4
+        agent_cfg.algorithm.desired_kl = 0.010
+        agent_cfg.algorithm.max_kl = 0.030
+    elif num_envs >= 24576:
+        agent_cfg.algorithm.max_actor_lr = 4.5e-4
+        agent_cfg.algorithm.desired_kl = 0.025
+        agent_cfg.algorithm.max_kl = 0.060
+    else:
+        agent_cfg.algorithm.max_actor_lr = 4.0e-4
+        agent_cfg.algorithm.desired_kl = 0.022
+        agent_cfg.algorithm.max_kl = 0.055
     if args_cli.critic_warmup_iters is not None:
         agent_cfg.algorithm.critic_warmup_max_iterations = int(args_cli.critic_warmup_iters)
 

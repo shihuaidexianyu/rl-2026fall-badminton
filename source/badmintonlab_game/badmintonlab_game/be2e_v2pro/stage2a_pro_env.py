@@ -76,7 +76,10 @@ def make_stage2a_pro_env_cfg(
     cfg.task.height_range = (0.52, 0.72)
 
     # Size PhysX buffers generously for 16k-32k single-process PRO 6000 throughput (0 overflows)
-    if num_envs >= 16384:
+    if num_envs >= 32768:
+        cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**24)
+        cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**25)
+    elif num_envs >= 16384:
         cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**23)
         cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**24)
     else:
@@ -130,31 +133,30 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         dist_now = (self.target_xy - self._pelvis_pos_local()[:, :2]).norm(dim=-1)
         # 50% of far sprints keep static anchor for maximum unobstructed speed;
         # 50% keep live running-swing upper-body torque even at dist > 0.85m (eliminates running-windup OOD!).
+        # Unconditional torch.where avoids a per-step CPU-GPU sync (.any()) stall on 32k envs.
         far_freeze = (self.subtask == SUBTASK_SPRINT_STOP) & (dist_now > 0.85) & (~self._allow_running_swing)
-        if far_freeze.any():
-            anchor = self.upper_disturb.q_anchor_upper.unsqueeze(0)
-            q_upper = torch.where(far_freeze.unsqueeze(-1), anchor, q_upper)
+        anchor = self.upper_disturb.q_anchor_upper.unsqueeze(0)
+        q_upper = torch.where(far_freeze.unsqueeze(-1), anchor, q_upper)
         self.q_upper_target.copy_(q_upper)
         self.q_target.copy_(self.contract.compose_full_targets(q_leg, q_upper))
 
     def _update_commands(self) -> None:
-        # Advance continuous moving-target trajectories (simulates Stage 2B 50 Hz 4D offset tracking)
+        # Advance continuous moving-target trajectories branchlessly (zero .any()/nonzero CPU-GPU sync on 32k envs!)
         moving = (self.subtask == SUBTASK_SPRINT_STOP) & (self.clock < self._moving_tgt_end_t) & (~self.fallen)
-        if moving.any():
-            m_ids = moving.nonzero(as_tuple=False).squeeze(-1)
-            x_lo, x_hi, y_lo, y_hi = self.cfg.task.sprint_bounds
-            nxt_xy = self.target_xy[m_ids] + self._moving_tgt_vel[m_ids] * self.step_dt
-            # Reflect smoothly off court bounds so moving target never sticks on a wall
-            hit_x = (nxt_xy[:, 0] < x_lo + 0.3) | (nxt_xy[:, 0] > x_hi - 0.3)
-            hit_y = (nxt_xy[:, 1] < y_lo + 0.3) | (nxt_xy[:, 1] > y_hi - 0.3)
-            self._moving_tgt_vel[m_ids, 0] = torch.where(hit_x, -self._moving_tgt_vel[m_ids, 0], self._moving_tgt_vel[m_ids, 0])
-            self._moving_tgt_vel[m_ids, 1] = torch.where(hit_y, -self._moving_tgt_vel[m_ids, 1], self._moving_tgt_vel[m_ids, 1])
-            nxt_xy[:, 0] = nxt_xy[:, 0].clamp(x_lo + 0.2, x_hi - 0.2)
-            nxt_xy[:, 1] = nxt_xy[:, 1].clamp(y_lo + 0.2, y_hi - 0.2)
-            self.target_xy[m_ids] = nxt_xy
-            self.target_yaw[m_ids] = wrap_to_pi(self.target_yaw[m_ids] + self._moving_tgt_yaw_rate[m_ids] * self.step_dt)
-            cur_d = (nxt_xy - self._pelvis_pos_local()[m_ids, :2]).norm(dim=-1)
-            self.min_dist_so_far[m_ids] = torch.maximum(self.min_dist_so_far[m_ids], cur_d)
+        x_lo, x_hi, y_lo, y_hi = self.cfg.task.sprint_bounds
+        nxt_xy = self.target_xy + self._moving_tgt_vel * self.step_dt
+        hit_x = moving & ((nxt_xy[:, 0] < x_lo + 0.3) | (nxt_xy[:, 0] > x_hi - 0.3))
+        hit_y = moving & ((nxt_xy[:, 1] < y_lo + 0.3) | (nxt_xy[:, 1] > y_hi - 0.3))
+        self._moving_tgt_vel[:, 0].copy_(torch.where(hit_x, -self._moving_tgt_vel[:, 0], self._moving_tgt_vel[:, 0]))
+        self._moving_tgt_vel[:, 1].copy_(torch.where(hit_y, -self._moving_tgt_vel[:, 1], self._moving_tgt_vel[:, 1]))
+        nxt_x = nxt_xy[:, 0].clamp(x_lo + 0.2, x_hi - 0.2)
+        nxt_y = nxt_xy[:, 1].clamp(y_lo + 0.2, y_hi - 0.2)
+        self.target_xy[:, 0].copy_(torch.where(moving, nxt_x, self.target_xy[:, 0]))
+        self.target_xy[:, 1].copy_(torch.where(moving, nxt_y, self.target_xy[:, 1]))
+        nxt_yaw = wrap_to_pi(self.target_yaw + self._moving_tgt_yaw_rate * self.step_dt)
+        self.target_yaw.copy_(torch.where(moving, nxt_yaw, self.target_yaw))
+        cur_d = (self.target_xy - self._pelvis_pos_local()[:, :2]).norm(dim=-1)
+        self.min_dist_so_far.copy_(torch.where(moving, torch.maximum(self.min_dist_so_far, cur_d), self.min_dist_so_far))
         super()._update_commands()
 
     def _sample_lunge_target(self, ids: torch.Tensor) -> None:
@@ -456,7 +458,7 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
         brake_pitch_change = brake_progress_quality = completed_brake_quality = None
         brake_pitch_excess_sq = brake_support_impulse_loss = None
         cmd_elapsed = (self.clock - self.cmd_start_clock).clamp_min(0.0)
-        if brake_before is not None:
+        if (not self._minimal_rewards) and (brake_before is not None):
             distance, previous_speed, previous_pitch_rate, sprinting, closing_speed, command_clock = brake_before
             braking, pitch_change = braking_pitch_rate_change(
                 distance,
@@ -558,11 +560,10 @@ class T1V2ProStage2AEnv(T1Be2eV2Stage2AEnv):
 
         spd = pelvis_vel_w[:, :2].norm(dim=-1)
         self.ep_peak_speed.copy_(torch.maximum(self.ep_peak_speed, spd * (~self.fallen).float()))
-        arr_long = self.arrived_event & (~self.fallen) & (self.cmd_init_dist >= 0.80)
-        if arr_long.any():
-            avg_v = self.cmd_init_dist / (cmd_elapsed - self.rew_weights.arrive_hold_s).clamp_min(0.20)
-            self.ep_sprint_avg_spd_sum += avg_v * arr_long.float()
-            self.ep_sprint_avg_spd_cnt += arr_long.float()
+        arr_long_f = (self.arrived_event & (~self.fallen) & (self.cmd_init_dist >= 0.80)).float()
+        avg_v = self.cmd_init_dist / (cmd_elapsed - self.rew_weights.arrive_hold_s).clamp_min(0.20)
+        self.ep_sprint_avg_spd_sum.addcmul_(avg_v, arr_long_f)
+        self.ep_sprint_avg_spd_cnt.add_(arr_long_f)
         alive = (~self.fallen).float()
         self.ep_height_err_sq_sum += (root_z_local - self.target_h).square() * alive
         self.ep_height_cnt += alive
