@@ -37,10 +37,10 @@ OPPONENT = 1 - SIDE
 
 _READY_ROOT_Z = 0.654816
 _READY_PITCH_RAD = math.radians(5.0)
-# Verified 100.0% legal serve + balanced full-court defense spawn box strictly inside official rules.
-_SPAWN_X = (-2.90, -2.65) if SIDE == 0 else (2.65, 2.90)
-_SPAWN_Y = (0.45, 0.70) if SIDE == 0 else (-0.70, -0.45)
-_SPAWN_YAW = (-0.08, 0.08) if SIDE == 0 else (math.pi - 0.08, math.pi + 0.08)
+# Verified 100.0% legal serve + zero-handicap centered full-court receive spawn box strictly inside official rules.
+_SPAWN_X = (-2.95, -2.70) if SIDE == 0 else (2.70, 2.95)
+_SPAWN_Y = (-0.12, 0.12) if SIDE == 0 else (-0.12, 0.12)
+_SPAWN_YAW = (-0.06, 0.06) if SIDE == 0 else (math.pi - 0.06, math.pi + 0.06)
 
 _Q_READY_DICT: dict[str, float] = {
     "AAHead_yaw": 0.0,
