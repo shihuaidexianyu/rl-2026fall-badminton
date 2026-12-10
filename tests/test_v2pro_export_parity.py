@@ -132,3 +132,45 @@ def test_stage4_v2pro_torchscript_parity_symmetry_and_all_modes(tmp_path):
         assert float((yt1[0] - yt1[1]).abs().max()) < 1e-5, f"{name} step1 sym180 failed"
         q_target_head = yt1[:, contract.head_idx] * contract.official_scale[contract.head_idx] + contract.default_q[contract.head_idx]
         assert float(q_target_head.abs().max()) < 1e-5
+
+
+def test_triton_continuous_intercept_cuda_parity():
+    from badmintonlab_game.be2e_v2pro import continuous_intercept_triton as cit
+
+    if not (torch.cuda.is_available() and cit.HAS_TRITON):
+        return
+    torch.manual_seed(123)
+    dev = torch.device("cuda")
+    n = 1024
+    bp = torch.stack(
+        (
+            torch.empty(n, device=dev).uniform_(-6.0, 5.5),
+            torch.empty(n, device=dev).uniform_(-2.5, 2.5),
+            torch.empty(n, device=dev).uniform_(0.2, 2.5),
+        ),
+        dim=-1,
+    )
+    bv = torch.stack(
+        (
+            torch.empty(n, device=dev).uniform_(-18.0, 4.0),
+            torch.empty(n, device=dev).uniform_(-5.0, 5.0),
+            torch.empty(n, device=dev).uniform_(-5.0, 8.0),
+        ),
+        dim=-1,
+    )
+    bv[:256] = torch.empty((256, 3), device=dev).uniform_(-0.2, 0.2)
+    bp[:256, 0] = torch.empty(256, device=dev).uniform_(-4.5, -2.0)
+    bp[:256, 2] = torch.empty(256, device=dev).uniform_(1.8, 2.6)
+    pxy = torch.stack((torch.empty(n, device=dev).uniform_(-6.0, -1.0), torch.empty(n, device=dev).uniform_(-2.3, 2.3)), dim=-1)
+    pyaw = torch.empty(n, device=dev).uniform_(-1.5, 1.5)
+    arc = torch.empty(n, device=dev).uniform_(-1.0, 1.0)
+
+    saved = cit.HAS_TRITON
+    cit.HAS_TRITON = False
+    ref = evaluate_continuous_intercept(bp, bv, pxy, pyaw, arc, v_reach=1.70, t_react=0.08)
+    cit.HAS_TRITON = saved
+    tri = evaluate_continuous_intercept(bp, bv, pxy, pyaw, arc, v_reach=1.70, t_react=0.08)
+    for k in ("should_hit", "is_serve", "incoming", "any_valid", "any_reach"):
+        assert torch.equal(ref[k], tri[k]), f"Triton bool mismatch on {k}"
+    for k in ("l0_obj", "land_xy", "t_land", "p_star", "v_star", "t_star", "slack_star", "strip_flat", "target_h_base"):
+        assert float((ref[k] - tri[k]).abs().max()) < 2e-5, f"Triton float mismatch on {k}"

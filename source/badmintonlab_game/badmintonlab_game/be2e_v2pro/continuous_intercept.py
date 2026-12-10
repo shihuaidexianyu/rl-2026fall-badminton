@@ -24,6 +24,8 @@ import torch.nn as nn
 
 from badmintonlab_game.skill.contract import world_to_heading
 
+from . import continuous_intercept_triton as _CI_TRITON
+
 INTERCEPT_Z_MIN: float = 0.35
 INTERCEPT_Z_MAX: float = 2.00
 TRAJ_STRIP_OFFSETS: tuple[float, ...] = (-0.16, -0.08, 0.0, 0.08, 0.16)
@@ -184,6 +186,24 @@ def evaluate_continuous_intercept(
     max_steps: int = 60,
 ) -> dict[str, torch.Tensor]:
     """Stateless vectorized evaluation of L0-Front (objective) + L0-Back (continuous selection & 5-frame strip)."""
+    if (
+        _CI_TRITON.HAS_TRITON
+        and ball_pos.is_cuda
+        and ball_pos.dtype == torch.float32
+        and abs(float(dt) - 0.04) < 1e-6
+        and int(max_steps) == 60
+    ):
+        return _CI_TRITON.triton_evaluate_continuous_intercept(
+            ball_pos,
+            ball_vel,
+            pelvis_xy,
+            pelvis_yaw,
+            arc_intent,
+            v_reach=v_reach,
+            t_react=t_react,
+            dt=dt,
+            max_steps=max_steps,
+        )
     n = ball_pos.shape[0]
     dev = ball_pos.device
     dtype = ball_pos.dtype

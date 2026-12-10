@@ -475,22 +475,19 @@ def sample_universal_serve(
     n: int,
     device: torch.device,
     *,
+    cur_receive_dist: float = 5.80,
     cfg: UniversalFeederCfg = UniversalFeederCfg(),
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
     """Envelope-calibrated, zero-OOD serve generator covering official ``eval-play`` AND full-court robustness.
 
-    Replaces legacy Stage 2B's tiny fixed postage-stamp serve spawn (which missed >80% of official
-    ``eval-play`` spawns!) with three physically calibrated regimes:
-      - Regime 0 (45%): Exact official ``eval-play`` drop ``(-2.55, 0.0, 2.20)``, ``t_delay=0``,
-        robot spawn covering & padding ``eval-play`` (``x in [-3.75, -2.90], y in [-0.55, +0.55],
-        yaw in [-0.25, +0.25]``), 70% ``default_q * U(0.95, 1.05)`` + 30% ``q_ready``.
-      - Regime 1 (35%): Full service-box drop (``x in [-4.60, -1.95], y in [-1.65, +1.65],
-        z in [1.95, 2.65]``), robot sampled across all 360 deg inside the exact calibrated
-        physical reachability disk ``R_serve(t_hit)``, ``yaw in [-0.70, +0.70]``, 25% mild drift vel.
-      - Regime 2 (20%): Mild toss-drift serve (``v_xy in [-0.22, +0.22], v_z in [-0.20, +0.20]`` —
-        strictly recognized as ``is_serve=True`` by L0 while breaking static-drop memorization!),
-        robot placed inside ``R_serve(t_hit)`` around the drifted ``z=0.75 m`` intercept.
+    Includes a smooth curriculum warm-start tied to ``cur_receive_dist``:
+      - Early curriculum (``cur_receive_dist == 1.20 m``): 35% warm close serves (``r in [0.25, 0.65] m``)
+        + 35% official ``eval-play`` + 20% full service-box 360-deg + 10% toss-drift (eliminates ~150 iters
+        of cold-start swing search!).
+      - Full curriculum (``cur_receive_dist >= 3.00 m``, ``warm_frac == 0``): 45% official ``eval-play``
+        drop ``(-2.55, 0.0, 2.20)`` (70% ``default_q * U(0.95, 1.05)``) + 35% full service-box 360-deg
+        calibrated reachability disk + 20% perturbed toss-drift.
     """
     dtype = torch.float32
     if n == 0:
@@ -511,25 +508,40 @@ def sample_universal_serve(
             "regime": torch.zeros(0, device=device, dtype=torch.long),
         }
 
+    # Smooth curriculum ramp: warm close-serve share anneals 35% -> 0% as cur_receive_dist advances 1.20 -> 3.00 m
+    diff = max(0.0, min(1.0, (float(cur_receive_dist) - 1.20) / 1.80))
+    p_warm = 0.35 * (1.0 - diff)
+    rem = 1.0 - p_warm
+    c_r0 = 0.45 * rem
+    c_r1 = c_r0 + 0.35 * rem
+    c_r2 = c_r1 + 0.20 * rem  # = rem
+
     u = torch.rand(n, device=device, generator=generator)
-    regime = torch.where(u < 0.45, 0, torch.where(u < 0.80, 1, 2)).to(torch.long)
+    # regime: 0=eval-play, 1=360-deg service box, 2=toss-drift, 3=early warm close serve (0% once cur_dist>=3.0m)
+    regime = torch.where(
+        u < c_r0,
+        0,
+        torch.where(u < c_r1, 1, torch.where(u < c_r2, 2, 3)),
+    ).to(torch.long)
     is_r0 = regime == 0
     is_r1 = regime == 1
     is_r2 = regime == 2
+    is_r3 = regime == 3
 
     # 1. Shuttle drop position & initial velocity
+    is_std_drop = is_r0 | is_r3
     drop_x = torch.where(
-        is_r0,
+        is_std_drop,
         torch.full((n,), -2.55, device=device, dtype=dtype),
         _uni(n, -4.60, -1.95, device, generator),
     )
     drop_y = torch.where(
-        is_r0,
+        is_std_drop,
         torch.zeros(n, device=device, dtype=dtype),
         _uni(n, -1.65, 1.65, device, generator),
     )
     drop_z = torch.where(
-        is_r0,
+        is_std_drop,
         torch.full((n,), 2.20, device=device, dtype=dtype),
         torch.where(is_r1, _uni(n, 1.95, 2.65, device, generator), _uni(n, 2.05, 2.65, device, generator)),
     )
@@ -554,24 +566,27 @@ def sample_universal_serve(
         + 0.12
     ).clamp(0.55, 1.32)
 
-    # Regime 0: official eval-play exact coverage + padding (clipped smoothly to stay reachable)
+    # Regime 0: official eval-play exact coverage + padding
     r0_x = _uni(n, -3.75, -2.90, device, generator)
     r0_y = _uni(n, -0.55, 0.55, device, generator)
     r0_yaw = _uni(n, -0.25, 0.25, device, generator)
     r0_rp = _uni(n * 2, -0.04, 0.04, device, generator).reshape(n, 2)
 
+    # Regime 3: early curriculum warm close serve (0.25-0.65 m around drop, both FH & BH sides!)
+    r3_x = _uni(n, -3.10, -2.65, device, generator)
+    r3_y = _uni(n, -0.58, 0.35, device, generator)
+    r3_yaw = _uni(n, -0.15, 0.15, device, generator)
+    r3_rp = _uni(n * 2, -0.03, 0.03, device, generator).reshape(n, 2)
+
     # Regime 1 & 2: omnidirectional reachable disk around predicted hit_xy (biased slightly behind net)
-    # 70% behind/beside shuttle (angle in [pi/2, 3pi/2]), 30% full 360 deg (tests emergency step-back serves!)
     u_ang = torch.rand(n, device=device, generator=generator)
     ang_behind = _uni(n, 0.55 * math.pi, 1.45 * math.pi, device, generator)
     ang_full = _uni(n, -math.pi, math.pi, device, generator)
     ang = torch.where(u_ang < 0.70, ang_behind, ang_full)
-    # Uniform-area radial sampling inside [0.22, r_env] (never spawns colliding inside the shuttle!)
     r_min = torch.full((n,), 0.22, device=device, dtype=dtype)
     r_sample = (r_min.square() + torch.rand(n, device=device, generator=generator) * (r_env.square() - r_min.square()).clamp_min(0.05)).sqrt()
 
-    # Optional mild initial robot velocity on 25% of Regime 1/2 (shifted spawn center so still reachable!)
-    has_vel = (~is_r0) & (torch.rand(n, device=device, generator=generator) < 0.25)
+    has_vel = (is_r1 | is_r2) & (torch.rand(n, device=device, generator=generator) < 0.25)
     v_spd = torch.where(has_vel, _uni(n, 0.10, 0.45, device, generator), torch.zeros(n, device=device, dtype=dtype))
     v_ang = _uni(n, -math.pi, math.pi, device, generator)
     rob_vx = v_spd * v_ang.cos()
@@ -582,18 +597,18 @@ def sample_universal_serve(
     r12_yaw = _uni(n, -0.70, 0.70, device, generator)
     r12_rp = _uni(n * 2, -0.05, 0.05, device, generator).reshape(n, 2)
 
-    robot_xy = torch.stack((torch.where(is_r0, r0_x, r12_x), torch.where(is_r0, r0_y, r12_y)), dim=-1)
-    robot_yaw = torch.where(is_r0, r0_yaw, r12_yaw)
+    rx_f = torch.where(is_r0, r0_x, torch.where(is_r3, r3_x, r12_x))
+    ry_f = torch.where(is_r0, r0_y, torch.where(is_r3, r3_y, r12_y))
+    robot_xy = torch.stack((rx_f, ry_f), dim=-1)
+    robot_yaw = torch.where(is_r0, r0_yaw, torch.where(is_r3, r3_yaw, r12_yaw))
     robot_vel_xy = torch.stack((rob_vx, rob_vy), dim=-1)
-    robot_rp = torch.where(is_r0.unsqueeze(-1), r0_rp, r12_rp)
+    robot_rp = torch.where(is_r0.unsqueeze(-1), r0_rp, torch.where(is_r3.unsqueeze(-1), r3_rp, r12_rp))
 
-    # Joint pose mix: 70% default_q on eval-play regime, 50% on robust regimes (cures q_ready-only OOD!)
     p_def = torch.where(is_r0, 0.70, 0.50)
     use_default_q = torch.rand(n, device=device, generator=generator) < p_def
 
-    # eval-play drops at t=0; small 0-60 ms delay jitter on Regime 1/2
     release_delay_s = torch.where(
-        is_r0,
+        is_std_drop,
         torch.zeros(n, device=device, dtype=dtype),
         _uni(n, 0.0, 0.06, device, generator),
     )

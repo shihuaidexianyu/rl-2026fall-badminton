@@ -173,3 +173,10 @@ def test_universal_serve_envelope_and_eval_play_coverage():
     )
     assert bool(res["is_serve"].all()), f"Non-serve classification rate: {(~res['is_serve']).float().mean():.4f}"
     assert bool(res["should_hit"].all())
+
+    # 4. Early curriculum (cur_receive_dist=1.20) injects ~35% warm close serves; vanishes by 3.0m!
+    srv_early = sample_universal_serve(8192, dev, cur_receive_dist=1.20, cfg=cfg, generator=gen)
+    warm_frac = float((srv_early["regime"] == 3).float().mean())
+    assert 0.31 < warm_frac < 0.39, f"Unexpected early warm serve share: {warm_frac:.3f}"
+    srv_full = sample_universal_serve(4096, dev, cur_receive_dist=3.20, cfg=cfg, generator=gen)
+    assert int((srv_full["regime"] == 3).sum()) == 0

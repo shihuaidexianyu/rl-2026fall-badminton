@@ -206,9 +206,14 @@ def main() -> None:
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
     agent_cfg.algorithm.num_mini_batches = max(4, min(16, int(args_cli.num_envs) // 2048))
-    agent_cfg.algorithm.max_actor_lr = 3.5e-4 if not use_leg_res else 2.2e-4
-    agent_cfg.algorithm.desired_kl = 0.020 if not use_leg_res else 0.012
-    agent_cfg.algorithm.max_kl = 0.050 if not use_leg_res else 0.032
+    if not use_leg_res and int(args_cli.num_envs) >= 24576:
+        agent_cfg.algorithm.max_actor_lr = 4.5e-4
+        agent_cfg.algorithm.desired_kl = 0.025
+        agent_cfg.algorithm.max_kl = 0.060
+    else:
+        agent_cfg.algorithm.max_actor_lr = 3.5e-4 if not use_leg_res else 2.2e-4
+        agent_cfg.algorithm.desired_kl = 0.020 if not use_leg_res else 0.012
+        agent_cfg.algorithm.max_kl = 0.050 if not use_leg_res else 0.032
 
     print(
         f"[{stage_tag}] reward={args_cli.reward_mode} envs={args_cli.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "

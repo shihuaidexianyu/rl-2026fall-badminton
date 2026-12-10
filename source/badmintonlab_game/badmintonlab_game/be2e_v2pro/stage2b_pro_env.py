@@ -124,7 +124,10 @@ def make_stage2b_pro_env_cfg(
     cfg.task.offset_h_max = V2PRO_OFFSET_H_MAX
     cfg.task.rally_max_shots = (2, 4)
 
-    if num_envs >= 16384:
+    if num_envs >= 32768:
+        cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**24)
+        cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**25)
+    elif num_envs >= 16384:
         cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**23)
         cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**24)
     return cfg
@@ -223,6 +226,21 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 e_ids = lg_ids[end_lg]
                 self.shot_done_clock[e_ids] = self.clock[e_ids] + tcfg.single_post_hit_s
 
+    def _record_substep(self, k: int) -> None:
+        """Zero-accuracy-loss fast 1 ms substep recorder (drops unused root_pos/root_quat/racket_vel & get_link_velocities)."""
+        rec = self._rec
+        rec["ball_pos"][k] = self.shuttle.data.root_pos_w
+        if 0 < k < self.cfg.decimation:
+            poses = self.robot.root_physx_view.get_link_transforms()
+            rec["center"][k] = poses[:, self.sweet_id, :3]
+            q_xyzw = poses[:, self.racket_id, 3:7]
+            rec["racket_quat"][k, :, 0] = q_xyzw[:, 3]
+            rec["racket_quat"][k, :, 1:] = q_xyzw[:, :3]
+        else:
+            data = self.robot.data
+            rec["center"][k] = data.body_link_pos_w[:, self.sweet_id]
+            rec["racket_quat"][k] = data.body_link_quat_w[:, self.racket_id]
+
     def _start_serve_shot(self, ids: torch.Tensor) -> None:
         """Envelope-calibrated universal serve: covers official eval-play + full service-box + toss-drift."""
         k, dev = len(ids), self.device
@@ -236,7 +254,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.target_landing_court[ids] = tgt
         self.shot_arc[ids] = arc
 
-        srv = sample_universal_serve(k, dev, cfg=self.feeder_cfg)
+        srv = sample_universal_serve(k, dev, cur_receive_dist=self.cur_receive_dist, cfg=self.feeder_cfg)
         self._serve_release_pos[ids] = srv["drop_pos"]
         self._serve_release_vel[ids] = srv["drop_vel"]
 
