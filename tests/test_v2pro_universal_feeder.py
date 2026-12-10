@@ -6,6 +6,7 @@ import math
 
 import torch
 
+from badmintonlab_game.be2e_v2pro.continuous_intercept import evaluate_continuous_intercept
 from badmintonlab_game.be2e_v2pro.universal_feeder import (
     ARCH_ALL_COURT,
     ARCH_BODY_JAM,
@@ -16,6 +17,7 @@ from badmintonlab_game.be2e_v2pro.universal_feeder import (
     ARCH_TIGHT_NET,
     UniversalFeederCfg,
     sample_universal_badminton_feed,
+    sample_universal_serve,
 )
 
 
@@ -130,3 +132,44 @@ def test_universal_feeder_early_curriculum_reachability():
     d = (feed["target"][hit, :2] - robot_xy[hit]).norm(dim=-1)
     # In early curriculum (0.75 m), >=98% of hitting targets must stay within comfortable reach (<= 1.05 m)!
     assert float((d <= 1.05).float().mean().item()) >= 0.98
+
+
+def test_universal_serve_envelope_and_eval_play_coverage():
+    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gen = torch.Generator(device=dev).manual_seed(20261211)
+    cfg = UniversalFeederCfg(cruise_avg_speed_mps=1.70, react_swing_s=0.42)
+    srv = sample_universal_serve(8192, dev, cfg=cfg, generator=gen)
+
+    r0 = srv["regime"] == 0
+    r1 = srv["regime"] == 1
+    r2 = srv["regime"] == 2
+    assert 0.41 < float(r0.float().mean()) < 0.49
+    assert 0.31 < float(r1.float().mean()) < 0.39
+    assert 0.16 < float(r2.float().mean()) < 0.24
+
+    # 1. Regime 0 covers 100% of official eval-play spawn (x in [-3.70,-3.00], y in [-0.39,+0.39]) + exact drop (-2.55,0,2.20)
+    assert float((srv["drop_pos"][r0] - torch.tensor([-2.55, 0.0, 2.20], device=dev)).abs().max()) < 1e-5
+    assert float(srv["robot_xy"][r0, 0].min()) <= -3.70 and float(srv["robot_xy"][r0, 0].max()) >= -3.00
+    assert float(srv["robot_xy"][r0, 1].min()) <= -0.45 and float(srv["robot_xy"][r0, 1].max()) >= 0.45
+    assert float(srv["use_default_q"][r0].float().mean()) > 0.65
+    assert float(srv["release_delay_s"][r0].max()) == 0.0
+
+    # 2. Regime 1 & 2 stay strictly inside calibrated physical reachability envelope (never spawns impossible 2m serves!)
+    d12 = (srv["hit_est"][~r0, :2] - srv["robot_xy"][~r0]).norm(dim=-1)
+    assert float(d12.quantile(0.95)) <= 1.38
+    assert float((srv["robot_xy"][~r0, 1] - srv["hit_est"][~r0, 1] > 0.2).float().mean()) > 0.20
+    assert float((srv["robot_xy"][~r0, 1] - srv["hit_est"][~r0, 1] < -0.2).float().mean()) > 0.20
+    assert float(srv["robot_vel_xy"][~r0].norm(dim=-1).gt(0.05).float().mean()) > 0.18
+
+    # 3. 100% of all 3 serve regimes (including Regime 2 toss drift!) are recognized as is_serve=True by L0!
+    res = evaluate_continuous_intercept(
+        srv["drop_pos"],
+        srv["drop_vel"],
+        srv["robot_xy"],
+        srv["robot_yaw"],
+        torch.zeros(8192, device=dev),
+        v_reach=cfg.cruise_avg_speed_mps,
+        t_react=0.08,
+    )
+    assert bool(res["is_serve"].all()), f"Non-serve classification rate: {(~res['is_serve']).float().mean():.4f}"
+    assert bool(res["should_hit"].all())

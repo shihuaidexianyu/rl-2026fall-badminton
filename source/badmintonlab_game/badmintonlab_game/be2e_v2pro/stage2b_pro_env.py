@@ -33,7 +33,7 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     decode_dual_residual,
     decode_leg_residual,
 )
-from badmintonlab_game.be2e_v2.ready_anchor import READY_PITCH_RAD, READY_ROOT_Z
+from badmintonlab_game.be2e_v2.ready_anchor import DEFAULT_ROOT_Z, READY_PITCH_RAD, READY_ROOT_Z
 from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
 from badmintonlab_game.be2e_v2.rewards_2b import STAGE2B_GROUP_NAMES
 from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi
@@ -49,7 +49,7 @@ from .continuous_intercept import (
     compute_height_linked_pelvis_z,
     evaluate_continuous_intercept,
 )
-from .universal_feeder import UniversalFeederCfg, sample_universal_badminton_feed
+from .universal_feeder import UniversalFeederCfg, sample_universal_badminton_feed, sample_universal_serve
 from .networks import (
     STAGE2B_PRO_ACTOR_DIM,
     STAGE2B_PRO_BODY_DIM,
@@ -107,7 +107,7 @@ def make_stage2b_pro_env_cfg(
     )
     cfg.feeder_cruise_speed = float(feeder_cruise_speed)
     cfg.feeder_react_s = float(feeder_react_s)
-    cfg.task.subtask_weights = (0.20, 0.45, 0.35) if not use_2c else (0.15, 0.40, 0.45)
+    cfg.task.subtask_weights = (0.22, 0.43, 0.35) if not use_2c else (0.18, 0.37, 0.45)
     cfg.task.receive_spawn_bounds = feeder_cfg.spawn_bounds
     cfg.task.receive_target_bounds = feeder_cfg.court_bounds
     cfg.task.receive_dist_init = 5.80 if use_2c else 1.20
@@ -162,6 +162,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._shot_legal_in = torch.zeros(n, dtype=torch.bool, device=dev)
         self._shot_fault_paid = torch.zeros(n, dtype=torch.bool, device=dev)
         self._recover_paid = torch.zeros(n, device=dev)
+        self._serve_release_pos = self._serve_release_local.unsqueeze(0).expand(n, 3).clone()
+        self._serve_release_vel = torch.zeros((n, 3), device=dev)
         self.ep_letgo_total = torch.zeros(n, device=dev)
         self.ep_letgo_clean = torch.zeros(n, device=dev)
         self.ep_letgo_touch = torch.zeros(n, device=dev)
@@ -190,6 +192,13 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self._recover_paid[ids] = 0.0
 
     def _update_task_state(self) -> None:
+        # Release any delayed universal serves using per-env (drop_pos, drop_vel) BEFORE base super() sees serve_pending!
+        release_u = self.serve_pending & (self.clock >= self.serve_release_t - 1e-6)
+        if release_u.any():
+            r_ids = release_u.nonzero(as_tuple=False).squeeze(-1)
+            self._launch_shuttle(r_ids, self._serve_release_pos[r_ids], self._serve_release_vel[r_ids])
+            self.serve_pending[r_ids] = False
+            self.serve_release_t[r_ids] = math.inf
         super()._update_task_state()
         # Handle OOB let-go shot completion cleanly: since _start_receive_shot sets i_non_strike=True on
         # frame 0 of let-go drills, base stage2b_env's `shot_finished` (~i_non_strike) never fires for them.
@@ -213,6 +222,81 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             if end_lg.any():
                 e_ids = lg_ids[end_lg]
                 self.shot_done_clock[e_ids] = self.clock[e_ids] + tcfg.single_post_hit_s
+
+    def _start_serve_shot(self, ids: torch.Tensor) -> None:
+        """Envelope-calibrated universal serve: covers official eval-play + full service-box + toss-drift."""
+        k, dev = len(ids), self.device
+        tcfg = self.cfg.task
+        self._clear_shot(ids)
+        self.is_serve_shot[ids] = True
+        self.required_face[ids] = 0  # Free FH/BH legal serve (strict <1.15m height enforced by rule)
+        self.ep_shots_total[ids] += 1.0
+
+        tgt, arc = BF.sample_target_command(k, dev, tcfg.target_x_range, tcfg.target_y_abs_max, tcfg.arc_range)
+        self.target_landing_court[ids] = tgt
+        self.shot_arc[ids] = arc
+
+        srv = sample_universal_serve(k, dev, cfg=self.feeder_cfg)
+        self._serve_release_pos[ids] = srv["drop_pos"]
+        self._serve_release_vel[ids] = srv["drop_vel"]
+
+        # Place robot at envelope-calibrated serve pose (covering eval-play default_q & robust offsets!)
+        use_def = srv["use_default_q"]
+        root_z = torch.where(use_def, torch.full((k,), DEFAULT_ROOT_Z, device=dev), torch.full((k,), READY_ROOT_Z, device=dev))
+        base_pitch = torch.where(use_def, torch.zeros(k, device=dev), torch.full((k,), READY_PITCH_RAD, device=dev))
+        rs = self.robot.data.root_state_w[ids].clone()
+        rs[:, 0] = srv["robot_xy"][:, 0] + self.scene.env_origins[ids, 0]
+        rs[:, 1] = srv["robot_xy"][:, 1] + self.scene.env_origins[ids, 1]
+        rs[:, 2] = root_z + self.scene.env_origins[ids, 2]
+        rs[:, 3:7] = quat_from_euler_xyz(
+            srv["robot_rp"][:, 0],
+            base_pitch + srv["robot_rp"][:, 1],
+            srv["robot_yaw"],
+        )
+        rs[:, 7:9] = srv["robot_vel_xy"]
+        rs[:, 9:] = 0.0
+        self.robot.write_root_state_to_sim(rs, ids)
+
+        # Joint pose: 70% default_q * U(0.95, 1.05) on eval-play regime (matching eval-play exact!), 50% on robust!
+        q_ready_b = self.contract.q_ready.unsqueeze(0).expand(k, -1)
+        q_def_b = self.contract.default_q.unsqueeze(0).expand(k, -1) * (
+            0.95 + 0.10 * torch.rand((k, self.contract.default_q.numel()), device=dev)
+        )
+        q_init = torch.where(use_def.unsqueeze(-1), q_def_b, q_ready_b).clone()
+        q_init[:, self.contract.head_idx] = 0.0
+        self.robot.write_joint_state_to_sim(q_init, torch.zeros_like(q_init), None, ids)
+        self.scene.write_data_to_sim()
+        if self.sim.physics_sim_view is not None and self.sim.is_playing():
+            self.sim.physics_sim_view.update_articulations_kinematic()
+        q_rel = q_init - self.contract.q_ready.unsqueeze(0)
+        self.leg_history.reset(ids, q_rel[:, self.leg_idx])
+        self.upper_history.reset(ids, q_rel[:, self.upper_idx])
+
+        # Immediate drop when release_delay_s <= 1e-4 (exact eval-play t=0!), else brief pending park
+        imm = srv["release_delay_s"] <= 1e-4
+        if imm.any():
+            i_ids = ids[imm]
+            self._launch_shuttle(i_ids, srv["drop_pos"][imm], srv["drop_vel"][imm])
+            self.serve_pending[i_ids] = False
+            self.serve_release_t[i_ids] = math.inf
+        pend = ~imm
+        if pend.any():
+            p_ids = ids[pend]
+            pose = torch.zeros((int(pend.sum().item()), 7), device=dev)
+            pose[:, :3] = self.scene.env_origins[p_ids] + srv["drop_pos"][pend]
+            pose[:, 3] = 1.0
+            self.shuttle.write_root_pose_to_sim(pose, p_ids)
+            self.shuttle.write_root_velocity_to_sim(torch.zeros((int(pend.sum().item()), 6), device=dev), p_ids)
+            self.ball_active[p_ids] = False
+            self.serve_pending[p_ids] = True
+            self.serve_release_t[p_ids] = self.clock[p_ids] + srv["release_delay_s"][pend]
+
+        v_in = srv["drop_vel"].clone()
+        v_in[:, 2] = (v_in[:, 2] - 4.5).clamp(-8.0, -2.5)
+        net_z = RW.arc_net_height(arc, tempo=True)
+        self._plan_target_normal(ids, srv["hit_est"], v_in, net_z)
+        self.intercept_anchor_xy[ids] = srv["hit_est"][:, :2]
+        self.min_chase_dist[ids] = (srv["hit_est"][:, :2] - srv["robot_xy"]).norm(dim=-1)
 
     def _start_receive_shot(self, ids: torch.Tensor) -> None:
         """Universal anti-OOD 3D ball feeder covering all 7 badminton shot archetypes + full-court 3D launches."""
@@ -346,9 +430,9 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 self.ball_land_xy_local[non_pend] = self.home_xy[non_pend]
                 self.ball_t_land[non_pend] = 2.5
             if pend.any():
-                self.intercept_anchor_xy[pend] = self._serve_release_local[:2]
+                self.intercept_anchor_xy[pend] = self._serve_release_pos[pend, :2]
                 self.intercept_t_imp[pend] = 0.55
-                self.ball_land_xy_local[pend] = self._serve_release_local[:2]
+                self.ball_land_xy_local[pend] = self._serve_release_pos[pend, :2]
                 self.ball_t_land[pend] = 0.72
                 self._target_h_base[pend] = compute_height_linked_pelvis_z(
                     torch.full((int(pend.sum().item()),), 0.95, device=self.device),
