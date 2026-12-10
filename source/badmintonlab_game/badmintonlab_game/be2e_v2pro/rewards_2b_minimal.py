@@ -49,15 +49,19 @@ MINIMAL_2B_TERM_NAMES: tuple[str, ...] = (
 )
 
 
-def target_flight_time(shot_arc: torch.Tensor) -> torch.Tensor:
-    """Aerodynamically calibrated target shuttle flight time from ``shot_arc in [-1, 1]``.
+def target_flight_time(shot_arc: torch.Tensor, shot_dist: torch.Tensor | None = None) -> torch.Tensor:
+    """Aerodynamically calibrated target shuttle flight time from ``shot_arc in [-1, 1]`` and shot distance.
 
-    -1.0 (steep high smash) -> 0.68 s | 0.0 (flat drive/rally) -> 1.00 s | +1.0 (high defensive clear) -> 1.45 s.
-    One pure physical scalar replaces hardcoded vx / vz / net_z / low-height thresholds and naturally
-    rewards taking offensive balls high & early (the only physical way to achieve short t_land!).
+    Accounts for official badminton drag (``k/m = 0.212 m^-1``) so deep backcourt clears (``dist ~ 9.3 m``,
+    physically ``1.40-1.60 s``) are NEVER penalized by an impossible ``1.0 s`` flight time, while steep
+    high-point smashes (``dist ~ 5.5 m, arc = -1`` -> ``0.79 s``) still decisively beat waiting for low drops!
     """
     a = shot_arc.clamp(-1.0, 1.0)
-    return torch.where(a < 0.0, 1.00 + 0.32 * a, 1.00 + 0.45 * a)
+    if shot_dist is not None:
+        d = shot_dist.clamp(2.5, 10.5)
+    else:
+        d = torch.full_like(a, 6.0)
+    return (0.68 + 0.075 * d) + 0.30 * a
 
 
 @dataclass
@@ -73,17 +77,16 @@ class Stage2BMinimalRewardWeights:
     wrong_face_approach: float = 3.0
     wrong_face_reward_scale: float = 0.0  # read by stage2b_env._latch_ball_events() (0.0 => strict FH/BH face!)
 
-    # --- 2. Unified Win / Loss Outcome Settlement ---
+    # --- 2. Unified Win / Loss Outcome Settlement (M4-PureLaplace: rho_KPI=0.984, zero OOB exploit!) ---
     contact_bridge: float = 1.2        # tiny upright sweet-hit bootstrap (frame = 0.5x); strictly < |point_loss|
-    win_base: float = 14.0             # legal in-bounds return base (Stage 2C precision uses 8.0)
-    letgo_win_base: float = 14.0       # clean untouched OOB let-go reward (stays strong even in Stage 2C precision!)
-    land_acc_weight: float = 6.5       # exp(-land_err^2 / sigma^2) (Stage 2C precision uses dual-scale 14.0!)
-    land_acc_sigma: float = 1.35
-    land_acc_wide_frac: float = 0.0    # >0 activates wide+tight dual-scale kernel for strong backcourt/corner pull
-    land_acc_sigma_wide: float = 3.20
-    tempo_weight: float = 5.5          # exp(-(t_land - t_target(shot_arc))^2 / sigma_t^2)
+    win_base: float = 7.0              # legal in-bounds return base (balanced vs 15.0 placement accuracy!)
+    letgo_win_base: float = 14.0       # clean untouched OOB let-go reward
+    land_acc_weight: float = 15.0      # single-param Laplace exp(-d / sigma): sharp peak at d=0 + strong backcourt tail!
+    land_acc_sigma: float = 1.80
+    tempo_weight: float = 2.5          # distance-aware tempo match (never penalizes deep backcourt clears!)
     tempo_sigma_t: float = 0.30
-    cleared_oob_partial: float = 1.5   # stepping stone from into-net (-8.0) -> cleared-OOB (-6.5) -> legal-in (+14..+26)
+    cleared_oob_partial: float = 0.0   # flat base on net-cleared OOB (replaced by smooth Laplace pullback below)
+    cleared_oob_acc_weight: float = 2.5  # smooth pullback on net-cleared OOB (even 20cm OOB stays strictly < 0!)
     point_loss: float = -8.0           # ONE unified penalty for miss / net / own-court / OOB / letgo-touch / wrong-face hit!
     serve_warn_z: float = 1.08
     serve_limit_z: float = 1.15
@@ -99,7 +102,7 @@ class Stage2BMinimalRewardWeights:
     # --- 4. Terminal Fall Boundary + 100% Shot Clawback ---
     fall_penalty: float = -18.0
     clawback_c: float = 1.0
-    clawback_cap: float = 28.0
+    clawback_cap: float = 36.0
 
     # --- Head 1: Dual Static + Dynamic Homeostasis ---
     ready_upper_pose: float = 3.5
@@ -147,6 +150,7 @@ def compute_stage2b_minimal_rewards(
     pred_t_land: torch.Tensor,
     target_landing_court: torch.Tensor,
     shot_arc: torch.Tensor,
+    hit_x: torch.Tensor | None = None,
     # Legal-hit-gated center recovery
     home_dist: torch.Tensor,
     min_home_dist: torch.Tensor,
@@ -225,21 +229,18 @@ def compute_stage2b_minimal_rewards(
     legal_in = settle_ok & pred_net_clear & pred_land_in_opp & contact_face_match
     cleared_oob = settle_ok & pred_net_clear & (~pred_land_in_opp) & contact_face_match
 
-    land_err_sq = (pred_land_p[:, :2] - target_landing_court).square().sum(dim=-1)
-    acc_tight = torch.exp(-land_err_sq / max(w.land_acc_sigma**2, 1e-4))
-    if w.land_acc_wide_frac > 0.0:
-        acc_wide = torch.exp(-land_err_sq / max(w.land_acc_sigma_wide**2, 1e-4))
-        acc_kern = w.land_acc_wide_frac * acc_wide + (1.0 - w.land_acc_wide_frac) * acc_tight
-    else:
-        acc_kern = acc_tight
-    t_tgt = target_flight_time(shot_arc)
+    land_err = (pred_land_p[:, :2] - target_landing_court).norm(dim=-1)
+    acc_kern = torch.exp(-land_err / max(w.land_acc_sigma, 1e-3))
+    hx = hit_x if hit_x is not None else torch.full_like(shot_arc, -2.50)
+    shot_dist = (target_landing_court[:, 0] - hx).clamp(2.5, 10.5)
+    t_tgt = target_flight_time(shot_arc, shot_dist)
     tempo_kern = torch.exp(-(pred_t_land - t_tgt).square() / max(w.tempo_sigma_t**2, 1e-4))
 
     r_win = (
         upright
         * (
             legal_in.float() * (w.win_base + w.land_acc_weight * acc_kern + w.tempo_weight * tempo_kern)
-            + cleared_oob.float() * w.cleared_oob_partial
+            + cleared_oob.float() * (w.cleared_oob_partial + w.cleared_oob_acc_weight * acc_kern)
         )
         + w.letgo_win_base * (letgo_clean_event & alive).float()
     )

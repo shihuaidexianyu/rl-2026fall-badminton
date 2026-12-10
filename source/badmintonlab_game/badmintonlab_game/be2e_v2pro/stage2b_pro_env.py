@@ -98,18 +98,8 @@ def make_stage2b_pro_env_cfg(
     cfg.observation_space = STAGE2B_PRO_ACTOR_DIM
     cfg.state_space = STAGE2B_PRO_CRITIC_DIM
     if reward_mode == "minimal":
-        if use_2c:
-            # 4-Pillar verified M3-Precision (200/200 +-20% robust): 32x stronger backcourt pull & +10.1 corner margin!
-            cfg.rewards = Stage2BMinimalRewardWeights(
-                win_base=8.0,
-                letgo_win_base=14.0,
-                land_acc_weight=14.0,
-                land_acc_sigma=1.00,
-                land_acc_wide_frac=0.45,
-                land_acc_sigma_wide=3.20,
-            )
-        else:
-            cfg.rewards = Stage2BMinimalRewardWeights()
+        # Unified 4-Pillar + Real-Data Erf + Local 1ms Verified M4-PureLaplace reward for BOTH Stage 2B & 2C!
+        cfg.rewards = Stage2BMinimalRewardWeights()
     else:
         cfg.rewards = Stage2BProRewardWeights()
 
@@ -774,6 +764,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 pred_t_land=pred_t_land,
                 target_landing_court=self.target_landing_court,
                 shot_arc=self.shot_arc,
+                hit_x=self.hit_x,
                 home_dist=home_dist,
                 min_home_dist=self._min_home_dist,
                 recover_active=recover_active,

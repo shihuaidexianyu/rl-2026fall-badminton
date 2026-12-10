@@ -62,6 +62,13 @@ parser.add_argument(
     default=None,
 )
 parser.add_argument("--lr", type=float, default=None)
+parser.add_argument("--entropy_coef", type=float, default=None)
+parser.add_argument(
+    "--init_receive_dist",
+    type=float,
+    default=None,
+    help="Optional override for initial receive distance curriculum (e.g. 5.80 when warm-starting from full-court 2B).",
+)
 parser.add_argument(
     "--feeder_cruise_speed",
     type=float,
@@ -195,6 +202,8 @@ def main() -> None:
     )
     env_cfg.seed = int(args_cli.seed)
     env_cfg.log_dir = str(log_dir)
+    if args_cli.init_receive_dist is not None:
+        env_cfg.task.receive_dist_init = float(args_cli.init_receive_dist)
 
     agent_cfg = V2Stage2CPPORunnerCfg() if use_leg_res else V2Stage2BPPORunnerCfg()
     agent_cfg.seed = int(args_cli.seed)
@@ -205,8 +214,14 @@ def main() -> None:
         agent_cfg.algorithm.head_adv_weights = (1.0, 0.25, 0.04)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
+    if args_cli.entropy_coef is not None:
+        agent_cfg.algorithm.entropy_coef = float(args_cli.entropy_coef)
     agent_cfg.algorithm.num_mini_batches = max(4, min(16, int(args_cli.num_envs) // 2048))
-    if not use_leg_res and int(args_cli.num_envs) >= 24576:
+    if not use_leg_res and args_cli.init_checkpoint:
+        agent_cfg.algorithm.max_actor_lr = 3.5e-4
+        agent_cfg.algorithm.desired_kl = 0.015
+        agent_cfg.algorithm.max_kl = 0.040
+    elif not use_leg_res and int(args_cli.num_envs) >= 24576:
         agent_cfg.algorithm.max_actor_lr = 4.5e-4
         agent_cfg.algorithm.desired_kl = 0.025
         agent_cfg.algorithm.max_kl = 0.060

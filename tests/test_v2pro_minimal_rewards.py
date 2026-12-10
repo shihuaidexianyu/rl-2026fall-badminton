@@ -201,14 +201,17 @@ def test_2b_m3_anti_bunt_anti_kamikaze_single_fault_and_recover_cap():
 
 
 def test_2b_m3_early_high_smash_beats_wait_drop_low_and_smooth_high_serve():
-    # Pure t_land tempo beats waiting for low drop (ZERO low_rescue_bonus cheese!)
+    # Distance-aware tempo beats waiting for low drop (ZERO low_rescue_bonus cheese!)
     kw = _base_2b_kwargs(2)
     kw["due_40"] = torch.tensor([True, True])
-    kw["shot_arc"] = torch.tensor([-0.70, -0.70])
+    kw["target_landing_court"] = torch.tensor([[3.5, 0.0], [3.5, 0.0]])
+    kw["pred_land_p"] = torch.tensor([[3.5, 0.0, 0.0], [3.5, 0.0, 0.0]])
+    kw["hit_x"] = torch.tensor([-2.0, -2.0])
+    kw["shot_arc"] = torch.tensor([-0.80, -0.80])
     kw["contact_z_w"] = torch.tensor([1.68, 0.65])
-    kw["pred_t_land"] = torch.tensor([0.78, 1.38])  # fast high smash vs slow lifted low drop
+    kw["pred_t_land"] = torch.tensor([0.82, 1.42])  # fast high smash vs slow lifted low drop
     tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
-    assert tot[0].item() > tot[1].item() + 4.0
+    assert tot[0].item() > tot[1].item() + 2.0
 
     # Serve anti-hack ordering: high_fault(1.35m) < high_fault(1.20m) < legal_height_miss < legal_height_net << legal_in
     kw_s = _base_2b_kwargs(4)
@@ -227,24 +230,25 @@ def test_2b_m3_early_high_smash_beats_wait_drop_low_and_smooth_high_serve():
     assert tot_s[0].item() < tot_s[1].item() < tot_s[2].item() < tot_s[3].item() < 0.0
 
 
-def test_2c_m3_precision_dual_scale_backcourt_pull_and_letgo_preserved():
-    w = Stage2BMinimalRewardWeights(
-        win_base=8.0,
-        letgo_win_base=14.0,
-        land_acc_weight=14.0,
-        land_acc_sigma=1.00,
-        land_acc_wide_frac=0.45,
-        land_acc_sigma_wide=3.20,
-    )
-    # [0] pinpoint corner (e=0.35m), [1] lazy middle (e=2.2m), [2] far backcourt miss (e=3.5m), [3] clean OOB let-go
-    kw = _base_2b_kwargs(4)
+def test_2b_m4_pure_laplace_backcourt_pull_soft_oob_and_letgo_preserved():
+    w = Stage2BMinimalRewardWeights()
+    # [0] pinpoint corner (e=0.36m), [1] lazy middle (e=2.2m), [2] 20cm edge OOB, [3] wild 3.5m OOB, [4] clean OOB let-go
+    kw = _base_2b_kwargs(5)
     kw["w"] = w
-    kw["due_40"] = torch.tensor([True, True, True, False])
-    kw["target_landing_court"] = torch.tensor([[5.6, 1.9], [5.6, 1.9], [5.6, 1.9], [3.5, 0.0]])
-    kw["pred_land_p"] = torch.tensor([[5.4, 1.6, 0.0], [3.6, 1.0, 0.0], [2.5, 0.3, 0.0], [0.0, 0.0, 0.0]])
-    kw["is_letgo"] = torch.tensor([False, False, False, True])
-    kw["letgo_clean_event"] = torch.tensor([False, False, False, True])
+    kw["due_40"] = torch.tensor([True, True, True, True, False])
+    kw["pred_land_in_opp"] = torch.tensor([True, True, False, False, True])
+    kw["target_landing_court"] = torch.tensor([[5.6, 1.9], [5.6, 1.9], [5.6, 1.9], [5.6, 1.9], [3.5, 0.0]])
+    kw["pred_land_p"] = torch.tensor([[5.4, 1.6, 0.0], [3.6, 1.0, 0.0], [5.8, 2.0, 0.0], [2.2, 1.0, 0.0], [0.0, 0.0, 0.0]])
+    kw["hit_x"] = torch.full((5,), -3.4)
+    kw["pred_t_land"] = torch.tensor([1.45, 1.22, 1.45, 1.20, 1.00])
+    kw["shot_arc"] = torch.tensor([0.2, 0.2, 0.2, 0.2, 0.0])
+    kw["in_approach_window"] = torch.tensor([False, False, True, True, False])
+    kw["approach_step_score"] = torch.tensor([0.0, 0.0, 1.0, 1.0, 0.0])
+    kw["legal_contact_new"] = torch.tensor([False, False, True, True, False])
+    kw["is_letgo"] = torch.tensor([False, False, False, False, True])
+    kw["letgo_clean_event"] = torch.tensor([False, False, False, False, True])
     tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
-    assert tot[0].item() > tot[1].item() + 8.0  # strong corner margin over lazy middle!
-    assert tot[1].item() > tot[2].item() + 1.5  # strong wide-tail backcourt pull at 2.2m vs 3.5m!
-    assert abs(tot[3].item() - 14.0) < 1e-5     # clean OOB let-go stays full +14.0!
+    assert tot[0].item() > tot[1].item() + 7.0  # strong deep-corner margin over lazy middle!
+    assert tot[2].item() < 0.0                  # even 20cm edge OOB at full iter-0 approach is strictly negative!
+    assert tot[2].item() > tot[3].item() + 1.5  # smooth Laplace pullback gradient from wild OOB back toward line!
+    assert abs(tot[4].item() - 14.0) < 1e-5     # clean OOB let-go stays full +14.0!
