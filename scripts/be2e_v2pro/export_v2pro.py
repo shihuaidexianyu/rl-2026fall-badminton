@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -89,6 +90,11 @@ def main() -> None:
     parser.add_argument("--v_reach", type=float, default=None, help="Override L0 v_reach (auto-read from Stage 2B infos or 2.25).")
     parser.add_argument("--t_react", type=float, default=None, help="Override L0 t_react (auto-read from Stage 2B infos or 0.08).")
     parser.add_argument("--output", required=True, help="Output TorchScript policy.pt path.")
+    parser.add_argument(
+        "--no_player_cfg",
+        action="store_true",
+        help="Skip copying the official self-contained eval-play player_cfg.py beside policy.pt.",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -159,8 +165,17 @@ def main() -> None:
     assert parity_err < 1e-5, f"TorchScript parity failed: {parity_err}"
     assert sym_err < 1e-5, f"180-deg side symmetry failed: {sym_err}"
 
+    player_cfg_out = None
+    if not args.no_player_cfg:
+        cfg_src = Path(__file__).resolve().parent / "player_cfg_v2pro.py"
+        if cfg_src.is_file():
+            cfg_dst = out_p.parent / "player_cfg.py"
+            shutil.copy2(cfg_src, cfg_dst)
+            player_cfg_out = str(cfg_dst)
+
     meta = {
         "policy_pt": str(out_p),
+        "player_cfg": player_cfg_out,
         "stage2a_checkpoint": os.path.abspath(args.stage2a_checkpoint),
         "stage2b_checkpoint": os.path.abspath(args.stage2b_checkpoint),
         "stage2b_base_checkpoint": os.path.abspath(base_2b_path) if base_2b_path else None,
