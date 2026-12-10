@@ -105,12 +105,69 @@ from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
     READY_ROOT_Z,
     ordered_joint_tensor,
 )
-from badmintonlab_game.be2e_v3.v2_teacher_gpu import CourtRawObsExtractor  # noqa: E402
 from isaaclab.utils.math import quat_from_euler_xyz  # noqa: E402
 from isaaclab_tasks.utils.hydra import hydra_task_config  # noqa: E402
 
 torch.backends.cuda.matmul.allow_tf32 = True
 torch.backends.cudnn.allow_tf32 = True
+
+
+class CourtRawObsExtractor:
+    """Self-contained GPU 115-D raw observation extractor matching official ``player_cfg_v2pro.py``."""
+
+    def __init__(self, base_env) -> None:
+        self.base = base_env
+        self.device = torch.device(base_env.device)
+        self.num_courts = int(base_env.num_envs)
+        self._robots = base_env._robots
+        self._shuttle = base_env._shuttle
+        self._waist_ids = tuple(int(r.find_bodies("Waist")[0][0]) for r in self._robots)
+        self._lfoot_ids = tuple(int(r.find_bodies("left_foot_link")[0][0]) for r in self._robots)
+        self._rfoot_ids = tuple(int(r.find_bodies("right_foot_link")[0][0]) for r in self._robots)
+        self._sweet_ids = tuple(int(r.find_bodies("racket_sweet_spot")[0][0]) for r in self._robots)
+        self._racket_ids = tuple(int(r.find_bodies("racket_link")[0][0]) for r in self._robots)
+
+    def build_raw_115(self, side: int, reset_flags: torch.Tensor) -> torch.Tensor:
+        origins = self.base.scene.env_origins
+        r = self._robots[side].data
+        opp = self._robots[1 - side].data
+        sh = self._shuttle.data
+        n = self.num_courts
+        w_id = self._waist_ids[side]
+        lf_id = self._lfoot_ids[side]
+        rf_id = self._rfoot_ids[side]
+        sw_id = self._sweet_ids[side]
+        rk_id = self._racket_ids[side]
+        return torch.cat(
+            (
+                torch.full((n, 1), float(side), device=self.device),
+                r.root_pos_w - origins,
+                r.root_lin_vel_w,
+                r.root_quat_w,
+                r.projected_gravity_b,
+                r.root_ang_vel_b,
+                r.joint_pos - r.default_joint_pos,
+                r.joint_vel - r.default_joint_vel,
+                r.body_link_pos_w[:, w_id] - origins,
+                r.body_com_lin_vel_w[:, w_id],
+                r.body_link_quat_w[:, w_id],
+                r.body_link_pos_w[:, lf_id] - origins,
+                r.body_link_pos_w[:, rf_id] - origins,
+                r.body_com_lin_vel_w[:, lf_id],
+                r.body_com_lin_vel_w[:, rf_id],
+                r.body_link_pos_w[:, sw_id] - origins,
+                r.body_com_lin_vel_w[:, sw_id],
+                r.body_link_quat_w[:, rk_id],
+                opp.root_pos_w - origins,
+                opp.root_lin_vel_w,
+                opp.root_quat_w,
+                opp.projected_gravity_b,
+                sh.root_pos_w - origins,
+                sh.root_lin_vel_w,
+                reset_flags.to(dtype=torch.float32).unsqueeze(-1),
+            ),
+            dim=-1,
+        )
 
 # Official eval-play drop serve: (-0.5 * 6.70 + 0.80, 0.0, 2.20) = (-2.55, 0.0, 2.20)
 OFFICIAL_DROP_LOCAL = (-2.55, 0.0, 2.20)
