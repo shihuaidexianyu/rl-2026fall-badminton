@@ -653,18 +653,10 @@ class T1Be2eV2Stage2BEnv(DirectRLEnv):
         self.fallen.copy_((root_z < cfg.min_root_height) | (tilt > cfg.max_tilt_rad) | (fall_force > cfg.contact_force))
         self.non_foot_support.copy_(support_force > cfg.contact_force)
 
-        single_done = (
-            (self.subtask != SUBTASK_2B_RALLY)
-            & torch.isfinite(self.shot_done_clock)
-            & (self.clock >= self.shot_done_clock)
-        )
-        rally_done = (
-            (self.subtask == SUBTASK_2B_RALLY)
-            & (self.rally_shots_rem <= 0)
-            & torch.isfinite(self.shot_done_clock)
-            & (self.clock >= self.shot_done_clock)
-        )
-        time_out = (self.episode_length_buf >= self.max_episode_length) | single_done | rally_done
+        # Terminate once shot_done_clock expires (covers single shots, completed rallies, AND early miss/fault ends
+        # on multi-rally episodes so agents can never farm 500 empty ready-stance steps after missing shot #1!)
+        shot_done = torch.isfinite(self.shot_done_clock) & (self.clock >= self.shot_done_clock)
+        time_out = (self.episode_length_buf >= self.max_episode_length) | shot_done
         return self.fallen.clone(), time_out & (~self.fallen)
 
     def _get_rewards(self) -> torch.Tensor:

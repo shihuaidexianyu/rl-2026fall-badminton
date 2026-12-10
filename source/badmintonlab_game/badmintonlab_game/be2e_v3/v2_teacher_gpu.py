@@ -327,6 +327,7 @@ class V2TeacherGPU:
         override_arc: torch.Tensor | None = None,
         override_home_xy: torch.Tensor | None = None,
         override_mask: torch.Tensor | None = None,
+        override_home_mask: torch.Tensor | None = None,
         smart_intercept_mask: torch.Tensor | None = None,
         smart_intercept_v_reach: float = 2.35,
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
@@ -416,8 +417,11 @@ class V2TeacherGPU:
                 hl_target = torch.where(ov_m.unsqueeze(-1), override_target_xy.to(dtype=hl_target.dtype), hl_target)
             if override_arc is not None:
                 hl_arc = torch.where(ov_m, override_arc.to(dtype=hl_arc.dtype), hl_arc)
-            if override_home_xy is not None:
-                home_xy = torch.where(ov_m.unsqueeze(-1), override_home_xy.to(dtype=home_xy.dtype), home_xy)
+        home_ov_m = override_home_mask if override_home_mask is not None else override_mask
+        if home_ov_m is not None and override_home_xy is not None:
+            home_xy = torch.where(
+                home_ov_m.bool().unsqueeze(-1), override_home_xy.to(dtype=home_xy.dtype), home_xy
+            )
 
         # 2. Triton RK4 ballistic solver + exact should_hit gate
         decision = solve_shuttle_decision_fast(ball_pos, ball_vel, dt=0.02, max_steps=125)

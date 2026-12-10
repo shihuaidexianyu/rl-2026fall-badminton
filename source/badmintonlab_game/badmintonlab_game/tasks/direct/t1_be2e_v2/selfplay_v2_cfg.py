@@ -20,6 +20,15 @@ from badmintonlab_game.be2e_v2.ready_anchor import (
     V2_SERVE_SPAWN_YAW,
     ordered_joint_tensor,
 )
+from badmintonlab_game.be2e_v2.spawn_robustness import (
+    ROBUST_RECEIVE_SPAWN_X,
+    ROBUST_RECEIVE_SPAWN_Y,
+    ROBUST_RECEIVE_SPAWN_YAW,
+    ROBUST_SERVE_SPAWN_X,
+    ROBUST_SERVE_SPAWN_Y,
+    ROBUST_SERVE_SPAWN_YAW,
+    sample_role_aware_spawn,
+)
 from badmintonlab_game.tasks.direct.t1_be2e.selfplay_cfg import (
     Be2eSelfPlayCfg,
     Be2eTacticalPPORunnerCfg,
@@ -32,22 +41,37 @@ def reset_v2_ready_robot(
     env_ids: torch.Tensor,
     asset_cfg: SceneEntityCfg,
     side: int,
+    *,
+    role_aware: bool = False,
 ) -> None:
-    """Spawn one player in calibrated ``q_ready`` + ``READY_ROOT_Z`` + 5 deg forward lean."""
+    """Spawn in ``q_ready``; only the post-shuttle event may request role-aware sampling."""
     if len(env_ids) == 0:
         return
     robot: Articulation = env.scene[asset_cfg.name]
     k = len(env_ids)
     dev = robot.device
 
-    x_lo, x_hi = V2_SERVE_SPAWN_X if side == 0 else (-V2_SERVE_SPAWN_X[1], -V2_SERVE_SPAWN_X[0])
-    y_lo, y_hi = V2_SERVE_SPAWN_Y if side == 0 else (-V2_SERVE_SPAWN_Y[1], -V2_SERVE_SPAWN_Y[0])
-    yaw_lo, yaw_hi = (
-        V2_SERVE_SPAWN_YAW if side == 0 else (math.pi + V2_SERVE_SPAWN_YAW[0], math.pi + V2_SERVE_SPAWN_YAW[1])
-    )
-    x = x_lo + torch.rand(k, device=dev) * (x_hi - x_lo)
-    y = y_lo + torch.rand(k, device=dev) * (y_hi - y_lo)
-    yaw = yaw_lo + torch.rand(k, device=dev) * (yaw_hi - yaw_lo)
+    if role_aware:
+        x, y, yaw = sample_role_aware_spawn(
+            env.initial_hitter[env_ids],
+            side,
+            serve_x=env.cfg.selfplay.serve_spawn_x,
+            serve_y=env.cfg.selfplay.serve_spawn_y,
+            serve_yaw=env.cfg.selfplay.serve_spawn_yaw,
+            receive_x=env.cfg.selfplay.receive_spawn_x,
+            receive_y=env.cfg.selfplay.receive_spawn_y,
+            receive_yaw=env.cfg.selfplay.receive_spawn_yaw,
+        )
+    else:
+        # Legacy calibrated-spawn behavior is bit-for-bit preserved for old runs.
+        x_lo, x_hi = V2_SERVE_SPAWN_X if side == 0 else (-V2_SERVE_SPAWN_X[1], -V2_SERVE_SPAWN_X[0])
+        y_lo, y_hi = V2_SERVE_SPAWN_Y if side == 0 else (-V2_SERVE_SPAWN_Y[1], -V2_SERVE_SPAWN_Y[0])
+        yaw_lo, yaw_hi = (
+            V2_SERVE_SPAWN_YAW if side == 0 else (math.pi + V2_SERVE_SPAWN_YAW[0], math.pi + V2_SERVE_SPAWN_YAW[1])
+        )
+        x = x_lo + torch.rand(k, device=dev) * (x_hi - x_lo)
+        y = y_lo + torch.rand(k, device=dev) * (y_hi - y_lo)
+        yaw = yaw_lo + torch.rand(k, device=dev) * (yaw_hi - yaw_lo)
 
     root_state = robot.data.default_root_state[env_ids].clone()
     root_state[:, 0] = env.scene.env_origins[env_ids, 0] + x
@@ -66,6 +90,21 @@ def reset_v2_ready_robot(
     robot.write_joint_state_to_sim(q0, torch.zeros_like(q0), None, env_ids=env_ids)
 
 
+def reset_v2_role_aware_robot(env, env_ids: torch.Tensor, asset_cfg: SceneEntityCfg, side: int) -> None:
+    """Post-shuttle optional robust reset; legacy runs consume no extra random samples."""
+    if not bool(getattr(env.cfg.selfplay, "role_aware_spawn", False)):
+        return
+    if side == 0:
+        probability = float(env.cfg.selfplay.role_aware_spawn_probability)
+        if not 0.0 <= probability <= 1.0:
+            raise ValueError("role_aware_spawn_probability must be in [0, 1]")
+        env._v9_role_aware_reset_mask = torch.rand(len(env_ids), device=env.device) < probability
+    reset_mask = env._v9_role_aware_reset_mask
+    selected = env_ids[reset_mask]
+    if len(selected):
+        reset_v2_ready_robot(env, selected, asset_cfg, side, role_aware=True)
+
+
 @configclass
 class Be2eV2SelfPlayCfg(Be2eSelfPlayCfg):
     """Stage 3 ``be2e_v2`` self-play knobs."""
@@ -76,6 +115,17 @@ class Be2eV2SelfPlayCfg(Be2eSelfPlayCfg):
     offset_max_yaw: float = 1.25
     offset_h_min: float = 0.54
     offset_h_max: float = 0.70
+
+    # Opt-in V9 distribution: distinct, reasonable server and receiver starts.
+    # False preserves the historical narrow-spawn behavior of every old run.
+    role_aware_spawn: bool = False
+    role_aware_spawn_probability: float = 1.0
+    serve_spawn_x: tuple[float, float] = ROBUST_SERVE_SPAWN_X
+    serve_spawn_y: tuple[float, float] = ROBUST_SERVE_SPAWN_Y
+    serve_spawn_yaw: tuple[float, float] = ROBUST_SERVE_SPAWN_YAW
+    receive_spawn_x: tuple[float, float] = ROBUST_RECEIVE_SPAWN_X
+    receive_spawn_y: tuple[float, float] = ROBUST_RECEIVE_SPAWN_Y
+    receive_spawn_yaw: tuple[float, float] = ROBUST_RECEIVE_SPAWN_YAW
 
 
 @configclass
@@ -98,6 +148,18 @@ class T1Be2eV2SelfPlayEnvCfg(T1Be2eSelfPlayEnvCfg):
         )
         self.events.reset_robot_0_joints = None
         self.events.reset_robot_1_joints = None
+        # Always register these post-shuttle terms so Hydra can enable the role-aware
+        # distribution after config construction.  They are no-ops for legacy runs.
+        self.events.reset_z_role_aware_robot_0 = EventTerm(
+            func=reset_v2_role_aware_robot,
+            mode="reset",
+            params={"asset_cfg": SceneEntityCfg("robot_0"), "side": 0},
+        )
+        self.events.reset_z_role_aware_robot_1 = EventTerm(
+            func=reset_v2_role_aware_robot,
+            mode="reset",
+            params={"asset_cfg": SceneEntityCfg("robot_1"), "side": 1},
+        )
         self.scene.num_envs = 8192
 
 

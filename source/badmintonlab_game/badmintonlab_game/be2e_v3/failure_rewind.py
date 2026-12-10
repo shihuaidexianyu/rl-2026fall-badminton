@@ -406,9 +406,16 @@ class FailureCasePool:
                 self.total_rejected += 1
                 return False
         elif case.failure_kind in ("out", "net", "own_side", "missed_return"):
-            # These failures are only causal when anchored to an incoming shot.
-            self.total_rejected += 1
-            return False
+            # A true opening miss is anchored at rally start; other shot failures
+            # are only causal when anchored to an incoming opponent hit.
+            opening_miss = (
+                case.window_kind == "rally_start"
+                and case.failure_kind == "missed_return"
+                and case.learner_contact_offset < 0
+            )
+            if not opening_miss:
+                self.total_rejected += 1
+                return False
         if len(case.extra_scene_writes) != case.length or case.learner_side not in (0, 1):
             self.total_rejected += 1
             return False

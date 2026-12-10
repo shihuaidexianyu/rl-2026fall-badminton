@@ -303,7 +303,7 @@ class MultiCriticPPO(PPO):
         actor_active = bool(meta["unfrozen"])
         cur_actor_lr = self._current_actor_lr()
         for pg in self.actor_optimizer.param_groups:
-            pg["lr"] = cur_actor_lr
+            pg["lr"] = cur_actor_lr * float(pg.get("lr_mult", 1.0))
         self.learning_rate = cur_actor_lr if actor_active else 0.0
 
         generator = self.storage.mini_batch_generator(self.num_mini_batches, self.num_learning_epochs)
@@ -367,7 +367,7 @@ class MultiCriticPPO(PPO):
                     meta["actor_target_lr"] = self.actor_target_lr
                     meta["actor_lr"] = cur_actor_lr
                     for pg in self.actor_optimizer.param_groups:
-                        pg["lr"] = cur_actor_lr
+                        pg["lr"] = cur_actor_lr * float(pg.get("lr_mult", 1.0))
                     self.learning_rate = cur_actor_lr
                 elif (not in_warmup) and 0.0 < kl_val < self.desired_kl / 2.0:
                     cur_actor_lr = min(self.max_actor_lr, cur_actor_lr * 1.5)
@@ -375,7 +375,7 @@ class MultiCriticPPO(PPO):
                     meta["actor_target_lr"] = cur_actor_lr
                     meta["actor_lr"] = cur_actor_lr
                     for pg in self.actor_optimizer.param_groups:
-                        pg["lr"] = cur_actor_lr
+                        pg["lr"] = cur_actor_lr * float(pg.get("lr_mult", 1.0))
                     self.learning_rate = cur_actor_lr
 
             if self.max_kl > 0.0 and kl_val > self.max_kl:

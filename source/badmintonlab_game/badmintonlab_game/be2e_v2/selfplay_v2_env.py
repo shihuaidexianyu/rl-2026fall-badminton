@@ -87,6 +87,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         self.macro_steps_min = int(getattr(sp, "macro_steps_min", self.macro_steps))
         self.macro_steps_max = int(getattr(sp, "macro_steps_max", self.macro_steps))
         self.win_reward = float(getattr(sp, "win_reward", 1.0))
+        self.serve_fault_extra_penalty = float(getattr(sp, "serve_fault_extra_penalty", 0.0))
         self.self_fall_penalty = float(getattr(sp, "self_fall_penalty", -0.15))
         self.fall_height_thresh = float(getattr(sp, "fall_height_thresh", 0.45))
         self.fall_tilt_rad = float(getattr(sp, "fall_tilt_rad", 1.25))
@@ -731,6 +732,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
             oob_leave_total += leave_c
 
             _, _, terminated, truncated, _ = self.env.step(torch.cat((a_sent_0, a_sent_1), dim=-1))
+            self._on_substep_post_sim(still_active, prev_ball_x, tgt0, arc0, tgt1, arc1, terminated)
 
             frames_both = self._canonical_frames_both()
             for side in (0, 1):
@@ -782,6 +784,9 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                         won = valid_res & (win_side == side)
                         lost = valid_res & (loser == side)
                         rew_sides[:, side] += self.win_reward * (won.float() - lost.float())
+                        if self.serve_fault_extra_penalty > 0.0:
+                            srv_flt_side = lost & (base.initial_hitter == side) & (~base.serve_legal[:, side])
+                            rew_sides[:, side] -= self.serve_fault_extra_penalty * srv_flt_side.float()
 
             macro_timeout |= newly_tout
             transition_steps.masked_fill_(newly_done, tick + 1)
@@ -897,6 +902,28 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
         log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(n_sub), device=self.device)
+        self._on_step_end(done_ids, macro_winner, macro_timeout, log)
         extras["log"] = log
         obs = self._refresh_hl_obs()
         return obs, learner_rew, learner_done, extras
+
+    def _on_substep_post_sim(
+        self,
+        still_active: torch.Tensor,
+        prev_ball_x: torch.Tensor,
+        tgt0: torch.Tensor,
+        arc0: torch.Tensor,
+        tgt1: torch.Tensor,
+        arc1: torch.Tensor,
+        terminated: torch.Tensor,
+    ) -> None:
+        """Optional subclass hook executed immediately after each 50 Hz physics substep."""
+
+    def _on_step_end(
+        self,
+        done_ids: torch.Tensor,
+        macro_winner: torch.Tensor,
+        macro_timeout: torch.Tensor,
+        log: dict[str, Any],
+    ) -> None:
+        """Optional subclass hook executed once per macro-step before returning logs/obs."""

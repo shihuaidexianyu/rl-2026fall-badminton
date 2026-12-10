@@ -191,6 +191,10 @@ def outgoing_shot_quality_reward(
             "will_net_fault": empty_b,
             "will_out_fault": empty_b,
             "will_own_side": empty_b,
+            "land_xy": torch.empty((0, 2), device=dev, dtype=torch.float32),
+            "t_land": empty_f,
+            "landed": empty_b,
+            "net_clearance": empty_f,
         }
 
     half_len = float(BS.COURT_HALF_LEN)
@@ -203,6 +207,7 @@ def outgoing_shot_quality_reward(
 
     landed = p[:, 2] <= landing_z
     land_p = p.clone()
+    t_land = torch.zeros(k, dtype=torch.float32, device=dev)
     crossed_net = torch.zeros(k, dtype=torch.bool, device=dev)
     will_net_fault = torch.zeros(k, dtype=torch.bool, device=dev)
     net_clearance = torch.full((k,), 1.0, dtype=torch.float32, device=dev)
@@ -211,6 +216,7 @@ def outgoing_shot_quality_reward(
     max_abs_y = p[:, 1].abs().clone()
     will_out_fault = (max_abs_x > half_len) | (max_abs_y > singles_w)
 
+    t_now = 0.0
     for step_idx in range(max_steps):
         stopped = landed | will_net_fault | will_out_fault
         if step_idx % 8 == 0 and bool(stopped.all()):
@@ -240,6 +246,7 @@ def outgoing_shot_quality_reward(
             f_g = ((p[:, 2] - landing_z) / dz).clamp(0.0, 1.0)
             p_g = p + f_g.unsqueeze(-1) * (p_new - p)
             land_p = torch.where(hit_g.unsqueeze(-1), p_g, land_p)
+            t_land = torch.where(hit_g, t_now + f_g * dt, t_land)
             max_abs_x = torch.where(hit_g, torch.maximum(max_abs_x, p_g[:, 0].abs()), max_abs_x)
             max_abs_y = torch.where(hit_g, torch.maximum(max_abs_y, p_g[:, 1].abs()), max_abs_y)
             oob_g = hit_g & ((p_g[:, 0].abs() > half_len) | (p_g[:, 1].abs() > singles_w))
@@ -255,8 +262,10 @@ def outgoing_shot_quality_reward(
 
         p = torch.where(live.unsqueeze(-1), p_new, p)
         v = torch.where(live.unsqueeze(-1), v_new, v)
+        t_now += dt
 
     land_p = torch.where(landed.unsqueeze(-1), land_p, p)
+    t_land = torch.where(landed, t_land, torch.full_like(t_land, dt * float(max_steps)))
     land_x = land_p[:, 0]
     land_y = land_p[:, 1]
 
@@ -291,8 +300,89 @@ def outgoing_shot_quality_reward(
         "will_net_fault": will_net_fault,
         "will_out_fault": will_out_fault,
         "will_own_side": will_own_side,
+        "land_xy": land_p[:, :2],
+        "t_land": t_land,
+        "landed": landed,
+        "net_clearance": net_clearance,
     }
     return rew, info
+
+
+def dynamic_placement_reward(
+    shot_info: dict[str, torch.Tensor],
+    opponent_xy_canon: torch.Tensor,
+    opponent_vel_xy_canon: torch.Tensor,
+    contact_z: torch.Tensor,
+    tilt_rad: torch.Tensor,
+    eligible: torch.Tensor,
+    *,
+    placement_bonus: float = 0.0,
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Reward legal outgoing shots that move the predicted opponent away from the landing point.
+
+    Coordinates use the canonical learner frame (opponent court ``x > 0``). ``eligible`` must
+    exclude non-contact samples, opening serves, and fallen learners. Near/far telemetry identifies
+    front-court (``land_x < 2.0``) and back-court (``land_x > 4.5``) landings; lateral telemetry
+    identifies landings on the opposite side of the centerline from the predicted opponent. Rates
+    are normalized by the number of eligible, clean, landed shots and are zero for an empty set.
+    """
+    if placement_bonus < 0.0:
+        raise ValueError(f"placement_bonus must be non-negative, got {placement_bonus}")
+
+    land_xy = shot_info["land_xy"].float()
+    t_land = shot_info["t_land"].float()
+    landed = shot_info["landed"].bool()
+    clean_legal = shot_info["clean_legal"].bool()
+    net_clearance = shot_info["net_clearance"].float()
+    opponent_xy = opponent_xy_canon.float()
+    opponent_vel_xy = opponent_vel_xy_canon.float()
+    contact_z = contact_z.float()
+    tilt_rad = tilt_rad.float()
+
+    p_hat = opponent_xy + 0.30 * opponent_vel_xy
+    p_hat = torch.stack(
+        (p_hat[:, 0].clamp(0.40, 6.50), p_hat[:, 1].clamp(-2.45, 2.45)),
+        dim=-1,
+    )
+    d_open = torch.linalg.vector_norm(land_xy - p_hat, dim=-1)
+    v_req = (d_open - 0.85).clamp_min(0.0) / (t_land - 0.15).clamp_min(0.20)
+    placement_score = 0.5 * (d_open / 5.0).clamp(0.0, 1.0) + 0.5 * (v_req / 2.5).clamp(0.0, 1.0)
+
+    finite = (
+        torch.isfinite(land_xy).all(dim=-1)
+        & torch.isfinite(t_land)
+        & torch.isfinite(net_clearance)
+        & torch.isfinite(p_hat).all(dim=-1)
+        & torch.isfinite(contact_z)
+        & torch.isfinite(tilt_rad)
+    )
+    valid = clean_legal & landed & eligible.bool() & finite
+    contact_gate = ((contact_z - 0.75) / 0.55).clamp(0.0, 1.0)
+    balance_gate = ((1.05 - tilt_rad) / 0.40).clamp(0.0, 1.0)
+    land_x, land_y = land_xy.unbind(dim=-1)
+    edge_gate = (torch.minimum(6.70 - land_x, 2.59 - land_y.abs()) / 0.25).clamp(0.0, 1.0)
+    net_gate = (net_clearance / 0.12).clamp(0.0, 1.0)
+    reward = float(placement_bonus) * placement_score * valid.float()
+    reward = reward * contact_gate * balance_gate * edge_gate * net_gate
+    reward = torch.where(valid, reward, torch.zeros_like(reward))
+
+    near_mask = valid & (land_x < 2.0)
+    far_mask = valid & (land_x > 4.5)
+    lateral_mask = valid & (land_y * p_hat[:, 1] < 0.0)
+    valid_denom = valid.float().sum().clamp_min(1.0)
+    info = {
+        "d_open": d_open,
+        "v_req": v_req,
+        "placement_score": placement_score,
+        "eligible": valid,
+        "near_mask": near_mask,
+        "far_mask": far_mask,
+        "lateral_mask": lateral_mask,
+        "near_rate": near_mask.float().sum() / valid_denom,
+        "far_rate": far_mask.float().sum() / valid_denom,
+        "lateral_rate": lateral_mask.float().sum() / valid_denom,
+    }
+    return reward, info
 
 
 def wide_save_bonus(

@@ -73,6 +73,12 @@ parser.add_argument(
     default=1.0,
     help="Behavior-policy upper-body exploration scale for counterfactual discovery; PPO scores this same behavior std.",
 )
+parser.add_argument(
+    "--branch_ar1_rho",
+    type=float,
+    default=0.0,
+    help="Temporally correlated latent exploration; requires --freeze_log_std for exact behavior KL checks.",
+)
 parser.add_argument("--epochs", type=int, default=4)
 parser.add_argument("--minibatch_seqs", type=int, default=32)
 parser.add_argument("--seed", type=int, default=142)
@@ -135,6 +141,10 @@ for flag, value in (
 ):
     if not math.isfinite(value) or value <= 0.0:
         parser.error(f"{flag} must be finite and positive")
+if not 0.0 <= args_cli.branch_ar1_rho <= 0.95:
+    parser.error("--branch_ar1_rho must be in [0, 0.95]")
+if args_cli.branch_ar1_rho > 0.0 and not args_cli.freeze_log_std:
+    parser.error("AR(1) counterfactual exploration requires --freeze_log_std")
 if args_cli.recovery_bonus < 0.0 or args_cli.unrecovered_penalty > 0.0 or args_cli.smooth_coef > 0.0:
     parser.error("Recovery bonus must be >= 0; unrecovered/smooth penalties must be <= 0")
 sys.argv = [sys.argv[0]] + hydra_args
@@ -162,6 +172,8 @@ from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
     EXPLORATION_ARM_NAMES,
     FailureCase,
     FailureCasePool,
+    ar1_sequence_kl,
+    ar1_sequence_log_prob,
     attribute_own_failures,
     balanced_exploration_arm,
     compute_gae,
@@ -173,6 +185,7 @@ from badmintonlab_game.be2e_v3.failure_rewind import (  # noqa: E402
     masked_mean,
     masked_whiten,
     restore_court_state,
+    sample_ar1_clipped_gaussian,
     sample_clipped_gaussian,
 )
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
@@ -390,6 +403,9 @@ def main(env_cfg, _agent_cfg) -> None:
         def _validate_source(case: FailureCase) -> tuple[bool, str]:
             """Require the original failure type and contact at the original boundaries."""
             _restore(case)
+            if case.window_kind == "rally_start" and case.failure_kind == "missed_return":
+                if int(base.initial_hitter[0]) != case.learner_side or int(base.hit_count[0, case.learner_side]) != 0:
+                    return False, "invalid_opening_miss"
             fell = case.court_fell.clone()
             minimum = case.min_racket_distance.clone()
             contact_seen = -1
@@ -432,8 +448,8 @@ def main(env_cfg, _agent_cfg) -> None:
                     if case.window_kind == "opponent_hit":
                         if case.failure_kind in CONTACT_OUTCOME_KINDS and contact_seen != case.learner_contact_offset:
                             return False, f"contact_mismatch:{contact_seen}!={case.learner_contact_offset}"
-                        if case.failure_kind == "missed_return" and contact_seen >= 0:
-                            return False, f"miss_has_contact:{contact_seen}"
+                    if case.failure_kind == "missed_return" and contact_seen >= 0:
+                        return False, f"miss_has_contact:{contact_seen}"
                     return True, "ok"
                 if bool(done[0]):
                     return False, f"unattributed_done@{step}"
@@ -474,6 +490,8 @@ def main(env_cfg, _agent_cfg) -> None:
             first_contact_step = -1
             valid_steps = 0
             physical_steps = 0
+            prev_eps = torch.zeros((1, len(active_idx)), device=dev)
+            ar1_rho = torch.full((1,), float(args_cli.branch_ar1_rho), device=dev)
             for step in range(branch_steps):
                 physical_steps = step + 1
                 raw_both = _raw_for_case(resets)
@@ -483,7 +501,12 @@ def main(env_cfg, _agent_cfg) -> None:
                 mu, h_next, _ = student.step_features(feats, h, resets)
                 value = critic(student.obs_norm(feats), student.gru_ln(h_next), priv)
                 ref_mu, ref_h_next, _ = ref_actor.step_features(feats, ref_h, resets)
-                latent, act, logp = sample_clipped_gaussian(mu, old_std_active, active_idx)
+                if args_cli.branch_ar1_rho > 0.0:
+                    latent, act, logp, prev_eps = sample_ar1_clipped_gaussian(
+                        mu, old_std_active, active_idx, prev_eps, ar1_rho, (step == 0) | resets
+                    )
+                else:
+                    latent, act, logp = sample_clipped_gaussian(mu, old_std_active, active_idx)
                 tape_step = min(step, case.length - 1)
                 both = case.action_both[tape_step].clone().unsqueeze(0)
                 both[:, case.learner_side] = act
@@ -880,7 +903,18 @@ def main(env_cfg, _agent_cfg) -> None:
 
                     std_active = _std()[active_idx].unsqueeze(0) * behavior_scales[indices]
                     old_std_active = old_std_seqs[indices]
-                    new_logp = gaussian_log_prob(mb["actions"][..., active_idx], mu[..., active_idx], std_active)
+                    mb_rho = torch.full((len(indices),), float(args_cli.branch_ar1_rho), device=dev)
+                    if args_cli.branch_ar1_rho > 0.0:
+                        new_logp = ar1_sequence_log_prob(
+                            mb["actions"][..., active_idx],
+                            mu[..., active_idx],
+                            std_active,
+                            mb_rho,
+                            mb["resets"],
+                            mask=mb_mask,
+                        )
+                    else:
+                        new_logp = gaussian_log_prob(mb["actions"][..., active_idx], mu[..., active_idx], std_active)
                     ratio = torch.exp((new_logp - mb["logp"]).clamp(-10.0, 10.0))
                     surrogate = torch.minimum(
                         mb["adv"] * ratio,
@@ -888,12 +922,22 @@ def main(env_cfg, _agent_cfg) -> None:
                     )
                     pi_loss = -masked_mean(surrogate, mb_mask)
                     with torch.no_grad():
-                        kl = (
-                            torch.log(std_active / old_std_active.clamp_min(1e-6))
-                            + (old_std_active.square() + (mb["old_mu"][..., active_idx] - mu[..., active_idx]).square())
-                            / (2.0 * std_active.square().clamp_min(1e-8))
-                            - 0.5
-                        ).sum(dim=-1)
+                        if args_cli.branch_ar1_rho > 0.0:
+                            kl = ar1_sequence_kl(
+                                mb["old_mu"][..., active_idx],
+                                mu[..., active_idx],
+                                old_std_active,
+                                mb_rho,
+                                mb["resets"],
+                                mask=mb_mask,
+                            )
+                        else:
+                            kl = (
+                                torch.log(std_active / old_std_active.clamp_min(1e-6))
+                                + (old_std_active.square() + (mb["old_mu"][..., active_idx] - mu[..., active_idx]).square())
+                                / (2.0 * std_active.square().clamp_min(1e-8))
+                                - 0.5
+                            ).sum(dim=-1)
                         kl_value = float(masked_mean(kl, mb_mask).item())
                     if kl_value > args_cli.target_kl * 5.0:
                         early_stop = True

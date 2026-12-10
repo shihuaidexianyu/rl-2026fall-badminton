@@ -182,6 +182,12 @@ parser.add_argument(
     "--serve_margin_coef", type=float, default=0.0, help="One-shot legal serve near-1.15m penalty coef (<= 0)."
 )
 parser.add_argument(
+    "--serve_approach_coef",
+    type=float,
+    default=0.0,
+    help="Per-second racket-to-shuttle distance shaping before the server's first contact (<= 0).",
+)
+parser.add_argument(
     "--clean_shot_bonus",
     type=float,
     default=0.0,
@@ -192,6 +198,12 @@ parser.add_argument(
     type=int,
     default=8,
     help="Max learner hits per rally eligible for +clean_shot_bonus (0 = unlimited).",
+)
+parser.add_argument(
+    "--placement_bonus",
+    type=float,
+    default=0.0,
+    help="Small gated reward for legal outgoing shots into opponent-conditioned open court (>= 0).",
 )
 parser.add_argument(
     "--shot_net_margin_m", type=float, default=0.16, help="Safe net-crossing clearance (m) before shot-contact penalty."
@@ -257,6 +269,17 @@ parser.add_argument(
 )
 parser.add_argument("--det_eval_steps", type=int, default=200, help="Steps per zero-noise deterministic evaluation.")
 parser.add_argument("--max_snapshots", type=int, default=12)
+parser.add_argument(
+    "--fixed_init_benchmark", action="store_true",
+    help="Keep the init actor as the sole history opponent and champion Coach body; score against its unassisted courts.",
+)
+parser.add_argument(
+    "--rated_coach_checkpoint", help="Freeze this rated league member as champion Coach; use the supplied league history pool."
+)
+parser.add_argument(
+    "--kl_schedule_range", nargs=2, type=int, metavar=("START", "END"),
+    help="Global iteration range for KL annealing across rated league blocks.",
+)
 parser.add_argument("--archive_interval", type=int, default=15)
 parser.add_argument("--save_interval", type=int, default=20)
 parser.add_argument("--log_dir", default="/personal_fast_storage/BadmintonLab-Game/logs/be2e_v3/v3_pfsp_rl_gru")
@@ -356,11 +379,35 @@ parser.add_argument("--grpo_cf_kl_upper", type=float, default=0.005)
 parser.add_argument("--grpo_cf_target_kl", type=float, default=0.008)
 parser.add_argument("--grpo_cf_post_contact_steps", type=int, default=20)
 parser.add_argument("--grpo_cf_ar1_rho", type=float, default=0.80)
+parser.add_argument("--grpo_cf_leg_scale", type=float, default=1.35)
+parser.add_argument("--grpo_cf_upper_scale", type=float, default=1.45)
+parser.add_argument("--grpo_cf_max_unrecoverable_strikes", type=int, default=2)
 parser.add_argument("--grpo_cf_frontier_frac", type=float, default=0.15)
 parser.add_argument("--grpo_cf_dead_thresh", type=float, default=0.15)
 parser.add_argument("--grpo_cf_max_miss_frac", type=float, default=0.30)
 parser.add_argument("--grpo_cf_progress_weight", type=float, default=0.35)
 parser.add_argument("--grpo_cf_desync_steps", type=int, default=60)
+parser.add_argument(
+    "--teacher_trajectory_pool",
+    default="",
+    help="Validated V9 successful-donor trajectories for local BC + retention/KL updates.",
+)
+parser.add_argument(
+    "--serve_spawn_curriculum",
+    action="store_true",
+    help="Widen the V8 server box after at least 64 deterministic learner serves and >95% clean.",
+)
+parser.add_argument("--teacher_update_interval", type=int, default=0, help="0 disables donor supervision.")
+parser.add_argument("--teacher_batch_size", type=int, default=16)
+parser.add_argument("--teacher_lr", type=float, default=2e-6)
+parser.add_argument("--teacher_retention_weight", type=float, default=1.0)
+parser.add_argument("--teacher_anchor_coef", "--teacher_kl_coef", type=float, default=0.01)
+parser.add_argument("--teacher_grad_clip", type=float, default=1.0)
+parser.add_argument(
+    "--metrics_jsonl",
+    default="",
+    help="Optional append-only per-iteration metrics JSONL for auditable local runs.",
+)
 parser.add_argument("--swanlab", action="store_true")
 parser.add_argument("--swanlab_project", default="badmintonlab-be2e-v3")
 parser.add_argument("--swanlab_name", default="v3_phase2_pfsp_rl_gru256")
@@ -368,6 +415,12 @@ AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
 if len(args_cli.history_checkpoint) >= args_cli.max_snapshots:
     parser.error("--max_snapshots must leave room for the Phase 1 historical opponent")
+if args_cli.rated_coach_checkpoint and (
+    args_cli.fixed_init_benchmark or not args_cli.enable_coach_buff or args_cli.coach_champion_frac != 1.0
+):
+    parser.error("Rated league Coach requires champion-only Coach courts and a league history pool")
+if args_cli.fixed_init_benchmark and args_cli.history_checkpoint:
+    parser.error("--fixed_init_benchmark uses only --init_checkpoint for historical opponents")
 if args_cli.eval_resume_only and (not args_cli.resume or args_cli.det_eval_steps <= 0):
     parser.error("--eval_resume_only requires --resume and a positive --det_eval_steps")
 if args_cli.ref_anchor_mode == "resume" and not args_cli.resume:
@@ -387,6 +440,7 @@ for _flag, _val in (
         parser.error(f"{_flag} must be finite and non-positive")
 for _flag, _val in (
     ("--clean_shot_bonus", args_cli.clean_shot_bonus),
+    ("--placement_bonus", args_cli.placement_bonus),
     ("--wide_fh_save_bonus", args_cli.wide_fh_save_bonus),
     ("--wide_bh_save_bonus", args_cli.wide_bh_save_bonus),
     ("--eval_own_err_weight", args_cli.eval_own_err_weight),
@@ -398,8 +452,8 @@ if not math.isfinite(args_cli.eval_v2_weight) or not (0.0 <= args_cli.eval_v2_we
 if not math.isfinite(args_cli.aux_ballistic_coef) or args_cli.aux_ballistic_coef < 0.0:
     parser.error("--aux_ballistic_coef must be finite and non-negative")
 if args_cli.failure_pool_path:
-    if args_cli.failure_capture_courts < 1 or args_cli.failure_pool_size < 0:
-        parser.error("--failure_capture_courts must be positive and --failure_pool_size must be >= 0")
+    if args_cli.failure_capture_courts < 0 or args_cli.failure_pool_size < 0:
+        parser.error("--failure_capture_courts and --failure_pool_size must be >= 0")
     if args_cli.failure_events_per_iter < 1 or args_cli.failure_max_event_steps < 1:
         parser.error("--failure_events_per_iter and --failure_max_event_steps must be positive")
     if not 0.0 <= args_cli.failure_held_out_fraction < 1.0:
@@ -419,10 +473,37 @@ if args_cli.grpo_cf_interval > 0:
         parser.error("--grpo_cf_branches must be >= 3")
     if not (0.0 <= args_cli.grpo_cf_ar1_rho <= 0.95):
         parser.error("--grpo_cf_ar1_rho must be in [0, 0.95]")
+    if args_cli.grpo_cf_leg_scale <= 0.0 or args_cli.grpo_cf_upper_scale <= 0.0:
+        parser.error("GRPO-CF exploration scales must be positive")
+    if args_cli.grpo_cf_max_unrecoverable_strikes < 0:
+        parser.error("--grpo_cf_max_unrecoverable_strikes must be >= 0")
     if not (0.0 <= args_cli.grpo_cf_frontier_frac <= 1.0 and 0.0 <= args_cli.grpo_cf_max_miss_frac <= 1.0):
         parser.error("--grpo_cf_frontier_frac and --grpo_cf_max_miss_frac must be in [0, 1]")
     if not (0.0 <= args_cli.grpo_cf_dead_thresh <= 1.0):
         parser.error("--grpo_cf_dead_thresh must be in [0, 1]")
+if bool(args_cli.teacher_trajectory_pool) != bool(args_cli.teacher_update_interval > 0):
+    parser.error("--teacher_trajectory_pool and --teacher_update_interval > 0 must be used together")
+if args_cli.teacher_update_interval < 0:
+    parser.error("--teacher_update_interval must be >= 0")
+if args_cli.teacher_trajectory_pool:
+    if not args_cli.resume:
+        parser.error("V9 donor supervision requires --resume and a fixed source checkpoint identity")
+    if not Path(args_cli.teacher_trajectory_pool).expanduser().is_file():
+        parser.error("--teacher_trajectory_pool does not exist")
+    if args_cli.teacher_batch_size < 1:
+        parser.error("--teacher_batch_size must be positive")
+    if args_cli.ref_anchor_mode != "resume" or args_cli.ref_refresh_interval != 0:
+        parser.error("Donor supervision requires --ref_anchor_mode resume --ref_refresh_interval 0")
+for _flag, _val in (
+    ("--teacher_lr", args_cli.teacher_lr),
+    ("--teacher_retention_weight", args_cli.teacher_retention_weight),
+    ("--teacher_anchor_coef", args_cli.teacher_anchor_coef),
+    ("--teacher_grad_clip", args_cli.teacher_grad_clip),
+):
+    if not math.isfinite(_val) or _val < 0.0:
+        parser.error(f"{_flag} must be finite and non-negative")
+if args_cli.teacher_lr <= 0.0 and args_cli.teacher_update_interval > 0:
+    parser.error("--teacher_lr must be positive when donor supervision is enabled")
 if any(f < 0.0 for f in (args_cli.frac_self, args_cli.frac_hist, args_cli.frac_v2, args_cli.frac_v1)) or (
     args_cli.frac_self + args_cli.frac_hist + args_cli.frac_v2 + args_cli.frac_v1 <= 0.0
 ):
@@ -462,6 +543,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import (  # noqa: E402
     LEG_JOINT_INDICES,
     UPPER_JOINT_INDICES,
 )
+from badmintonlab_game.be2e_v2.spawn_robustness import ServeSpawnCurriculum, curriculum_serve_bounds  # noqa: E402
 from badmintonlab_game.be2e_v3 import (  # noqa: E402
     E2E_ACTION_DIM,
     E2E_FEAT_DIM,
@@ -490,6 +572,7 @@ from badmintonlab_game.be2e_v3.grpo_counterfactual import (  # noqa: E402
 )
 from badmintonlab_game.be2e_v3.rewards import (  # noqa: E402
     compute_ballistic_aux_loss,
+    dynamic_placement_reward,
     miss_proximity_penalty,
     outgoing_shot_quality_reward,
     own_side_landing_loss,
@@ -505,6 +588,12 @@ from badmintonlab_game.be2e_v3.saveability_critic import (  # noqa: E402
     SAVEABILITY_FEAT_DIM,
     OnlineSaveabilityTracker,
     ThreeHeadSaveabilityCritic,
+)
+from badmintonlab_game.be2e_v3.teacher_trajectory import (  # noqa: E402
+    TeacherTrajectoryPool,
+    deployment_actor_parameters,
+    run_teacher_supervision_step,
+    sha256_file,
 )
 from badmintonlab_game.be2e_v3.v2_coach_buff import (  # noqa: E402
     CoachBuffConfig,
@@ -562,6 +651,10 @@ def _save_rl_ckpt(
     metrics: dict,
     saveability_critic: ThreeHeadSaveabilityCritic | None = None,
     coach_buff: WeaknessTargetingCoach | None = None,
+    teacher_opt: torch.optim.Optimizer | None = None,
+    teacher_source_sha256: str | None = None,
+    teacher_pool_path: str | None = None,
+    ref_actor: V3EndToEndGRUCore | None = None,
 ) -> None:
     tmp = path.with_suffix(".pt.tmp")
     payload = {
@@ -574,10 +667,17 @@ def _save_rl_ckpt(
         "critic_opt_state_dict": critic_opt.state_dict(),
         "metrics": metrics,
     }
+    if ref_actor is not None:
+        payload["ref_actor_state_dict"] = ref_actor.state_dict()
     if saveability_critic is not None:
         payload["saveability_critic"] = saveability_critic.state_dict_bundle()
     if coach_buff is not None:
         payload["coach_buff"] = coach_buff.state_dict()
+    if teacher_opt is not None:
+        payload["teacher_objective"] = "retention_active_mse"
+        payload["teacher_opt_state_dict"] = teacher_opt.state_dict()
+        payload["teacher_source_checkpoint_sha256"] = teacher_source_sha256
+        payload["teacher_pool_path"] = teacher_pool_path
     torch.save(payload, tmp)
     os.replace(tmp, path)
 
@@ -621,7 +721,9 @@ def main(env_cfg, _agent_cfg):
         "brake_angvel_coef": args_cli.brake_angvel_coef,
         "serve_margin_height": args_cli.serve_margin_height,
         "serve_margin_coef": args_cli.serve_margin_coef,
+        "serve_approach_coef": args_cli.serve_approach_coef,
         "clean_shot_bonus": args_cli.clean_shot_bonus,
+        "placement_bonus": args_cli.placement_bonus,
         "shot_net_margin_m": args_cli.shot_net_margin_m,
         "shot_net_margin_coef": args_cli.shot_net_margin_coef,
         "shot_side_margin_m": args_cli.shot_side_margin_m,
@@ -647,6 +749,8 @@ def main(env_cfg, _agent_cfg):
         args_cli.frac_coach,
         args_cli.frac_v1,
     )
+    if args_cli.fixed_init_benchmark and n_hist == 0:
+        raise ValueError("--fixed_init_benchmark needs at least one history court")
     c_self_end = n_self
     c_hist_end = c_self_end + n_hist
     c_v2_end = c_hist_end + n_v2
@@ -790,7 +894,12 @@ def main(env_cfg, _agent_cfg):
             for pg in actor_opt.param_groups:
                 pg["lr"] = lr_act_now
             if args_cli.ref_anchor_mode == "resume":
-                ref_actor = _clone_frozen_actor(student, dev)
+                if "ref_actor_state_dict" in ck:
+                    ref_actor.load_state_dict(ck["ref_actor_state_dict"], strict=True)
+                else:
+                    # Legacy checkpoints did not save the anchor; their resume weights
+                    # are the best available reference.  New V9 saves preserve it exactly.
+                    ref_actor = _clone_frozen_actor(student, dev)
             self_opp_actor = _clone_frozen_actor(student, dev)
             start_iter = int(ck.get("iteration", 0)) + 1
             std_r = _get_std()
@@ -798,6 +907,45 @@ def main(env_cfg, _agent_cfg):
                 f"[RL-V3] Resumed from {args_cli.resume} at iter {start_iter} "
                 f"(lr={lr_act_now:.2e}, ref={args_cli.ref_anchor_mode}, "
                 f"std={std_r[leg_idx_t].mean().item():.3f}/{std_r[upper_idx_t].mean().item():.3f})",
+                flush=True,
+            )
+
+        teacher_pool: TeacherTrajectoryPool | None = None
+        teacher_opt: torch.optim.Optimizer | None = None
+        teacher_source_sha256: str | None = None
+        teacher_pool_path: str | None = None
+        if args_cli.teacher_trajectory_pool:
+            teacher_pool_path = str(Path(args_cli.teacher_trajectory_pool).expanduser().resolve())
+            teacher_pool = TeacherTrajectoryPool.load(teacher_pool_path)
+            expected_source = str(teacher_pool.manifest.get("source_checkpoint_sha256", ""))
+            if len(expected_source) != 64:
+                raise ValueError("Teacher pool manifest lacks source_checkpoint_sha256")
+            protocol = teacher_pool.manifest.get("protocol", {})
+            if protocol.get("successes_independently_repeated") is not True:
+                raise ValueError("V9 training requires independently repeated donor successes")
+            for record in teacher_pool.records:
+                certified = record.outcome.get("original_donor_outcome", record.outcome)
+                validation = certified.get("validation", {})
+                if validation.get("performed") is not True or validation.get("recovered") is not True:
+                    raise ValueError(f"Teacher record lacks successful independent validation: {record.case_id}")
+            teacher_source_sha256 = str(ck.get("teacher_source_checkpoint_sha256") or sha256_file(args_cli.resume))
+            if teacher_source_sha256 != expected_source:
+                raise ValueError(
+                    "Teacher pool/source mismatch: "
+                    f"expected {expected_source}, resume lineage has {teacher_source_sha256}"
+                )
+            teacher_opt = torch.optim.AdamW(deployment_actor_parameters(student), lr=args_cli.teacher_lr)
+            saved_teacher_opt = (
+                ck.get("teacher_opt_state_dict") if ck.get("teacher_objective") == "retention_active_mse" else None
+            )
+            if saved_teacher_opt is not None:
+                teacher_opt.load_state_dict(saved_teacher_opt)
+            if not teacher_pool.select(max(1, len(teacher_pool.records)), seed=args_cli.seed):
+                raise ValueError("Teacher pool has no train-split repair/retention trajectories")
+            print(
+                f"[RL-V3] Teacher supervision: {teacher_pool.summary()} "
+                f"lr={args_cli.teacher_lr:.2e} interval={args_cli.teacher_update_interval} "
+                f"source={teacher_source_sha256[:12]} restored_opt={saved_teacher_opt is not None}",
                 flush=True,
             )
 
@@ -862,6 +1010,16 @@ def main(env_cfg, _agent_cfg):
             else None
         )
         coach_champ_actor = _clone_frozen_actor(student, dev) if n_coach_champ > 0 else None
+        if args_cli.rated_coach_checkpoint:
+            if coach_champ_actor is None or n_hist == 0:
+                raise ValueError("Rated league requires champion Coach and history courts")
+            rated = torch.load(args_cli.rated_coach_checkpoint, map_location="cpu", weights_only=False)
+            coach_champ_actor.load_state_dict(rated["student_state_dict"], strict=True)
+            print(f"[RL-V3] Rated Coach body: {args_cli.rated_coach_checkpoint}", flush=True)
+        if args_cli.fixed_init_benchmark:
+            if n_coach_champ:
+                coach_champ_actor = hist_snapshots[0]
+            print(f"[RL-V3] Fixed benchmark: {args_cli.init_checkpoint} ({n_hist} unassisted courts)", flush=True)
         v1_opp = torch.jit.load(args_cli.v1_checkpoint, map_location=dev).eval() if n_v1 > 0 else None
         if args_cli.resume and coach_buff is not None:
             ck_coach = torch.load(args_cli.resume, map_location="cpu", weights_only=False)
@@ -933,6 +1091,20 @@ def main(env_cfg, _agent_cfg):
         learner_side = torch.randint(0, 2, (n_courts,), device=dev, dtype=torch.long)
         hist_assign = torch.zeros(n_hist, dtype=torch.long, device=dev)
 
+        curriculum = None
+        if args_cli.serve_spawn_curriculum:
+            if args_cli.det_eval_interval < 1:
+                raise ValueError("Serve curriculum requires deterministic evaluation")
+            saved = ck.get("metrics", {}) if args_cli.resume else {}
+            curriculum = ServeSpawnCurriculum(
+                stage=int(saved.get("Curriculum/stage", 0)),
+                attempts=int(saved.get("Curriculum/pending_attempts", 0)),
+                clean=int(saved.get("Curriculum/pending_clean", 0)),
+            )
+            spawn_cfg = base.cfg.selfplay
+            spawn_cfg.role_aware_spawn = True
+            spawn_cfg.role_aware_spawn_probability = 1.0
+            spawn_cfg.serve_spawn_x, spawn_cfg.serve_spawn_y, spawn_cfg.serve_spawn_yaw = curriculum_serve_bounds(curriculum.stage)
         raw_env.reset()
         if n_v1 > 0:
             v1_opp_side = 1 - learner_side[v1_courts]
@@ -1044,9 +1216,15 @@ def main(env_cfg, _agent_cfg):
                 if terminal_kind is not None and terminal_kind not in kinds:
                     kinds.append(terminal_kind)
                 for kind in kinds:
-                    needs_incoming = kind in ("out", "net", "own_side", "missed_return") or (
-                        kind == "foul" and bool(base.double_hit_fault[global_id])
+                    opening_miss = (
+                        kind == "missed_return"
+                        and int(incoming_age[global_id]) < 0
+                        and int(base.initial_hitter[global_id]) == int(learner_side[global_id])
+                        and int(base.hit_count[global_id, learner_side[global_id]]) == 0
                     )
+                    needs_incoming = kind in ("out", "net", "own_side") or (
+                        kind == "missed_return" and not opening_miss
+                    ) or (kind == "foul" and bool(base.double_hit_fault[global_id]))
                     use_incoming = int(incoming_age[global_id]) >= 0 and (needs_incoming or kind == "fall")
                     contact_offset = -1
                     require_full = True
@@ -1063,8 +1241,8 @@ def main(env_cfg, _agent_cfg):
                     elif needs_incoming:
                         failure_window_rejections["missing_incoming"] += 1
                         continue
-                    elif kind == "foul":
-                        # Opening-serve faults have no opponent-hit predecessor.
+                    elif kind == "foul" or opening_miss:
+                        # Opening-serve faults and misses have no opponent-hit predecessor.
                         length = int(court_age[global_id])
                         window_kind = "rally_start"
                     else:
@@ -1400,9 +1578,12 @@ def main(env_cfg, _agent_cfg):
             shf: float,
             dhf: float,
             fall: float,
-            own_unforced: float = 0.0,
+            own_unforced: float,
+            win_hist: float,
         ) -> float:
-            if n_v1 > 0 and n_v2 > 0:
+            if args_cli.fixed_init_benchmark or args_cli.rated_coach_checkpoint:
+                win_term = win_hist
+            elif n_v1 > 0 and n_v2 > 0:
                 w_v2 = float(args_cli.eval_v2_weight)
                 win_term = (1.0 - w_v2) * win_v1 + w_v2 * win_v2
             elif n_v2 > 0:
@@ -1430,6 +1611,12 @@ def main(env_cfg, _agent_cfg):
             student.eval()
             d_tally = {"self": [0, 0], "hist": [0, 0], "v2": [0, 0], "coach": [0, 0], "v1": [0, 0]}
             d_rallies = 0
+            measure_serves = record and args_cli.serve_spawn_curriculum
+            if measure_serves:
+                pending_serve = torch.zeros_like(court_reset)
+                clean_opening = torch.zeros_like(court_reset)
+                serve_attempts = clean_serves = 0
+            d_timeouts = 0
             d_falls = 0
             d_shf = 0
             d_dhf = 0
@@ -1444,6 +1631,20 @@ def main(env_cfg, _agent_cfg):
             d_fh_misses = 0
             d_bh_misses = 0
             d_hits = 0.0
+            d_max_hits = 0
+            d_rallies_ge50 = 0
+            d_rallies_ge50_stable = 0
+            d_group_max_hits = {name: 0 for name in d_tally}
+            d_group_ge50 = {name: 0 for name in d_tally}
+            d_group_ge50_stable = {name: 0 for name in d_tally}
+            d_group_rallies = {name: 0 for name in d_tally}
+            d_place = [0, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0.0]
+            # n, placement, distance, required speed, near/far/lateral, outgoing speed/net/time
+            d_place_groups = {name: [0, 0.0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0.0] for name in d_tally}
+            d_move = [0, 0, 0.0]  # resolved, opponent returned, actual opponent travel
+            d_move_groups = {name: [0, 0, 0.0] for name in d_tally}
+            place_pending = torch.zeros(n_courts, dtype=torch.bool, device=dev)
+            place_opp_start = torch.zeros((n_courts, 2), dtype=torch.float32, device=dev)
             categories = (
                 "rallies",
                 "wins",
@@ -1465,9 +1666,19 @@ def main(env_cfg, _agent_cfg):
                 "fall_more_than_300ms_after_own_hit",
             )
             counts = torch.zeros((5, len(categories)), dtype=torch.long, device=dev) if audit else None
-            group_boundaries = (
-                torch.tensor([c_self_end, c_hist_end, c_v2_end, c_coach_end], device=dev) if audit else None
-            )
+            group_boundaries = torch.tensor([c_self_end, c_hist_end, c_v2_end, c_coach_end], device=dev)
+            group_names = ("self", "hist", "v2", "coach", "v1")
+
+            def _opp_xy_canon(ids: torch.Tensor) -> torch.Tensor:
+                xy = torch.empty((len(ids), 2), dtype=torch.float32, device=dev)
+                origins = base.scene.env_origins[ids, :2]
+                for side in (0, 1):
+                    selected = opp_side[ids] == side
+                    if selected.any():
+                        xy[selected] = base._robots[side].data.root_pos_w[ids[selected], :2] - origins[selected]
+                signs = torch.where(learner_side[ids] == 0, 1.0, -1.0).unsqueeze(-1)
+                return xy * signs
+
             with torch.no_grad():
                 for _ in range(int(n_steps)):
                     raw0 = extractor.build_raw_115(0, court_reset)
@@ -1489,13 +1700,16 @@ def main(env_cfg, _agent_cfg):
                     act_both = _step_opponents(raw_both, opp_side, act)
                     _apply_coach_kinematic_assist()
 
+                    eval_ball_z_before = base._shuttle.data.root_pos_w[:, 2] - base.scene.env_origins[:, 2]
                     _, _, terminated, truncated, _ = raw_env.step(torch.cat((act_both[:, 0], act_both[:, 1]), dim=-1))
 
                     origins = base.scene.env_origins
+                    eval_learner_tilt = torch.zeros(n_courts, dtype=torch.float32, device=dev)
                     for s in (0, 1):
                         rd = base._robots[s].data
                         h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
                         tilt = torch.acos((-rd.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
+                        eval_learner_tilt = torch.where(learner_side == s, tilt, eval_learner_tilt)
                         fallen_now = (h_rel < 0.45) | (tilt > 1.25)
                         if audit:
                             hit_age_steps = base.episode_length_buf - base.outgoing_eval_step[:, s] + 1
@@ -1508,11 +1722,61 @@ def main(env_cfg, _agent_cfg):
                     term_mask = base.rally_resolved | terminated
                     tout_mask = (~term_mask) & truncated
                     done_mask = term_mask | tout_mask
+                    if measure_serves:
+                        # Only serves observed from reset, with deterministic learner actions.
+                        pending_serve |= court_reset & (base.initial_hitter == learner_side)
+                        clean_opening[court_reset] = False
+                        first_hit = (
+                            pending_serve
+                            & base.just_hit[all_courts, learner_side]
+                            & (base.hit_count[all_courts, learner_side] == 1)
+                            & (base.hit_count[all_courts, opp_side] == 0)
+                        )
+                        ids = first_hit.nonzero(as_tuple=False).flatten()
+                        if len(ids):
+                            pos = (base._shuttle.data.root_pos_w[ids] - origins[ids]).clone()
+                            vel = base._shuttle.data.root_lin_vel_w[ids].clone()
+                            sign = (1 - 2 * learner_side[ids]).unsqueeze(-1)
+                            pos[:, :2] *= sign
+                            vel[:, :2] *= sign
+                            _, quality = outgoing_shot_quality_reward(pos, vel)
+                            clean_opening[ids] = quality["clean_legal"] & quality["landed"]
+                        settled = pending_serve & (done_mask | base.just_hit[all_courts, opp_side])
+                        serve_attempts += int(settled.sum())
+                        clean_serves += int(
+                            (settled & clean_opening & ~base.double_hit_fault & ~base.serve_height_fault).sum()
+                        )
+                        pending_serve &= ~settled
                     _apply_coach_aimbot(done_mask)
                     if coach_buff is not None and n_coach > 0:
-                        l_jh_c_eval = base.just_hit[coach_courts, learner_side[coach_courts]] & (~done_mask[coach_courts])
+                        l_jh_c_eval = base.just_hit[coach_courts, learner_side[coach_courts]] & (
+                            ~done_mask[coach_courts]
+                        )
                         if bool(l_jh_c_eval.any().item()):
                             _refresh_coach_plans(l_jh_c_eval)
+
+                    if record and args_cli.placement_bonus != 0.0:
+                        opp_jh_eval = base.just_hit[all_courts, opp_side]
+                        opponent_failed_rally = term_mask & (base.rally_loser == opp_side)
+                        learner_hit_again = base.just_hit[all_courts, learner_side]
+                        resolve = place_pending & (opp_jh_eval | opponent_failed_rally)
+                        discard = place_pending & (~resolve) & (done_mask | learner_hit_again)
+                        if resolve.any():
+                            resolve_ids = resolve.nonzero(as_tuple=False).squeeze(-1)
+                            travel = (_opp_xy_canon(resolve_ids) - place_opp_start[resolve_ids]).norm(dim=-1)
+                            returned = opp_jh_eval[resolve_ids]
+                            d_move[0] += len(resolve_ids)
+                            d_move[1] += int(returned.sum().item())
+                            d_move[2] += float(travel.sum().item())
+                            resolve_groups = torch.bucketize(resolve_ids, group_boundaries, right=True)
+                            for group_index, name in enumerate(group_names):
+                                selected = resolve_groups == group_index
+                                if selected.any():
+                                    d_move_groups[name][0] += int(selected.sum().item())
+                                    d_move_groups[name][1] += int(returned[selected].sum().item())
+                                    d_move_groups[name][2] += float(travel[selected].sum().item())
+                            place_pending[resolve_ids] = False
+                        place_pending[discard] = False
 
                     if record:
                         l_jh_eval = base.just_hit[all_courts, learner_side]
@@ -1523,6 +1787,63 @@ def main(env_cfg, _agent_cfg):
                             )
                             d_fh_saves += int((jh_y_c < -1.0).sum().item())
                             d_bh_saves += int((jh_y_c > 1.0).sum().item())
+                            if args_cli.placement_bonus != 0.0:
+                                sh_p_c = (base._shuttle.data.root_pos_w[jh_ids] - origins[jh_ids]).clone()
+                                sh_v_c = base._shuttle.data.root_lin_vel_w[jh_ids].clone()
+                                signs = torch.where(learner_side[jh_ids] == 0, 1.0, -1.0).unsqueeze(-1)
+                                sh_p_c[:, :2] *= signs
+                                sh_v_c[:, :2] *= signs
+                                _, shot_info = outgoing_shot_quality_reward(sh_p_c, sh_v_c)
+                                under_cap = (
+                                    base.hit_count[jh_ids, learner_side[jh_ids]] <= int(args_cli.clean_shot_max_hits)
+                                    if args_cli.clean_shot_max_hits > 0
+                                    else torch.ones_like(shot_info["clean_legal"])
+                                )
+                                opening = (
+                                    (base.initial_hitter[jh_ids] == learner_side[jh_ids])
+                                    & (base.hit_count[jh_ids, learner_side[jh_ids]] == 1)
+                                    & (base.hit_count[jh_ids, opp_side[jh_ids]] == 0)
+                                )
+                                foul = base.serve_height_fault[jh_ids] | base.double_hit_fault[jh_ids]
+                                eligible = (
+                                    under_cap & (~opening) & (~foul) & (~court_fell[jh_ids, learner_side[jh_ids]])
+                                )
+                                _, place_info = dynamic_placement_reward(
+                                    shot_info,
+                                    feats[jh_ids, 112:114],
+                                    feats[jh_ids, 117:119],
+                                    torch.minimum(eval_ball_z_before[jh_ids], sh_p_c[:, 2]),
+                                    eval_learner_tilt[jh_ids],
+                                    eligible,
+                                    placement_bonus=0.0,
+                                )
+                                valid_place = place_info["eligible"]
+                                hit_groups = torch.bucketize(jh_ids, group_boundaries, right=True)
+                                stat_groups = [(torch.ones_like(valid_place), d_place)]
+                                stat_groups.extend(
+                                    (hit_groups == group_index, d_place_groups[name])
+                                    for group_index, name in enumerate(group_names)
+                                )
+                                for selected, stats in stat_groups:
+                                    selected &= valid_place
+                                    n_selected = int(selected.sum().item())
+                                    if n_selected == 0:
+                                        continue
+                                    stats[0] += n_selected
+                                    stats[1] += float(place_info["placement_score"][selected].sum().item())
+                                    stats[2] += float(place_info["d_open"][selected].sum().item())
+                                    stats[3] += float(place_info["v_req"][selected].sum().item())
+                                    stats[4] += int(place_info["near_mask"][selected].sum().item())
+                                    stats[5] += int(place_info["far_mask"][selected].sum().item())
+                                    stats[6] += int(place_info["lateral_mask"][selected].sum().item())
+                                    stats[7] += float(sh_v_c[selected].norm(dim=-1).sum().item())
+                                    stats[8] += float(shot_info["net_clearance"][selected].sum().item())
+                                    stats[9] += float(shot_info["t_land"][selected].sum().item())
+                                new_pending = valid_place & (~done_mask[jh_ids])
+                                if new_pending.any():
+                                    new_ids = jh_ids[new_pending]
+                                    place_pending[new_ids] = True
+                                    place_opp_start[new_ids] = _opp_xy_canon(new_ids)
 
                     learner_h = h_next.detach()
                     learner_last_a = act.detach()
@@ -1546,7 +1867,11 @@ def main(env_cfg, _agent_cfg):
                                 d_dhf += int(base.double_hit_fault[v_ids].sum().item())
                                 d_out += int(base.out_fault[v_ids].sum().item())
                                 d_hits += float(hits.float().sum().item())
+                                d_max_hits = max(d_max_hits, int(hits.max().item()))
+                                d_rallies_ge50 += int((hits >= 50).sum().item())
                                 _foul = base.serve_height_fault[v_ids] | base.double_hit_fault[v_ids]
+                                stable_50 = (hits >= 50) & (~_foul) & (~court_fell[v_ids].any(dim=-1))
+                                d_rallies_ge50_stable += int(stable_50.sum().item())
                                 _out = (~_foul) & base.out_fault[v_ids]
                                 _net = (~_foul) & (~_out) & base.net_fault[v_ids]
                                 _onside = own_side_landing_loss(
@@ -1635,6 +1960,42 @@ def main(env_cfg, _agent_cfg):
                                     if m_g.any():
                                         d_tally[key][0] += int(v_won[m_g].sum().item())
                                         d_tally[key][1] += int(m_g.sum().item())
+                                        d_group_rallies[key] += int(m_g.sum().item())
+                                        d_group_max_hits[key] = max(d_group_max_hits[key], int(hits[m_g].max().item()))
+                                        d_group_ge50[key] += int((hits[m_g] >= 50).sum().item())
+                                        d_group_ge50_stable[key] += int(stable_50[m_g].sum().item())
+
+                            # Length and stability are valid even when a long rally ends by
+                            # timeout.  Only win/loss and own-error attribution exclude it.
+                            timeout_ids = done_ids[tout_mask[done_ids]]
+                            if len(timeout_ids):
+                                timeout_hits = base.hit_count[timeout_ids].sum(dim=-1)
+                                timeout_foul = (
+                                    base.serve_height_fault[timeout_ids] | base.double_hit_fault[timeout_ids]
+                                )
+                                timeout_stable = (
+                                    (timeout_hits >= 50) & (~timeout_foul) & (~court_fell[timeout_ids].any(dim=-1))
+                                )
+                                d_timeouts += len(timeout_ids)
+                                d_hits += float(timeout_hits.float().sum().item())
+                                d_max_hits = max(d_max_hits, int(timeout_hits.max().item()))
+                                d_rallies_ge50 += int((timeout_hits >= 50).sum().item())
+                                d_rallies_ge50_stable += int(timeout_stable.sum().item())
+                                for key, lo, hi in (
+                                    ("self", 0, c_self_end),
+                                    ("hist", c_self_end, c_hist_end),
+                                    ("v2", c_hist_end, c_v2_end),
+                                    ("coach", c_v2_end, c_coach_end),
+                                    ("v1", c_coach_end, n_courts),
+                                ):
+                                    m_g = (timeout_ids >= lo) & (timeout_ids < hi)
+                                    if m_g.any():
+                                        d_group_rallies[key] += int(m_g.sum().item())
+                                        d_group_max_hits[key] = max(
+                                            d_group_max_hits[key], int(timeout_hits[m_g].max().item())
+                                        )
+                                        d_group_ge50[key] += int((timeout_hits[m_g] >= 50).sum().item())
+                                        d_group_ge50_stable[key] += int(timeout_stable[m_g].sum().item())
 
                         base._reset_idx(done_ids)
                         court_fell[done_ids] = False
@@ -1678,11 +2039,15 @@ def main(env_cfg, _agent_cfg):
                         base.scene.write_data_to_sim()
                         base.sim.forward()
 
+            d_length_rallies = d_rallies + d_timeouts
             result = {
                 "rallies": float(d_rallies),
+                "length_rallies": float(d_length_rallies),
+                "timeout_rallies": float(d_timeouts),
                 "win_v1": d_tally["v1"][0] / max(1, d_tally["v1"][1]),
                 "win_v2": d_tally["v2"][0] / max(1, d_tally["v2"][1]),
                 "win_coach": d_tally["coach"][0] / max(1, d_tally["coach"][1]),
+                "hist_rallies": d_tally["hist"][1],
                 "win_hist": d_tally["hist"][0] / max(1, d_tally["hist"][1]),
                 "win_self": d_tally["self"][0] / max(1, d_tally["self"][1]),
                 "fall": d_falls / max(1, d_rallies),
@@ -1699,13 +2064,67 @@ def main(env_cfg, _agent_cfg):
                 "bh_save_rate": d_bh_saves / max(1, d_bh_saves + d_bh_misses),
                 "fh_miss_rate": d_fh_misses / max(1, d_rallies),
                 "bh_miss_rate": d_bh_misses / max(1, d_rallies),
-                "hits": d_hits / max(1, d_rallies),
+                "hits": d_hits / max(1, d_length_rallies),
+                "max_rally_hits": float(d_max_hits),
+                "rallies_ge50": float(d_rallies_ge50),
+                "rally_ge50_rate": d_rallies_ge50 / max(1, d_length_rallies),
+                "rallies_ge50_stable": float(d_rallies_ge50_stable),
+                "rally_ge50_stable_rate": d_rallies_ge50_stable / max(1, d_length_rallies),
+                "self_max_rally_hits": float(d_group_max_hits["self"]),
+                "self_rallies_ge50": float(d_group_ge50["self"]),
+                "self_rally_ge50_rate": d_group_ge50["self"] / max(1, d_group_rallies["self"]),
+                "self_rallies_ge50_stable": float(d_group_ge50_stable["self"]),
+                "self_rally_ge50_stable_rate": d_group_ge50_stable["self"] / max(1, d_group_rallies["self"]),
+                "rally_length_by_opponent": {
+                    name: {
+                        "rallies": float(d_group_rallies[name]),
+                        "max_hits": float(d_group_max_hits[name]),
+                        "rallies_ge50": float(d_group_ge50[name]),
+                        "rallies_ge50_stable": float(d_group_ge50_stable[name]),
+                    }
+                    for name in d_tally
+                },
             }
+            if args_cli.placement_bonus != 0.0:
+
+                def _placement_stats(stats: list) -> dict[str, float]:
+                    n = max(1, int(stats[0]))
+                    return {
+                        "eligible_hits": float(stats[0]),
+                        "score": stats[1] / n,
+                        "d_open": stats[2] / n,
+                        "v_req": stats[3] / n,
+                        "near_rate": stats[4] / n,
+                        "far_rate": stats[5] / n,
+                        "lateral_rate": stats[6] / n,
+                        "outgoing_speed": stats[7] / n,
+                        "net_clearance": stats[8] / n,
+                        "flight_time": stats[9] / n,
+                    }
+
+                def _movement_stats(stats: list) -> dict[str, float]:
+                    n = max(1, int(stats[0]))
+                    return_rate = stats[1] / n
+                    return {
+                        "resolved_shots": float(stats[0]),
+                        "return_rate": return_rate,
+                        "forced_no_return_rate": (1.0 - return_rate) if int(stats[0]) > 0 else 0.0,
+                        "travel_m": stats[2] / n,
+                    }
+
+                result.update({f"placement_{key}": value for key, value in _placement_stats(d_place).items()})
+                result.update({f"opponent_{key}": value for key, value in _movement_stats(d_move).items()})
+                result["placement_opponents"] = {
+                    name: {**_placement_stats(d_place_groups[name]), **_movement_stats(d_move_groups[name])}
+                    for name in group_names
+                }
             if counts is not None:
                 result["opponents"] = {
                     name: dict(zip(categories, row, strict=True))
                     for name, row in zip(d_tally, counts.tolist(), strict=True)
                 }
+            if measure_serves:
+                result.update(serve_attempts=serve_attempts, clean_serves=clean_serves)
             return result
 
         if args_cli.history_checkpoint and n_hist > 0:
@@ -1722,7 +2141,7 @@ def main(env_cfg, _agent_cfg):
             det0 = _run_det_eval(args_cli.det_eval_steps, record=True, audit=args_cli.eval_resume_only)
             baseline_own_u = det0["own_out"] + det0["own_net"] + det0["own_onside"]
             baseline_score = _compute_eval_score(
-                det0["win_v1"], det0["win_v2"], det0["shf"], det0["dhf"], det0["fall"], baseline_own_u
+                det0["win_v1"], det0["win_v2"], det0["shf"], det0["dhf"], det0["fall"], baseline_own_u, det0["win_hist"]
             )
             if start_iter == 0:
                 best_det_score = baseline_score
@@ -1733,6 +2152,13 @@ def main(env_cfg, _agent_cfg):
                 if (n_coach > 0 and coach_buff is not None)
                 else (f" winC={100 * det0['win_coach']:.1f}%" if n_coach > 0 else "")
             )
+            place_tag0 = (
+                f" place={det0['placement_score']:.3f} d={det0['placement_d_open']:.2f}m "
+                f"shotV={det0['placement_outgoing_speed']:.2f}m/s "
+                f"oppMove={det0['opponent_travel_m']:.2f}m noRet={100 * det0['opponent_forced_no_return_rate']:.1f}%"
+                if args_cli.placement_bonus != 0.0
+                else ""
+            )
             print(
                 f"[RL-V3 DET-EVAL] baseline({baseline_label}) | rallies={int(det0['rallies'])} "
                 f"winV1={100 * det0['win_v1']:.1f}% winV2={100 * det0['win_v2']:.1f}% "
@@ -1742,7 +2168,9 @@ def main(env_cfg, _agent_cfg):
                 f"fhSave={100 * det0['fh_save_rate']:.1f}%(bh={100 * det0['bh_save_rate']:.1f}%) "
                 f"fhMiss={100 * det0['fh_miss_rate']:.1f}%(bh={100 * det0['bh_miss_rate']:.1f}%) "
                 f"shf={100 * det0['shf']:.2f}% dhf={100 * det0['dhf']:.2f}% "
-                f"hits={det0['hits']:.2f} | score={baseline_score:.4f}",
+                f"hits={det0['hits']:.2f} max={int(det0['max_rally_hits'])} ge50={int(det0['rallies_ge50'])} "
+                f"selfMax={int(det0['self_max_rally_hits'])} self50={int(det0['self_rallies_ge50'])}"
+                f"{place_tag0} | score={baseline_score:.4f}",
                 flush=True,
             )
             if start_iter > 0:
@@ -1770,6 +2198,7 @@ def main(env_cfg, _agent_cfg):
         last_archive_it = start_iter if args_cli.history_checkpoint else 0
 
         sched_start = max(start_iter + args_cli.resume_critic_warmup_iters, args_cli.critic_warmup_iters)
+        kl_start, kl_end = args_cli.kl_schedule_range or (sched_start, args_cli.max_iterations)
         t_wall0 = time.time()
         for it in range(start_iter, args_cli.max_iterations):
             t_it0 = time.time()
@@ -1778,15 +2207,15 @@ def main(env_cfg, _agent_cfg):
             )
             kl_leg = _cosine_sched(
                 it,
-                sched_start,
-                args_cli.max_iterations,
+                kl_start,
+                kl_end,
                 args_cli.kl_anchor_leg_start,
                 args_cli.kl_anchor_leg_end,
             )
             kl_upper = _cosine_sched(
                 it,
-                sched_start,
-                args_cli.max_iterations,
+                kl_start,
+                kl_end,
                 args_cli.kl_anchor_upper_start,
                 args_cli.kl_anchor_upper_end,
             )
@@ -1810,11 +2239,20 @@ def main(env_cfg, _agent_cfg):
             ep_shot_rew_sum = 0.0
             ep_shot_clean = 0
             ep_shot_n = 0
+            ep_place_rew_sum = 0.0
+            ep_place_score_sum = 0.0
+            ep_place_d_open_sum = 0.0
+            ep_place_v_req_sum = 0.0
+            ep_place_eligible = 0
+            ep_place_near = 0
+            ep_place_far = 0
+            ep_place_lateral = 0
             ep_coach_aim_hits = 0
             ep_coach_aim_valid = 0
             failure_events_this_iter = 0
             use_shot_shaping = (
                 args_cli.clean_shot_bonus != 0.0
+                or args_cli.placement_bonus != 0.0
                 or args_cli.shot_net_margin_coef != 0.0
                 or args_cli.shot_out_margin_coef != 0.0
                 or args_cli.shot_own_side_coef != 0.0
@@ -1892,12 +2330,14 @@ def main(env_cfg, _agent_cfg):
                     rew = smooth_rew.clone()
                     origins = base.scene.env_origins
                     newly_fell_learner = torch.zeros(n_courts, dtype=torch.bool, device=dev)
+                    learner_tilt = torch.zeros(n_courts, dtype=torch.float32, device=dev)
                     for s in (0, 1):
                         rd = base._robots[s].data
                         h_rel = rd.root_pos_w[:, 2] - origins[:, 2]
                         tilt = torch.acos((-rd.projected_gravity_b[:, 2]).clamp(-1.0, 1.0))
                         already_fell = court_fell[:, s]
                         is_learner_s = learner_side == s
+                        learner_tilt = torch.where(is_learner_s, tilt, learner_tilt)
                         if (
                             args_cli.tilt_margin_coef != 0.0
                             or args_cli.height_margin_coef != 0.0
@@ -1928,7 +2368,11 @@ def main(env_cfg, _agent_cfg):
                     if failure_ring is not None:
                         contact_now = learner_just_hit & (incoming_age >= 0)
                         incoming_contact_age[contact_now] = incoming_age[contact_now]
-                    if args_cli.miss_prox_coef != 0.0 or failure_ring is not None:
+                    if (
+                        args_cli.miss_prox_coef != 0.0
+                        or args_cli.serve_approach_coef != 0.0
+                        or failure_ring is not None
+                    ):
                         opp_just_hit = base.just_hit[all_courts, 1 - learner_side]
                         if bool(opp_just_hit.any().item()):
                             court_min_rk_dist = torch.where(
@@ -1947,6 +2391,24 @@ def main(env_cfg, _agent_cfg):
                         rk_d = (rk_pos_l - sh_loc_all).norm(dim=-1)
                         court_min_rk_dist = torch.where(
                             in_own_half, torch.minimum(court_min_rk_dist, rk_d), court_min_rk_dist
+                        )
+
+                    if args_cli.serve_approach_coef != 0.0:
+                        serve_pending = (
+                            (base.initial_hitter == learner_side)
+                            & (base.hit_count[all_courts, learner_side] == 0)
+                            & (base.hit_count[all_courts, 1 - learner_side] == 0)
+                            & (~court_fell[all_courts, learner_side])
+                            & (~(base.rally_resolved | terminated | truncated))
+                        )
+                        # The official opening drop has no opponent-hit approach event.
+                        # Supply only this missing dense signal; contact quality and all
+                        # fault/fall penalties retain their existing meanings.
+                        rew += (
+                            float(args_cli.serve_approach_coef)
+                            * float(base.step_dt)
+                            * serve_pending.float()
+                            * rk_d.clamp(0.0, 3.0)
                         )
 
                     if args_cli.serve_margin_coef != 0.0:
@@ -1983,26 +2445,54 @@ def main(env_cfg, _agent_cfg):
                             out_margin_coef=args_cli.shot_out_margin_coef,
                             own_side_coef=args_cli.shot_own_side_coef,
                         )
+                        under_cap = (
+                            base.hit_count[hit_ids, learner_side[hit_ids]] <= int(args_cli.clean_shot_max_hits)
+                            if args_cli.clean_shot_max_hits > 0
+                            else torch.ones_like(shot_info["clean_legal"])
+                        )
                         if args_cli.clean_shot_bonus > 0.0 and args_cli.clean_shot_max_hits > 0:
-                            over_cap = base.hit_count[hit_ids, learner_side[hit_ids]] > int(
-                                args_cli.clean_shot_max_hits
-                            )
                             shot_rew = (
                                 shot_rew
-                                - float(args_cli.clean_shot_bonus) * (shot_info["clean_legal"] & over_cap).float()
+                                - float(args_cli.clean_shot_bonus) * (shot_info["clean_legal"] & (~under_cap)).float()
                             )
                         if args_cli.wide_fh_save_bonus > 0.0 or args_cli.wide_bh_save_bonus > 0.0:
-                            under_cap = (
-                                base.hit_count[hit_ids, learner_side[hit_ids]] <= int(args_cli.clean_shot_max_hits)
-                                if args_cli.clean_shot_max_hits > 0
-                                else torch.ones_like(shot_info["clean_legal"])
-                            )
                             shot_rew = shot_rew + wide_save_bonus(
                                 sh_pos_c[:, 1],
                                 shot_info["clean_legal"] & under_cap,
                                 forehand_bonus=args_cli.wide_fh_save_bonus,
                                 backhand_bonus=args_cli.wide_bh_save_bonus,
                             )
+                        opening_serve_hits = (
+                            (base.initial_hitter[hit_ids] == learner_side[hit_ids])
+                            & (base.hit_count[hit_ids, learner_side[hit_ids]] == 1)
+                            & (base.hit_count[hit_ids, 1 - learner_side[hit_ids]] == 0)
+                        )
+                        immediate_foul = base.serve_height_fault[hit_ids] | base.double_hit_fault[hit_ids]
+                        place_eligible = (
+                            under_cap
+                            & (~opening_serve_hits)
+                            & (~immediate_foul)
+                            & (~court_fell[hit_ids, learner_side[hit_ids]])
+                        )
+                        place_rew, place_info = dynamic_placement_reward(
+                            shot_info,
+                            feats[hit_ids, 112:114],
+                            feats[hit_ids, 117:119],
+                            torch.minimum(ball_z_before[hit_ids], sh_pos_c[:, 2]),
+                            learner_tilt[hit_ids],
+                            place_eligible,
+                            placement_bonus=args_cli.placement_bonus,
+                        )
+                        shot_rew = shot_rew + place_rew
+                        place_valid = place_info["eligible"]
+                        ep_place_rew_sum += float(place_rew.sum().item())
+                        ep_place_eligible += int(place_valid.sum().item())
+                        ep_place_score_sum += float(place_info["placement_score"][place_valid].sum().item())
+                        ep_place_d_open_sum += float(place_info["d_open"][place_valid].sum().item())
+                        ep_place_v_req_sum += float(place_info["v_req"][place_valid].sum().item())
+                        ep_place_near += int(place_info["near_mask"].sum().item())
+                        ep_place_far += int(place_info["far_mask"].sum().item())
+                        ep_place_lateral += int(place_info["lateral_mask"].sum().item())
                         rew[hit_ids] += shot_rew
                         ep_shot_rew_sum += float(shot_rew.sum().item())
                         ep_shot_clean += int(shot_info["clean_legal"].sum().item())
@@ -2545,6 +3035,9 @@ def main(env_cfg, _agent_cfg):
             if (
                 (not in_warmup)
                 and (n_hist > 0)
+                and not args_cli.fixed_init_benchmark
+                and not args_cli.rated_coach_checkpoint
+                and args_cli.max_snapshots > 1
                 and healthy_for_pool
                 and (
                     (it - last_archive_it >= args_cli.archive_interval)
@@ -2588,6 +3081,14 @@ def main(env_cfg, _agent_cfg):
                 "RL/stab_pen": ep_stab_pen_sum / float(max(1, h_steps * n_courts)),
                 "RL/shot_clean_rate": float(ep_shot_clean) / float(max(1, ep_shot_n)),
                 "RL/shot_rew_mean": ep_shot_rew_sum / float(max(1, ep_shot_n)),
+                "Placement/reward_mean": ep_place_rew_sum / float(max(1, ep_place_eligible)),
+                "Placement/score_mean": ep_place_score_sum / float(max(1, ep_place_eligible)),
+                "Placement/d_open_mean": ep_place_d_open_sum / float(max(1, ep_place_eligible)),
+                "Placement/v_req_mean": ep_place_v_req_sum / float(max(1, ep_place_eligible)),
+                "Placement/eligible_hits": float(ep_place_eligible),
+                "Placement/near_rate": ep_place_near / float(max(1, ep_place_eligible)),
+                "Placement/far_rate": ep_place_far / float(max(1, ep_place_eligible)),
+                "Placement/lateral_rate": ep_place_lateral / float(max(1, ep_place_eligible)),
                 "RL/mean_std": float(std_cur[active_idx_t].mean().item()),
                 "RL/std_leg": float(std_cur[leg_idx_t].mean().item()),
                 "RL/std_upper": float(std_cur[upper_idx_t].mean().item()),
@@ -2635,6 +3136,9 @@ def main(env_cfg, _agent_cfg):
                     branches=args_cli.grpo_cf_branches,
                     post_contact_steps=args_cli.grpo_cf_post_contact_steps,
                     ar1_rho=args_cli.grpo_cf_ar1_rho,
+                    leg_scale=args_cli.grpo_cf_leg_scale,
+                    upper_scale=args_cli.grpo_cf_upper_scale,
+                    max_unrecoverable_strikes=args_cli.grpo_cf_max_unrecoverable_strikes,
                     frontier_frac=args_cli.grpo_cf_frontier_frac,
                     max_miss_frac=args_cli.grpo_cf_max_miss_frac,
                     dead_thresh=args_cli.grpo_cf_dead_thresh,
@@ -2653,6 +3157,7 @@ def main(env_cfg, _agent_cfg):
                     own_side_landing_penalty=args_cli.own_side_landing_penalty,
                     fall_penalty=args_cli.fall_penalty,
                     clean_shot_bonus=args_cli.clean_shot_bonus,
+                    placement_bonus=args_cli.placement_bonus,
                     shot_net_margin_m=args_cli.shot_net_margin_m,
                     shot_net_margin_coef=args_cli.shot_net_margin_coef,
                     shot_side_margin_m=args_cli.shot_side_margin_m,
@@ -2762,17 +3267,62 @@ def main(env_cfg, _agent_cfg):
                     metrics[f"FailurePool/rejected_window/{key}"] = float(value)
                 failure_pool.save(args_cli.failure_pool_path)
 
+            run_teacher_now = (
+                teacher_pool is not None
+                and teacher_opt is not None
+                and (not in_warmup)
+                and ((it - start_iter + 1) % args_cli.teacher_update_interval == 0)
+            )
+            if curriculum is not None:
+                metrics.update(curriculum.metrics())
+            if run_teacher_now:
+                teacher_m = run_teacher_supervision_step(
+                    pool=teacher_pool,
+                    student=student,
+                    ref_actor=ref_actor,
+                    optimizer=teacher_opt,
+                    device=dev,
+                    batch_size=args_cli.teacher_batch_size,
+                    seed=int(args_cli.seed) * 100003 + int(it),
+                    retention_weight=args_cli.teacher_retention_weight,
+                    anchor_coef=args_cli.teacher_anchor_coef,
+                    grad_clip=args_cli.teacher_grad_clip,
+                )
+                metrics.update({f"Teacher/{key}": float(value) for key, value in teacher_m.items()})
+                print(
+                    f"[RL-V3 TEACHER] iter {it:03d} updates={int(teacher_m['updates'])} "
+                    f"repair={int(teacher_m.get('repair_records', 0))} "
+                    f"retention={int(teacher_m.get('retention_records', 0))} "
+                    f"bc={teacher_m.get('repair_bc', 0.0):.4f}/{teacher_m.get('retention_bc', 0.0):.4f} "
+                    f"retention_anchor_mse={teacher_m.get('retention_anchor_mse', 0.0):.6f}",
+                    flush=True,
+                )
+
             # Periodic zero-noise deterministic evaluation on all steady-state courts
             if run_det_now:
                 det_m = _run_det_eval(args_cli.det_eval_steps, record=True)
+                if curriculum is not None:
+                    attempts, successes = det_m["serve_attempts"], det_m["clean_serves"]
+                    metrics.update(
+                        {
+                            "Curriculum/evaluated_stage": curriculum.stage,
+                            "Curriculum/attempts": attempts,
+                            "Curriculum/clean": successes,
+                        }
+                    )
+                    curriculum.observe(attempts, successes)
+                    bounds = curriculum_serve_bounds(curriculum.stage)
+                    spawn_cfg.serve_spawn_x, spawn_cfg.serve_spawn_y, spawn_cfg.serve_spawn_yaw = bounds
+                    metrics.update(curriculum.metrics())
                 det_own_u = det_m["own_out"] + det_m["own_net"] + det_m["own_onside"]
                 det_score = _compute_eval_score(
-                    det_m["win_v1"], det_m["win_v2"], det_m["shf"], det_m["dhf"], det_m["fall"], det_own_u
+                    det_m["win_v1"], det_m["win_v2"], det_m["shf"], det_m["dhf"], det_m["fall"], det_own_u, det_m["win_hist"]
                 )
                 metrics.update(
                     {
                         "DetEval/win_vs_v1": det_m["win_v1"],
                         "DetEval/win_vs_v2": det_m["win_v2"],
+                        "DetEval/hist_rallies": det_m["hist_rallies"],
                         "DetEval/win_vs_hist": det_m["win_hist"],
                         "DetEval/win_vs_self": det_m["win_self"],
                         "DetEval/fall_rate": det_m["fall"],
@@ -2789,11 +3339,32 @@ def main(env_cfg, _agent_cfg):
                         "DetEval/fh_miss_rate": det_m["fh_miss_rate"],
                         "DetEval/bh_miss_rate": det_m["bh_miss_rate"],
                         "DetEval/mean_rally_hits": det_m["hits"],
+                        "DetEval/length_rallies": det_m["length_rallies"],
+                        "DetEval/timeout_rallies": det_m["timeout_rallies"],
+                        "DetEval/max_rally_hits": det_m["max_rally_hits"],
+                        "DetEval/rallies_ge50": det_m["rallies_ge50"],
+                        "DetEval/rally_ge50_rate": det_m["rally_ge50_rate"],
+                        "DetEval/rallies_ge50_stable": det_m["rallies_ge50_stable"],
+                        "DetEval/rally_ge50_stable_rate": det_m["rally_ge50_stable_rate"],
+                        "DetEval/self_max_rally_hits": det_m["self_max_rally_hits"],
+                        "DetEval/self_rallies_ge50": det_m["self_rallies_ge50"],
+                        "DetEval/self_rally_ge50_rate": det_m["self_rally_ge50_rate"],
+                        "DetEval/self_rallies_ge50_stable": det_m["self_rallies_ge50_stable"],
+                        "DetEval/self_rally_ge50_stable_rate": det_m["self_rally_ge50_stable_rate"],
                         "DetEval/score": det_score,
                     }
                 )
+                if args_cli.placement_bonus != 0.0:
+                    for key, value in det_m.items():
+                        if key.startswith("placement_") and key != "placement_opponents":
+                            metrics[f"DetEval/{key}"] = float(value)
+                        elif key.startswith("opponent_"):
+                            metrics[f"DetEval/{key}"] = float(value)
+                    for name, group_metrics in det_m["placement_opponents"].items():
+                        for key, value in group_metrics.items():
+                            metrics[f"DetEval/{name}/{key}"] = float(value)
                 improved_tag = ""
-                if det_score > best_det_score:
+                if det_score > best_det_score and (not args_cli.fixed_init_benchmark or det_m["hist_rallies"] > 0):
                     best_det_score = det_score
                     _save_rl_ckpt(
                         log_dir / "model_best.pt",
@@ -2805,8 +3376,17 @@ def main(env_cfg, _agent_cfg):
                         metrics,
                         saveability_critic=saveability_critic,
                         coach_buff=coach_buff,
+                        teacher_opt=teacher_opt,
+                        teacher_source_sha256=teacher_source_sha256,
+                        teacher_pool_path=teacher_pool_path,
+                        ref_actor=ref_actor,
                     )
-                    if coach_champ_actor is not None and det_score > coach_champ_best_score:
+                    if (
+                        coach_champ_actor is not None
+                        and not args_cli.fixed_init_benchmark
+                        and not args_cli.rated_coach_checkpoint
+                        and det_score > coach_champ_best_score
+                    ):
                         coach_champ_best_score = det_score
                         coach_champ_actor.load_state_dict(student.state_dict(), strict=True)
                     improved_tag = " [NEW BEST]"
@@ -2814,6 +3394,13 @@ def main(env_cfg, _agent_cfg):
                     f" winC={100 * det_m['win_coach']:.1f}% lvl={coach_buff.coach_level:.2f}"
                     if (n_coach > 0 and coach_buff is not None)
                     else (f" winC={100 * det_m['win_coach']:.1f}%" if n_coach > 0 else "")
+                )
+                place_tag_d = (
+                    f" place={det_m['placement_score']:.3f} d={det_m['placement_d_open']:.2f}m "
+                    f"shotV={det_m['placement_outgoing_speed']:.2f}m/s "
+                    f"oppMove={det_m['opponent_travel_m']:.2f}m noRet={100 * det_m['opponent_forced_no_return_rate']:.1f}%"
+                    if args_cli.placement_bonus != 0.0
+                    else ""
                 )
                 print(
                     f"[RL-V3 DET-EVAL] iter {it:03d}/{args_cli.max_iterations} | rallies={int(det_m['rallies'])} "
@@ -2824,9 +3411,17 @@ def main(env_cfg, _agent_cfg):
                     f"fhSave={100 * det_m['fh_save_rate']:.1f}%(bh={100 * det_m['bh_save_rate']:.1f}%) "
                     f"fhMiss={100 * det_m['fh_miss_rate']:.1f}%(bh={100 * det_m['bh_miss_rate']:.1f}%) "
                     f"shf={100 * det_m['shf']:.2f}% dhf={100 * det_m['dhf']:.2f}% "
-                    f"hits={det_m['hits']:.2f} | score={det_score:.4f}{improved_tag}",
+                    f"hits={det_m['hits']:.2f} max={int(det_m['max_rally_hits'])} ge50={int(det_m['rallies_ge50'])} "
+                    f"selfMax={int(det_m['self_max_rally_hits'])} self50={int(det_m['self_rallies_ge50'])}"
+                    f"{place_tag_d} | score={det_score:.4f}{improved_tag}",
                     flush=True,
                 )
+
+            if args_cli.metrics_jsonl:
+                metrics_path = Path(args_cli.metrics_jsonl).expanduser().resolve()
+                metrics_path.parent.mkdir(parents=True, exist_ok=True)
+                with metrics_path.open("a", encoding="utf-8") as handle:
+                    handle.write(json.dumps({"iteration": int(it), **metrics}, sort_keys=True) + "\n")
 
             if sw_run is not None:
                 try:
@@ -2841,6 +3436,12 @@ def main(env_cfg, _agent_cfg):
                     f" aux={metrics['RL/aux_loss']:.3f}({100 * metrics['RL/aux_hit_acc']:.1f}%)" if need_aux else ""
                 )
                 shot_tag = f" clean={100 * metrics['RL/shot_clean_rate']:.1f}%" if use_shot_shaping else ""
+                place_tag = (
+                    f" place={metrics['Placement/score_mean']:.3f}"
+                    f"(d={metrics['Placement/d_open_mean']:.2f}m,v={metrics['Placement/v_req_mean']:.2f}m/s)"
+                    if args_cli.placement_bonus != 0.0
+                    else ""
+                )
                 sc_tag = ""
                 if saveability_critic is not None and "SaveCrit/auc_pi" in metrics:
                     v2_auc_s = f"/{metrics['SaveCrit/auc_v2']:.2f}" if "SaveCrit/auc_v2" in metrics else ""
@@ -2861,7 +3462,7 @@ def main(env_cfg, _agent_cfg):
                     f"fall={100 * ema_fall:.2f}% ownU={100 * ema_own_u:.1f}% shf={100 * ema_shf:.2f}% dhf={100 * ema_dhf:.2f}% | "
                     f"hits={ema_hits:.2f} ev={ev:.2f} upd={n_actor_upd:02d} kl={metrics['RL/approx_kl']:.4f} "
                     f"clip={100 * metrics['RL/clip_frac']:.1f}% lr={lr_act_now:.1e} "
-                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{aux_tag}{sc_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
+                    f"std={metrics['RL/std_leg']:.3f}/{metrics['RL/std_upper']:.3f}{shot_tag}{place_tag}{aux_tag}{sc_tag} | {dt_it:.1f}s ({el_m:.1f}m)",
                     flush=True,
                 )
 
@@ -2876,9 +3477,13 @@ def main(env_cfg, _agent_cfg):
                     metrics,
                     saveability_critic=saveability_critic,
                     coach_buff=coach_buff,
+                    teacher_opt=teacher_opt,
+                    teacher_source_sha256=teacher_source_sha256,
+                    teacher_pool_path=teacher_pool_path,
+                    ref_actor=ref_actor,
                 )
             if not in_warmup and it >= sched_start + 5:
-                score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall, ema_own_u)
+                score = _compute_eval_score(ema_win_v1, ema_win_v2, ema_shf, ema_dhf, ema_fall, ema_own_u, ema_win_hist)
                 if score > best_score:
                     best_score = score
                     _save_rl_ckpt(
@@ -2891,6 +3496,10 @@ def main(env_cfg, _agent_cfg):
                         metrics,
                         saveability_critic=saveability_critic,
                         coach_buff=coach_buff,
+                        teacher_opt=teacher_opt,
+                        teacher_source_sha256=teacher_source_sha256,
+                        teacher_pool_path=teacher_pool_path,
+                        ref_actor=ref_actor,
                     )
 
         final_ckpt = log_dir / "model_final.pt"
@@ -2904,6 +3513,10 @@ def main(env_cfg, _agent_cfg):
             metrics,
             saveability_critic=saveability_critic,
             coach_buff=coach_buff,
+            teacher_opt=teacher_opt,
+            teacher_source_sha256=teacher_source_sha256,
+            teacher_pool_path=teacher_pool_path,
+            ref_actor=ref_actor,
         )
         best_ckpt = log_dir / "model_best.pt"
         best_rl_ckpt = log_dir / "model_best_rl.pt"
@@ -2923,6 +3536,18 @@ def main(env_cfg, _agent_cfg):
                         "capture_courts": len(failure_capture_ids),
                         "max_event_steps": failure_pool.max_event_steps,
                         "stats": failure_pool.stats(),
+                    },
+                    "teacher_supervision": None
+                    if teacher_pool is None
+                    else {
+                        "path": teacher_pool_path,
+                        "source_checkpoint_sha256": teacher_source_sha256,
+                        "interval": args_cli.teacher_update_interval,
+                        "batch_size": args_cli.teacher_batch_size,
+                        "lr": args_cli.teacher_lr,
+                        "retention_weight": args_cli.teacher_retention_weight,
+                        "anchor_coef": args_cli.teacher_anchor_coef,
+                        "pool_summary": teacher_pool.summary(),
                     },
                     "final_metrics": metrics,
                     "export": meta,

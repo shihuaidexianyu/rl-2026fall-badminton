@@ -45,6 +45,7 @@ from badmintonlab_game.be2e_v3.failure_rewind import (
     warmup_gru_hidden_batch,
 )
 from badmintonlab_game.be2e_v3.rewards import (
+    dynamic_placement_reward,
     outgoing_shot_quality_reward,
     own_side_landing_loss,
     serve_height_margin_penalty,
@@ -107,6 +108,7 @@ class GrpoCounterfactualConfig:
     own_side_landing_penalty: float = -0.32
     fall_penalty: float = -1.20
     clean_shot_bonus: float = 0.16
+    placement_bonus: float = 0.0
     shot_net_margin_m: float = 0.42
     shot_net_margin_coef: float = -0.60
     shot_side_margin_m: float = 0.50
@@ -600,6 +602,11 @@ def run_vectorized_grpo_step(
     acc_fault_pen = torch.zeros(m, dtype=torch.float32, device=dev)
     acc_stab_pen = torch.zeros(m, dtype=torch.float32, device=dev)
     acc_smooth_pen = torch.zeros(m, dtype=torch.float32, device=dev)
+    placement_score_sum = 0.0
+    placement_reward_sum = 0.0
+    placement_d_open_sum = 0.0
+    placement_v_req_sum = 0.0
+    placement_eligible = 0
     prev_eps = torch.zeros((m, len(active_idx)), dtype=torch.float32, device=dev)
 
     reset_full = torch.zeros(n_envs, dtype=torch.bool, device=dev)
@@ -676,6 +683,7 @@ def run_vectorized_grpo_step(
             # Stability & fall detection (V6-identical thresholds)
             origins = base.scene.env_origins[:m]
             newly_fell = torch.zeros(m, dtype=torch.bool, device=dev)
+            learner_tilt = torch.zeros(m, dtype=torch.float32, device=dev)
             for s in (0, 1):
                 ms = (learner_side == s) & live_before
                 if not bool(ms.any().item()):
@@ -683,6 +691,7 @@ def run_vectorized_grpo_step(
                 rd = base._robots[s].data
                 h_rel = rd.root_pos_w[:m, 2] - origins[:, 2]
                 tilt = torch.acos((-rd.projected_gravity_b[:m, 2]).clamp(-1.0, 1.0))
+                learner_tilt = torch.where(ms, tilt, learner_tilt)
                 ang_vel_xy = rd.root_ang_vel_b[:m, :2].norm(dim=-1)
                 stab_s = stability_margin_penalty(
                     h_rel,
@@ -735,6 +744,13 @@ def run_vectorized_grpo_step(
                     out_margin_coef=cfg.shot_out_margin_coef,
                     own_side_coef=cfg.shot_own_side_coef,
                 )
+                est_z = torch.minimum(ball_z_before[hids], sh_loc[hids, 2])
+                valid_open_serve = (
+                    (base.initial_hitter[:m][hids] == learner_side[hids])
+                    & (base.hit_count[:m][hids, learner_side[hids]] == 1)
+                    & (base.hit_count[:m][hids, opp_side[hids]] == 0)
+                )
+                foul_imm = base.serve_height_fault[:m][hids] | base.double_hit_fault[:m][hids]
                 shot_rew = shot_rew + wide_save_bonus(
                     sh_p_c[:, 1],
                     shot_info["clean_legal"],
@@ -742,20 +758,28 @@ def run_vectorized_grpo_step(
                     backhand_bonus=cfg.wide_bh_save_bonus,
                 )
                 if cfg.serve_margin_coef != 0.0:
-                    ball_z_after = sh_loc[hids, 2]
-                    est_z = torch.minimum(ball_z_before[hids], ball_z_after)
-                    valid_open_serve = (
-                        (base.initial_hitter[:m][hids] == learner_side[hids])
-                        & (base.hit_count[:m][hids, learner_side[hids]] == 1)
-                        & (base.hit_count[:m][hids, opp_side[hids]] == 0)
-                    )
                     shot_rew = shot_rew + serve_height_margin_penalty(
                         valid_open_serve,
                         est_z,
                         safe_height=cfg.serve_margin_height,
                         coef=cfg.serve_margin_coef,
                     )
-                foul_imm = base.serve_height_fault[:m][hids] | base.double_hit_fault[:m][hids]
+                place_rew, place_info = dynamic_placement_reward(
+                    shot_info,
+                    feats[hids, 112:114],
+                    feats[hids, 117:119],
+                    est_z,
+                    learner_tilt[hids],
+                    (~valid_open_serve) & (~foul_imm) & (~fell[hids]),
+                    placement_bonus=cfg.placement_bonus,
+                )
+                shot_rew = shot_rew + place_rew
+                place_valid = place_info["eligible"]
+                placement_eligible += int(place_valid.sum().item())
+                placement_score_sum += float(place_info["placement_score"][place_valid].sum().item())
+                placement_reward_sum += float(place_rew.sum().item())
+                placement_d_open_sum += float(place_info["d_open"][place_valid].sum().item())
+                placement_v_req_sum += float(place_info["v_req"][place_valid].sum().item())
                 acc_shot_shaping[hids] += shot_rew
                 contacted[hids] = True
                 clean_shot[hids] = shot_info["clean_legal"] & (~foul_imm)
@@ -838,10 +862,7 @@ def run_vectorized_grpo_step(
     allow_prog = torch.tensor(
         [
             (c.failure_kind == "missed_return")
-            and (
-                (c.case_id in frontier_ids)
-                or (scores_by_id.get(c.case_id, {}).get("p_feas", 0.5) >= cfg.dead_thresh)
-            )
+            and ((c.case_id in frontier_ids) or (scores_by_id.get(c.case_id, {}).get("p_feas", 0.5) >= cfg.dead_thresh))
             for c in cases
         ],
         dtype=torch.bool,
@@ -970,6 +991,11 @@ def run_vectorized_grpo_step(
         "GRPO/fall_rate": float(fell_2d[:, 1:].float().mean().item()),
         "GRPO/mean_return": float(stoch_ret.mean().item()),
         "GRPO/rollout_steps": float(actual_steps),
+        "GRPO/placement_score": placement_score_sum / float(max(1, placement_eligible)),
+        "GRPO/placement_reward": placement_reward_sum / float(max(1, placement_eligible)),
+        "GRPO/placement_d_open": placement_d_open_sum / float(max(1, placement_eligible)),
+        "GRPO/placement_v_req": placement_v_req_sum / float(max(1, placement_eligible)),
+        "GRPO/placement_eligible": float(placement_eligible),
         "GRPO/elapsed_sec": float(elapsed),
         **ppo_metrics,
     }
