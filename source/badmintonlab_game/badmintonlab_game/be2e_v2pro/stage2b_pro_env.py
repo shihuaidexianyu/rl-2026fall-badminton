@@ -938,8 +938,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         pelvis_yaw = yaw_from_quat(data.body_link_quat_w[idx, self.waist_id])
         root_z_local = data.root_pos_w[idx, 2] - origins[:, 2]
         q_rel = data.joint_pos[idx] - self.contract.q_ready
-        foot_pos_w = data.body_link_pos_w[idx, self.foot_ids]
-        foot_vel_w = data.body_com_lin_vel_w[idx, self.foot_ids]
+        foot_pos_w = data.body_link_pos_w[idx][:, self.foot_ids]
+        foot_vel_w = data.body_com_lin_vel_w[idx][:, self.foot_ids]
         foot_z_local = foot_pos_w[..., 2] - origins[:, 2:3] - SOLE_OFFSET
         return build_stage2a_actor_obs(
             root_z_local=root_z_local,
