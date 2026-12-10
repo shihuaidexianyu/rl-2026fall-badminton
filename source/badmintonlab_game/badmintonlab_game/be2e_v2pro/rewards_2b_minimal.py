@@ -323,8 +323,8 @@ def compute_stage2b_minimal_rewards(
     if delta_a_leg is not None:
         prev_res = prev_delta_a_leg if prev_delta_a_leg is not None else torch.zeros_like(delta_a_leg)
         r_leg_res = dt * (
-            w.leg_residual_l2 * delta_a_leg.square().mean(dim=-1)
-            + w.leg_residual_rate * (delta_a_leg - prev_res).square().mean(dim=-1)
+            w.leg_residual_l2 * delta_a_leg.square().sum(dim=-1)
+            + w.leg_residual_rate * (delta_a_leg - prev_res).square().sum(dim=-1)
         )
     else:
         r_leg_res = torch.zeros_like(r_rate)

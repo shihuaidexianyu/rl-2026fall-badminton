@@ -225,10 +225,14 @@ def main() -> None:
         agent_cfg.algorithm.max_actor_lr = 4.5e-4
         agent_cfg.algorithm.desired_kl = 0.025
         agent_cfg.algorithm.max_kl = 0.060
+    elif use_leg_res:
+        agent_cfg.algorithm.max_actor_lr = 4.5e-4
+        agent_cfg.algorithm.desired_kl = 0.015
+        agent_cfg.algorithm.max_kl = 0.040
     else:
-        agent_cfg.algorithm.max_actor_lr = 3.5e-4 if not use_leg_res else 2.2e-4
-        agent_cfg.algorithm.desired_kl = 0.020 if not use_leg_res else 0.012
-        agent_cfg.algorithm.max_kl = 0.050 if not use_leg_res else 0.032
+        agent_cfg.algorithm.max_actor_lr = 3.5e-4
+        agent_cfg.algorithm.desired_kl = 0.020
+        agent_cfg.algorithm.max_kl = 0.050
 
     print(
         f"[{stage_tag}] reward={args_cli.reward_mode} envs={args_cli.num_envs} dt={env_cfg.sim.dt}x{env_cfg.decimation} "
@@ -247,12 +251,25 @@ def main() -> None:
         # Swap default flat MLP actor for Dual-Stream 1D-Conv Trajectory Encoder Actor & rebuild actor optimizer!
         dual_actor = V2ProStage2BFlatActor(action_dim=action_dim).to(raw_env.device)
         if use_dual_res and not args_cli.resume and not args_cli.init_checkpoint:
-            # Zero-init final linear layer so Iter-0 has EXACT parity with frozen Stage 2A-Pro + 2B-Pro!
+            # Warm-start 1D-Conv trajectory encoder + trunk.0..8 features from frozen Stage 2B base,
+            # and zero-init ONLY the final 128->25 linear head so Iter-0 has EXACT parity while learning 5-10x faster!
+            base_sd = torch.load(env_cfg.stage2b_base_checkpoint, map_location=raw_env.device, weights_only=False)["model_state_dict"]
+            enc_sd = {
+                k[len("actor.") :]: v
+                for k, v in base_sd.items()
+                if k.startswith("actor.") and not k.startswith("actor.core.trunk.9.")
+            }
+            missing, unexpected = dual_actor.load_state_dict(enc_sd, strict=False)
+            assert not unexpected, f"Unexpected keys warming Stage 2C encoder: {unexpected}"
             last_lin = dual_actor.core.trunk[-1]
             assert isinstance(last_lin, nn.Linear)
             nn.init.zeros_(last_lin.weight)
             nn.init.zeros_(last_lin.bias)
-            print(f"[{stage_tag}] Zero-initialized 25-D Dual-Stream residual output layer for Iter-0 parity", flush=True)
+            print(
+                f"[{stage_tag}] Warm-started Dual-Stream encoder from Stage 2B base ({len(enc_sd)} tensors) "
+                f"+ zero-initialized 128->25 residual head (missing={missing})",
+                flush=True,
+            )
 
         runner.alg.policy.actor = dual_actor
         runner.alg.actor_params = runner.alg.policy.actor_parameters()
