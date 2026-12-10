@@ -210,12 +210,18 @@ def test_2b_m3_early_high_smash_beats_wait_drop_low_and_smooth_high_serve():
     tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
     assert tot[0].item() > tot[1].item() + 4.0
 
-    # Smooth high-serve gradient strictly gentler than miss
-    kw_s = _base_2b_kwargs(2)
-    kw_s["is_serve"] = torch.tensor([True, True])
-    kw_s["high_serve_fault_new"] = torch.tensor([True, False])
-    kw_s["fault_new"] = torch.tensor([True, False])
-    kw_s["contact_z_w"] = torch.tensor([1.20, 0.0])
-    kw_s["miss_event"] = torch.tensor([False, True])
+    # Serve anti-hack ordering: high_fault(1.35m) < high_fault(1.20m) < legal_height_miss < legal_height_net << legal_in
+    kw_s = _base_2b_kwargs(4)
+    kw_s["is_serve"] = torch.ones(4, dtype=torch.bool)
+    kw_s["in_approach_window"] = torch.tensor([False, False, True, True])  # ball_z > 1.15m masked out!
+    kw_s["approach_step_score"] = torch.tensor([0.0, 0.0, 0.80, 1.00])
+    kw_s["high_serve_fault_new"] = torch.tensor([True, True, False, False])
+    kw_s["fault_new"] = torch.tensor([True, True, False, False])
+    kw_s["contact_z_w"] = torch.tensor([1.35, 1.20, 0.0, 0.95])
+    kw_s["miss_event"] = torch.tensor([False, False, True, False])
+    kw_s["legal_contact_new"] = torch.tensor([False, False, False, True])
+    kw_s["due_40"] = torch.tensor([False, False, False, True])
+    kw_s["pred_net_clear"] = torch.tensor([False, False, False, False])
+    kw_s["pred_land_in_opp"] = torch.tensor([False, False, False, False])
     tot_s, _, _, *_ = compute_stage2b_minimal_rewards(**kw_s)
-    assert tot_s[0].item() < 0.0 and tot_s[0].item() > tot_s[1].item()
+    assert tot_s[0].item() < tot_s[1].item() < tot_s[2].item() < tot_s[3].item() < 0.0

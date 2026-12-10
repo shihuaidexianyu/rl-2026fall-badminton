@@ -236,11 +236,14 @@ def compute_stage2b_minimal_rewards(
         + w.win_base * (letgo_clean_event & alive).float()
     )
 
-    # ONE global point_loss (-7.0) for all point-losing events (guarded single-pay per shot!);
-    # only high serve (>1.15m) gets a smooth height-lowering gradient strictly gentler than miss.
+    # ONE global point_loss (-8.0) for all point-losing events (guarded single-pay per shot!);
+    # high serve (>1.15m) gets a deep negative penalty (-6.5 - 8*overshoot_z) with zero approach credit above 1.15m
+    # so high-fault (-6.5..-8.9) is STRICTLY worse than legal-height swing attempts (-4.5..-2.3) while keeping a
+    # smooth height-lowering gradient down toward <1.15m!
     hi_f = high_serve_fault_new.bool()
+    hi_f_pay = hi_f & (~shot_fault_paid) if shot_fault_paid is not None else hi_f
     overshoot_z = (contact_z_w - w.serve_limit_z).clamp(0.0, 0.30)
-    hi_serve_pen = -(1.5 + 10.0 * overshoot_z) * hi_f.float()
+    hi_serve_pen = -(6.5 + 8.0 * overshoot_z) * hi_f_pay.float()
     serve_warn = RW.serve_height_warning_penalty(
         contact_z_w,
         legal_contact_new & is_serve & should_hit,
@@ -275,7 +278,7 @@ def compute_stage2b_minimal_rewards(
 
     # --- Head 1: Dual Static + Dynamic Homeostasis ---
     # Never pay ready-statue credit during the post-miss/post-fault termination tail!
-    fault_free = (~(shot_fault_paid | raw_point_loss)).float() if shot_fault_paid is not None else (~raw_point_loss).float()
+    fault_free = (~(shot_fault_paid | raw_point_loss | hi_f)).float() if shot_fault_paid is not None else (~(raw_point_loss | hi_f)).float()
     g_r = g_ready * alive_f * fault_free
     q_err_sq = (q_upper_actual - q_upper_ready).square().mean(dim=-1)
     pose_kern = 0.40 * RW.gauss(q_err_sq, 0.45) + 0.60 * RW.gauss(q_err_sq, 0.08)

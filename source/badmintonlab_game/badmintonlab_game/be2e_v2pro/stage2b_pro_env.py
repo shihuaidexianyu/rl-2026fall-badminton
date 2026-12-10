@@ -124,6 +124,12 @@ def make_stage2b_pro_env_cfg(
     cfg.task.offset_h_max = V2PRO_OFFSET_H_MAX
     cfg.task.rally_max_shots = (2, 4)
 
+    # Zero-accuracy-loss sensor trim: feet_contact & support_contact never read 20-substep history in Stage 2B-Pro
+    # (racket_contact & fall_contact keep full 20-substep 1ms history!).
+    if reward_mode == "minimal":
+        cfg.scene.feet_contact.history_length = 1
+        cfg.scene.support_contact.history_length = 1
+
     if num_envs >= 32768:
         cfg.sim.physx.gpu_max_rigid_patch_count = max(cfg.sim.physx.gpu_max_rigid_patch_count, 2**24)
         cfg.sim.physx.gpu_max_rigid_contact_count = max(cfg.sim.physx.gpu_max_rigid_contact_count, 2**25)
@@ -597,21 +603,30 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         data = self.robot.data
         n, dev = self.num_envs, self.device
 
+        # Strictly mask out illegal serve height (ball_z > 1.15m) at 1ms substep granularity so hovering/poking
+        # the falling serve above 1.15m earns ZERO approach credit (kills high-serve-fault reward farming!).
+        sub_ball_z = self._rec["ball_pos"][:, :, 2] - self.scene.env_origins[None, :, 2]
+        ball_z_now = self.shuttle.data.root_pos_w[:, 2] - self.scene.env_origins[:, 2]
+        serve_above_limit = self.is_serve_shot & (ball_z_now > 1.15)
+        sub_serve_illegal = self.is_serve_shot[None, :] & (sub_ball_z > 1.15)
+        eff_sub_rb_dist = torch.where(sub_serve_illegal, torch.full_like(self._sub_rb_dist, 9.9), self._sub_rb_dist)
+
         in_win = (
             self.ball_active
             & (~self.has_contact)
             & (~self.has_landed)
             & (~self.i_non_strike)
             & (~self._is_letgo_shot)
+            & (~serve_above_limit)
             & (self.intercept_t_imp <= tcfg.approach_window_s)
         )
-        step_min_d = self._sub_rb_dist.amin(dim=0)
+        step_min_d = eff_sub_rb_dist.amin(dim=0)
         self.min_rb_dist.copy_(torch.where(in_win, torch.minimum(self.min_rb_dist, step_min_d), self.min_rb_dist))
 
         sub_axis_x = RW.quat_axis_x(self._rec["racket_quat"])
         req_active = (self.required_face != 0) & (~self.is_serve_shot)
         free_score = RW.racket_target_step(
-            self._sub_rb_dist,
+            eff_sub_rb_dist,
             sub_axis_x,
             self.required_face,
             self.shot_target_normal,
@@ -621,7 +636,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             normal_sigma_wide=w.normal_sigma_wide,
         )
         correct_score, wrong_score = RW.racket_face_approach_step(
-            self._sub_rb_dist,
+            eff_sub_rb_dist,
             sub_axis_x,
             self.required_face,
             self.shot_target_normal,
@@ -782,7 +797,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         wrong_hit_now = legal_contact_new & (~self.is_serve_shot) & (~self.shot_face_match) & (~self._is_letgo_shot)
         self._shot_fault_paid |= (
             (due_40 & (~pred_land_in))
-            | (fault_new & (~high_serve_new) & (~self._is_letgo_shot))
+            | (fault_new & (~self._is_letgo_shot))
             | wrong_hit_now
             | (self.miss_event & (~self._is_letgo_shot))
             | letgo_touch
