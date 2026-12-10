@@ -731,6 +731,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
             oob_leave_total += leave_c
 
             _, _, terminated, truncated, _ = self.env.step(torch.cat((a_sent_0, a_sent_1), dim=-1))
+            self._on_substep_post_sim(still_active, prev_ball_x, tgt0, arc0, tgt1, arc1, terminated)
 
             frames_both = self._canonical_frames_both()
             for side in (0, 1):
@@ -897,6 +898,28 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         log["SP/win_vs_self"] = torch.tensor(self.pool.ema_win_self, device=self.device)
         log["SP/pool_size"] = torch.tensor(float(self.pool.num_active_snapshots), device=self.device)
         log["SP/macro_steps"] = torch.tensor(float(n_sub), device=self.device)
+        self._on_step_end(done_ids, macro_winner, macro_timeout, log)
         extras["log"] = log
         obs = self._refresh_hl_obs()
         return obs, learner_rew, learner_done, extras
+
+    def _on_substep_post_sim(
+        self,
+        still_active: torch.Tensor,
+        prev_ball_x: torch.Tensor,
+        tgt0: torch.Tensor,
+        arc0: torch.Tensor,
+        tgt1: torch.Tensor,
+        arc1: torch.Tensor,
+        terminated: torch.Tensor,
+    ) -> None:
+        """Optional subclass hook executed immediately after each 50 Hz physics substep."""
+
+    def _on_step_end(
+        self,
+        done_ids: torch.Tensor,
+        macro_winner: torch.Tensor,
+        macro_timeout: torch.Tensor,
+        log: dict[str, Any],
+    ) -> None:
+        """Optional subclass hook executed once per macro-step before returning logs/obs."""

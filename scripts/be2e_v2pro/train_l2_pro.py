@@ -57,6 +57,24 @@ parser.add_argument("--fine50hz_start_iter", type=int, default=0)
 parser.add_argument("--init_weights", default=None)
 parser.add_argument("--keep_checkpoints", type=int, default=8)
 parser.add_argument("--num_threads", type=int, default=16)
+parser.add_argument(
+    "--coach_fraction",
+    type=float,
+    default=0.0,
+    help="Fraction of courts routed to AdaptiveWeaknessCoach (e.g. 0.20 alongside 10%% RuleBase, 30%% Hist, 40%% Self).",
+)
+parser.add_argument(
+    "--coach_assist_alpha",
+    type=float,
+    default=0.70,
+    help="Post-contact ballistic precision blend for Coach shots only (0=off, 0.70=realizable precision sparring).",
+)
+parser.add_argument(
+    "--coach_max_assist_speed",
+    type=float,
+    default=28.0,
+    help="Strict upper speed clamp (m/s) on assisted Coach returns so shots stay inside real T1 physics.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -215,6 +233,14 @@ def main(env_cfg, agent_cfg):
     env_cfg.selfplay.receive_spawn_x = (-5.20, -1.60)
     env_cfg.selfplay.receive_spawn_y = (-1.80, 1.80)
     env_cfg.selfplay.receive_spawn_yaw = (-0.35, 0.35)
+    if args_cli.coach_fraction > 0.0:
+        c_frac = float(max(0.0, min(0.40, args_cli.coach_fraction)))
+        base_total = round(c_frac + 0.10, 4)
+        hist_frac = 0.30
+        self_frac = round(max(0.10, 1.0 - base_total - hist_frac), 4)
+        env_cfg.selfplay.frac_self = self_frac
+        env_cfg.selfplay.frac_hist = hist_frac
+        env_cfg.selfplay.frac_base = round(1.0 - self_frac - hist_frac, 4)
 
     log_root = os.path.abspath(os.path.join("logs", "rsl_rl", "v2pro_s4_l2_pro"))
     run_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + (f"_{agent_cfg.run_name}" if agent_cfg.run_name else "")
@@ -254,7 +280,8 @@ def main(env_cfg, agent_cfg):
     t_react = float(args_cli.t_react if args_cli.t_react is not None else s2b_infos.get("t_react", base_infos.get("t_react", 0.08)))
     print(
         f"[Stage4-V2Pro] courts={env_cfg.scene.num_envs} phase={args_cli.phase} v_reach={v_reach:.2f} t_react={t_react:.2f} "
-        f"dual_res={residual_actor is not None} -> {log_dir}",
+        f"dual_res={residual_actor is not None} coach_frac={args_cli.coach_fraction:.2f} "
+        f"coach_alpha={args_cli.coach_assist_alpha:.2f} -> {log_dir}",
         flush=True,
     )
 
@@ -271,6 +298,9 @@ def main(env_cfg, agent_cfg):
             selfplay_cfg=env_cfg.selfplay,
             v_reach=v_reach,
             t_react=t_react,
+            coach_fraction=args_cli.coach_fraction,
+            coach_assist_alpha=args_cli.coach_assist_alpha,
+            coach_max_assist_speed=args_cli.coach_max_assist_speed,
         )
         runner = ConsoleOnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=log_dir, device=agent_cfg.device)
         runner.alg.policy.set_std_bounds(

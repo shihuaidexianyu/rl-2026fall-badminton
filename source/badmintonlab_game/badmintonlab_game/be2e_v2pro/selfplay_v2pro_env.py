@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import torch
 
+from badmintonlab_game.be2e.pfsp_pool import MATCH_BASE
 from badmintonlab_game.be2e.tactical import canonicalize_pos, canonicalize_vel, canonicalize_yaw
 from badmintonlab_game.be2e_v2.obs_2b import (
     STAGE2B_ACTION_DIM,
@@ -27,6 +28,7 @@ from badmintonlab_game.be2e_v2.ready_anchor import READY_ROOT_Z
 from badmintonlab_game.be2e_v2.selfplay_v2_env import V2SelfPlayHierarchicalVecEnv, _quat_rotate_x
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 
+from .adaptive_coach import AdaptiveWeaknessCoach, compute_precision_assist_velocity
 from .continuous_intercept import TRAJ_STRIP_DIM, evaluate_continuous_intercept
 from .networks import STAGE2B_PRO_OPT_DIM, decode_v2pro_offset
 
@@ -36,11 +38,66 @@ _LEGACY_4H_SLICE: slice = STAGE2B_ACTOR_SLICES["intercepts_4h"]
 class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
     """5 Hz PFSP self-play tactical RL VecEnv driving frozen ``V2-Pro`` L0 + L1 (2A + 2B [+ 2C dual-res])."""
 
-    def __init__(self, *args, v_reach: float = 2.25, t_react: float = 0.08, **kwargs) -> None:
+    def __init__(
+        self,
+        *args,
+        v_reach: float = 2.25,
+        t_react: float = 0.08,
+        coach_fraction: float = 0.0,
+        coach_assist_alpha: float = 0.70,
+        coach_max_assist_speed: float = 28.0,
+        **kwargs,
+    ) -> None:
+        self.coach: AdaptiveWeaknessCoach | None = None
+        self._is_coach_court: torch.Tensor | None = None
         super().__init__(*args, **kwargs)
         self.v_reach = float(v_reach)
         self.t_react = float(t_react)
         self.latch_time_s = float(getattr(getattr(self.env.unwrapped.cfg, "selfplay", None), "latch_time_s", 0.35))
+        if coach_fraction > 0.0:
+            n_coach = min(int(round(self.court_count * float(coach_fraction))), int(self.pool.n_base))
+            if n_coach > 0:
+                self._is_coach_court = torch.zeros((self.court_count,), dtype=torch.bool, device=self.device)
+                self._is_coach_court[self.court_count - n_coach :] = True
+                self.coach = AdaptiveWeaknessCoach(
+                    self.court_count,
+                    self.device,
+                    assist_alpha=float(coach_assist_alpha),
+                    max_assist_speed_mps=float(coach_max_assist_speed),
+                )
+                self._coach_prev_hits = torch.zeros((self.court_count,), dtype=torch.long, device=self.device)
+                self._learner_shot_active = torch.zeros((self.court_count,), dtype=torch.bool, device=self.device)
+                self._learner_shot_tgt_equiv = torch.zeros((self.court_count, 2), device=self.device)
+
+    def _reset_wrapper_buffers(self, court_ids: torch.Tensor) -> None:
+        super()._reset_wrapper_buffers(court_ids)
+        if self.coach is not None and court_ids.numel() > 0:
+            self.coach.reset_courts(court_ids)
+            self._coach_prev_hits[court_ids] = 0
+            self._learner_shot_active[court_ids] = False
+
+    def _route_hl_actions(self, learner_actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        raw_p0, raw_p1 = super()._route_hl_actions(learner_actions)
+        if self.coach is None or self._is_coach_court is None:
+            return raw_p0, raw_p1
+        c_mask = (self.pool.match_type == MATCH_BASE) & self._is_coach_court
+        if not c_mask.any():
+            return raw_p0, raw_p1
+        c_ids = c_mask.nonzero(as_tuple=False).squeeze(-1)
+        opp_sides = 1 - self.pool.learner_side[c_ids]
+        hl_stack = torch.stack((self._hl_obs_sides[0], self._hl_obs_sides[1]), dim=1)
+        opp_obs = hl_stack[c_ids, opp_sides]
+        with torch.no_grad():
+            coach_raw = self.coach.act_raw(opp_obs, court_ids=c_ids, tie_sign=self.pool.tie_sign[c_ids]).to(
+                dtype=raw_p0.dtype
+            )
+        m0 = opp_sides == 0
+        m1 = opp_sides == 1
+        if m0.any():
+            raw_p0[c_ids[m0]] = coach_raw[m0]
+        if m1.any():
+            raw_p1[c_ids[m1]] = coach_raw[m1]
+        return raw_p0, raw_p1
 
     @torch.no_grad()
     def _step_v2_low_level_both(
@@ -112,6 +169,14 @@ class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
 
             should_hit = should_hit_raw & (~self._shot_has_contact[side])
             i_non_strike = ~should_hit
+            if self.coach is not None:
+                is_l_side = self.pool.learner_side == side
+                new_track = is_l_side & should_hit & (~is_serve) & (~self._learner_shot_active)
+                if new_track.any():
+                    self._learner_shot_active = self._learner_shot_active | new_track
+                    self._learner_shot_tgt_equiv = torch.where(
+                        new_track.unsqueeze(-1), -land_xy, self._learner_shot_tgt_equiv
+                    )
 
             anchor_xy = torch.where(should_hit.unsqueeze(-1), res["p_star"][:, :2], home_xy)
             anchor_t = torch.where(should_hit, res["t_star"], torch.full((self.court_count,), 2.5, device=self.device))
@@ -316,3 +381,123 @@ class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
             a_sent_sides.append(c.to_official_action(q_full))
 
         return a_sent_sides[0], a_sent_sides[1], incoming_counts, oob_leave_counts
+
+    @torch.no_grad()
+    def _on_substep_post_sim(
+        self,
+        still_active: torch.Tensor,
+        prev_ball_x: torch.Tensor,
+        tgt0: torch.Tensor,
+        arc0: torch.Tensor,
+        tgt1: torch.Tensor,
+        arc1: torch.Tensor,
+        terminated: torch.Tensor,
+    ) -> None:
+        if self.coach is None or self._is_coach_court is None:
+            return
+        base = self.unwrapped
+        origins = self._env_origins()
+        l_side = self.pool.learner_side
+        c_side = 1 - l_side
+        all_rows = self._all_court_ids
+
+        # 1. Coach post-contact realizable precision assist (STRICTLY on Coach courts & Coach's side after physical hit)
+        cur_c_hits = base.hit_count[all_rows, c_side]
+        coach_active = (self.pool.match_type == MATCH_BASE) & self._is_coach_court
+        coach_struck = (
+            still_active
+            & (~base.rally_resolved)
+            & (~terminated)
+            & coach_active
+            & (cur_c_hits > self._coach_prev_hits)
+        )
+        self._coach_prev_hits = torch.where(still_active, cur_c_hits, self._coach_prev_hits)
+
+        if coach_struck.any():
+            s_ids = coach_struck.nonzero(as_tuple=False).squeeze(-1)
+            sc_side = c_side[s_ids]
+            xy_sign = (1.0 - 2.0 * sc_side.float()).unsqueeze(-1)
+            scale3 = torch.cat((xy_sign, xy_sign, torch.ones_like(xy_sign)), dim=-1)
+
+            pos_w = self._shuttle.data.root_pos_w[s_ids] - origins[s_ids]
+            vel_w = self._shuttle.data.root_lin_vel_w[s_ids]
+            pos_c = pos_w * scale3
+            vel_c = vel_w * scale3
+
+            tgt_c = torch.where((sc_side == 0).unsqueeze(-1), tgt0[s_ids], tgt1[s_ids])
+            arc_c = torch.where(sc_side == 0, arc0[s_ids], arc1[s_ids])
+            self.coach.last_target_xy[s_ids] = tgt_c
+            self.coach.has_last_target[s_ids] = True
+            self.coach.resample_next_shot_target(s_ids)
+
+            if self.coach.assist_alpha > 0.0:
+                eligible = (vel_c[:, 0] > 0.5) & (pos_c[:, 0] < 0.0) & (pos_c[:, 2] > 0.25)
+                if eligible.any():
+                    e_ids = s_ids[eligible]
+                    e_scale = scale3[eligible]
+                    v_out_c, applied = compute_precision_assist_velocity(
+                        pos_c[eligible],
+                        vel_c[eligible],
+                        tgt_c[eligible],
+                        arc_c[eligible],
+                        assist_alpha=self.coach.assist_alpha,
+                        max_speed_mps=self.coach.max_assist_speed_mps,
+                    )
+                    n_att = int(eligible.sum().item())
+                    n_app = int(applied.sum().item())
+                    self.coach.record_assist_stats(
+                        n_att, n_app, v_out_c[applied].norm(dim=-1) if n_app > 0 else None
+                    )
+                    if n_app > 0:
+                        app_ids = e_ids[applied]
+                        v_out_w = v_out_c[applied] * e_scale[applied]
+                        ang_w = self._shuttle.data.root_ang_vel_w[app_ids]
+                        self._shuttle.write_root_velocity_to_sim(torch.cat((v_out_w, ang_w), dim=-1), env_ids=app_ids)
+
+        # 2. Unbiased 15-zone Learner conditional failure tracking across ALL courts
+        curr_x_w = self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]
+        l_sign = 1.0 - 2.0 * l_side.float()
+        l_crossed = (
+            still_active
+            & (~base.net_fault)
+            & (base.last_hitter == l_side)
+            & ((prev_ball_x * l_sign) <= 0.0)
+            & ((curr_x_w * l_sign) > 0.0)
+        )
+        succ = self._learner_shot_active & l_crossed
+        if succ.any():
+            self.coach.record_zone_trials(
+                self._learner_shot_tgt_equiv[succ],
+                torch.zeros((int(succ.sum().item()),), dtype=torch.bool, device=self.device),
+            )
+            self._learner_shot_active[succ] = False
+
+        newly_term = still_active & (base.rally_resolved | terminated)
+        fail = self._learner_shot_active & newly_term & (base.rally_loser == l_side)
+        if fail.any():
+            self.coach.record_zone_trials(
+                self._learner_shot_tgt_equiv[fail],
+                torch.ones((int(fail.sum().item()),), dtype=torch.bool, device=self.device),
+            )
+            self._learner_shot_active[fail] = False
+
+    @torch.no_grad()
+    def _on_step_end(
+        self,
+        done_ids: torch.Tensor,
+        macro_winner: torch.Tensor,
+        macro_timeout: torch.Tensor,
+        log: dict,
+    ) -> None:
+        if self.coach is None or self._is_coach_court is None:
+            return
+        if len(done_ids) > 0 and self.last_done_stats:
+            is_c_done = (self.pool.match_type[done_ids] == MATCH_BASE) & self._is_coach_court[done_ids]
+            l_sides = self.last_done_stats["learner_side"]
+            tout = self.last_done_stats["timeout"]
+            win = self.last_done_stats["winner"]
+            won = (~tout) & (win == l_sides)
+            lost = (~tout) & (win == (1 - l_sides))
+            self.coach.record_coach_match_outcomes(is_c_done, won, lost)
+        for k, v in self.coach.telemetry().items():
+            log[k] = torch.tensor(v, device=self.device)
