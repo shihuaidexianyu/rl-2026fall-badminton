@@ -1,18 +1,138 @@
-# BadmintonLab-Game (`V2-Pro`)
+# BadmintonLab-Game：Booster T1 人形机器人羽毛球控制系统
 
-Booster T1 人形羽毛球机器人 **V2-Pro 四级严格无环分层策略**（原生 `1 ms × 20` 物理，50 Hz 控制），支持一键训练、蒸馏与导出官方 `eval-play` 合规的单文件 TorchScript 模型（`policy.pt` + `player_cfg.py`），同时覆盖两套核心交付模型：
+本仓库是 Booster T1 人形机器人在仿真环境中打羽毛球的完整训练与导出代码。主分支（`main`）只保留了训练、导出和评测最终两套交付模型真正用到的代码与资产，其余早期探索版本均已归档在历史分支中。
 
-1. **Ranking 对战模型（`v2pro_ranking`）**：5 Hz `HL76-LNMLP` 战术大脑 + AlphaStar 式 PFSP 历史联赛 + 升级版 5 模式弱点狙击记忆教练（15 分区条件失分记忆 + 横纵反偏科蹲守 + 物理限速精度助力）。
-2. **8 分自对弈专项模型（`v2pro_coop_selfplay`）**：与 Ranking 版完全同构的 `HL76-LNMLP` 纯神经大脑（零硬编码规则大脑），通过监督蒸馏学入高弧居中合作连拍指令，官方原生 `eval-play` 实测 8/8 满贯（100% 合法发球、中位 17 拍、0.00% 跌倒）。
+整个系统运行在官方要求的 `1 ms` 物理仿真步长下（每 20 步物理仿真输出一次控制指令，即 50 Hz 控制频率），最终会导出为单个独立的模型文件（`policy.pt`）和一份环境配置文件（`player_cfg.py`），可以直接放入官方评测环境 `eval-play` 中运行，不需要依赖仓库里的任何源码。
 
 ---
 
-## 环境要求
+## 我们交付了哪两套模型？
 
-必须使用 **Isaac Lab 2.3.2** 和 **Isaac Sim 5.1.0**：
+为了同时在**竞技对战排名（Ranking）**和**8 分自对弈评测**两个场景下都拿到最好的表现，我们基于同一套底层运动控制能力，训练了两个不同风格的大脑，最终导出两套完全独立的端到端神经网络模型：
 
-- Python 3.11 / PyTorch 2.7
-- Isaac Lab 2.3.2 / Isaac Sim 5.1.0
+1. **竞技对战模型（`v2pro_ranking`）**
+   - **目标**：在真实双人对战中尽可能赢球。
+   - **特点**：大脑通过大规模自博弈强化学习训练而成，能够根据对手站位主动调动四个角落、控制球速与弧度、减少左右手防守短板，同时在防守极限球时保持身体平衡不摔倒。
+   - **512 场大样本评测成绩**（与前代模型在原生 1 ms 物理下独立对打，每组 256 回合）：
+     - 对阵前代分层基线 `V2`：胜率 **72.3%**
+     - 对阵前代端到端基线 `V8`：胜率 **78.1%**
+     - 左右手防守平衡度差距缩小至 **5.1 个百分点**，官方 `eval-play` 实测零报错、零发球违例。
+
+2. **8 分自对弈专项模型（`v2pro_coop_selfplay`）**
+   - **目标**：两台相同的机器人自己和自己对打时，发球稳、回球准、能连续对拉很多拍并且动作平稳不摔倒，稳定拿满 8 分自对弈评测的所有得分项。
+   - **特点**：和竞技对战模型使用**完全一样的神经网络结构**（没有任何手写规则替代大脑）。不同之处在于，它的大脑是通过监督学习训练出来的，专门学习发出合法、过网余量充足的球，并把每一拍都柔和地回向对手容易接住的中场区域。
+   - **官方 `eval-play` 实测成绩**（32 片场地 × 20 秒）：
+     - 8 项评分全部通过（**8 / 8**）
+     - 发球触球率 **100%**、合法发球过网率 **100%**（零发球超高/连击违例）
+     - **94.1%** 的回合能够连续对打 8 拍以上（中位数 **17 拍**，最高 **18 拍**），全程 **0.00% 跌倒**。
+
+---
+
+## 整体架构与网络设计
+
+直接用一个巨大的神经网络从零学习“看球、想战术、跑位、挥拍、保持站立”非常容易陷入局部最优，而且一旦改战术就得重头练走路。因此，我们把打羽毛球自然地拆成**四个分工明确、依次传递指令的模块**，总参数量约 **67.3 万**，单步推理只需要几毫秒。
+
+### 1. 推理时的完整数据流（从传感器观测到 23 个关节动作）
+
+```mermaid
+flowchart TD
+    Obs["环境原始观测 (115 维)\n自己姿态与关节 / 球拍位置 / 对手状态 / 羽毛球位置与速度"]
+    Canon["180 度换边统一坐标系\n无论站在哪半场，统一转成自己面向正前方\n左右半场完全对称，对称误差为 0"]
+
+    subgraph L0A["物理弹道预判模块 (无参数, 50 Hz)"]
+        Scan["基于空气阻力与重力的弹道推演\n计算球未来轨迹、预计落点与飞行时间\n判断来球是否会出界或下网"]
+    end
+
+    subgraph Brain["高层战术大脑 (纯神经网络, 5 Hz, 8.8 万参数)"]
+        BNet["多层感知机: 76 -> 256 -> 256 -> 6\n每层带 LayerNorm 与 ELU 激活\n输入: 近期双方跑动与球速历史 + 弹道摘要"]
+        BOut["输出 6 维战术意图\n目标落点 (tx, ty) / 击球弧度 / 回位点 (hx, hy) / 是否放球"]
+        BNet --> BOut
+    end
+
+    subgraph L0B["连续击球点规划模块 (无参数, 50 Hz)"]
+        Intercept["在 0.35 米到 2.00 米高度区间内寻找最顺手击球点\n最后 0.35 秒锁定目标防止临场犹豫\n提取击球点附近 5 帧局部轨迹带 (35 维) 与建议弓步高度"]
+    end
+
+    subgraph Upper["上半身挥拍与手脚配合网络 (50 Hz, 30.0 万参数)"]
+        Conv["时间分支: 两层一维卷积 (7 -> 32 -> 32)\n读取 5 帧局部球路曲线，压缩成 64 维特征"]
+        Body["主干网络: 多层感知机 (165 + 64) -> 512 -> 256 -> 128 -> 13\n结合全身状态与球路特征，决定引拍与挥拍"]
+        UOut["输出 13 维指令\n9 个上半身关节动作 (腰部与双臂)\n+ 4 维下半身微调指令 (前后左右偏移 / 转身 / 下蹲高度)"]
+        Conv --> Body --> UOut
+    end
+
+    subgraph Lower["下半身步法与平衡网络 (50 Hz, 28.5 万参数)"]
+        LNet["多层感知机: 160 -> 512 -> 256 -> 256 -> 12\n根据目标位置、朝向、骨盆高度与自身姿态\n自主完成冲刺、侧滑步、急停、弓步与抗推平衡"]
+        LOut["输出 12 个腿部关节动作 (双腿髋 / 膝 / 踝)"]
+        LNet --> LOut
+    end
+
+    Merge["合并 23 个关节控制目标 (含 2 个头部关节保持固定)\n送入官方仿真环境执行"]
+
+    Obs --> Canon
+    Canon --> Scan
+    Canon --> BNet
+    Scan --> BNet
+    Scan --> Intercept
+    BOut --> Intercept
+    Intercept --> Conv
+    Canon --> Body
+    UOut --> LNet
+    Intercept --> LNet
+    Canon --> LNet
+    UOut --> Merge
+    LOut --> Merge
+```
+
+### 2. 每一层到底在做什么？为什么要这样拆？
+
+- **换边坐标统一**：机器人可能会被分配到球场左侧，也可能在右侧。推理最开始就会把右侧的观测绕球场中心旋转 180 度，让网络永远以为“自己在左半场、面向右半场进攻”。这样神经网络不需要分别学两边的打法，天生保证换边后表现一模一样。
+- **物理弹道预判与连续击球点规划（无参数物理模块）**：羽毛球的空气阻力和重力规律是确定不变的，没必要让神经网络花大量算力去硬背抛物线。这个模块负责做两件纯物理的事：第一，提前算出这颗球会不会自己飞出界或下网，如果明确出界就直接提醒机器人放球回位；第二，在 `0.35 m ~ 2.00 m` 的连续高度范围内帮机器人挑出当前最容易打到的击球点，并把击球前后 5 个时间点的球路整理成一条局部轨迹，交给上半身网络去挥拍。
+- **高层战术大脑（5 Hz，约 8.8 万参数）**：人打羽毛球不需要每 0.02 秒就重新决定“这球打前场还是后场”，每 0.2 秒（5 Hz）做一次战术判断已经足够。大脑网络是一个三层全连接网络（`76 → 256 → 256 → 6`，带 LayerNorm），它看到双方最近一段时间的跑动趋势和羽毛球来势，只输出高层次的决策：**想把球打到对面哪里、用平抽还是高远球、打完以后准备退回哪里防守，以及这颗球要不要接**。
+- **上半身挥拍与手脚配合网络（50 Hz，约 30.0 万参数）**：这个网络包含两条信息通路。一条通路用两层一维卷积专门读入击球点附近 5 帧的羽毛球飞行轨迹，感受来球的速度和下坠弧度；另一条通路把这些球路特征和机器人自身的关节、球拍状态拼在一起，经过 `512 → 256 → 128` 的多层感知机，同时输出 **9 个上半身关节动作**（决定怎么挥拍）和 **4 个给下半身的微调偏置**（前后左右最多 `±0.90 m`、转身最多 `±95°`、高度微调 `±10 cm`）。这 4 个微调量很关键：它允许上半身在挥拍时主动招呼下半身侧身让出击球空间、或者下蹲救低球，真正实现手脚配合。
+- **下半身步法与平衡网络（50 Hz，约 28.5 万参数）**：专门管双腿的 12 个关节。它只听两个简单的要求——“跑到指定坐标并面向指定角度”、“把身体重心控制在指定高度”。不管上半身怎么猛烈挥拍，也不管突然急停或变向，下半身网络负责自己稳住重心、迈出流畅步法、不摔倒。
+
+---
+
+## 两套模型是如何一步步训练出来的？
+
+因为上下分层清晰，我们可以按“先学走路 → 再学挥拍 → 最后学打比赛”的顺序分阶段训练，每个阶段目标单一、收敛很快，而且底层运动能力可以同时复用到两套模型上。
+
+```mermaid
+flowchart LR
+    S1["第一阶段: 下半身运动底盘\n16,384 个并行环境, 450 轮\n只练全向冲刺、侧滑步、急停、\n蹲起弓步与抗推平衡"]
+    S2["第二阶段: 上半身挥拍与手脚配合\n8,192 个并行环境, 550 轮\n冻结腿部底盘，搭配全场地发球机\n练正反手、救低球与落点精度"]
+
+    S4A["第三阶段 A: 竞技对战大脑 (Ranking)\n8,192 个双人球场, 150 轮强化学习\n冻结上下半身，只训 5 Hz 战术大脑\n70% 历史对手池 + 30% 弱点记忆教练"]
+    S4B["第三阶段 B: 8 分自对弈大脑\n纯 CPU 监督学习, 约 5 秒完成\n用同一套大脑网络结构学习\n高弧、居中、稳定连拍的配合打法"]
+
+    ExpA["导出 Ranking 交付包\npolicy.pt + player_cfg.py"]
+    ExpB["导出 8 分自对弈交付包\npolicy.pt + player_cfg.py"]
+
+    S1 -->|"冻结腿部模型 (model_449.pt)"| S2
+    S2 -->|"冻结挥拍模型 (model_549.pt)"| S4A
+    S2 -->|"复用同一套身体底座"| S4B
+    S4A -->|"合并大脑 + 身体为单文件"| ExpA
+    S4B -->|"合并大脑 + 身体为单文件"| ExpB
+```
+
+### 为什么竞技对战大脑能越打越强？
+
+在第三阶段 A 训练竞技对战大脑时，只让机器人跟“当前自己”打很容易出现偏科（比如双方都只打正手，反手永远练不到）。我们在自博弈里加入了两套配合机制：
+
+1. **历史版本对手池（占 70% 对局）**：训练过程中会定期把大脑的快照存进历史对手池。每一轮都会优先多抽那些“当前模型胜率还不够高”的历史版本来对打，确保机器人学会新战术的同时，不会退化到打不过以前的自己。
+2. **弱点狙击记忆教练（占 30% 对局）**：另外三成球场里，对手是一位专门挑毛病的教练。教练会把球场划分成 15 个区域，实时统计机器人最近在哪些区域漏球最多、是不是习惯偏左或偏右站位，然后有针对性地把球回向机器人最难接的区域（并给教练施加符合物理速度上限的精度辅助，避免教练自己频频失误）。在这套机制下，模型在 150 轮训练里把左右手防守差距从 `18.8` 个百分点一路压到了 `5.1` 个百分点。
+
+---
+
+## 环境安装
+
+本仓库必须运行在官方指定版本环境下：
+
+- **Python**：3.11
+- **PyTorch**：2.7
+- **仿真平台**：Isaac Lab 2.3.2 / Isaac Sim 5.1.0
+
+在对应的 Python 虚拟环境中，以可编辑模式安装本仓库的核心包即可：
 
 ```bash
 python -m pip install -e source/badmintonlab_game
@@ -20,91 +140,119 @@ python -m pip install -e source/badmintonlab_game
 
 ---
 
-## V2-Pro 架构概览（总参数 672.8K，180° 换边对称误差 `0.00e+00`）
+## 代码目录说明
+
+主分支已经做过严格清理，只留下训练、导出和评测这两套模型真正用到的文件（共 146 个文件）：
 
 ```text
-原始 115-D 观测 ──▶ 180° 换边规范化
-  ├──▶ [L0-前] 客观 RK4 弹道扫描 + 界外/下网自动放球闸门 (50 Hz，无参数)
-  ├──▶ [L2 战术大脑] HL76-LNMLP (76→256→256→6，88.1K，5 Hz)
-  │       输出：目标落点 (tx, ty)、击球弧度 arc、回位中心 (hx, hy)、击球开关
-  ├──▶ [L0-后] 0.35~2.00 m 连续最优截击 + 0.35 s 末段锁存 + 5×7 局部轨迹带 + 联动弓步高度
-  ├──▶ [L1-2B 上半身] 双流 1D-Conv + LN-MLP (300.0K，50 Hz) -> 9 上半身关节 + 4 下半身偏置
-  └──▶ [L1-2A 下半身] LN-MLP (160→512→256→256→12，284.7K，50 Hz) -> 官方 23-D 关节目标
+BadmintonLab-Game/
+├── robots/T1/                                  # Booster T1 机器人模型文件（URDF 与 3D 网格）
+├── scripts/
+│   ├── be2e_v2pro/                             # 全部核心训练、蒸馏、导出与评测入口脚本
+│   │   ├── train_2a_pro.py                     # 第一阶段：下半身步法与平衡训练
+│   │   ├── train_2b_pro.py                     # 第二阶段：上半身挥拍与手脚配合训练
+│   │   ├── train_l2_pro.py                     # 第三阶段 A：竞技对战大脑自博弈训练
+│   │   ├── distill_coop_brain.py               # 第三阶段 B：8 分自对弈大脑监督学习
+│   │   ├── export_v2pro.py                     # 打包导出单个独立的 policy.pt 与 player_cfg.py
+│   │   ├── player_cfg_v2pro.py                 # 官方 eval-play 配置文件模板
+│   │   └── eval_coop_selfplay_8pt.py           # 1 ms 原生 8 分自对弈专项评测脚本
+│   └── rsl_rl/                                 # 训练命令行参数解析与控制台日志工具
+├── source/badmintonlab_game/badmintonlab_game/
+│   ├── assets/                                 # 球场与 Booster T1 机器人、电机延迟定义
+│   ├── be2e_v2pro/                             # 本架构核心代码（弹道规划、网络、奖励、教练、导出）
+│   ├── be2e_v2/ & be2e/ & skill/               # 复用的底层物理、观测构造、PPO 算法与工具库
+│   └── tasks/                                  # Isaac Lab 仿真环境与双人裁判注册
+└── tests/                                      # 20 项纯 CPU/CUDA 单元测试（数值一致性、对称性、教练等）
 ```
-
-### 核心代码布局
-- `source/badmintonlab_game/badmintonlab_game/be2e_v2pro/`：V2-Pro 核心模块（连续截击 `continuous_intercept.py` + Triton 加速、双流网络 `networks.py`、Stage 2A/2B 极简奖励与环境、Stage 4 自博弈环境 `selfplay_v2pro_env.py`、弱点狙击记忆教练 `adaptive_coach.py`、单文件 TorchScript 推理策略 `stage4_v2pro_policy.py`）。
-- `scripts/be2e_v2pro/`：全流程训练、蒸馏、导出与评测脚本。
-- `tests/test_v2pro_*.py`：20 项纯 CPU/CUDA 数值一致性、对称性、教练记忆、奖励体检与导出单测。
 
 ---
 
-## 训练与导出流程
+## 从头复现与导出命令
 
-### 1. Stage 1：下半身 12-DoF 运动底盘 (`2A-Pro`)
+### 1. 运行单元测试（验证环境与核心数学逻辑正常）
+
 ```bash
-python scripts/be2e_v2pro/train_2a_pro.py --headless \
-  --num_envs 16384 --max_iterations 450 --log_dir logs/v2pro/s1_2a_1ms
+pytest tests/ -q
 ```
 
-### 2. Stage 2：上半身挥拍 + 4D 手脚协同 (`2B-Pro`)
+### 2. 第一阶段：训练下半身运动底盘（约 450 轮）
+
+```bash
+python scripts/be2e_v2pro/train_2a_pro.py --headless \
+  --num_envs 16384 --max_iterations 450 \
+  --log_dir logs/v2pro/s1_2a_1ms
+```
+
+### 3. 第二阶段：冻结下半身，训练上半身挥拍与手脚配合（约 550 轮）
+
 ```bash
 python scripts/be2e_v2pro/train_2b_pro.py --headless \
   --stage2a_checkpoint logs/v2pro/s1_2a_1ms/model_449.pt \
-  --num_envs 8192 --max_iterations 550 --log_dir logs/v2pro/s2_2b_pro_1ms
+  --num_envs 8192 --max_iterations 550 \
+  --log_dir logs/v2pro/s2_2b_pro_1ms
 ```
 
-### 3. Stage 4A：Ranking 终极自博弈大脑（PFSP + 30% 升级版横纵弱点记忆教练）
+### 4A. 第三阶段 A：训练竞技对战大脑（Ranking，150 轮）
+
 ```bash
 python scripts/be2e_v2pro/train_l2_pro.py --headless \
   --stage2a_checkpoint logs/v2pro/s1_2a_1ms/model_449.pt \
   --stage2b_checkpoint logs/v2pro/s2_2b_pro_1ms/model_549.pt \
-  --phase selfplay --coach_fraction 0.30 --coach_assist_alpha 0.72 \
-  --coach_max_assist_speed 28.0 --serve_fault_penalty 0.35 \
-  --num_envs 8192 --max_iterations 150 --log_dir logs/v2pro/s4_l2_pro_1ms_final
+  --phase selfplay \
+  --coach_fraction 0.30 --coach_assist_alpha 0.72 --coach_max_assist_speed 28.0 \
+  --serve_fault_penalty 0.35 \
+  --num_envs 8192 --max_iterations 150 \
+  --log_dir logs/v2pro/s4_l2_pro_1ms_final
 ```
 
-### 4. Stage 4B：8 分自对弈纯神经大脑（监督蒸馏 `HL76-LNMLP`，~5 秒）
+### 4B. 第三阶段 B：训练 8 分自对弈纯神经大脑（约 5 秒）
+
 ```bash
 python scripts/be2e_v2pro/distill_coop_brain.py \
   --output logs/v2pro/s4_l2_coop_bc/model_coop_bc.pt
 ```
 
-### 5. 导出官方 `eval-play` 合规单文件交付包（`policy.pt` + `player_cfg.py`）
+### 5. 导出官方提交文件（`policy.pt` + `player_cfg.py`）
+
+导出脚本会自动把所有模块（换边对称、弹道计算、战术大脑、上下半身网络）编译进一个独立的 TorchScript 文件中，并自动校验导出前后的输出误差与 180 度换边对称误差（要求均为 `0.00e+00`）：
+
 ```bash
-# 导出 Ranking 版
+# 导出竞技对战模型（Ranking）
 python scripts/be2e_v2pro/export_v2pro.py \
   --stage2a_checkpoint logs/v2pro/s1_2a_1ms/model_449.pt \
   --stage2b_checkpoint logs/v2pro/s2_2b_pro_1ms/model_549.pt \
   --brain_checkpoint logs/v2pro/s4_l2_pro_1ms_final/model_149.pt \
-  --v_reach 1.70 --output outputs/submissions/v2pro_ranking/policy.pt
+  --v_reach 1.70 \
+  --output outputs/submissions/v2pro_ranking/policy.pt
 
-# 导出 8 分自对弈专项版
+# 导出 8 分自对弈专项模型
 python scripts/be2e_v2pro/export_v2pro.py \
   --stage2a_checkpoint logs/v2pro/s1_2a_1ms/model_449.pt \
   --stage2b_checkpoint logs/v2pro/s2_2b_pro_1ms/model_549.pt \
   --brain_checkpoint logs/v2pro/s4_l2_coop_bc/model_coop_bc.pt \
-  --v_reach 1.70 --output outputs/submissions/v2pro_coop_selfplay/policy.pt
+  --v_reach 1.70 \
+  --output outputs/submissions/v2pro_coop_selfplay/policy.pt
 ```
 
-### 6. 8 分自对弈 1ms 专项体检与单元测试
+### 6. 8 分自对弈专项评测
+
 ```bash
-pytest tests/test_v2pro_*.py -q
-python scripts/be2e_v2pro/eval_coop_selfplay_8pt.py --num_courts 64 --num_rallies 128 \
+python scripts/be2e_v2pro/eval_coop_selfplay_8pt.py \
+  --num_courts 64 --num_rallies 128 \
   --models Coop=outputs/submissions/v2pro_coop_selfplay/policy.pt
 ```
 
 ---
 
-## 仓库分支索引
+## 仓库分支说明
 
-| 分支 | 用途说明 |
+| 分支名称 | 用途说明 |
 |---|---|
-| `main` | **当前主线**：V2-Pro 完整工程（Ranking 自博弈 + 8 分自对弈纯神经大脑蒸馏 + 导出 + 评测） |
-| `archive/main-v6-e2e-gru` | 原本地 `main` 归档（V3–V6 纯端到端 GRU 时代主线） |
-| `archive/main-origin-20261128` | 原远端 `origin/main` 2026-11-28 文档节点归档 |
-| `archive/main-legacy-skill` | 早期 Skill 技能库分层主线归档 |
-| `archive/v1-v2-be2e-hierarchical` | V1/V2 早期 BE2E 分层基线归档（原 `be2e`） |
-| `archive/exp-v7-v8-failure-rewind` | V7/V8 失败回放与反事实探索分支归档（原 `feature/v3-failure-rewind`） |
-| `archive/exp-outcome-selfplay-grpo` | 结果导向 GRPO 自博弈探索分支归档（原 `feature/outcome-selfplay-grpo`） |
-| `archive/exp-bwf-short-serve` | BWF 发球短线规则实验分支归档（原 `be2e-bwf-serve`） |
+| `main` | **当前主分支**：精简后的最终工程，只保留训练、导出与评测两套交付模型真正用到的代码 |
+| `archive/main-v6-e2e-gru` | 历史归档：早期纯端到端循环网络（GRU）版本的主线代码 |
+| `archive/main-origin-20261128` | 历史归档：2026 年 11 月底的旧远端主分支快照 |
+| `archive/main-legacy-skill` | 历史归档：最早期的技能库分层方案 |
+| `archive/v1-v2-be2e-hierarchical` | 历史归档：第一代与第二代分层框架基线代码 |
+| `archive/exp-v7-v8-failure-rewind` | 历史归档：失败回放、反事实训练实验以及多维度临床评测与视频录制脚本 |
+| `archive/exp-outcome-selfplay-grpo` | 历史归档：基于回合结果的 GRPO 自博弈探索分支 |
+| `archive/exp-bwf-short-serve` | 历史归档：羽毛球短发球线规则实验分支 |
