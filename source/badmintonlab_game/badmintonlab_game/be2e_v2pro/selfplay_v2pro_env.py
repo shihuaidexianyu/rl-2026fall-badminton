@@ -454,8 +454,9 @@ class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
                         ang_w = self._shuttle.data.root_ang_vel_w[app_ids]
                         self._shuttle.write_root_velocity_to_sim(torch.cat((v_out_w, ang_w), dim=-1), env_ids=app_ids)
 
-        # 2. Unbiased 15-zone Learner conditional failure tracking across ALL courts
+        # 2. Unbiased 15-zone Learner conditional failure tracking + lateral attack bias tracking across ALL courts
         curr_x_w = self._shuttle.data.root_pos_w[:, 0] - origins[:, 0]
+        curr_y_w = self._shuttle.data.root_pos_w[:, 1] - origins[:, 1]
         l_sign = 1.0 - 2.0 * l_side.float()
         l_crossed = (
             still_active
@@ -464,6 +465,10 @@ class V2ProSelfPlayHierarchicalVecEnv(V2SelfPlayHierarchicalVecEnv):
             & ((prev_ball_x * l_sign) <= 0.0)
             & ((curr_x_w * l_sign) > 0.0)
         )
+        if l_crossed.any():
+            # Express Learner's outgoing lateral crossing coordinate in opponent/Coach's own canonical y frame
+            opp_canon_y = -(curr_y_w[l_crossed] * l_sign[l_crossed])
+            self.coach.record_learner_attack_y(opp_canon_y)
         succ = self._learner_shot_active & l_crossed
         if succ.any():
             self.coach.record_zone_trials(

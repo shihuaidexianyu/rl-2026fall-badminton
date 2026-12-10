@@ -87,6 +87,7 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
         self.macro_steps_min = int(getattr(sp, "macro_steps_min", self.macro_steps))
         self.macro_steps_max = int(getattr(sp, "macro_steps_max", self.macro_steps))
         self.win_reward = float(getattr(sp, "win_reward", 1.0))
+        self.serve_fault_extra_penalty = float(getattr(sp, "serve_fault_extra_penalty", 0.0))
         self.self_fall_penalty = float(getattr(sp, "self_fall_penalty", -0.15))
         self.fall_height_thresh = float(getattr(sp, "fall_height_thresh", 0.45))
         self.fall_tilt_rad = float(getattr(sp, "fall_tilt_rad", 1.25))
@@ -783,6 +784,9 @@ class V2SelfPlayHierarchicalVecEnv(VecEnv):
                         won = valid_res & (win_side == side)
                         lost = valid_res & (loser == side)
                         rew_sides[:, side] += self.win_reward * (won.float() - lost.float())
+                        if self.serve_fault_extra_penalty > 0.0:
+                            srv_flt_side = lost & (base.initial_hitter == side) & (~base.serve_legal[:, side])
+                            rew_sides[:, side] -= self.serve_fault_extra_penalty * srv_flt_side.float()
 
             macro_timeout |= newly_tout
             transition_steps.masked_fill_(newly_done, tick + 1)

@@ -75,6 +75,23 @@ parser.add_argument(
     default=28.0,
     help="Strict upper speed clamp (m/s) on assisted Coach returns so shots stay inside real T1 physics.",
 )
+parser.add_argument(
+    "--serve_fault_penalty",
+    type=float,
+    default=0.0,
+    help="Extra negative penalty (in win_reward=1.0 units, e.g. 0.35) strictly on own illegal serve faults.",
+)
+parser.add_argument(
+    "--extra_opponents",
+    nargs="*",
+    default=[],
+    help="Optional frozen Stage 4 / AlphaStar Exploiter checkpoints to inject into the PFSP pool at startup.",
+)
+parser.add_argument(
+    "--init_pool_from",
+    default=None,
+    help="Optional prior model_XX.pt (with sibling pfsp_pool_XX.pt) to seed the PFSP pool when warm-starting Phase-2.",
+)
 cli_args.add_rsl_rl_args(parser)
 AppLauncher.add_app_launcher_args(parser)
 args_cli, hydra_args = parser.parse_known_args()
@@ -233,6 +250,8 @@ def main(env_cfg, agent_cfg):
     env_cfg.selfplay.receive_spawn_x = (-5.20, -1.60)
     env_cfg.selfplay.receive_spawn_y = (-1.80, 1.80)
     env_cfg.selfplay.receive_spawn_yaw = (-0.35, 0.35)
+    if args_cli.serve_fault_penalty > 0.0:
+        env_cfg.selfplay.serve_fault_extra_penalty = float(args_cli.serve_fault_penalty)
     if args_cli.coach_fraction > 0.0:
         c_frac = float(max(0.0, min(0.40, args_cli.coach_fraction)))
         base_total = round(c_frac + 0.10, 4)
@@ -320,6 +339,17 @@ def main(env_cfg, agent_cfg):
                 [0.32, 0.32, 0.32, 0.25, 0.25, 0.45], list(HL_MIN_STD), list(HL_MAX_STD), reset_log_std=True
             )
             print(f"[Stage4-V2Pro] Warm-started from {args_cli.init_weights}", flush=True)
+            if args_cli.init_pool_from:
+                pool_payload = torch.load(args_cli.init_pool_from, map_location="cpu", weights_only=False)
+                pool_state, pool_source, _ = load_stage3_pool(args_cli.init_pool_from, pool_payload)
+                vec_env.pool.load_state_dict(pool_state)
+                # Fresh Phase-2 iteration counter starts at 0, so reset archive cursor & re-assign courts cleanly.
+                vec_env.pool.last_archive_iter = 0
+                vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
+                print(
+                    f"[Stage4-V2Pro] Seeded PFSP pool ({vec_env.pool.num_active_snapshots} snapshots) from {pool_source}",
+                    flush=True,
+                )
         elif agent_cfg.resume and args_cli.checkpoint:
             runner.load(args_cli.checkpoint)
             model_payload = torch.load(args_cli.checkpoint, map_location="cpu", weights_only=False)
@@ -327,6 +357,24 @@ def main(env_cfg, agent_cfg):
             vec_env.pool.load_state_dict(pool_state)
             resume_training_state = model_payload.get(TRAINING_STATE_KEY)
             runner.current_learning_iteration += 1
+            vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
+
+        if args_cli.extra_opponents:
+            for idx_op, opp_path in enumerate(args_cli.extra_opponents):
+                opp_payload = torch.load(opp_path, map_location=agent_cfg.device, weights_only=False)
+                opp_sd = opp_payload.get("model_state_dict", opp_payload)
+                opp_actor_sd = {k[len("actor.") :]: v for k, v in opp_sd.items() if k.startswith("actor.")}
+                if not opp_actor_sd:
+                    opp_actor_sd = opp_sd
+                hdims = infer_ln_mlp_hidden_dims(opp_actor_sd, prefix="")
+                in_d = int(opp_actor_sd["0.weight"].shape[1])
+                last_k = max(int(k.split(".")[0]) for k in opp_actor_sd if k.endswith(".weight"))
+                out_d = int(opp_actor_sd[f"{last_k}.weight"].shape[0])
+                opp_actor = build_ln_mlp(in_d, out_d, hdims).to(agent_cfg.device).eval()
+                opp_actor.load_state_dict(opp_actor_sd, strict=True)
+                tag = f"extra_{idx_op}_{Path(opp_path).stem}"
+                vec_env.pool.add_snapshot(opp_actor, iteration=0, tag=tag)
+                print(f"[Stage4-V2Pro] Injected frozen opponent '{tag}' into PFSP pool (size={vec_env.pool.num_active_snapshots})", flush=True)
             vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
             print(f"[Stage4-V2Pro] Resumed from {args_cli.checkpoint} (pool={pool_source})", flush=True)
 

@@ -40,7 +40,8 @@ MODE_WEAKNESS_SNIPER: int = 0
 MODE_OPEN_CORNER_PUNISHER: int = 1
 MODE_WRONG_FOOT: int = 2
 MODE_TWO_SHOT_DIAGONAL: int = 3
-MODE_PROBS: tuple[float, float, float, float] = (0.45, 0.25, 0.15, 0.15)
+MODE_ANTI_BIAS_CAMP: int = 4
+MODE_PROBS: tuple[float, float, float, float, float] = (0.35, 0.20, 0.15, 0.10, 0.20)
 
 
 def zone_index_from_target_xy(target_xy: torch.Tensor) -> torch.Tensor:
@@ -182,6 +183,9 @@ class AdaptiveWeaknessCoach(nn.Module):
         # Persistent weakness memory across rallies
         self.register_buffer("zone_loss_ema", torch.full((NUM_ZONES,), 0.50, device=self.device))
         self.register_buffer("zone_trials", torch.zeros((NUM_ZONES,), device=self.device))
+        # Tracks Learner's outgoing landing lateral bias (in Coach's half: y > 0 = Learner hit right/Coach left,
+        # y < 0 = Learner hit left/Coach right). Anti-bias camper stands on Learner's favorite flank!
+        self.learner_attack_y_ema: float = 0.0
         self.ema_win_vs_coach: float = 0.50
         self.assist_applied_total: int = 0
         self.assist_attempt_total: int = 0
@@ -191,6 +195,7 @@ class AdaptiveWeaknessCoach(nn.Module):
         self.register_buffer("court_mode", torch.zeros((self.num_courts,), dtype=torch.long, device=self.device))
         self.register_buffer("court_zone", torch.zeros((self.num_courts,), dtype=torch.long, device=self.device))
         self.register_buffer("court_jitter", torch.zeros((self.num_courts, 2), device=self.device))
+        self.register_buffer("court_camp_sign", torch.ones((self.num_courts,), device=self.device))
         self.register_buffer("last_target_xy", torch.zeros((self.num_courts, 2), device=self.device))
         self.last_target_xy[:, 0] = 3.50
         self.register_buffer("has_last_target", torch.zeros((self.num_courts,), dtype=torch.bool, device=self.device))
@@ -217,6 +222,19 @@ class AdaptiveWeaknessCoach(nn.Module):
         self.court_mode[court_ids] = modes
         self.court_zone[court_ids] = zones
         self.court_jitter[court_ids] = jitter
+        # Anti-bias flank camper: 70% camps directly on Learner's favorite attack flank (if |bias|>0.20m),
+        # 30% camps on the opposite flank so Learner MUST read opponent position on BOTH sides!
+        rand_sign = torch.where(torch.rand(m, device=self.device) < 0.5, 1.0, -1.0)
+        if abs(self.learner_attack_y_ema) > 0.20:
+            fav_sign = 1.0 if self.learner_attack_y_ema > 0.0 else -1.0
+            camp_sign = torch.where(
+                torch.rand(m, device=self.device) < 0.70,
+                torch.full((m,), fav_sign, device=self.device),
+                -torch.full((m,), fav_sign, device=self.device),
+            )
+        else:
+            camp_sign = rand_sign
+        self.court_camp_sign[court_ids] = camp_sign
         self.last_target_xy[court_ids, 0] = 3.50
         self.last_target_xy[court_ids, 1] = 0.0
         self.has_last_target[court_ids] = False
@@ -301,20 +319,40 @@ class AdaptiveWeaknessCoach(nn.Module):
         ty_3 = go_side * 1.98
         arc_3 = torch.where(go_back, torch.full_like(lx, 0.65), torch.full_like(lx, -0.35))
 
+        # Mode 4: Anti-Bias Flank Camper — camps wide on one side (70% on Learner's favorite spam corner),
+        # leaving the opposite corner wide open; immediately punishes predictable hits back into open corner!
+        tx_4 = torch.where(lx < 3.45, torch.full_like(lx, 5.60), torch.full_like(lx, 2.05))
+        ty_4 = open_side * 1.98
+        arc_4 = torch.where(lx < 3.45, torch.full_like(lx, 0.60), torch.full_like(lx, -0.30))
+
         tx = torch.where(
             modes == MODE_WEAKNESS_SNIPER,
             tx_0,
-            torch.where(modes == MODE_OPEN_CORNER_PUNISHER, tx_1, torch.where(modes == MODE_WRONG_FOOT, tx_2, tx_3)),
+            torch.where(
+                modes == MODE_OPEN_CORNER_PUNISHER,
+                tx_1,
+                torch.where(modes == MODE_WRONG_FOOT, tx_2, torch.where(modes == MODE_TWO_SHOT_DIAGONAL, tx_3, tx_4)),
+            ),
         )
         ty = torch.where(
             modes == MODE_WEAKNESS_SNIPER,
             ty_0,
-            torch.where(modes == MODE_OPEN_CORNER_PUNISHER, ty_1, torch.where(modes == MODE_WRONG_FOOT, ty_2, ty_3)),
+            torch.where(
+                modes == MODE_OPEN_CORNER_PUNISHER,
+                ty_1,
+                torch.where(modes == MODE_WRONG_FOOT, ty_2, torch.where(modes == MODE_TWO_SHOT_DIAGONAL, ty_3, ty_4)),
+            ),
         )
         arc = torch.where(
             modes == MODE_WEAKNESS_SNIPER,
             arc_0,
-            torch.where(modes == MODE_OPEN_CORNER_PUNISHER, arc_1, torch.where(modes == MODE_WRONG_FOOT, arc_2, arc_3)),
+            torch.where(
+                modes == MODE_OPEN_CORNER_PUNISHER,
+                arc_1,
+                torch.where(
+                    modes == MODE_WRONG_FOOT, arc_2, torch.where(modes == MODE_TWO_SHOT_DIAGONAL, arc_3, arc_4)
+                ),
+            ),
         )
 
         # Varied legal serves (alternating deep flicks & corner serves within official rules)
@@ -326,9 +364,15 @@ class AdaptiveWeaknessCoach(nn.Module):
         ty = torch.where(is_serve, srv_ty, ty).clamp(-2.30, 2.30)
         arc = torch.where(is_serve, srv_arc, arc).clamp(-1.0, 1.0)
 
-        # Balanced neutral Coach defense so rallies stay realistic & multi-shot
+        # Balanced neutral Coach defense for modes 0..3; deliberate flank camping for mode 4 (anti-bias unlock!)
         hx = torch.full_like(lx, -3.35)
-        hy = torch.where(opp_is_serve, torch.zeros_like(lx), (0.18 * ball_y).clamp(-0.65, 0.65))
+        hy_std = torch.where(opp_is_serve, torch.zeros_like(lx), (0.18 * ball_y).clamp(-0.65, 0.65))
+        hy_camp = torch.where(
+            opp_is_serve,
+            torch.zeros_like(lx),
+            (self.court_camp_sign[court_ids].to(dtype=dtype) * 1.35).clamp(-1.45, 1.45),
+        )
+        hy = torch.where(modes == MODE_ANTI_BIAS_CAMP, hy_camp, hy_std)
         intercept_score = torch.full_like(lx, 0.85)
         return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1), intercept_score
 
@@ -387,6 +431,14 @@ class AdaptiveWeaknessCoach(nn.Module):
             self.ema_win_vs_coach = (1.0 - self.ema_alpha) * self.ema_win_vs_coach + self.ema_alpha * w_rate
 
     @torch.no_grad()
+    def record_learner_attack_y(self, ball_y_in_opp_canon: torch.Tensor) -> None:
+        """Track where Learner consistently attacks laterally (expressed in opponent/Coach's own canonical y)."""
+        if ball_y_in_opp_canon.numel() == 0:
+            return
+        mean_y = float(ball_y_in_opp_canon.clamp(-2.5, 2.5).mean().item())
+        self.learner_attack_y_ema = (1.0 - self.ema_alpha) * self.learner_attack_y_ema + self.ema_alpha * mean_y
+
+    @torch.no_grad()
     def record_assist_stats(self, attempted: int, applied: int, applied_speeds: torch.Tensor | None = None) -> None:
         self.assist_attempt_total += int(attempted)
         self.assist_applied_total += int(applied)
@@ -416,4 +468,5 @@ class AdaptiveWeaknessCoach(nn.Module):
             "Coach/mid_loss_ema": float(ema[5:10].mean().item()),
             "Coach/back_loss_ema": float(ema[10:15].mean().item()),
             "Coach/top_weak_zone_id": float(top_z),
+            "Coach/learner_attack_y_ema": float(self.learner_attack_y_ema),
         }

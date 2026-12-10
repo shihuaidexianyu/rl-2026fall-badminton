@@ -8,6 +8,7 @@ from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.ball_state import net_height_at_y, preview_ball_trajectory_fast
 from badmintonlab_game.be2e.tactical import decode_tactical_action
 from badmintonlab_game.be2e_v2pro.adaptive_coach import (
+    MODE_ANTI_BIAS_CAMP,
     MODE_OPEN_CORNER_PUNISHER,
     MODE_TWO_SHOT_DIAGONAL,
     MODE_WEAKNESS_SNIPER,
@@ -102,6 +103,21 @@ def test_coach_four_tactical_modes_and_roundtrip_bounds() -> None:
     raw_srv = coach.act_raw(_make_hl_obs(lx=3.5, ly=0.0, is_serve=True, n=8), cids)
     tgt_s, _, _, _, _ = decode_tactical_action(raw_srv)
     assert (tgt_s[:, 0] >= 3.5).all() and (tgt_s[:, 0] <= 5.8).all() and (tgt_s[:, 1].abs() <= 2.2).all()
+
+    # 5. Anti-Bias Flank Camper: tracks Learner's favorite spam side & camps on it (leaving opposite flank wide open!)
+    coach_ab = AdaptiveWeaknessCoach(num_courts=256, device="cpu", ema_alpha=0.25)
+    for _ in range(15):
+        coach_ab.record_learner_attack_y(torch.full((32,), 1.5))  # Learner spams Coach's +y flank
+    assert coach_ab.learner_attack_y_ema > 1.0
+    all_ids = torch.arange(256)
+    coach_ab.reset_courts(all_ids)
+    # ~70% of courts camp on Learner's favorite (+y) flank, ~30% on opposite (-y) flank -> bilateral coverage!
+    pos_frac = float((coach_ab.court_camp_sign > 0).float().mean().item())
+    assert 0.55 <= pos_frac <= 0.85, f"Expected ~0.70 bias-camp ratio, got {pos_frac:.2f}"
+    coach_ab.court_mode[:] = MODE_ANTI_BIAS_CAMP
+    raw_ab = coach_ab.act_raw(_make_hl_obs(lx=3.5, ly=0.0, n=256), all_ids)
+    _, _, home_ab, _, _ = decode_tactical_action(raw_ab)
+    assert (home_ab[:, 1].abs() > 1.1).all()
 
 
 def test_precision_assist_respects_physical_envelope_and_improves_accuracy() -> None:
