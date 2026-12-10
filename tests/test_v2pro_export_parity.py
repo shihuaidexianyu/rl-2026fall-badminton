@@ -14,6 +14,7 @@ from badmintonlab_game.be2e_v2pro.continuous_intercept import (
 )
 from badmintonlab_game.be2e_v2pro.networks import V2ProBrainMLP, V2ProStage2BFlatActor
 from badmintonlab_game.be2e_v2pro.stage4_v2pro_policy import (
+    CoopRallyBrainV2Pro,
     RuleTacticalBrainV2Pro,
     Stage4V2ProHierarchicalPolicy,
 )
@@ -98,6 +99,7 @@ def test_stage4_v2pro_torchscript_parity_symmetry_and_all_modes(tmp_path):
 
     cases = [
         ("rule_2b", RuleTacticalBrainV2Pro().eval(), None, None, (0.0, 0.0, 0.0)),
+        ("coop_2b", CoopRallyBrainV2Pro().eval(), None, None, (0.0, 0.0, 0.0)),
         ("brain74_2c", V2ProBrainMLP().eval(), None, a2c, (0.25, 0.25, 0.25)),
         ("hl76_2c", None, hl76, a2c, (0.25, 0.25, 0.25)),
     ]

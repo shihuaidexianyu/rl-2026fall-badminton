@@ -28,6 +28,7 @@ from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, V2ActionContract
 from badmintonlab_game.be2e_v2pro.networks import V2ProBrainMLP, V2ProStage2BFlatActor
 from badmintonlab_game.be2e_v2pro.stage4_v2pro_policy import (
+    CoopRallyBrainV2Pro,
     RuleTacticalBrainV2Pro,
     Stage4V2ProHierarchicalPolicy,
 )
@@ -53,9 +54,22 @@ def _load_2b(ckpt_path: str) -> tuple[V2ProStage2BFlatActor, dict]:
     return actor.eval(), infos
 
 
-def _load_brain_or_hl76(ckpt_path: str | None) -> tuple[torch.nn.Module | None, torch.nn.Module | None, str]:
-    """Load either a 76-D Stage 4 PFSP LN-MLP (train_l2_pro.py), 74-D V2ProBrainMLP, or RuleTacticalBrainV2Pro."""
+def _load_brain_or_hl76(
+    ckpt_path: str | None,
+    *,
+    brain_mode: str = "rule",
+    coop_cfg: dict[str, float] | None = None,
+) -> tuple[torch.nn.Module | None, torch.nn.Module | None, str]:
+    """Load either a 76-D Stage 4 PFSP LN-MLP (train_l2_pro.py), 74-D V2ProBrainMLP, Rule, or CoopRally brain."""
     if not ckpt_path:
+        if brain_mode == "coop":
+            cfg = coop_cfg or {}
+            brain = CoopRallyBrainV2Pro(**cfg).eval()
+            desc = (
+                f"CoopRallyBrainV2Pro(stx={brain.serve_tx:.2f},sarc={brain.serve_arc:.2f},"
+                f"rtx={brain.rally_tx:.2f},rarc={brain.rally_arc:.2f},hx={brain.home_x:.2f})"
+            )
+            return brain, None, desc
         return RuleTacticalBrainV2Pro().eval(), None, "RuleTacticalBrainV2Pro"
     payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     sd = payload.get("model_state_dict", payload)
@@ -87,6 +101,20 @@ def main() -> None:
         default=None,
         help="Optional learned Stage 4 76-D PFSP actor or 74-D V2ProBrainMLP checkpoint; uses RuleTacticalBrainV2Pro if omitted.",
     )
+    parser.add_argument(
+        "--brain_mode",
+        choices=("rule", "coop"),
+        default="rule",
+        help="Fallback L2 brain when --brain_checkpoint is omitted: adversarial 'rule' or cooperative 'coop'.",
+    )
+    parser.add_argument("--coop_serve_tx", type=float, default=3.45)
+    parser.add_argument("--coop_serve_ty", type=float, default=0.0)
+    parser.add_argument("--coop_serve_arc", type=float, default=0.65)
+    parser.add_argument("--coop_rally_tx", type=float, default=3.45)
+    parser.add_argument("--coop_rally_arc", type=float, default=0.70)
+    parser.add_argument("--coop_home_x", type=float, default=-3.35)
+    parser.add_argument("--coop_opp_track_x", type=float, default=0.30)
+    parser.add_argument("--coop_opp_track_y", type=float, default=0.40)
     parser.add_argument("--v_reach", type=float, default=None, help="Override L0 v_reach (auto-read from Stage 2B infos or 2.25).")
     parser.add_argument("--t_react", type=float, default=None, help="Override L0 t_react (auto-read from Stage 2B infos or 0.08).")
     parser.add_argument("--output", required=True, help="Output TorchScript policy.pt path.")
@@ -117,7 +145,19 @@ def main() -> None:
 
     v_reach = float(args.v_reach if args.v_reach is not None else infos.get("v_reach", base_infos.get("v_reach", 2.25)))
     t_react = float(args.t_react if args.t_react is not None else infos.get("t_react", base_infos.get("t_react", 0.08)))
-    brain, hl76, brain_desc = _load_brain_or_hl76(args.brain_checkpoint)
+    coop_cfg = {
+        "serve_tx": args.coop_serve_tx,
+        "serve_ty": args.coop_serve_ty,
+        "serve_arc": args.coop_serve_arc,
+        "rally_tx": args.coop_rally_tx,
+        "rally_arc": args.coop_rally_arc,
+        "home_x": args.coop_home_x,
+        "opp_track_x": args.coop_opp_track_x,
+        "opp_track_y": args.coop_opp_track_y,
+    }
+    brain, hl76, brain_desc = _load_brain_or_hl76(
+        args.brain_checkpoint, brain_mode=args.brain_mode, coop_cfg=coop_cfg
+    )
     contract = V2ActionContract()
     policy = Stage4V2ProHierarchicalPolicy(
         stage2a_actor=actor_2a,
@@ -179,7 +219,7 @@ def main() -> None:
         "stage2a_checkpoint": os.path.abspath(args.stage2a_checkpoint),
         "stage2b_checkpoint": os.path.abspath(args.stage2b_checkpoint),
         "stage2b_base_checkpoint": os.path.abspath(base_2b_path) if base_2b_path else None,
-        "brain_checkpoint": os.path.abspath(args.brain_checkpoint) if args.brain_checkpoint else "RuleTacticalBrainV2Pro",
+        "brain_checkpoint": os.path.abspath(args.brain_checkpoint) if args.brain_checkpoint else brain_desc,
         "brain_arch": brain_desc,
         "v_reach": v_reach,
         "t_react": t_react,

@@ -111,6 +111,55 @@ class RuleTacticalBrainV2Pro(nn.Module):
         return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1)
 
 
+class CoopRallyBrainV2Pro(nn.Module):
+    """TorchScriptable cooperative self-play L2 brain optimized for the 8-point self-play rubric.
+
+    Instead of attacking open corners, both players cooperate as a stable harmonic rally oscillator:
+    - Legal, high-clearance, slow serves aimed straight into the partner's golden mid-court zone.
+    - Gentle, high-arc rally returns softly blended toward the partner's current position (contracting
+      back toward center) so neither player needs desperate lunges or high-torque sprints.
+    - Calm centered recovery to ``(home_x, 0.0)`` for upright athletic balance and long 3+ shot rallies.
+    """
+
+    def __init__(
+        self,
+        serve_tx: float = 3.45,
+        serve_ty: float = 0.0,
+        serve_arc: float = 0.65,
+        rally_tx: float = 3.45,
+        rally_arc: float = 0.70,
+        home_x: float = -3.35,
+        opp_track_x: float = 0.30,
+        opp_track_y: float = 0.40,
+    ) -> None:
+        super().__init__()
+        self.serve_tx = float(serve_tx)
+        self.serve_ty = float(serve_ty)
+        self.serve_arc = float(serve_arc)
+        self.rally_tx = float(rally_tx)
+        self.rally_arc = float(rally_arc)
+        self.home_x = float(home_x)
+        self.opp_track_x = float(opp_track_x)
+        self.opp_track_y = float(opp_track_y)
+
+    def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        opp_x = obs[:, 55] * 6.7
+        opp_y = obs[:, 56] * 2.6
+        is_serve = obs[:, 68] > 0.5
+
+        tx_rally = ((1.0 - self.opp_track_x) * self.rally_tx + self.opp_track_x * opp_x).clamp(2.95, 4.15)
+        ty_rally = (self.opp_track_y * opp_y).clamp(-0.65, 0.65)
+        arc_rally = torch.full_like(opp_x, self.rally_arc).clamp(-1.0, 1.0)
+
+        tx = torch.where(is_serve, torch.full_like(opp_x, self.serve_tx), tx_rally).clamp(2.40, 4.60)
+        ty = torch.where(is_serve, torch.full_like(opp_x, self.serve_ty), ty_rally).clamp(-0.90, 0.90)
+        arc = torch.where(is_serve, torch.full_like(opp_x, self.serve_arc), arc_rally).clamp(-1.0, 1.0)
+
+        hx = torch.full_like(opp_x, self.home_x).clamp(-4.60, -2.30)
+        hy = torch.zeros_like(opp_x)
+        return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1)
+
+
 class ZeroResidualActorV2Pro(nn.Module):
     """TorchScriptable no-op Stage 2C residual adapter."""
 
