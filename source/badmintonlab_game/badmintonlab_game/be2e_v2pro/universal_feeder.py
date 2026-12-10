@@ -72,6 +72,30 @@ class UniversalFeederCfg:
     dynamic_spawn_prob: float = 0.30
     dynamic_yaw_max_rad: float = 1.30  # +-74.5 deg
     dynamic_speed_range: tuple[float, float] = (0.15, 0.75)
+    # Stage 2C Whole-Body Match-Stretch profile: unlocks true 1.8-3.0m tight-net dives, wide-FH/BH stretches,
+    # and slightly over-limit heroic lunges instead of staying inside the cozy 1.70m Stage 2B comfort bubble!
+    stretch_profile: bool = False
+
+
+def make_stretch_feeder_cfg(
+    *,
+    cruise_avg_speed_mps: float = 2.40,
+    react_swing_s: float = 0.20,
+    edge_stretch_prob: float = 0.25,
+    edge_stretch_mult: float = 1.16,
+) -> UniversalFeederCfg:
+    """Match-realistic whole-body stretch feeder pushing slightly past current comfort reach."""
+    return UniversalFeederCfg(
+        # Heavily boost tight_net (22%), high_clear (16%), and all_court (18%) while keeping serves/letgo sharp!
+        archetype_weights=(0.22, 0.13, 0.13, 0.08, 0.16, 0.18, 0.10),
+        cruise_avg_speed_mps=float(cruise_avg_speed_mps),
+        react_swing_s=float(react_swing_s),
+        edge_stretch_prob=float(edge_stretch_prob),
+        edge_stretch_mult=float(edge_stretch_mult),
+        dynamic_spawn_prob=0.35,
+        dynamic_speed_range=(0.20, 1.05),
+        stretch_profile=True,
+    )
 
 
 def _uni(n: int, lo: float, hi: float, dev: torch.device, gen: torch.Generator | None) -> torch.Tensor:
@@ -89,11 +113,15 @@ def _select_reachable_target(
     *,
     court_bounds: tuple[float, float, float, float],
     k_cand: int = 24,
+    stretch_bias: bool = False,
     gen: torch.Generator | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select an in-court target inside ``box`` (falling back smoothly to reachable ring if box is beyond curriculum)."""
     n, dev, dtype = robot_xy.shape[0], robot_xy.device, robot_xy.dtype
-    desired_d = dist_lo + (dist_hi - dist_lo) * torch.rand(n, device=dev, generator=gen, dtype=dtype)
+    u_d = torch.rand(n, device=dev, generator=gen, dtype=dtype)
+    if stretch_bias:
+        u_d = u_d.clamp_min(1e-6).pow(0.55)
+    desired_d = dist_lo + (dist_hi - dist_lo) * u_d
 
     # Half candidates inside archetype's natural court box, half polar-ring around robot within full court
     k_box = k_cand // 2
@@ -103,9 +131,19 @@ def _select_reachable_target(
     by = box_y[0] + (box_y[1] - box_y[0]) * torch.rand((n, k_box), device=dev, generator=gen, dtype=dtype)
 
     ang = (torch.rand((n, k_ring), device=dev, generator=gen, dtype=dtype) * 2.0 - 1.0) * math.pi
-    # Bias half of ring candidates toward the requested FH/BH side when side != 0
+    # Bias half of ring candidates toward the requested FH/BH side when side != 0; in stretch_bias mode
+    # also steer toward the archetype's signature court zone so tight-net never falls back to behind-robot shots!
+    if stretch_bias:
+        box_cx = 0.5 * (box_x[0] + box_x[1])
+        box_cy = 0.5 * (box_y[0] + box_y[1])
+        to_box_ang = torch.atan2(box_cy - robot_xy[:, 1:2], box_cx - robot_xy[:, 0:1])
+        ang = torch.where(
+            torch.arange(k_ring, device=dev).unsqueeze(0) < (k_ring // 2),
+            to_box_ang + ang * 0.25,
+            ang,
+        )
     side_ang = robot_yaw.unsqueeze(1) + side.unsqueeze(1) * (math.pi / 2.0) + ang * 0.35
-    use_side = (side != 0).unsqueeze(1) & (torch.arange(k_ring, device=dev).unsqueeze(0) < (k_ring // 2))
+    use_side = (side != 0).unsqueeze(1) & (torch.arange(k_ring, device=dev).unsqueeze(0) >= (k_ring // 2) if stretch_bias else torch.arange(k_ring, device=dev).unsqueeze(0) < (k_ring // 2))
     ang = torch.where(use_side, side_ang, ang)
     r_d = dist_lo.unsqueeze(1) + (dist_hi - dist_lo).unsqueeze(1) * torch.rand(
         (n, k_ring), device=dev, generator=gen, dtype=dtype
@@ -125,8 +163,9 @@ def _select_reachable_target(
     is_box[:, :k_box] = True
 
     cost = (cand_d - desired_d.unsqueeze(1)).abs()
-    # Slight bonus (-0.35 m) for staying inside the archetype's signature court zone when reachable!
-    cost = cost - torch.where(is_box & in_reach, 0.35, 0.0)
+    # Bonus for staying inside the archetype's signature court zone when reachable!
+    box_bonus = 0.85 if stretch_bias else 0.35
+    cost = cost - torch.where(is_box & in_reach, box_bonus, 0.0)
     # Strongly penalize candidates outside curriculum max distance
     cost = cost + torch.where(in_reach, 0.0, 10.0 + (cand_d - dist_hi.unsqueeze(1)).clamp_min(0.0))
 
@@ -146,6 +185,7 @@ def sample_universal_badminton_feed(
     cur_receive_dist: float,
     *,
     robot_vel_xy: torch.Tensor | None = None,
+    opposite_quadrant_mask: torch.Tensor | None = None,
     cfg: UniversalFeederCfg = UniversalFeederCfg(),
     generator: torch.Generator | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -186,18 +226,40 @@ def sample_universal_badminton_feed(
     w = w / w.sum().clamp_min(1e-8)
     arch = torch.multinomial(w, n, replacement=True, generator=generator)
 
-    # Strict 50/50 FH/BH side assignment for non-body-jam hitting archetypes; side=0 for body-jam & let-go
+    # On chained 2nd+ rally shots (opposite_quadrant_mask), steer depth away from robot's current position:
+    # standing deep (x < -3.35) -> tight net drop; standing front (x >= -3.35) -> deep high clear!
+    if opposite_quadrant_mask is not None and bool(opposite_quadrant_mask.any()):
+        opp_q = opposite_quadrant_mask & (arch != ARCH_LETGO) & (arch != ARCH_BODY_JAM)
+        # 75% depth-flip + lateral-flip, 25% free variation
+        flip_depth = opp_q & (torch.rand(n, device=dev, generator=generator) < 0.75)
+        arch = torch.where(
+            flip_depth,
+            torch.where(
+                robot_xy[:, 0] < -3.35,
+                torch.full_like(arch, ARCH_TIGHT_NET),
+                torch.full_like(arch, ARCH_HIGH_CLEAR),
+            ),
+            arch,
+        )
+
+    # Strict 50/50 FH/BH side assignment (or opposite-flank flip on 2-shot transitions!)
     side = torch.where(
         torch.rand(n, device=dev, generator=generator) < 0.5,
         torch.ones(n, device=dev, dtype=dtype),
         -torch.ones(n, device=dev, dtype=dtype),
     )
+    if opposite_quadrant_mask is not None and bool(opposite_quadrant_mask.any()):
+        # Robot on left/BH (+y) -> feed right/FH (-y, side=-1 in robot heading frame); robot on right/FH (-y) -> feed +y (side=+1)
+        opp_lat = torch.where(robot_xy[:, 1] >= 0.0, -torch.ones_like(side), torch.ones_like(side))
+        flip_lat = opposite_quadrant_mask & (robot_xy[:, 1].abs() > 0.35) & (torch.rand(n, device=dev, generator=generator) < 0.80)
+        side = torch.where(flip_lat, opp_lat, side)
     is_body = arch == ARCH_BODY_JAM
     is_letgo = arch == ARCH_LETGO
     side = torch.where(is_body | is_letgo, torch.zeros_like(side), side)
 
     d_hi_val = max(0.45, float(cur_receive_dist))
-    dist_lo = torch.full((n,), 0.15, device=dev, dtype=dtype)
+    stretch = bool(cfg.stretch_profile)
+    dist_lo = torch.full((n,), 0.65 if stretch else 0.15, device=dev, dtype=dtype)
     dist_hi_curr = torch.full((n,), d_hi_val, device=dev, dtype=dtype)
     # Shift reach center slightly along carry-over momentum when robot spawns moving (prevents unfair opposite bullets!)
     reach_xy = robot_xy if robot_vel_xy is None else (robot_xy + 0.25 * robot_vel_xy)
@@ -231,30 +293,35 @@ def sample_universal_badminton_feed(
     if m0.any():
         idx = m0.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        tf0 = _uni(k, 0.55, 1.05, dev, generator)
-        d0_hi = _r_reach(tf0, idx, cap=2.20)
+        tf0 = _uni(k, 0.78, 1.32, dev, generator) if stretch else _uni(k, 0.55, 1.05, dev, generator)
+        if stretch:
+            # Real back-to-front drop from opp court gives ~1.0-1.4s when robot is deep behind -3.5m!
+            tf0 = torch.where(reach_xy[idx, 0] < -3.50, tf0.clamp_min(1.02), tf0)
+        d0_hi = _r_reach(tf0, idx, cap=3.35 if stretch else 2.20)
         tx, ty = _select_reachable_target(
-            reach_xy[idx], robot_yaw[idx], (-2.30, -0.25), (-2.58, 2.58),
-            dist_lo[idx], d0_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            reach_xy[idx], robot_yaw[idx], (-2.20, -0.30), (-2.55, 2.55),
+            dist_lo[idx].clamp_max(d0_hi * 0.55), d0_hi, side[idx],
+            court_bounds=cfg.court_bounds, stretch_bias=stretch, gen=generator,
         )
         tz = _uni(k, 0.38, 1.05, dev, generator)
-        sx = _uni(k, 0.35, 1.90, dev, generator)
+        sx = _uni(k, 0.35, 2.10 if stretch else 1.90, dev, generator)
         sy = _uni(k, -2.55, 2.55, dev, generator)
-        sz = _uni(k, 0.55, 1.75, dev, generator)
+        sz = _uni(k, 0.55, 1.80, dev, generator)
         start[idx] = torch.stack((sx, sy, sz), dim=-1)
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
         t_flight[idx] = tf0
 
-    # ---- Archetype 1: Fast Flat Drive (true blistering speed, reach-coupled to frozen chassis!) ----
+    # ---- Archetype 1: Fast Flat Drive (true blistering speed, reach-coupled to chassis!) ----
     m1 = arch == ARCH_FAST_DRIVE
     if m1.any():
         idx = m1.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        tf1 = _uni(k, 0.42, 0.78, dev, generator)
-        d1_hi = _r_reach(tf1, idx, cap=1.45)
+        tf1 = _uni(k, 0.52, 0.96, dev, generator) if stretch else _uni(k, 0.42, 0.78, dev, generator)
+        d1_hi = _r_reach(tf1, idx, cap=2.45 if stretch else 1.45)
         tx, ty = _select_reachable_target(
             reach_xy[idx], robot_yaw[idx], (-5.80, -1.10), (-2.58, 2.58),
-            dist_lo[idx], d1_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            dist_lo[idx].clamp_max(d1_hi * 0.55), d1_hi, side[idx],
+            court_bounds=cfg.court_bounds, stretch_bias=stretch, gen=generator,
         )
         tz = _uni(k, 0.75, 1.65, dev, generator)
         sx = _uni(k, 1.10, 4.60, dev, generator)
@@ -264,16 +331,17 @@ def sample_universal_badminton_feed(
         target[idx] = torch.stack((tx, ty, tz), dim=-1)
         t_flight[idx] = tf1
 
-    # ---- Archetype 2: Power Steep Smash (true blistering speed, reach-coupled to frozen chassis!) ----
+    # ---- Archetype 2: Power Steep Smash (true blistering speed, reach-coupled to chassis!) ----
     m2 = arch == ARCH_POWER_SMASH
     if m2.any():
         idx = m2.nonzero(as_tuple=False).squeeze(-1)
         k = len(idx)
-        tf2 = _uni(k, 0.40, 0.72, dev, generator)
-        d2_hi = _r_reach(tf2, idx, cap=1.35)
+        tf2 = _uni(k, 0.48, 0.88, dev, generator) if stretch else _uni(k, 0.40, 0.72, dev, generator)
+        d2_hi = _r_reach(tf2, idx, cap=2.35 if stretch else 1.35)
         tx, ty = _select_reachable_target(
             reach_xy[idx], robot_yaw[idx], (-5.80, -1.30), (-2.58, 2.58),
-            dist_lo[idx], d2_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            dist_lo[idx].clamp_max(d2_hi * 0.55), d2_hi, side[idx],
+            court_bounds=cfg.court_bounds, stretch_bias=stretch, gen=generator,
         )
         tz = _uni(k, 0.42, 1.25, dev, generator)
         sx = _uni(k, 1.60, 5.60, dev, generator)
@@ -311,7 +379,7 @@ def sample_universal_badminton_feed(
         d4_lo = (0.50 * d4_hi).clamp_min(0.15)
         tx, ty = _select_reachable_target(
             reach_xy[idx], robot_yaw[idx], (-6.65, -3.60), (-2.58, 2.58),
-            d4_lo, d4_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            d4_lo, d4_hi, side[idx], court_bounds=cfg.court_bounds, stretch_bias=stretch, gen=generator,
         )
         tz = _uni(k, 1.05, 1.92, dev, generator)
         sx = _uni(k, 0.45, 6.65, dev, generator)
@@ -332,7 +400,7 @@ def sample_universal_badminton_feed(
         tx, ty = _select_reachable_target(
             reach_xy[idx], robot_yaw[idx], (cfg.court_bounds[0], cfg.court_bounds[1]),
             (cfg.court_bounds[2], cfg.court_bounds[3]),
-            d5_lo, d5_hi, side[idx], court_bounds=cfg.court_bounds, gen=generator,
+            d5_lo, d5_hi, side[idx], court_bounds=cfg.court_bounds, stretch_bias=stretch, gen=generator,
         )
         tz = _uni(k, 0.38, 1.92, dev, generator)
         sx = _uni(k, 0.40, 6.70, dev, generator)
