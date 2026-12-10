@@ -117,6 +117,9 @@ class Stage2BMinimalRewardWeights:
 
     # --- Head 2: Minimal Motor Protection (zero Sim2Real speed drag) ---
     action_rate: float = -0.02
+    leg_action_rate: float = -0.04
+    ready_leg_pose: float = 1.5
+    ready_leg_still: float = 0.5
     hard_limit_q: float = -0.30
     hard_limit_margin_frac: float = 0.04
     leg_residual_l2: float = -0.35
@@ -182,6 +185,11 @@ def compute_stage2b_minimal_rewards(
     delta_a_leg: torch.Tensor | None = None,
     prev_delta_a_leg: torch.Tensor | None = None,
     hard_limit_excess_leg: torch.Tensor | None = None,
+    a_leg: torch.Tensor | None = None,
+    prev_a_leg: torch.Tensor | None = None,
+    q_leg_actual: torch.Tensor | None = None,
+    q_leg_ready: torch.Tensor | None = None,
+    qd_leg: torch.Tensor | None = None,
     **_unused,
 ) -> tuple[
     torch.Tensor,
@@ -298,6 +306,13 @@ def compute_stage2b_minimal_rewards(
         + w.ready_upper_still * RW.gauss(qd_sq, 0.25)
         + w.ready_offset_zero * RW.gauss(offset_sq, 0.15)
     )
+    if q_leg_actual is not None and q_leg_ready is not None:
+        q_leg_err_sq = (q_leg_actual - q_leg_ready).square().mean(dim=-1)
+        qd_leg_sq = qd_leg.square().mean(dim=-1) if qd_leg is not None else torch.zeros_like(q_leg_err_sq)
+        r_ready_upper = r_ready_upper + dt * g_r * (
+            w.ready_leg_pose * RW.gauss(q_leg_err_sq, 0.20)
+            + w.ready_leg_still * RW.gauss(qd_leg_sq, 0.25)
+        )
 
     in_brake = (anchor_dist < w.foot_com_brake_dist_m) | (g_ready > 0.10)
     back_gate = (in_brake | (trunk_pitch_rad < w.foot_com_back_pitch_rad)).float()
@@ -326,6 +341,10 @@ def compute_stage2b_minimal_rewards(
             w.leg_residual_l2 * delta_a_leg.square().sum(dim=-1)
             + w.leg_residual_rate * (delta_a_leg - prev_res).square().sum(dim=-1)
         )
+    elif a_leg is not None:
+        prev_al = prev_a_leg if prev_a_leg is not None else a_leg
+        # Whole-body joint unfreeze: smooth leg action rate ONLY (zero amplitude penalty on full running stride!).
+        r_leg_res = dt * w.leg_action_rate * (a_leg - prev_al).square().mean(dim=-1)
     else:
         r_leg_res = torch.zeros_like(r_rate)
 

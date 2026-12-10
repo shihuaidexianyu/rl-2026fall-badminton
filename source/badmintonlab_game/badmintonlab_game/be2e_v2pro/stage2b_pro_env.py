@@ -33,10 +33,11 @@ from badmintonlab_game.be2e_v2.obs_2b import (
     decode_dual_residual,
     decode_leg_residual,
 )
-from badmintonlab_game.be2e_v2.ready_anchor import DEFAULT_ROOT_Z, READY_PITCH_RAD, READY_ROOT_Z
+from badmintonlab_game.be2e_v2.obs_v2 import build_stage2a_actor_obs
+from badmintonlab_game.be2e_v2.ready_anchor import DEFAULT_ROOT_Z, READY_PITCH_RAD, READY_ROOT_Z, SOLE_OFFSET
 from badmintonlab_game.be2e_v2.rewards_2a import RewardStatsTracker
 from badmintonlab_game.be2e_v2.rewards_2b import STAGE2B_GROUP_NAMES
-from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi
+from badmintonlab_game.skill.contract import world_to_heading, wrap_to_pi, yaw_from_quat
 from badmintonlab_game.tasks.direct.t1_be2e_v2.stage2b_cfg import (
     SUBTASK_2B_RALLY,
     SUBTASK_2B_SERVE,
@@ -49,17 +50,24 @@ from .continuous_intercept import (
     compute_height_linked_pelvis_z,
     evaluate_continuous_intercept,
 )
-from .universal_feeder import UniversalFeederCfg, sample_universal_badminton_feed, sample_universal_serve
+from .universal_feeder import (
+    UniversalFeederCfg,
+    make_stretch_feeder_cfg,
+    sample_universal_badminton_feed,
+    sample_universal_serve,
+)
 from .networks import (
     STAGE2B_PRO_ACTOR_DIM,
     STAGE2B_PRO_BODY_DIM,
     STAGE2B_PRO_CRITIC_DIM,
     STAGE2B_PRO_OPT_DIM,
+    STAGE2C_JOINT_OBS_DIM,
     V2PRO_OFFSET_H_MAX,
     V2PRO_OFFSET_H_MIN,
     V2PRO_OFFSET_MAX_XY,
     V2PRO_OFFSET_MAX_YAW,
     V2ProStage2BFlatActor,
+    V2ProWholeBodyJointActor,
     decode_v2pro_offset,
 )
 from .rewards_2b_minimal import (
@@ -83,6 +91,9 @@ def make_stage2b_pro_env_cfg(
     offset_residual_scale: float = 0.0,
     feeder_cruise_speed: float = 1.75,
     feeder_react_s: float = 0.32,
+    joint_whole_body: bool = False,
+    stretch_profile: bool = False,
+    v_reach_l0: float | None = None,
 ) -> T1Be2eV2Stage2BEnvCfg:
     """Create production strictly-1ms Stage 2B-Pro / 2C-Pro env config."""
     cfg = T1Be2eV2Stage2BEnvCfg()
@@ -92,10 +103,12 @@ def make_stage2b_pro_env_cfg(
     cfg.leg_residual_scale = float(leg_residual_scale)
     cfg.upper_residual_scale = float(upper_residual_scale)
     cfg.offset_residual_scale = float(offset_residual_scale)
+    cfg.joint_whole_body = bool(joint_whole_body)
+    cfg.stretch_profile = bool(stretch_profile)
 
-    use_2c = bool(stage2b_base_checkpoint) or (leg_residual_scale > 0.0)
+    use_2c = bool(joint_whole_body) or bool(stage2b_base_checkpoint) or (leg_residual_scale > 0.0)
     cfg.action_space = STAGE2C_ACTION_DIM if use_2c else STAGE2B_ACTION_DIM
-    cfg.observation_space = STAGE2B_PRO_ACTOR_DIM
+    cfg.observation_space = STAGE2C_JOINT_OBS_DIM if joint_whole_body else STAGE2B_PRO_ACTOR_DIM
     cfg.state_space = STAGE2B_PRO_CRITIC_DIM
     if reward_mode == "minimal":
         # Unified 4-Pillar + Real-Data Erf + Local 1ms Verified M4-PureLaplace reward for BOTH Stage 2B & 2C!
@@ -104,14 +117,26 @@ def make_stage2b_pro_env_cfg(
         cfg.rewards = Stage2BProRewardWeights()
 
     # Richer badminton shot distribution: 20% serve, 45% single receive, 35% chained 2-4 shot multi-rally!
-    # Full singles half-court spawn & target bounds + 5.8 m full-diagonal curriculum ceiling (zero OOD!).
-    feeder_cfg = UniversalFeederCfg(
-        cruise_avg_speed_mps=float(feeder_cruise_speed),
-        react_swing_s=float(feeder_react_s),
+    # In Whole-Body Joint Stage 2C / Match-Stretch mode: 50% chained 2-4 shot opposite-quadrant rallies!
+    feeder_cfg = (
+        make_stretch_feeder_cfg(
+            cruise_avg_speed_mps=float(feeder_cruise_speed),
+            react_swing_s=float(feeder_react_s),
+        )
+        if stretch_profile
+        else UniversalFeederCfg(
+            cruise_avg_speed_mps=float(feeder_cruise_speed),
+            react_swing_s=float(feeder_react_s),
+        )
     )
     cfg.feeder_cruise_speed = float(feeder_cruise_speed)
     cfg.feeder_react_s = float(feeder_react_s)
-    cfg.task.subtask_weights = (0.22, 0.43, 0.35) if not use_2c else (0.18, 0.37, 0.45)
+    cfg.v_reach_l0 = float(v_reach_l0) if v_reach_l0 is not None else float(feeder_cruise_speed)
+    if joint_whole_body or stretch_profile:
+        cfg.task.subtask_weights = (0.15, 0.35, 0.50)
+        cfg.task.rally_recover_s = (0.85, 1.35)
+    else:
+        cfg.task.subtask_weights = (0.22, 0.43, 0.35) if not use_2c else (0.18, 0.37, 0.45)
     cfg.task.receive_spawn_bounds = feeder_cfg.spawn_bounds
     cfg.task.receive_target_bounds = feeder_cfg.court_bounds
     cfg.task.receive_dist_init = 5.80 if use_2c else 1.20
@@ -147,20 +172,31 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
     """Stage 2B-Pro / 2C-Pro 1 ms hitting environment with continuous 0.35-2.00m intercept & height-linked lunge."""
 
     def _init_buffers(self):
-        # Prevent base T1Be2eV2Stage2BEnv from trying to load a legacy 185-D MLP for V2-Pro 205-D dual-stream Stage 2B!
+        # Prevent base T1Be2eV2Stage2BEnv from trying to load legacy frozen actors when using V2-Pro 205-D or Joint 2C!
+        self.joint_whole_body = bool(getattr(self.cfg, "joint_whole_body", False))
+        self.stretch_profile = bool(getattr(self.cfg, "stretch_profile", False))
         saved_2b_base = str(getattr(self.cfg, "stage2b_base_checkpoint", "") or "")
+        saved_2a_ckpt = str(getattr(self.cfg, "stage2a_checkpoint", "") or "")
         if saved_2b_base:
             self.cfg.stage2b_base_checkpoint = ""
+        if self.joint_whole_body:
+            # Trainable V2ProWholeBodyJointActor owns Stage 2A + Stage 2B end-to-end; avoid duplicate frozen 2A!
+            self.cfg.stage2a_checkpoint = ""
         super()._init_buffers()
         self.cfg.stage2b_base_checkpoint = saved_2b_base
+        self.cfg.stage2a_checkpoint = saved_2a_ckpt
         n, dev = self.num_envs, self.device
         self._minimal_rewards = isinstance(self.cfg.rewards, Stage2BMinimalRewardWeights)
-        self.feeder_cfg = UniversalFeederCfg(
-            cruise_avg_speed_mps=float(getattr(self.cfg, "feeder_cruise_speed", 1.75)),
-            react_swing_s=float(getattr(self.cfg, "feeder_react_s", 0.32)),
+        cruise_mps = float(getattr(self.cfg, "feeder_cruise_speed", 1.75))
+        react_s = float(getattr(self.cfg, "feeder_react_s", 0.32))
+        self.feeder_cfg = (
+            make_stretch_feeder_cfg(cruise_avg_speed_mps=cruise_mps, react_swing_s=react_s)
+            if self.stretch_profile
+            else UniversalFeederCfg(cruise_avg_speed_mps=cruise_mps, react_swing_s=react_s)
         )
-        self.v_reach_l0 = float(getattr(self.cfg, "feeder_cruise_speed", 1.75))
+        self.v_reach_l0 = float(getattr(self.cfg, "v_reach_l0", cruise_mps))
         self.t_react_l0 = 0.08
+        self.prev_a_leg = torch.zeros_like(self.a_leg)
         if self._minimal_rewards:
             self.reward_stats = RewardStatsTracker(MINIMAL_2B_TERM_NAMES, STAGE2B_GROUP_NAMES, dev)
         self._traj_strip_35 = torch.zeros((n, TRAJ_STRIP_DIM), device=dev)
@@ -180,8 +216,8 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.ep_letgo_total = torch.zeros(n, device=dev)
         self.ep_letgo_clean = torch.zeros(n, device=dev)
         self.ep_letgo_touch = torch.zeros(n, device=dev)
-        # Load dual-stream Stage 2B base actor when running Stage 2C-Pro dual-residual mode
-        if saved_2b_base:
+        # Load dual-stream Stage 2B base actor ONLY in legacy frozen dual-residual mode (NOT joint whole-body!)
+        if saved_2b_base and not self.joint_whole_body:
             ckpt = torch.load(saved_2b_base, map_location=dev, weights_only=False)
             sd = ckpt["model_state_dict"]
             base_2b = V2ProStage2BFlatActor(action_dim=STAGE2B_ACTION_DIM).to(dev)
@@ -330,6 +366,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         """Universal anti-OOD 3D ball feeder covering all 7 badminton shot archetypes + full-court 3D launches."""
         k, dev = len(ids), self.device
         tcfg = self.cfg.task
+        opp_q = (self.ep_shots_total[ids] > 0.5) if self.stretch_profile else None
         self._clear_shot(ids)
         self.ep_shots_total[ids] += 1.0
 
@@ -341,6 +378,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             pelvis_yaw,
             self.cur_receive_dist,
             robot_vel_xy=pelvis_vel_xy,
+            opposite_quadrant_mask=opp_q,
             cfg=self.feeder_cfg,
         )
         self._launch_shuttle(ids, feed["start"], feed["velocity"])
@@ -369,38 +407,60 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.ep_letgo_total[ids] = 0.0
         self.ep_letgo_clean[ids] = 0.0
         self.ep_letgo_touch[ids] = 0.0
+        self.prev_a_leg[ids] = 0.0
         super()._reset_robot_and_task(ids)
-        # 30% dynamic moving/angled opening pose on non-serve receive/rally episodes (cures static-spawn OOD!)
         non_serve = self.subtask[ids] != SUBTASK_2B_SERVE
-        if not non_serve.any() or self.feeder_cfg.dynamic_spawn_prob <= 0.0:
+        if not non_serve.any():
             return
         ns_ids = ids[non_serve]
-        dyn_mask = torch.rand(len(ns_ids), device=self.device) < float(self.feeder_cfg.dynamic_spawn_prob)
-        if not dyn_mask.any():
-            return
-        d_ids = ns_ids[dyn_mask]
-        m, dev = len(d_ids), self.device
-        rs = self.robot.data.root_state_w[d_ids].clone()
-        dyn_yaw = (torch.rand(m, device=dev) * 2.0 - 1.0) * float(self.feeder_cfg.dynamic_yaw_max_rad)
-        v_lo, v_hi = self.feeder_cfg.dynamic_speed_range
-        spd = v_lo + torch.rand(m, device=dev) * (v_hi - v_lo)
-        v_ang = (torch.rand(m, device=dev) * 2.0 - 1.0) * math.pi
-        rs[:, 3:7] = quat_from_euler_xyz(
-            torch.zeros(m, device=dev),
-            torch.full((m,), READY_PITCH_RAD, device=dev),
-            dyn_yaw,
+        k_ns, dev = len(ns_ids), self.device
+        # In stretch_profile mode, anchor 50% of non-serve episodes in match-center defense box
+        # x in [-3.40, -2.50], y in [-0.45, +0.45] so tight-net drops & deep clears train true 1.8-3.2m lunges!
+        center_mask = (
+            (torch.rand(k_ns, device=dev) < 0.50)
+            if self.stretch_profile
+            else torch.zeros(k_ns, dtype=torch.bool, device=dev)
         )
-        rs[:, 7] = spd * v_ang.cos()
-        rs[:, 8] = spd * v_ang.sin()
-        rs[:, 9:] = 0.0
-        self.robot.write_root_state_to_sim(rs, d_ids)
+        dyn_mask = (
+            (torch.rand(k_ns, device=dev) < float(self.feeder_cfg.dynamic_spawn_prob))
+            if self.feeder_cfg.dynamic_spawn_prob > 0.0
+            else torch.zeros(k_ns, dtype=torch.bool, device=dev)
+        )
+        mod_mask = center_mask | dyn_mask
+        if not mod_mask.any():
+            return
+        m_ids = ns_ids[mod_mask]
+        c_sub = center_mask[mod_mask]
+        d_sub = dyn_mask[mod_mask]
+        m = len(m_ids)
+        rs = self.robot.data.root_state_w[m_ids].clone()
+        if c_sub.any():
+            cx = -3.40 + 0.90 * torch.rand(m, device=dev)
+            cy = -0.45 + 0.90 * torch.rand(m, device=dev)
+            rs[:, 0] = torch.where(c_sub, self.scene.env_origins[m_ids, 0] + cx, rs[:, 0])
+            rs[:, 1] = torch.where(c_sub, self.scene.env_origins[m_ids, 1] + cy, rs[:, 1])
+        if d_sub.any():
+            dyn_yaw = (torch.rand(m, device=dev) * 2.0 - 1.0) * float(self.feeder_cfg.dynamic_yaw_max_rad)
+            v_lo, v_hi = self.feeder_cfg.dynamic_speed_range
+            spd = v_lo + torch.rand(m, device=dev) * (v_hi - v_lo)
+            v_ang = (torch.rand(m, device=dev) * 2.0 - 1.0) * math.pi
+            q_dyn = quat_from_euler_xyz(
+                torch.zeros(m, device=dev),
+                torch.full((m,), READY_PITCH_RAD, device=dev),
+                dyn_yaw,
+            )
+            rs[:, 3:7] = torch.where(d_sub.unsqueeze(-1), q_dyn, rs[:, 3:7])
+            rs[:, 7] = torch.where(d_sub, spd * v_ang.cos(), rs[:, 7])
+            rs[:, 8] = torch.where(d_sub, spd * v_ang.sin(), rs[:, 8])
+            rs[:, 9:] = torch.where(d_sub.unsqueeze(-1), torch.zeros_like(rs[:, 9:]), rs[:, 9:])
+        self.robot.write_root_state_to_sim(rs, m_ids)
         self.scene.write_data_to_sim()
         if self.sim.physics_sim_view is not None and self.sim.is_playing():
             self.sim.physics_sim_view.update_articulations_kinematic()
-        # Re-sample opening shot aligned with dynamic heading (so body-jam & FH/BH balance stay exact!)
-        self.ep_shots_total[d_ids] = (self.ep_shots_total[d_ids] - 1.0).clamp_min(0.0)
-        self.ep_letgo_total[d_ids] = (self.ep_letgo_total[d_ids] - self._is_letgo_shot[d_ids].float()).clamp_min(0.0)
-        self._start_receive_shot(d_ids)
+        # Re-sample opening shot aligned with modified spawn/heading (ep_shots_total back to 0 -> Shot 1!)
+        self.ep_shots_total[m_ids] = (self.ep_shots_total[m_ids] - 1.0).clamp_min(0.0)
+        self.ep_letgo_total[m_ids] = (self.ep_letgo_total[m_ids] - self._is_letgo_shot[m_ids].float()).clamp_min(0.0)
+        self._start_receive_shot(m_ids)
         self._refresh_ball_predictions()
 
     def _refresh_ball_predictions(self) -> None:
@@ -502,29 +562,33 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         self.target_h_2a.copy_(h_target)
 
         q_leg_pre = self.robot.data.joint_pos[:, self.leg_idx] - self.contract.q_ready[self.leg_idx]
-        if self.stage2a_actor is not None:
+        if self.joint_whole_body:
+            # Whole-body joint unfreeze: V2ProWholeBodyJointActor already computed [a_2b (13), a_leg (12)] end-to-end!
+            self.prev_a_leg.copy_(self.a_leg)
+            self.leg_history.push(q_leg_pre, self.a_leg)
+            a_leg_total = actions[:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM]
+        elif self.stage2a_actor is not None:
             obs_2a = self._build_stage2a_obs()
             self.leg_history.push(q_leg_pre, self.a_leg)
             with torch.no_grad():
                 a_leg_base = self.stage2a_actor(obs_2a)
+            if self.use_dual_residual:
+                a_leg_total = a_leg_base + self.delta_a_leg
+            elif self.use_leg_residual and actions.shape[1] >= STAGE2C_ACTION_DIM:
+                self.prev_delta_a_leg.copy_(self.delta_a_leg)
+                self.delta_a_leg.copy_(
+                    decode_leg_residual(
+                        actions[:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM],
+                        max_residual=self.leg_residual_scale,
+                        non_strike_mask=self.i_non_strike,
+                    )
+                )
+                a_leg_total = a_leg_base + self.delta_a_leg
+            else:
+                a_leg_total = a_leg_base
         else:
             self.leg_history.push(q_leg_pre, self.a_leg)
-            a_leg_base = torch.zeros_like(self.a_leg)
-
-        if self.use_dual_residual:
-            a_leg_total = a_leg_base + self.delta_a_leg
-        elif self.use_leg_residual and actions.shape[1] >= STAGE2C_ACTION_DIM:
-            self.prev_delta_a_leg.copy_(self.delta_a_leg)
-            self.delta_a_leg.copy_(
-                decode_leg_residual(
-                    actions[:, STAGE2B_ACTION_DIM:STAGE2C_ACTION_DIM],
-                    max_residual=self.leg_residual_scale,
-                    non_strike_mask=self.i_non_strike,
-                )
-            )
-            a_leg_total = a_leg_base + self.delta_a_leg
-        else:
-            a_leg_total = a_leg_base
+            a_leg_total = torch.zeros_like(self.a_leg)
 
         self.a_leg.copy_(a_leg_total)
         q_leg = self.contract.leg_action_to_target(self.a_leg)
@@ -726,7 +790,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             self.contract.hard_limit_excess(
                 data.joint_pos[:, self.leg_idx], joint_indices=self.leg_idx, margin_frac=w.hard_limit_margin_frac
             )
-            if self.use_leg_residual
+            if (self.use_leg_residual or self.joint_whole_body)
             else None
         )
         if self.use_dual_residual:
@@ -738,6 +802,18 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         else:
             res_cur = None
             res_prev = None
+
+        joint_leg_kwargs = (
+            {
+                "a_leg": self.a_leg,
+                "prev_a_leg": self.prev_a_leg,
+                "q_leg_actual": data.joint_pos[:, self.leg_idx],
+                "q_leg_ready": self.contract.q_ready[self.leg_idx],
+                "qd_leg": data.joint_vel[:, self.leg_idx],
+            }
+            if self.joint_whole_body
+            else {}
+        )
 
         total_rew, reward_groups, terms, new_best_app, new_min_home, newly_paid = (
             compute_stage2b_minimal_rewards(
@@ -793,6 +869,7 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
                 delta_a_leg=res_cur,
                 prev_delta_a_leg=res_prev,
                 hard_limit_excess_leg=hard_exc_leg,
+                **joint_leg_kwargs,
             )
         )
         self.best_approach_kern.copy_(new_best_app)
@@ -851,6 +928,49 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
             log["Hit/letgo_clean_rate"] = (self.ep_letgo_clean[ids][ml] / l_den).mean()
             log["Hit/letgo_touch_rate"] = (self.ep_letgo_touch[ids][ml] / l_den).mean()
 
+    def _build_stage2a_obs_idx(self, env_ids: torch.Tensor | None) -> torch.Tensor:
+        data = self.robot.data
+        idx = slice(None) if env_ids is None else env_ids
+        origins = self.scene.env_origins[idx]
+        pelvis_pos_w = data.body_link_pos_w[idx, self.waist_id]
+        pelvis_xy_local = pelvis_pos_w[:, :2] - origins[:, :2]
+        pelvis_vel_w = data.body_com_lin_vel_w[idx, self.waist_id]
+        pelvis_yaw = yaw_from_quat(data.body_link_quat_w[idx, self.waist_id])
+        root_z_local = data.root_pos_w[idx, 2] - origins[:, 2]
+        q_rel = data.joint_pos[idx] - self.contract.q_ready
+        foot_pos_w = data.body_link_pos_w[idx, self.foot_ids]
+        foot_vel_w = data.body_com_lin_vel_w[idx, self.foot_ids]
+        foot_z_local = foot_pos_w[..., 2] - origins[:, 2:3] - SOLE_OFFSET
+        return build_stage2a_actor_obs(
+            root_z_local=root_z_local,
+            gravity_b=data.projected_gravity_b[idx],
+            pelvis_lin_vel_w=pelvis_vel_w,
+            pelvis_yaw=pelvis_yaw,
+            ang_vel_b=data.root_ang_vel_b[idx],
+            q_rel_ready=q_rel,
+            qd=data.joint_vel[idx],
+            last_a_leg=self.a_leg[idx],
+            hist1_q_leg=self.leg_history.q[0, idx],
+            hist1_a_leg=self.leg_history.a[0, idx],
+            hist2_q_leg=self.leg_history.q[1, idx],
+            hist2_a_leg=self.leg_history.a[1, idx],
+            hist3_q_leg=self.leg_history.q[2, idx],
+            hist3_a_leg=self.leg_history.a[2, idx],
+            pelvis_pos_w=pelvis_pos_w,
+            left_foot_pos_w=foot_pos_w[:, 0],
+            right_foot_pos_w=foot_pos_w[:, 1],
+            left_foot_z_local=foot_z_local[:, 0],
+            right_foot_z_local=foot_z_local[:, 1],
+            left_foot_vel_w=foot_vel_w[:, 0],
+            right_foot_vel_w=foot_vel_w[:, 1],
+            target_xy_local=self.target_xy_2a[idx],
+            pelvis_xy_local=pelvis_xy_local,
+            target_pelvis_yaw=self.target_yaw_2a[idx],
+            target_h=self.target_h_2a[idx],
+            i_non_strike=self.i_non_strike[idx].float(),
+            g_ready=self.g_ready[idx],
+        )
+
     def _compute_obs_idx(self, env_ids: torch.Tensor | None) -> dict[str, torch.Tensor]:
         base = super()._compute_obs_idx(env_ids)
         idx = slice(None) if env_ids is None else env_ids
@@ -858,7 +978,16 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         old_cri = base["critic"]
         # Strip out legacy 20-D intercepts_4h -> 165-D body obs, then append 35-D strip + 5-D opt_feat -> 205-D!
         body_165 = torch.cat((old_pol[:, : _LEGACY_4H_SLICE.start], old_pol[:, _LEGACY_4H_SLICE.stop :]), dim=-1)
-        new_pol = torch.cat((body_165, self._traj_strip_35[idx], self._opt_feat_5[idx]), dim=-1)
+        obs_2b = torch.cat((body_165, self._traj_strip_35[idx], self._opt_feat_5[idx]), dim=-1)
         critic_extra_20 = old_cri[:, 185:]
-        new_cri = torch.cat((new_pol, critic_extra_20), dim=-1)
-        return {"policy": new_pol, "critic": new_cri}
+        new_cri = torch.cat((obs_2b, critic_extra_20), dim=-1)
+        if not self.joint_whole_body:
+            return {"policy": obs_2b, "critic": new_cri}
+        obs_2a_base = self._build_stage2a_obs_idx(env_ids)
+        base_xy = torch.where(self.i_non_strike[idx].unsqueeze(-1), self.home_xy[idx], self.intercept_anchor_xy[idx])
+        pelvis_xy = self._pelvis_pos_local()[idx, :2]
+        pelvis_yaw = self._pelvis_yaw()[idx].unsqueeze(-1)
+        target_h_base = self._target_h_base[idx].unsqueeze(-1)
+        aux_6 = torch.cat((base_xy, pelvis_xy, pelvis_yaw, target_h_base), dim=-1)
+        obs_joint = torch.cat((obs_2b, obs_2a_base, aux_6), dim=-1)
+        return {"policy": obs_joint, "critic": new_cri}

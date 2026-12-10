@@ -58,8 +58,30 @@ parser.add_argument("--init_checkpoint", default=None)
 parser.add_argument("--resume", default=None)
 parser.add_argument(
     "--std_profile",
-    choices=("default", "polish", "explore", "residual", "residual_polish", "dual_residual"),
+    choices=("default", "polish", "explore", "residual", "residual_polish", "dual_residual", "joint_whole_body"),
     default=None,
+)
+parser.add_argument(
+    "--joint_whole_body",
+    action="store_true",
+    help="True whole-body Stage 2C: unfreeze BOTH Stage 2A (12-D legs) + Stage 2B (13-D upper+offset) end-to-end with zero residual adapter!",
+)
+parser.add_argument(
+    "--stage2a_lr_mult",
+    type=float,
+    default=0.20,
+    help="Differential Adam LR multiplier for unfrozen Stage 2A leg actor relative to Stage 2B in --joint_whole_body mode.",
+)
+parser.add_argument(
+    "--stretch_profile",
+    action="store_true",
+    help="Enable match-realistic stretch feeder (25%% over-limit lunges, 50%% center spawn, opposite-quadrant 2-shot rallies).",
+)
+parser.add_argument(
+    "--v_reach_l0",
+    type=float,
+    default=None,
+    help="Optional decoupled L0 continuous intercept v_reach (m/s) saved in checkpoint infos (default: feeder_cruise_speed).",
 )
 parser.add_argument("--lr", type=float, default=None)
 parser.add_argument("--entropy_coef", type=float, default=None)
@@ -122,6 +144,7 @@ import badmintonlab_game.tasks  # noqa: E402, F401
 import carb.settings  # noqa: E402
 import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
+from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims  # noqa: E402
 from badmintonlab_game.be2e.pipeline import interrupt_on_termination  # noqa: E402
 from badmintonlab_game.be2e.ppo import Be2eVecEnv  # noqa: E402
 from badmintonlab_game.be2e_v2.multi_critic_ppo import install_v2_ppo_classes  # noqa: E402
@@ -130,9 +153,12 @@ from badmintonlab_game.be2e_v2.obs_2b import (  # noqa: E402
     STAGE2C_ACTION_DIM,
     per_stage2b_std_bounds,
 )
+from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM  # noqa: E402
+from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS  # noqa: E402
 from badmintonlab_game.be2e_v2pro.stage2b_pro_env import (  # noqa: E402
     T1V2ProStage2BEnv,
     V2ProStage2BFlatActor,
+    V2ProWholeBodyJointActor,
     make_stage2b_pro_env_cfg,
 )
 from badmintonlab_game.tasks.direct.t1_be2e_v2.agents import (  # noqa: E402
@@ -172,11 +198,34 @@ def _prune_old_checkpoints(log_dir: str, keep: int) -> None:
         if m:
             numbered.append((int(m.group(1)), path))
     numbered.sort()
-    for _, path in numbered[:-keep]:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    for it_num, path in numbered[:-keep]:
+        for target in (
+            path,
+            os.path.join(log_dir, f"model_{it_num}_2a.pt"),
+            os.path.join(log_dir, f"model_{it_num}_2b.pt"),
+        ):
+            try:
+                if os.path.exists(target):
+                    os.remove(target)
+            except OSError:
+                pass
+
+
+def _load_trainable_stage2a_actor(ckpt_path: str, device: torch.device) -> nn.Module:
+    sd = torch.load(ckpt_path, map_location=device, weights_only=False)["model_state_dict"]
+    actor_sd = {k[len("actor.") :]: v for k, v in sd.items() if k.startswith("actor.")}
+    hdims = infer_ln_mlp_hidden_dims(actor_sd, prefix="")
+    actor = build_ln_mlp(STAGE2A_ACTOR_DIM, NUM_LEG_JOINTS, hdims, activation="elu").to(device)
+    actor.load_state_dict(actor_sd, strict=True)
+    return actor
+
+
+def _joint_whole_body_std_bounds() -> tuple[list[float], list[float], list[float]]:
+    # 9 upper + 4 offset + 12 legs: tight leg exploration keeps 2A locomotion crisp while enabling agile lunges!
+    init_s = [0.16] * 9 + [0.12] * 4 + [0.08] * 12
+    min_s = [0.04] * 9 + [0.03] * 4 + [0.025] * 12
+    max_s = [0.30] * 9 + [0.22] * 4 + [0.14] * 12
+    return init_s, min_s, max_s
 
 
 def main() -> None:
@@ -184,21 +233,31 @@ def main() -> None:
     log_dir = Path(args_cli.log_dir).expanduser().resolve()
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    use_dual_res = bool(args_cli.stage2b_base_checkpoint)
-    use_leg_res = use_dual_res or (args_cli.leg_residual_scale > 0.0)
+    use_joint_wb = bool(args_cli.joint_whole_body)
+    if use_joint_wb and not args_cli.resume and not args_cli.stage2b_base_checkpoint:
+        raise ValueError("--joint_whole_body requires --stage2b_base_checkpoint (or --resume)")
+    use_dual_res = (not use_joint_wb) and bool(args_cli.stage2b_base_checkpoint)
+    use_leg_res = use_joint_wb or use_dual_res or (args_cli.leg_residual_scale > 0.0)
     action_dim = STAGE2C_ACTION_DIM if use_leg_res else STAGE2B_ACTION_DIM
-    stage_tag = "V2Pro-2C-DualRes" if use_dual_res else ("V2Pro-2C" if use_leg_res else "V2Pro-2B")
+    stage_tag = (
+        "V2Pro-2C-WholeBodyJoint"
+        if use_joint_wb
+        else ("V2Pro-2C-DualRes" if use_dual_res else ("V2Pro-2C" if use_leg_res else "V2Pro-2B"))
+    )
 
     env_cfg = make_stage2b_pro_env_cfg(
         stage2a_checkpoint=os.path.abspath(args_cli.stage2a_checkpoint),
         num_envs=int(args_cli.num_envs),
         reward_mode=args_cli.reward_mode,
-        stage2b_base_checkpoint=os.path.abspath(args_cli.stage2b_base_checkpoint) if use_dual_res else "",
-        leg_residual_scale=float(args_cli.leg_residual_scale),
-        upper_residual_scale=float(args_cli.upper_residual_scale),
-        offset_residual_scale=float(args_cli.offset_residual_scale),
+        stage2b_base_checkpoint=os.path.abspath(args_cli.stage2b_base_checkpoint) if args_cli.stage2b_base_checkpoint else "",
+        leg_residual_scale=0.0 if use_joint_wb else float(args_cli.leg_residual_scale),
+        upper_residual_scale=0.0 if use_joint_wb else float(args_cli.upper_residual_scale),
+        offset_residual_scale=0.0 if use_joint_wb else float(args_cli.offset_residual_scale),
         feeder_cruise_speed=float(args_cli.feeder_cruise_speed),
         feeder_react_s=float(args_cli.feeder_react_s),
+        joint_whole_body=use_joint_wb,
+        stretch_profile=bool(args_cli.stretch_profile),
+        v_reach_l0=args_cli.v_reach_l0,
     )
     env_cfg.seed = int(args_cli.seed)
     env_cfg.log_dir = str(log_dir)
@@ -210,14 +269,22 @@ def main() -> None:
     agent_cfg.max_iterations = int(args_cli.max_iterations)
     agent_cfg.save_interval = int(args_cli.save_interval)
     agent_cfg.experiment_name = "v2pro_s2_2b_pro" if not use_leg_res else "v2pro_s3_2c_pro"
-    if use_leg_res:
+    if use_joint_wb:
+        agent_cfg.algorithm.head_adv_weights = (1.0, 0.30, 0.05)
+        agent_cfg.algorithm.learning_rate = float(args_cli.lr) if args_cli.lr is not None else 1.8e-4
+        agent_cfg.algorithm.max_actor_lr = 2.5e-4
+        agent_cfg.algorithm.desired_kl = 0.012
+        agent_cfg.algorithm.max_kl = 0.030
+    elif use_leg_res:
         agent_cfg.algorithm.head_adv_weights = (1.0, 0.25, 0.04)
     if args_cli.lr is not None:
         agent_cfg.algorithm.learning_rate = float(args_cli.lr)
     if args_cli.entropy_coef is not None:
         agent_cfg.algorithm.entropy_coef = float(args_cli.entropy_coef)
     agent_cfg.algorithm.num_mini_batches = max(4, min(16, int(args_cli.num_envs) // 2048))
-    if not use_leg_res and args_cli.init_checkpoint:
+    if use_joint_wb:
+        pass
+    elif not use_leg_res and args_cli.init_checkpoint:
         agent_cfg.algorithm.max_actor_lr = 3.5e-4
         agent_cfg.algorithm.desired_kl = 0.015
         agent_cfg.algorithm.max_kl = 0.040
@@ -248,37 +315,78 @@ def main() -> None:
         vec_env = Be2eVecEnv(raw_env)
         runner = V2ProOnPolicyRunner(vec_env, agent_cfg.to_dict(), log_dir=str(log_dir), device=str(raw_env.device))
 
-        # Swap default flat MLP actor for Dual-Stream 1D-Conv Trajectory Encoder Actor & rebuild actor optimizer!
-        dual_actor = V2ProStage2BFlatActor(action_dim=action_dim).to(raw_env.device)
-        if use_dual_res and not args_cli.resume and not args_cli.init_checkpoint:
-            # Warm-start 1D-Conv trajectory encoder + trunk.0..8 features from frozen Stage 2B base,
-            # and zero-init ONLY the final 128->25 linear head so Iter-0 has EXACT parity while learning 5-10x faster!
-            base_sd = torch.load(env_cfg.stage2b_base_checkpoint, map_location=raw_env.device, weights_only=False)["model_state_dict"]
-            enc_sd = {
-                k[len("actor.") :]: v
-                for k, v in base_sd.items()
-                if k.startswith("actor.") and not k.startswith("actor.core.trunk.9.")
-            }
-            missing, unexpected = dual_actor.load_state_dict(enc_sd, strict=False)
-            assert not unexpected, f"Unexpected keys warming Stage 2C encoder: {unexpected}"
-            last_lin = dual_actor.core.trunk[-1]
-            assert isinstance(last_lin, nn.Linear)
-            nn.init.zeros_(last_lin.weight)
-            nn.init.zeros_(last_lin.bias)
+        if use_joint_wb:
+            # True Whole-Body Joint Stage 2C: unfreeze BOTH Stage 2A (legs) and Stage 2B (upper+offset) end-to-end!
+            actor_2a = _load_trainable_stage2a_actor(env_cfg.stage2a_checkpoint, raw_env.device)
+            actor_2b = V2ProStage2BFlatActor(action_dim=STAGE2B_ACTION_DIM).to(raw_env.device)
+            if not args_cli.resume:
+                base_sd = torch.load(env_cfg.stage2b_base_checkpoint, map_location=raw_env.device, weights_only=False)[
+                    "model_state_dict"
+                ]
+                b_sd = {k[len("actor.") :]: v for k, v in base_sd.items() if k.startswith("actor.")}
+                actor_2b.load_state_dict(b_sd, strict=True)
+            joint_actor = V2ProWholeBodyJointActor(actor_2a, actor_2b).to(raw_env.device)
+            runner.alg.policy.actor = joint_actor
+            runner.alg.actor_params = runner.alg.policy.actor_parameters()
+            lr_mult_2a = float(args_cli.stage2a_lr_mult)
+            base_lr = float(runner.alg.actor_target_lr)
+            p_2a = list(joint_actor.stage2a_actor.parameters())
+            p_2a_ids = {id(p) for p in p_2a}
+            p_2b_and_std = [p for p in runner.alg.actor_params if id(p) not in p_2a_ids]
+            runner.alg.actor_optimizer = torch.optim.Adam(
+                [
+                    {"params": p_2b_and_std, "lr": base_lr, "lr_mult": 1.0},
+                    {"params": p_2a, "lr": base_lr * lr_mult_2a, "lr_mult": lr_mult_2a},
+                ]
+            )
+            runner.alg.optimizer.actor_opt = runner.alg.actor_optimizer
             print(
-                f"[{stage_tag}] Warm-started Dual-Stream encoder from Stage 2B base ({len(enc_sd)} tensors) "
-                f"+ zero-initialized 128->25 residual head (missing={missing})",
+                f"[{stage_tag}] Unfroze BOTH Stage 2B ({sum(p.numel() for p in p_2b_and_std):,} params, lr={base_lr:.2e}) "
+                f"and Stage 2A ({sum(p.numel() for p in p_2a):,} params, lr={base_lr * lr_mult_2a:.2e}, mult={lr_mult_2a:.2f}) "
+                f"| stretch={args_cli.stretch_profile} cruise={args_cli.feeder_cruise_speed} v_reach_l0={raw_env.v_reach_l0}",
                 flush=True,
             )
+        else:
+            # Swap default flat MLP actor for Dual-Stream 1D-Conv Trajectory Encoder Actor & rebuild actor optimizer!
+            dual_actor = V2ProStage2BFlatActor(action_dim=action_dim).to(raw_env.device)
+            if use_dual_res and not args_cli.resume and not args_cli.init_checkpoint:
+                # Warm-start 1D-Conv trajectory encoder + trunk.0..8 features from frozen Stage 2B base,
+                # and zero-init ONLY the final 128->25 linear head so Iter-0 has EXACT parity while learning 5-10x faster!
+                base_sd = torch.load(env_cfg.stage2b_base_checkpoint, map_location=raw_env.device, weights_only=False)[
+                    "model_state_dict"
+                ]
+                enc_sd = {
+                    k[len("actor.") :]: v
+                    for k, v in base_sd.items()
+                    if k.startswith("actor.") and not k.startswith("actor.core.trunk.9.")
+                }
+                missing, unexpected = dual_actor.load_state_dict(enc_sd, strict=False)
+                assert not unexpected, f"Unexpected keys warming Stage 2C encoder: {unexpected}"
+                last_lin = dual_actor.core.trunk[-1]
+                assert isinstance(last_lin, nn.Linear)
+                nn.init.zeros_(last_lin.weight)
+                nn.init.zeros_(last_lin.bias)
+                print(
+                    f"[{stage_tag}] Warm-started Dual-Stream encoder from Stage 2B base ({len(enc_sd)} tensors) "
+                    f"+ zero-initialized 128->25 residual head (missing={missing})",
+                    flush=True,
+                )
 
-        runner.alg.policy.actor = dual_actor
-        runner.alg.actor_params = runner.alg.policy.actor_parameters()
-        runner.alg.actor_optimizer = torch.optim.Adam(runner.alg.actor_params, lr=runner.alg.actor_target_lr)
-        runner.alg.optimizer.actor_opt = runner.alg.actor_optimizer
+            runner.alg.policy.actor = dual_actor
+            runner.alg.actor_params = runner.alg.policy.actor_parameters()
+            runner.alg.actor_optimizer = torch.optim.Adam(runner.alg.actor_params, lr=runner.alg.actor_target_lr)
+            runner.alg.optimizer.actor_opt = runner.alg.actor_optimizer
 
-        default_prof = "dual_residual" if use_dual_res else ("residual" if use_leg_res else ("polish" if args_cli.init_checkpoint else "default"))
+        default_prof = (
+            "joint_whole_body"
+            if use_joint_wb
+            else ("dual_residual" if use_dual_res else ("residual" if use_leg_res else ("polish" if args_cli.init_checkpoint else "default")))
+        )
         std_profile = args_cli.std_profile or default_prof
-        init_s, min_s, max_s = per_stage2b_std_bounds(std_profile, include_leg_residual=use_leg_res)
+        if std_profile == "joint_whole_body":
+            init_s, min_s, max_s = _joint_whole_body_std_bounds()
+        else:
+            init_s, min_s, max_s = per_stage2b_std_bounds(std_profile, include_leg_residual=use_leg_res)
         if not args_cli.resume:
             runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=True)
 
@@ -292,7 +400,7 @@ def main() -> None:
                 runner.alg.optimizer.meta["actor_lr"] = lr_ov
                 runner.alg.optimizer.meta["actor_target_lr"] = lr_ov
                 for pg in runner.alg.actor_optimizer.param_groups:
-                    pg["lr"] = lr_ov
+                    pg["lr"] = lr_ov * float(pg.get("lr_mult", 1.0))
                 print(f"[{stage_tag}] Overrode resumed actor LR -> {lr_ov:.5g}", flush=True)
             if args_cli.std_profile is not None:
                 runner.alg.policy.set_std_bounds(init_s, min_s, max_s, reset_log_std=False)
@@ -310,10 +418,15 @@ def main() -> None:
             merged = dict(infos) if isinstance(infos, dict) else {}
             merged.update(
                 {
-                    "arch": "v2pro_dual_stream_conv1d",
-                    "residual_mode": "dual_frozen" if use_dual_res else ("leg_only" if use_leg_res else "none"),
+                    "arch": "v2pro_whole_body_joint_2c" if use_joint_wb else "v2pro_dual_stream_conv1d",
+                    "residual_mode": (
+                        "whole_body_joint"
+                        if use_joint_wb
+                        else ("dual_frozen" if use_dual_res else ("leg_only" if use_leg_res else "none"))
+                    ),
                     "stage2a_checkpoint": env_cfg.stage2a_checkpoint,
-                    "stage2b_base_checkpoint": env_cfg.stage2b_base_checkpoint,
+                    "stage2b_base_checkpoint": "" if use_joint_wb else env_cfg.stage2b_base_checkpoint,
+                    "init_stage2b_checkpoint": env_cfg.stage2b_base_checkpoint,
                     "upper_residual_scale": float(env_cfg.upper_residual_scale),
                     "offset_residual_scale": float(env_cfg.offset_residual_scale),
                     "leg_residual_scale": float(env_cfg.leg_residual_scale),
@@ -321,9 +434,45 @@ def main() -> None:
                     "t_react": float(raw_env.t_react_l0),
                     "feeder_cruise_speed": float(args_cli.feeder_cruise_speed),
                     "feeder_react_s": float(args_cli.feeder_react_s),
+                    "stretch_profile": bool(args_cli.stretch_profile),
+                    "stage2a_lr_mult": float(args_cli.stage2a_lr_mult) if use_joint_wb else 0.0,
                 }
             )
             orig_save(path, infos=merged)
+            if use_joint_wb and isinstance(runner.alg.policy.actor, V2ProWholeBodyJointActor):
+                stem = path[:-3] if path.endswith(".pt") else path
+                it_cur = int(getattr(runner, "current_learning_iteration", 0))
+                sd_2a = {f"actor.{k}": v.detach().cpu() for k, v in runner.alg.policy.actor.stage2a_actor.state_dict().items()}
+                sd_2b = {f"actor.{k}": v.detach().cpu() for k, v in runner.alg.policy.actor.stage2b_actor.state_dict().items()}
+                torch.save(
+                    {
+                        "model_state_dict": sd_2a,
+                        "iter": it_cur,
+                        "infos": {
+                            "arch": "v2pro_stage2a_joint_2c",
+                            "init_stage2a_checkpoint": env_cfg.stage2a_checkpoint,
+                            "joint_checkpoint": path,
+                        },
+                    },
+                    f"{stem}_2a.pt",
+                )
+                torch.save(
+                    {
+                        "model_state_dict": sd_2b,
+                        "iter": it_cur,
+                        "infos": {
+                            "arch": "v2pro_dual_stream_conv1d",
+                            "residual_mode": "whole_body_joint",
+                            "init_stage2b_checkpoint": env_cfg.stage2b_base_checkpoint,
+                            "joint_checkpoint": path,
+                            "v_reach": float(raw_env.v_reach_l0),
+                            "t_react": float(raw_env.t_react_l0),
+                            "feeder_cruise_speed": float(args_cli.feeder_cruise_speed),
+                            "feeder_react_s": float(args_cli.feeder_react_s),
+                        },
+                    },
+                    f"{stem}_2b.pt",
+                )
             _prune_old_checkpoints(str(log_dir), args_cli.keep_checkpoints)
 
         runner.save = save_and_prune

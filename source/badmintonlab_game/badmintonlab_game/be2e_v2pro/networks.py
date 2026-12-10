@@ -38,6 +38,8 @@ STAGE2B_PRO_BODY_DIM: int = 165  # legacy 185-D actor obs minus 20-D 4-height bl
 STAGE2B_PRO_OPT_DIM: int = 5  # (p*_dx_p, p*_dy_p, z*, t*, slack*)
 STAGE2B_PRO_ACTOR_DIM: int = STAGE2B_PRO_BODY_DIM + TRAJ_STRIP_DIM + STAGE2B_PRO_OPT_DIM  # 205
 STAGE2B_PRO_CRITIC_DIM: int = STAGE2B_PRO_ACTOR_DIM + 20  # 225
+STAGE2C_JOINT_AUX_DIM: int = 6  # [base_xy(2), pelvis_xy(2), pelvis_yaw(1), target_h_base(1)]
+STAGE2C_JOINT_OBS_DIM: int = STAGE2B_PRO_ACTOR_DIM + STAGE2A_ACTOR_DIM + STAGE2C_JOINT_AUX_DIM  # 371
 
 
 @dataclass
@@ -405,3 +407,57 @@ class V2ProFullPolicyExport(nn.Module):
             ),
             dim=-1,
         )
+
+
+class V2ProWholeBodyJointActor(nn.Module):
+    """End-to-end differentiable whole-body Stage 2C actor unfreezing BOTH Stage 2B (13-D) and Stage 2A (12-D).
+
+    Consumes ``obs_371 = [obs_2b (205), obs_2a_base (160), aux_6 (base_xy, pelvis_xy, pelvis_yaw, target_h_base)]``.
+    Runs ``a_2b = stage2b_actor(obs_2b)``, recomputes the exact 6 command channels of ``obs_2a`` differentiably
+    from ``a_2b[:, 9:13]``, then runs ``a_leg = stage2a_actor(obs_2a)`` and returns ``[a_2b, a_leg] (N, 25)``.
+    Guarantees 0.00e+00 exact parity with ``Stage4V2ProHierarchicalPolicy`` at Iter 0 and after joint fine-tuning,
+    with ZERO extra residual network or runtime overhead!
+    """
+
+    def __init__(self, stage2a_actor: nn.Module, stage2b_actor: nn.Module) -> None:
+        super().__init__()
+        self.stage2a_actor = stage2a_actor
+        self.stage2b_actor = stage2b_actor
+
+    def forward(self, obs_joint: torch.Tensor) -> torch.Tensor:
+        obs_2b = obs_joint[:, :STAGE2B_PRO_ACTOR_DIM]
+        obs_2a_base = obs_joint[:, STAGE2B_PRO_ACTOR_DIM : STAGE2B_PRO_ACTOR_DIM + STAGE2A_ACTOR_DIM]
+        aux = obs_joint[:, STAGE2B_PRO_ACTOR_DIM + STAGE2A_ACTOR_DIM : STAGE2C_JOINT_OBS_DIM]
+
+        base_xy = aux[:, 0:2]
+        pelvis_xy = aux[:, 2:4]
+        pelvis_yaw = aux[:, 4]
+        target_h_base = aux[:, 5]
+        i_non_strike = obs_2a_base[:, 158] > 0.5
+
+        a_2b = self.stage2b_actor(obs_2b)
+        delta_xy, delta_yaw, h_target = decode_v2pro_offset(a_2b[:, 9:13], target_h_base, i_non_strike)
+        tgt_x = (base_xy[:, 0] + delta_xy[:, 0]).clamp(-6.50, -0.50)
+        tgt_y = (base_xy[:, 1] + delta_xy[:, 1]).clamp(-2.55, 2.55)
+        delta_2a = torch.stack((tgt_x - pelvis_xy[:, 0], tgt_y - pelvis_xy[:, 1]), dim=-1)
+        dist_2a = torch.linalg.vector_norm(delta_2a, dim=-1)
+
+        cos_y = torch.cos(pelvis_yaw)
+        sin_y = torch.sin(pelvis_yaw)
+        cmd_x = (cos_y * delta_2a[:, 0] + sin_y * delta_2a[:, 1]).clamp(-4.0, 4.0)
+        cmd_y = (-sin_y * delta_2a[:, 0] + cos_y * delta_2a[:, 1]).clamp(-4.0, 4.0)
+        d_yaw = wrap_to_pi(delta_yaw - pelvis_yaw)
+        cmd_6 = torch.stack(
+            (
+                cmd_x / 2.0,
+                cmd_y / 2.0,
+                dist_2a.clamp(max=5.0) / 2.0,
+                torch.cos(d_yaw),
+                torch.sin(d_yaw),
+                (h_target - float(READY_ROOT_Z)) / 0.15,
+            ),
+            dim=-1,
+        ).clamp(-5.0, 5.0)
+        obs_2a = torch.cat((obs_2a_base[:, :152], cmd_6, obs_2a_base[:, 158:160]), dim=-1)
+        a_leg = self.stage2a_actor(obs_2a)
+        return torch.cat((a_2b, a_leg), dim=-1)
