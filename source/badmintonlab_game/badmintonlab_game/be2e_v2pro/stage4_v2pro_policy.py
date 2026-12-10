@@ -219,7 +219,8 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
     def forward(self, raw: torch.Tensor) -> torch.Tensor:
         if raw.ndim != 2 or raw.shape[1] != 115:
             raise ValueError("Expected Stage 4 raw observations with shape (N, 115)")
-        inference_device = raw.device
+        output_device = raw.device
+        model_device = self.q_ready.device
         raw_cpu = raw.to(device=torch.device("cpu"), dtype=torch.float32)
         n = raw_cpu.shape[0]
         fresh = n != self.batch_size
@@ -323,7 +324,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
                     opp_is_serve=hl_flags[2],
                     ball_outgoing=hl_flags[3],
                 )
-                hl_new = self.hl76_actor(hl_obs.to(inference_device)).cpu()
+                hl_new = self.hl76_actor(hl_obs.to(model_device)).cpu()
                 if hl_new.shape[1] == 5:
                     hl_new = torch.cat((hl_new, torch.full((n, 1), 0.85, dtype=hl_new.dtype)), dim=-1)
                 self.hl76_action = torch.where(brain_tick.unsqueeze(-1), hl_new, self.hl76_action)
@@ -355,7 +356,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
             if bool(brain_tick.any()):
                 shifted = torch.cat((self.brain_hist[:, 1:, :], cur_frame.unsqueeze(1)), dim=1)
                 self.brain_hist = torch.where(brain_tick.unsqueeze(-1).unsqueeze(-1), shifted, self.brain_hist)
-                b_obs = torch.cat((self.brain_hist.reshape(n, -1), l0_obj), dim=-1).to(inference_device)
+                b_obs = torch.cat((self.brain_hist.reshape(n, -1), l0_obj), dim=-1).to(model_device)
                 b_tgt_d, b_arc_d, b_home_d = self.brain(b_obs)
                 self.hl_target = torch.where(brain_tick.unsqueeze(-1), b_tgt_d.cpu(), self.hl_target)
                 self.hl_arc = torch.where(brain_tick, b_arc_d.cpu(), self.hl_arc)
@@ -476,12 +477,12 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         )
         obs_2b = torch.cat((body_165, strip_flat * act_3, opt_feat_5), dim=-1)
 
-        obs_2b_dev = obs_2b.to(inference_device)
+        obs_2b_dev = obs_2b.to(model_device)
         a_2b_dev = self.stage2b_actor(obs_2b_dev)
-        delta_leg_dual = torch.zeros((n, 12), device=inference_device, dtype=a_2b_dev.dtype)
+        delta_leg_dual = torch.zeros((n, 12), device=model_device, dtype=a_2b_dev.dtype)
         if self.use_dual_residual:
             res_dev = self.residual_actor(obs_2b_dev)
-            act_dev = act_3.to(inference_device)
+            act_dev = act_3.to(model_device)
             delta_up = torch.tanh(res_dev[:, 0:9]) * self.upper_residual_scale * act_dev
             delta_off = torch.tanh(res_dev[:, 9:13]) * self.offset_residual_scale * act_dev
             delta_leg_dual = torch.tanh(res_dev[:, 13:25]) * self.leg_residual_scale * act_dev
@@ -542,11 +543,11 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
             dim=-1,
         ).clamp(-5.0, 5.0)
 
-        a_leg_dev = self.stage2a_actor(obs_2a.to(inference_device))
+        a_leg_dev = self.stage2a_actor(obs_2a.to(model_device))
         if self.use_dual_residual:
             a_leg_dev = a_leg_dev + delta_leg_dual
         elif self.leg_residual_scale > 0.0 and a_2b_dev.shape[1] >= 25:
-            delta_a_leg_dev = torch.tanh(a_2b_dev[:, 13:25]) * self.leg_residual_scale * act_3.to(inference_device)
+            delta_a_leg_dev = torch.tanh(a_2b_dev[:, 13:25]) * self.leg_residual_scale * act_3.to(model_device)
             a_leg_dev = a_leg_dev + delta_a_leg_dev
         a_leg_cpu = a_leg_dev.cpu()
 
@@ -569,7 +570,7 @@ class Stage4V2ProHierarchicalPolicy(nn.Module):
         q_target.index_copy_(1, self.leg_idx, q_leg)
         q_target.index_copy_(1, self.upper_idx, q_up)
         q_target.index_fill_(1, self.head_idx, 0.0)
-        return (q_target - self.default_q) / self.official_scale
+        return ((q_target - self.default_q) / self.official_scale).to(output_device)
 
 
 __all__ = [
