@@ -376,7 +376,7 @@ def main(env_cfg, agent_cfg):
                 vec_env.pool.add_snapshot(opp_actor, iteration=0, tag=tag)
                 print(f"[Stage4-V2Pro] Injected frozen opponent '{tag}' into PFSP pool (size={vec_env.pool.num_active_snapshots})", flush=True)
             vec_env.pool.assign_on_reset(torch.arange(vec_env.pool.num_courts, device=vec_env.pool.device))
-            print(f"[Stage4-V2Pro] Resumed from {args_cli.checkpoint} (pool={pool_source})", flush=True)
+            print(f"[Stage4-V2Pro] Active PFSP pool size after extra_opponents: {vec_env.pool.num_active_snapshots}", flush=True)
 
         prepare_first_rollout(
             vec_env,

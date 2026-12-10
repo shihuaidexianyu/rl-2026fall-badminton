@@ -117,7 +117,13 @@ def test_coach_four_tactical_modes_and_roundtrip_bounds() -> None:
     coach_ab.court_mode[:] = MODE_ANTI_BIAS_CAMP
     raw_ab = coach_ab.act_raw(_make_hl_obs(lx=3.5, ly=0.0, n=256), all_ids)
     _, _, home_ab, _, _ = decode_tactical_action(raw_ab)
-    assert (home_ab[:, 1].abs() > 1.1).all()
+    flank_mask = home_ab[:, 1].abs() > 1.2
+    net_mask = home_ab[:, 0] > -2.3
+    deep_mask = home_ab[:, 0] < -4.7
+    assert 0.55 <= float(flank_mask.float().mean().item()) <= 0.85
+    assert float(net_mask.float().mean().item()) >= 0.05
+    assert float(deep_mask.float().mean().item()) >= 0.05
+    assert (flank_mask | net_mask | deep_mask).all()
 
 
 def test_precision_assist_respects_physical_envelope_and_improves_accuracy() -> None:

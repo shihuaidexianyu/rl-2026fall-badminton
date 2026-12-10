@@ -41,7 +41,7 @@ MODE_OPEN_CORNER_PUNISHER: int = 1
 MODE_WRONG_FOOT: int = 2
 MODE_TWO_SHOT_DIAGONAL: int = 3
 MODE_ANTI_BIAS_CAMP: int = 4
-MODE_PROBS: tuple[float, float, float, float, float] = (0.35, 0.20, 0.15, 0.10, 0.20)
+MODE_PROBS: tuple[float, float, float, float, float] = (0.30, 0.20, 0.12, 0.08, 0.30)
 
 
 def zone_index_from_target_xy(target_xy: torch.Tensor) -> torch.Tensor:
@@ -196,6 +196,7 @@ class AdaptiveWeaknessCoach(nn.Module):
         self.register_buffer("court_zone", torch.zeros((self.num_courts,), dtype=torch.long, device=self.device))
         self.register_buffer("court_jitter", torch.zeros((self.num_courts, 2), device=self.device))
         self.register_buffer("court_camp_sign", torch.ones((self.num_courts,), device=self.device))
+        self.register_buffer("court_camp_depth_x", torch.full((self.num_courts,), -3.35, device=self.device))
         self.register_buffer("last_target_xy", torch.zeros((self.num_courts, 2), device=self.device))
         self.last_target_xy[:, 0] = 3.50
         self.register_buffer("has_last_target", torch.zeros((self.num_courts,), dtype=torch.bool, device=self.device))
@@ -235,6 +236,15 @@ class AdaptiveWeaknessCoach(nn.Module):
         else:
             camp_sign = rand_sign
         self.court_camp_sign[court_ids] = camp_sign
+        # 70% lateral flank camper (x=-3.35, y=+-1.50) + 30% depth camper (net x=-1.85 / deep x=-5.15, y=0)
+        # Forces Learner to read BOTH lateral and depth opponent position (positive lat_away & dep_away shift!)
+        u_depth = torch.rand(m, device=self.device)
+        camp_dx = torch.where(
+            u_depth < 0.15,
+            torch.full((m,), -1.85, device=self.device),
+            torch.where(u_depth < 0.30, torch.full((m,), -5.15, device=self.device), torch.full((m,), -3.35, device=self.device)),
+        )
+        self.court_camp_depth_x[court_ids] = camp_dx
         self.last_target_xy[court_ids, 0] = 3.50
         self.last_target_xy[court_ids, 1] = 0.0
         self.has_last_target[court_ids] = False
@@ -364,13 +374,17 @@ class AdaptiveWeaknessCoach(nn.Module):
         ty = torch.where(is_serve, srv_ty, ty).clamp(-2.30, 2.30)
         arc = torch.where(is_serve, srv_arc, arc).clamp(-1.0, 1.0)
 
-        # Balanced neutral Coach defense for modes 0..3; deliberate flank camping for mode 4 (anti-bias unlock!)
-        hx = torch.full_like(lx, -3.35)
+        # Balanced neutral Coach defense for modes 0..3; deliberate flank/depth camping for mode 4 (anti-bias unlock!)
+        hx_std = torch.full_like(lx, -3.35)
+        camp_dx = self.court_camp_depth_x[court_ids].to(dtype=dtype)
+        is_depth_camp = (camp_dx - (-3.35)).abs() > 0.20
+        hx_camp = torch.where(opp_is_serve, hx_std, camp_dx)
+        hx = torch.where(modes == MODE_ANTI_BIAS_CAMP, hx_camp, hx_std)
         hy_std = torch.where(opp_is_serve, torch.zeros_like(lx), (0.18 * ball_y).clamp(-0.65, 0.65))
         hy_camp = torch.where(
-            opp_is_serve,
+            opp_is_serve | is_depth_camp,
             torch.zeros_like(lx),
-            (self.court_camp_sign[court_ids].to(dtype=dtype) * 1.35).clamp(-1.45, 1.45),
+            (self.court_camp_sign[court_ids].to(dtype=dtype) * 1.50).clamp(-1.55, 1.55),
         )
         hy = torch.where(modes == MODE_ANTI_BIAS_CAMP, hy_camp, hy_std)
         intercept_score = torch.full_like(lx, 0.85)
