@@ -68,6 +68,35 @@ os.environ.setdefault("MKL_NUM_THREADS", str(args_cli.num_threads))
 app_launcher = AppLauncher(args_cli)
 simulation_app = app_launcher.app
 
+import omni.kit.app  # noqa: E402
+
+omni.kit.app.get_app().get_extension_manager().set_extension_enabled_immediate("isaacsim.asset.importer.urdf", True)
+
+# Compat shim for IsaacLab 0.54.2 + IsaacSim urdf importer 2.4.30 (lacks set_merge_fixed_ignore_inertia)
+import isaaclab.sim.converters.urdf_converter as _uc  # noqa: E402
+import omni.kit.commands as _okc  # noqa: E402
+
+
+def _safe_get_urdf_import_config(self):
+    _, cfg = _okc.execute("URDFCreateImportConfig")
+    cfg.set_distance_scale(1.0)
+    cfg.set_make_default_prim(True)
+    cfg.set_create_physics_scene(False)
+    cfg.set_density(self.cfg.link_density)
+    cfg.set_convex_decomp(self.cfg.collider_type == "convex_decomposition")
+    cfg.set_collision_from_visuals(self.cfg.collision_from_visuals)
+    cfg.set_merge_fixed_joints(self.cfg.merge_fixed_joints)
+    if hasattr(cfg, "set_merge_fixed_ignore_inertia"):
+        cfg.set_merge_fixed_ignore_inertia(self.cfg.merge_fixed_joints)
+    cfg.set_fix_base(self.cfg.fix_base)
+    cfg.set_self_collision(self.cfg.self_collision)
+    cfg.set_parse_mimic(self.cfg.convert_mimic_joints_to_normal_joints)
+    cfg.set_replace_cylinders_with_capsules(self.cfg.replace_cylinders_with_capsules)
+    return cfg
+
+
+_uc.UrdfConverter._get_urdf_import_config = _safe_get_urdf_import_config
+
 import badmintonlab_game.tasks  # noqa: E402, F401
 import carb  # noqa: E402
 import gymnasium as gym  # noqa: E402

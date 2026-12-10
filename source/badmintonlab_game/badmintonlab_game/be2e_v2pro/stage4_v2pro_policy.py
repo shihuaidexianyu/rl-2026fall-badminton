@@ -91,22 +91,23 @@ class RuleTacticalBrainV2Pro(nn.Module):
         tx = torch.where(
             opp_front,
             torch.full_like(opp_x, 5.45),
-            torch.where(can_attack, torch.full_like(opp_x, 3.85), torch.full_like(opp_x, 1.95)),
+            torch.where(can_attack, torch.full_like(opp_x, 3.85), torch.full_like(opp_x, 2.25)),
         )
         ty = open_side * 1.92
         arc = torch.where(
             opp_front,
             torch.full_like(opp_x, 0.60),
-            torch.where(can_attack, torch.full_like(opp_x, -0.75), torch.full_like(opp_x, -0.35)),
+            torch.where(can_attack, torch.full_like(opp_x, -0.75), torch.full_like(opp_x, -0.25)),
         )
-        hx = torch.full_like(opp_x, -3.45)
-        hy = (0.20 * ball_y).clamp(-0.65, 0.65)
+        # Keep neutral center base (-3.35, 0) so both deep flicks and tight drops stay reachable with zero warmup drift.
+        hx = torch.full_like(opp_x, -3.35)
+        hy = torch.where(opp_is_serve, torch.zeros_like(opp_x), (0.15 * ball_y).clamp(-0.55, 0.55))
 
-        tx = torch.where(is_serve, torch.full_like(opp_x, 4.65), tx).clamp(0.85, 6.15)
-        ty = torch.where(is_serve, tie * 1.10, ty).clamp(-2.30, 2.30)
-        arc = torch.where(is_serve, torch.full_like(opp_x, 0.35), arc).clamp(-1.0, 1.0)
-        hx = torch.where(opp_is_serve, torch.full_like(opp_x, -2.75), hx).clamp(-4.80, -2.10)
-        hy = torch.where(opp_is_serve, torch.zeros_like(opp_x), hy).clamp(-1.45, 1.45)
+        tx = torch.where(is_serve, torch.full_like(opp_x, 4.55), tx).clamp(0.85, 6.15)
+        ty = torch.where(is_serve, tie * 1.15, ty).clamp(-2.30, 2.30)
+        arc = torch.where(is_serve, torch.full_like(opp_x, 0.30), arc).clamp(-1.0, 1.0)
+        hx = hx.clamp(-4.80, -2.10)
+        hy = hy.clamp(-1.45, 1.45)
         return torch.stack((tx, ty), dim=-1), arc, torch.stack((hx, hy), dim=-1)
 
 
