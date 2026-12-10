@@ -75,9 +75,12 @@ class Stage2BMinimalRewardWeights:
 
     # --- 2. Unified Win / Loss Outcome Settlement ---
     contact_bridge: float = 1.2        # tiny upright sweet-hit bootstrap (frame = 0.5x); strictly < |point_loss|
-    win_base: float = 14.0             # legal in-bounds return OR clean untouched OOB let-go
-    land_acc_weight: float = 6.5       # exp(-land_err^2 / sigma^2)
+    win_base: float = 14.0             # legal in-bounds return base (Stage 2C precision uses 8.0)
+    letgo_win_base: float = 14.0       # clean untouched OOB let-go reward (stays strong even in Stage 2C precision!)
+    land_acc_weight: float = 6.5       # exp(-land_err^2 / sigma^2) (Stage 2C precision uses dual-scale 14.0!)
     land_acc_sigma: float = 1.35
+    land_acc_wide_frac: float = 0.0    # >0 activates wide+tight dual-scale kernel for strong backcourt/corner pull
+    land_acc_sigma_wide: float = 3.20
     tempo_weight: float = 5.5          # exp(-(t_land - t_target(shot_arc))^2 / sigma_t^2)
     tempo_sigma_t: float = 0.30
     cleared_oob_partial: float = 1.5   # stepping stone from into-net (-8.0) -> cleared-OOB (-6.5) -> legal-in (+14..+26)
@@ -223,7 +226,12 @@ def compute_stage2b_minimal_rewards(
     cleared_oob = settle_ok & pred_net_clear & (~pred_land_in_opp) & contact_face_match
 
     land_err_sq = (pred_land_p[:, :2] - target_landing_court).square().sum(dim=-1)
-    acc_kern = torch.exp(-land_err_sq / max(w.land_acc_sigma**2, 1e-4))
+    acc_tight = torch.exp(-land_err_sq / max(w.land_acc_sigma**2, 1e-4))
+    if w.land_acc_wide_frac > 0.0:
+        acc_wide = torch.exp(-land_err_sq / max(w.land_acc_sigma_wide**2, 1e-4))
+        acc_kern = w.land_acc_wide_frac * acc_wide + (1.0 - w.land_acc_wide_frac) * acc_tight
+    else:
+        acc_kern = acc_tight
     t_tgt = target_flight_time(shot_arc)
     tempo_kern = torch.exp(-(pred_t_land - t_tgt).square() / max(w.tempo_sigma_t**2, 1e-4))
 
@@ -233,7 +241,7 @@ def compute_stage2b_minimal_rewards(
             legal_in.float() * (w.win_base + w.land_acc_weight * acc_kern + w.tempo_weight * tempo_kern)
             + cleared_oob.float() * w.cleared_oob_partial
         )
-        + w.win_base * (letgo_clean_event & alive).float()
+        + w.letgo_win_base * (letgo_clean_event & alive).float()
     )
 
     # ONE global point_loss (-8.0) for all point-losing events (guarded single-pay per shot!);

@@ -225,3 +225,26 @@ def test_2b_m3_early_high_smash_beats_wait_drop_low_and_smooth_high_serve():
     kw_s["pred_land_in_opp"] = torch.tensor([False, False, False, False])
     tot_s, _, _, *_ = compute_stage2b_minimal_rewards(**kw_s)
     assert tot_s[0].item() < tot_s[1].item() < tot_s[2].item() < tot_s[3].item() < 0.0
+
+
+def test_2c_m3_precision_dual_scale_backcourt_pull_and_letgo_preserved():
+    w = Stage2BMinimalRewardWeights(
+        win_base=8.0,
+        letgo_win_base=14.0,
+        land_acc_weight=14.0,
+        land_acc_sigma=1.00,
+        land_acc_wide_frac=0.45,
+        land_acc_sigma_wide=3.20,
+    )
+    # [0] pinpoint corner (e=0.35m), [1] lazy middle (e=2.2m), [2] far backcourt miss (e=3.5m), [3] clean OOB let-go
+    kw = _base_2b_kwargs(4)
+    kw["w"] = w
+    kw["due_40"] = torch.tensor([True, True, True, False])
+    kw["target_landing_court"] = torch.tensor([[5.6, 1.9], [5.6, 1.9], [5.6, 1.9], [3.5, 0.0]])
+    kw["pred_land_p"] = torch.tensor([[5.4, 1.6, 0.0], [3.6, 1.0, 0.0], [2.5, 0.3, 0.0], [0.0, 0.0, 0.0]])
+    kw["is_letgo"] = torch.tensor([False, False, False, True])
+    kw["letgo_clean_event"] = torch.tensor([False, False, False, True])
+    tot, _, _, *_ = compute_stage2b_minimal_rewards(**kw)
+    assert tot[0].item() > tot[1].item() + 8.0  # strong corner margin over lazy middle!
+    assert tot[1].item() > tot[2].item() + 1.5  # strong wide-tail backcourt pull at 2.2m vs 3.5m!
+    assert abs(tot[3].item() - 14.0) < 1e-5     # clean OOB let-go stays full +14.0!

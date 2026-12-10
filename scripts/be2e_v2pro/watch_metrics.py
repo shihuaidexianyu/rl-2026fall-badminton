@@ -47,9 +47,10 @@ def main() -> None:
         return
 
     txt = log_path.read_text(errors="replace")
+    active_txt = txt.split("=== [HOT-PATCH RESUME")[-1] if "=== [HOT-PATCH RESUME" in txt else txt
     physx_errs = [
         ln
-        for ln in txt.splitlines()
+        for ln in active_txt.splitlines()
         if ("[error]" in ln.lower() and ("physx" in ln.lower() or "cuda" in ln.lower() or "nan" in ln.lower()))
         or "traceback" in ln.lower()
     ]
@@ -103,7 +104,7 @@ def main() -> None:
         return
 
     if is_stage2b:
-        print("Iter|  Rew |EpLen|Fall%|HCon%|HNet%|HIn% |LndE|Srv%|LtG%|DstM|  LR  |KLst|EV_t")
+        print("Iter|  Rew |EpLen|Fall%|HCon%|HNet%|HIn% |LndE|Srv%|SHiF|LtG%|DstM|  LR  |KLst|EV_t|ItS")
         rows = []
         for b in blocks[1:]:
             it = int(b.split("/")[0])
@@ -116,6 +117,8 @@ def main() -> None:
             hi = _g(b, "Hit/hittable_land_in_rate")
             if hi != hi:
                 hi = _g(b, "Hit/land_in_rate")
+            m_it = re.search(r"Iteration time:\s+([0-9.]+)s", b)
+            it_s = float(m_it.group(1)) if m_it else float("nan")
             rows.append(
                 (
                     it,
@@ -127,11 +130,13 @@ def main() -> None:
                     hi * 100.0,
                     _g(b, "Hit/land_err_m"),
                     _g(b, "Serve/legal_rate") * 100.0,
+                    _g(b, "Serve/high_fault_rate") * 100.0,
                     _g(b, "Hit/letgo_clean_rate") * 100.0,
                     _g(b, "Curriculum/receive_dist_m"),
                     _g(b, "Mean actor_lr loss"),
                     _g(b, "Mean kl_early_stop loss"),
                     _g(b, "Mean critic_ev_task loss"),
+                    it_s,
                 )
             )
         step = max(10, (rows[-1][0] // 10) // 10 * 10 or 10)
@@ -140,14 +145,14 @@ def main() -> None:
             r = rows[i]
             print(
                 f"{r[0]:4d}|{r[1]:6.1f}|{r[2]:5.1f}|{r[3]:5.1f}|{r[4]:5.1f}|{r[5]:5.1f}|{r[6]:5.1f}|"
-                f"{r[7]:4.2f}|{r[8]:4.1f}|{r[9]:4.1f}|{r[10]:4.2f}|{r[11]:.4f}|{r[12]:4.2f}|{r[13]:.2f}"
+                f"{r[7]:4.2f}|{r[8]:4.1f}|{r[9]:4.1f}|{r[10]:4.1f}|{r[11]:4.2f}|{r[12]:.4f}|{r[13]:4.2f}|{r[14]:4.2f}|{r[15]:4.1f}"
             )
         flags: list[str] = []
         if physx_errs:
             flags.append(f"PHYSX_ERR({len(physx_errs)})")
         if len(rows) >= 10:
             recent = rows[-10:]
-            if sum(1 for r in recent if r[12] > 0.5) / len(recent) >= 0.7:
+            if sum(1 for r in recent if r[13] > 0.5) / len(recent) >= 0.7:
                 flags.append("HIGH_KL_STOP")
             if sum(r[2] for r in recent) / len(recent) > 360.0:
                 flags.append("STATUE_EPLEN_HIGH")
