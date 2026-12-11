@@ -11,6 +11,15 @@
 
 ---
 
+## 仿真对战演示（官方 `eval-play`，`1 ms × 20` 原生物理）
+
+| 竞技对战：`Ranking (红)` vs `V8_Baseline (蓝)` | 8 分自对弈：`Selfplay_A (红)` vs `Selfplay_B (蓝)` |
+| :---: | :---: |
+| ![竞技对战演示：Ranking vs V8](assets/demo_ranking_vs_v8.gif) | ![8 分自对弈演示：Selfplay 连续多拍](assets/demo_selfplay.gif) |
+| 多拍主动调动得分（64 局胜率 **95.3%**，0 违例 0 摔倒） | 柔和连拍不断球（16 场连打 120 秒全存活，**100–110 拍**） |
+
+---
+
 ## 我们交付了哪两套模型？
 
 为了同时在**竞技对战排名（Ranking）**和**8 分自对弈评测**两个场景下拿到最好的表现，我们基于同一套底层运动控制能力，训练了两个风格不同的高层战术大脑，并直接随仓库提供开箱即用的预训练文件（位于 [`pretrained/`](pretrained/README.md)，合计仅 5.5 MB）：
@@ -136,6 +145,7 @@ ruff check scripts source tests pretrained
 ```text
 BadmintonLab-Game/
 ├── LICENSE                                     # BSD 3-Clause 开源协议
+├── assets/                                     # README 展示动图（竞技对战与自对弈官方实测录屏）
 ├── pretrained/                                 # 开箱即用的最终预训练模型与配置（ranking & selfplay）
 │   ├── ranking/{policy.pt, player_cfg.py}      # 竞技对战模型（2.82 MB）
 │   ├── selfplay/{policy.pt, player_cfg.py}     # 8 分自对弈专项模型（2.68 MB）
