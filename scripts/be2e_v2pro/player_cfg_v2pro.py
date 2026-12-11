@@ -37,10 +37,10 @@ OPPONENT = 1 - SIDE
 
 _READY_ROOT_Z = 0.654816
 _READY_PITCH_RAD = math.radians(5.0)
-# Centered ready spawn box inside the player's own half-court.
-_SPAWN_X = (-2.95, -2.70) if SIDE == 0 else (2.70, 2.95)
-_SPAWN_Y = (-0.12, 0.12) if SIDE == 0 else (-0.12, 0.12)
-_SPAWN_YAW = (-0.06, 0.06) if SIDE == 0 else (math.pi - 0.06, math.pi + 0.06)
+# Centered ready spawn box inside the player's own half-court (180-deg symmetric across sides).
+_SPAWN_X = (-3.02, -2.90) if SIDE == 0 else (2.90, 3.02)
+_SPAWN_Y = (-0.08, 0.02) if SIDE == 0 else (-0.02, 0.08)
+_SPAWN_YAW = (-0.04, 0.04) if SIDE == 0 else (math.pi - 0.04, math.pi + 0.04)
 
 _Q_READY_DICT: dict[str, float] = {
     "AAHead_yaw": 0.0,
@@ -151,9 +151,9 @@ def reset_own_robot_ready_pose(
     k = len(env_ids)
 
     side = 1 if asset_cfg.name.endswith("1") else 0
-    spawn_x = (-2.95, -2.70) if side == 0 else (2.70, 2.95)
-    spawn_y = (-0.12, 0.12)
-    spawn_yaw = (-0.06, 0.06) if side == 0 else (math.pi - 0.06, math.pi + 0.06)
+    spawn_x = (-3.02, -2.90) if side == 0 else (2.90, 3.02)
+    spawn_y = (-0.08, 0.02) if side == 0 else (-0.02, 0.08)
+    spawn_yaw = (-0.04, 0.04) if side == 0 else (math.pi - 0.04, math.pi + 0.04)
 
     x = spawn_x[0] + torch.rand(k, device=dev) * (spawn_x[1] - spawn_x[0])
     y = spawn_y[0] + torch.rand(k, device=dev) * (spawn_y[1] - spawn_y[0])
