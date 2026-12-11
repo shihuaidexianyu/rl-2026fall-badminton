@@ -1,11 +1,9 @@
-"""Official ``eval-play`` compliant player configuration for the 115-D ``V2-Pro`` hierarchical policy.
+"""Player configuration for the 115-D hierarchical badminton policy in ``BadmintonLab-Game-Play``.
 
-Self-contained (zero external repo imports): defines ONLY own-robot initial pose/joints (calibrated
-athletic ready stance ``q_ready``, ``READY_ROOT_Z = 0.654816``, +5 deg forward pitch) and 115-D unmirrored
-court-local observations. Side canonicalization, single-pass RK4 ballistics, ``should_hit`` OOB/net-fault
-let-go gating, continuous ``0.35-2.00 m`` intercept + ``0.35 s`` command latch, 5 Hz Stage 4 PFSP Brain ->
-Dual-Stream 1D-Conv Stage 2B-Pro -> 1 ms Stage 2A-Pro Chassis inference, and ``V2ActionContract`` mapping
-all execute inside the single-file TorchScript ``policy.pt``.
+Self-contained (zero external repository imports): defines only own-robot initial pose/joints
+(calibrated athletic ready stance ``_Q_READY_DICT``, ``_READY_ROOT_Z = 0.654816``, +5 deg forward
+pitch) and 115-D court-local observations. All side canonicalization, trajectory processing, neural
+policy inference, and joint target mapping execute inside the accompanying TorchScript ``policy.pt``.
 """
 
 from __future__ import annotations
@@ -32,12 +30,14 @@ if TYPE_CHECKING:
     from isaaclab.envs import ManagerBasedEnv
 
 
-SIDE = 0
+# Automatically detects player0_cfg vs player1_cfg by module filename when copied verbatim
+# into eval-play; can also be overridden explicitly by setting SIDE = 0 or SIDE = 1.
+SIDE = 1 if globals().get("__name__", "").endswith("player1_cfg") else 0
 OPPONENT = 1 - SIDE
 
 _READY_ROOT_Z = 0.654816
 _READY_PITCH_RAD = math.radians(5.0)
-# Verified 100.0% legal serve + zero-handicap centered full-court receive spawn box strictly inside official rules.
+# Centered ready spawn box inside the player's own half-court.
 _SPAWN_X = (-2.95, -2.70) if SIDE == 0 else (2.70, 2.95)
 _SPAWN_Y = (-0.12, 0.12) if SIDE == 0 else (-0.12, 0.12)
 _SPAWN_YAW = (-0.06, 0.06) if SIDE == 0 else (math.pi - 0.06, math.pi + 0.06)
@@ -116,9 +116,11 @@ def ball_velocity_court(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg) -> torc
     return ball.data.root_lin_vel_w
 
 
-def mark_policy_reset(env: ManagerBasedEnv, env_ids: torch.Tensor, side: int) -> None:
+def mark_policy_reset(env: ManagerBasedEnv, env_ids: torch.Tensor | None, side: int) -> None:
     """Mark courts on reset; ``reset_flag`` emits a one-shot 1.0 on the next observation."""
-    name = f"_v2pro_policy_reset_{side}"
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=env.device)
+    name = f"_policy_reset_flag_{side}"
     flags = getattr(env, name, None)
     if flags is None:
         flags = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
@@ -127,7 +129,7 @@ def mark_policy_reset(env: ManagerBasedEnv, env_ids: torch.Tensor, side: int) ->
 
 
 def reset_flag(env: ManagerBasedEnv, side: int) -> torch.Tensor:
-    name = f"_v2pro_policy_reset_{side}"
+    name = f"_policy_reset_flag_{side}"
     flags = getattr(env, name, None)
     if flags is None:
         return torch.zeros((env.num_envs, 1), dtype=torch.float32, device=env.device)
@@ -136,17 +138,26 @@ def reset_flag(env: ManagerBasedEnv, side: int) -> torch.Tensor:
     return result
 
 
-def reset_own_robot_ready_pose(env: ManagerBasedEnv, env_ids: torch.Tensor, asset_cfg: SceneEntityCfg) -> None:
+def reset_own_robot_ready_pose(
+    env: ManagerBasedEnv, env_ids: torch.Tensor | None, asset_cfg: SceneEntityCfg
+) -> None:
     """Initialize own robot strictly to calibrated athletic ready stance (``q_ready`` + ``READY_ROOT_Z``)."""
+    robot: Articulation = env.scene[asset_cfg.name]
+    dev = robot.device
+    if env_ids is None:
+        env_ids = torch.arange(env.num_envs, device=dev)
     if len(env_ids) == 0:
         return
-    robot: Articulation = env.scene[asset_cfg.name]
     k = len(env_ids)
-    dev = robot.device
 
-    x = _SPAWN_X[0] + torch.rand(k, device=dev) * (_SPAWN_X[1] - _SPAWN_X[0])
-    y = _SPAWN_Y[0] + torch.rand(k, device=dev) * (_SPAWN_Y[1] - _SPAWN_Y[0])
-    yaw = _SPAWN_YAW[0] + torch.rand(k, device=dev) * (_SPAWN_YAW[1] - _SPAWN_YAW[0])
+    side = 1 if asset_cfg.name.endswith("1") else 0
+    spawn_x = (-2.95, -2.70) if side == 0 else (2.70, 2.95)
+    spawn_y = (-0.12, 0.12)
+    spawn_yaw = (-0.06, 0.06) if side == 0 else (math.pi - 0.06, math.pi + 0.06)
+
+    x = spawn_x[0] + torch.rand(k, device=dev) * (spawn_x[1] - spawn_x[0])
+    y = spawn_y[0] + torch.rand(k, device=dev) * (spawn_y[1] - spawn_y[0])
+    yaw = spawn_yaw[0] + torch.rand(k, device=dev) * (spawn_yaw[1] - spawn_yaw[0])
 
     root_state = robot.data.default_root_state[env_ids].clone()
     root_state[:, 0] = env.scene.env_origins[env_ids, 0] + x
@@ -165,14 +176,27 @@ def reset_own_robot_ready_pose(env: ManagerBasedEnv, env_ids: torch.Tensor, asse
     robot.write_joint_state_to_sim(q0, torch.zeros_like(q0), None, env_ids=env_ids)
 
 
-@configclass
-class EventsCfg:
-    mark_player_0_policy_reset = EventTerm(func=mark_policy_reset, mode="reset", params={"side": SIDE})
-    reset_player_0_ready = EventTerm(
-        func=reset_own_robot_ready_pose,
-        mode="reset",
-        params={"asset_cfg": SceneEntityCfg(f"robot_{SIDE}")},
-    )
+if SIDE == 0:
+
+    @configclass
+    class EventsCfg:
+        mark_player_0_policy_reset = EventTerm(func=mark_policy_reset, mode="reset", params={"side": 0})
+        reset_player_0_ready = EventTerm(
+            func=reset_own_robot_ready_pose,
+            mode="reset",
+            params={"asset_cfg": SceneEntityCfg("robot_0")},
+        )
+
+else:
+
+    @configclass
+    class EventsCfg:
+        mark_player_1_policy_reset = EventTerm(func=mark_policy_reset, mode="reset", params={"side": 1})
+        reset_player_1_ready = EventTerm(
+            func=reset_own_robot_ready_pose,
+            mode="reset",
+            params={"asset_cfg": SceneEntityCfg("robot_1")},
+        )
 
 
 @configclass
