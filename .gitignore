@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.triton/
 .venv/
 venv/
 build/
@@ -12,7 +13,12 @@ outputs/
 wandb/
 tmp/
 *.pt
+!pretrained/ranking/policy.pt
+!pretrained/selfplay/policy.pt
 *.onnx
+*.elf
+*.mp4
+*.zip
 .idea/
 .vscode/
 .DS_Store

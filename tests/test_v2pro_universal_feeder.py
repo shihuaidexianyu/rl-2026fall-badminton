@@ -2,19 +2,10 @@
 
 from __future__ import annotations
 
-import math
-
 import torch
-
 from badmintonlab_game.be2e_v2pro.continuous_intercept import evaluate_continuous_intercept
 from badmintonlab_game.be2e_v2pro.universal_feeder import (
-    ARCH_ALL_COURT,
     ARCH_BODY_JAM,
-    ARCH_FAST_DRIVE,
-    ARCH_HIGH_CLEAR,
-    ARCH_LETGO,
-    ARCH_POWER_SMASH,
-    ARCH_TIGHT_NET,
     UniversalFeederCfg,
     sample_universal_badminton_feed,
     sample_universal_serve,

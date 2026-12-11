@@ -23,7 +23,6 @@ if _REPO_SRC not in sys.path:
     sys.path.insert(0, _REPO_SRC)
 
 from badmintonlab_game.be2e.network import build_ln_mlp, infer_ln_mlp_hidden_dims
-from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, V2ActionContract
 from badmintonlab_game.be2e_v2pro.networks import V2ProBrainMLP, V2ProStage2BFlatActor

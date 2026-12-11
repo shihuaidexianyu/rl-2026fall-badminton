@@ -1,15 +1,15 @@
 [tool.ruff]
-target-version = "py310"
+target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.per-file-ignores]
-# Simulator-dependent imports must follow AppLauncher initialization.
-"scripts/rsl_rl/train.py" = ["E402", "I001"]
-"scripts/rsl_rl/play.py" = ["E402", "I001"]
-"scripts/skill/*.py" = ["E402", "I001"]
+# Simulator-dependent imports must follow AppLauncher or sys.path setup.
+"scripts/be2e_v2pro/train_*.py" = ["E402", "I001"]
+"scripts/be2e_v2pro/eval_coop_selfplay_8pt.py" = ["E402", "I001"]
+"scripts/be2e_v2pro/export_v2pro.py" = ["E402"]
 # Re-export Isaac Lab's MDP terms together with task-specific terms.
 "**/mdp/__init__.py" = ["F401", "F403"]
 

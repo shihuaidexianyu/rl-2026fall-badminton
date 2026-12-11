@@ -20,7 +20,6 @@ from __future__ import annotations
 import math
 
 import torch
-import torch.nn as nn
 from isaaclab.utils.math import quat_from_euler_xyz
 
 from badmintonlab_game.be2e import ball_feeder as BF
@@ -50,15 +49,8 @@ from .continuous_intercept import (
     compute_height_linked_pelvis_z,
     evaluate_continuous_intercept,
 )
-from .universal_feeder import (
-    UniversalFeederCfg,
-    make_stretch_feeder_cfg,
-    sample_universal_badminton_feed,
-    sample_universal_serve,
-)
 from .networks import (
     STAGE2B_PRO_ACTOR_DIM,
-    STAGE2B_PRO_BODY_DIM,
     STAGE2B_PRO_CRITIC_DIM,
     STAGE2B_PRO_OPT_DIM,
     STAGE2C_JOINT_OBS_DIM,
@@ -67,7 +59,6 @@ from .networks import (
     V2PRO_OFFSET_MAX_XY,
     V2PRO_OFFSET_MAX_YAW,
     V2ProStage2BFlatActor,
-    V2ProWholeBodyJointActor,
     decode_v2pro_offset,
 )
 from .rewards_2b_minimal import (
@@ -76,6 +67,12 @@ from .rewards_2b_minimal import (
     compute_stage2b_minimal_rewards,
 )
 from .rewards_2b_pro import Stage2BProRewardWeights, compute_stage2b_pro_additions
+from .universal_feeder import (
+    UniversalFeederCfg,
+    make_stretch_feeder_cfg,
+    sample_universal_badminton_feed,
+    sample_universal_serve,
+)
 
 _LEGACY_4H_SLICE: slice = STAGE2B_ACTOR_SLICES["intercepts_4h"]
 
@@ -775,7 +772,6 @@ class T1V2ProStage2BEnv(T1Be2eV2Stage2BEnv):
         tilt_rad = torch.acos((-gz).clamp(-1.0, 1.0))
 
         chase_dist = (self.intercept_anchor_xy - pelvis_xy).norm(dim=-1)
-        chase_active = self.ball_active & (~self.has_contact) & (~self.has_landed) & (~self.i_non_strike)
         home_dist = (self.home_xy - pelvis_xy).norm(dim=-1)
         # Strictly legal-return-gated center recovery (NEVER paid after net/OOB fault!)
         recover_active = self.i_non_strike & (self._shot_legal_in | (self._is_letgo_shot & (~self.has_contact))) & (~self.fallen)

@@ -46,10 +46,6 @@ from .continuous_intercept import V2ProContinuousIntercept
 from .networks import (
     L2_BRAIN_FRAME_DIM,
     L2_BRAIN_HIST_FRAMES,
-    V2PRO_OFFSET_H_MAX,
-    V2PRO_OFFSET_H_MIN,
-    V2PRO_OFFSET_MAX_XY,
-    V2PRO_OFFSET_MAX_YAW,
     V2ProBrainMLP,
     decode_v2pro_offset,
 )

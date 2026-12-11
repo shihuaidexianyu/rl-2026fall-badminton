@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-
 from badmintonlab_game.be2e import obs_layout as OL
 from badmintonlab_game.be2e.ball_state import net_height_at_y, preview_ball_trajectory_fast
 from badmintonlab_game.be2e.tactical import decode_tactical_action
@@ -13,7 +12,6 @@ from badmintonlab_game.be2e_v2pro.adaptive_coach import (
     MODE_TWO_SHOT_DIAGONAL,
     MODE_WEAKNESS_SNIPER,
     MODE_WRONG_FOOT,
-    NUM_ZONES,
     AdaptiveWeaknessCoach,
     compute_precision_assist_velocity,
     zone_index_from_target_xy,

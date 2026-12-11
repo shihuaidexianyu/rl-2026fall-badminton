@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-
 from badmintonlab_game.be2e_v2pro.rewards_2a_minimal import (
     MINIMAL_2A_TERM_NAMES,
     Stage2AMinimalRewardWeights,

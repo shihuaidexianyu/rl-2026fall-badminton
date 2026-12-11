@@ -27,7 +27,7 @@ LAT_EDGES: tuple[float, float, float, float, float, float] = (-2.35, -1.45, -0.5
 
 DEPTH_NAMES: tuple[str, str, str] = ("front", "mid", "back")
 LAT_NAMES: tuple[str, str, str, str, str] = ("wide_neg", "half_neg", "center", "half_pos", "wide_pos")
-ZONE_NAMES: tuple[str, ...] = tuple(f"{d}_{l}" for d in DEPTH_NAMES for l in LAT_NAMES)
+ZONE_NAMES: tuple[str, ...] = tuple(f"{d}_{lat}" for d in DEPTH_NAMES for lat in LAT_NAMES)
 NUM_ZONES: int = len(ZONE_NAMES)  # 15
 
 # Default (x_center, y_center, arc) per zone for crisp, physically realistic shots
@@ -86,7 +86,6 @@ def compute_precision_assist_velocity(
         return phys_vel_canon, torch.zeros((n,), dtype=torch.bool, device=hit_pos_canon.device)
 
     alpha = float(max(0.0, min(1.0, assist_alpha)))
-    dev, dtype = hit_pos_canon.device, hit_pos_canon.dtype
     tgt = torch.stack(
         (target_xy_canon[:, 0].clamp(0.95, 6.15), target_xy_canon[:, 1].clamp(-2.32, 2.32)),
         dim=-1,
@@ -313,7 +312,6 @@ class AdaptiveWeaknessCoach(nn.Module):
 
         # Mode 2: Wrong-Foot Momentum Punisher ("打回头球" against Learner's velocity vector!)
         pred_x = (lx + 0.45 * lvx).clamp(1.0, 6.2)
-        pred_y = (ly + 0.45 * lvy).clamp(-2.4, 2.4)
         wf_front = pred_x < 3.45
         tx_2 = torch.where(wf_front, torch.full_like(lx, 5.55), torch.full_like(lx, 1.95))
         wf_side = torch.where(lvy.abs() > 0.35, -torch.sign(lvy), open_side)

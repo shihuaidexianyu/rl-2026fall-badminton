@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import torch
-
 from badmintonlab_game.be2e.network import build_ln_mlp
 from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM

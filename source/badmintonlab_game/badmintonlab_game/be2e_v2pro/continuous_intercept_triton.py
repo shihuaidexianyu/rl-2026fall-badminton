@@ -327,7 +327,6 @@ if HAS_TRITON:
             m2 = k == i2
             m3 = k == i3
             m4 = k == i4
-            any_m = m0 | m1 | m2 | m3 | m4
             # Always evaluate cheaply in registers (no branch divergence!)
             dx_k = px - pel_x
             dy_k = py - pel_y

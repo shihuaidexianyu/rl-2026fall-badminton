@@ -29,8 +29,8 @@ from badmintonlab_game.be2e_v2.selfplay_v2_env import V2SelfPlayHierarchicalVecE
 from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi, yaw_from_quat
 
 from .adaptive_coach import AdaptiveWeaknessCoach, compute_precision_assist_velocity
-from .continuous_intercept import TRAJ_STRIP_DIM, evaluate_continuous_intercept
-from .networks import STAGE2B_PRO_OPT_DIM, decode_v2pro_offset
+from .continuous_intercept import evaluate_continuous_intercept
+from .networks import decode_v2pro_offset
 
 _LEGACY_4H_SLICE: slice = STAGE2B_ACTOR_SLICES["intercepts_4h"]
 

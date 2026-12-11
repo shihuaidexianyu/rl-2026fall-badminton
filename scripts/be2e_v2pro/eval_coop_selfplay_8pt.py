@@ -1,10 +1,10 @@
 """Official 8-Point Self-Play Rubric Evaluator (exact 1ms x 20 eval-play physics).
 
 Evaluates one or more single-file TorchScript policies (`policy.pt`, `(N, 115) -> (N, 23)`) in
-true 2-robot self-play matching `/home/hw/badminton/eval-play` rules:
+true 2-robot self-play matching official `eval-play` rules:
   - 1000 Hz physics (`sim.dt = 0.001`, `decimation = 20`, 50 Hz policy), 0 PhysX errors.
   - Exact official drop serve at `(-2.55, 0.0, 2.2)` / `(+2.55, 0.0, 2.2)` (`v = 0`).
-  - Exact `player_cfg_v2pro.py` spawn box (`x in [-2.95, -2.70], y in [-0.12, +0.12], yaw in [-0.06, +0.06]`).
+  - Exact `player_cfg_v2pro.py` spawn box (`x in [-3.02, -2.90], y in [-0.08, +0.02], yaw in [-0.04, +0.04]`).
 
 Reports all 8 official self-play rubric items plus full rally length & landing-bias diagnostics:
   (1) Load & run without errors / NaN / PhysX faults
@@ -171,9 +171,9 @@ class CourtRawObsExtractor:
 
 # Official eval-play drop serve: (-0.5 * 6.70 + 0.80, 0.0, 2.20) = (-2.55, 0.0, 2.20)
 OFFICIAL_DROP_LOCAL = (-2.55, 0.0, 2.20)
-SPAWN_X = (-2.95, -2.70)
-SPAWN_Y = (-0.12, 0.12)
-SPAWN_YAW = (-0.06, 0.06)
+SPAWN_X = (-3.02, -2.90)
+SPAWN_Y = (-0.08, 0.02)
+SPAWN_YAW = (-0.04, 0.04)
 
 
 @hydra_task_config(args_cli.task, "")
@@ -324,8 +324,6 @@ def main(env_cfg, _agent_cfg) -> None:
             ever_contact = torch.zeros(n, dtype=torch.bool, device=dev)
             ever_fell = torch.zeros((n, 2), dtype=torch.bool, device=dev)
             max_tilt = torch.zeros((n, 2), dtype=torch.float32, device=dev)
-            hit_side_seq: list[list[int]] = [[] for _ in range(n)]
-            prev_sh_land_recorded = torch.zeros(n, dtype=torch.bool, device=dev)
 
             while len(completed) < target_rallies:
                 obs0 = ext.build_raw_115(0, just_reset)

@@ -3,16 +3,8 @@
 from __future__ import annotations
 
 import math
-import os
-import sys
 
-import pytest
 import torch
-
-_REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "source", "badmintonlab_game"))
-if _REPO_SRC not in sys.path:
-    sys.path.insert(0, _REPO_SRC)
-
 from badmintonlab_game.be2e.network import build_ln_mlp
 from badmintonlab_game.be2e_v2.obs_2b import STAGE2B_ACTION_DIM, STAGE2C_ACTION_DIM
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM, build_stage2a_actor_obs

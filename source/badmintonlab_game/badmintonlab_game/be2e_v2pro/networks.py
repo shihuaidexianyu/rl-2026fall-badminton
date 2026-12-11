@@ -13,14 +13,13 @@ import torch.nn as nn
 
 from badmintonlab_game.be2e_v2.obs_v2 import STAGE2A_ACTOR_DIM
 from badmintonlab_game.be2e_v2.ready_anchor import NUM_LEG_JOINTS, NUM_UPPER_JOINTS, READY_ROOT_Z
-from badmintonlab_game.skill.contract import SOLE_OFFSET, world_to_heading, wrap_to_pi
+from badmintonlab_game.skill.contract import wrap_to_pi
 
 from .continuous_intercept import (
     L0_OBJ_DIM,
     TRAJ_STRIP_DIM,
     TRAJ_STRIP_STEPS,
     V2ProContinuousIntercept,
-    compute_height_linked_pelvis_z,
 )
 
 L2_BRAIN_HIST_FRAMES: int = 4  # 4 frames at 5 Hz = 0.80 s explicit motion momentum window (zero GRU cold gap!)
